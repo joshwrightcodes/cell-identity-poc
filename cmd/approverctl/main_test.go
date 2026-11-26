@@ -386,3 +386,54 @@ func TestDirectorySignExpect(t *testing.T) {
 		t.Fatalf("sign with an unreadable expect file: exit %d, %q", code, out)
 	}
 }
+
+func TestDirectoryVerify(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(seed byte) (ed25519.PrivateKey, string) {
+		k := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32))
+		return k, base64.StdEncoding.EncodeToString(k.Public().(ed25519.PublicKey))
+	}
+	mgmt, mgmtPub := mk(9)
+	other, otherPub := mk(8)
+	d := approve.Directory{Env: "dev", Version: approve.Version{Epoch: 3, Counter: 5}, Approvers: []approve.Approver{
+		{ID: "a", Roles: []string{approve.RolePlatform}, PublicKey: mustPub(mk(1))},
+		{ID: "b", Roles: []string{approve.RoleApp}, PublicKey: mustPub(mk(2))}}}
+	sign := func(name, id string, k ed25519.PrivateKey) string {
+		t.Helper()
+		env, err := approve.SignDirectory(d, id, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, env, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	good := sign("good.json", approve.KeyIDMgmt, mgmt)
+	byOther := sign("other.json", approve.KeyIDMgmt, other)
+	notMgmt := sign("notmgmt.json", "a", mgmt)
+	if out := must(t, "", "directory", "verify", "--envelope", good, "--env", "dev", "--mgmt-key", mgmtPub); !strings.Contains(out, `"verified":true`) || !strings.Contains(out, `"counter":5`) {
+		t.Errorf("verify printed %q", out)
+	}
+	if out := must(t, "", "directory", "verify", "--envelope", good, "--env", "dev", "--mgmt-key", otherPub, "--mgmt-key", mgmtPub); !strings.Contains(out, "verified") {
+		t.Errorf("the second key does not count: %q", out)
+	}
+	for name, args := range map[string][]string{
+		"another key":   {"--envelope", good, "--env", "dev", "--mgmt-key", otherPub},
+		"signed by key": {"--envelope", byOther, "--env", "dev", "--mgmt-key", mgmtPub},
+		"not keyid":     {"--envelope", notMgmt, "--env", "dev", "--mgmt-key", mgmtPub},
+		"another env":   {"--envelope", good, "--env", "prod", "--mgmt-key", mgmtPub},
+		"no key":        {"--envelope", good, "--env", "dev"},
+		"bad key":       {"--envelope", good, "--env", "dev", "--mgmt-key", "AAAA"},
+	} {
+		if out, code := run(t, "", append([]string{"directory", "verify"}, args...)...); code != 1 || strings.Contains(out, "verified") {
+			t.Errorf("%s: exit %d, %s", name, code, out)
+		}
+	}
+}
+
+func mustPub(_ ed25519.PrivateKey, b64 string) ed25519.PublicKey {
+	raw, _ := base64.StdEncoding.DecodeString(b64)
+	return raw
+}

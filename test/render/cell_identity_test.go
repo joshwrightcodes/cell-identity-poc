@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -18,7 +19,9 @@ import (
 	"testing"
 
 	"github.com/hashicorp/hcl"
+	"sigs.k8s.io/yaml"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/clusterjwt"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool"
@@ -182,7 +185,7 @@ func TestRenderCellIdentity(t *testing.T) {
 		}
 		for _, v := range get[[]any](t, pod, "volumes") {
 			if name, ok := lookup(v, "configMap", "name"); ok {
-				if opt, _ := lookup(v, "configMap", "optional"); opt == true {
+				if name == "approvers-pin" {
 					continue
 				}
 				if _, found := objs["ConfigMap/"+name.(string)]; !found {
@@ -1087,7 +1090,35 @@ func TestCelldRefillFlag(t *testing.T) {
 	}
 }
 
-const pinDirectory = `{"payloadType":"application/vnd.poc.approvers+json","payload":"e30=","signatures":[{"keyid":"mgmtd","sig":"AAAA"}]}`
+// pinKey is the signing key of mgmtd in the pin tests. The stub passes pinKeyPub as the key in ConfigMap mgmt-signing-pub.
+var pinKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+
+var pinKeyPub = base64.StdEncoding.EncodeToString(pinKey.Public().(ed25519.PublicKey))
+
+// signedPin returns a directory envelope for env dev (or the env given) at the given counter, signed by key as mgmtd.
+func signedPin(t *testing.T, counter uint64, key ed25519.PrivateKey, env ...string) string {
+	t.Helper()
+	pub := func(seed byte) ed25519.PublicKey {
+		return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32)).Public().(ed25519.PublicKey)
+	}
+	e := "dev"
+	if len(env) > 0 {
+		e = env[0]
+	}
+	d := approve.Directory{Env: e, Version: approve.Version{Epoch: 1, Counter: counter}, Approvers: []approve.Approver{
+		{ID: "approver-a", Roles: []string{approve.RolePlatform}, PublicKey: pub(1)},
+		{ID: "approver-b", Roles: []string{approve.RoleApp}, PublicKey: pub(2)}}}
+	out, err := approve.SignDirectory(d, approve.KeyIDMgmt, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// pinEnv returns the stub variables of a render whose ConfigMap approvers holds value and whose mgmtd key is pinKey.
+func pinEnv(value string, more ...string) []string {
+	return append([]string{"STUB_APPROVERS=" + value, "STUB_MGMT_KEY=" + pinKeyPub}, more...)
+}
 
 func celldContainerOf(t *testing.T, objs map[string]object) map[string]any {
 	t.Helper()
@@ -1113,8 +1144,8 @@ func TestApproversPin(t *testing.T) {
 
 	t.Run("with a directory", func(t *testing.T) {
 		// Quotes, a newline and a trailing newline must survive.
-		exact := pinDirectory + "\n\n"
-		objs := cellObjects(t, "STUB_APPROVERS="+exact)
+		exact := signedPin(t, 2, pinKey) + "\n\n"
+		objs := cellObjects(t, pinEnv(exact)...)
 		cm := objs["ConfigMap cell-identity-system/approvers-pin"]
 		if cm == nil {
 			t.Fatalf("no ConfigMap approvers-pin in %v", keysOfObjects(objs))
@@ -1132,7 +1163,7 @@ func TestApproversPin(t *testing.T) {
 	})
 
 	t.Run("mount", func(t *testing.T) {
-		objs := cellObjects(t, "STUB_APPROVERS="+pinDirectory)
+		objs := cellObjects(t, pinEnv(signedPin(t, 2, pinKey))...)
 		pod := get[map[string]any](t, objs["Deployment cell-identity-system/celld"], "spec", "template", "spec")
 		vol := named(t, get[[]any](t, pod, "volumes"), "approvers-pin")
 		if get[string](t, vol, "configMap", "name") != "approvers-pin" || lookupOr(vol, "configMap", "optional") != true {
@@ -1144,8 +1175,27 @@ func TestApproversPin(t *testing.T) {
 		}
 	})
 
+	t.Run("the pin comes before the Deployment", func(t *testing.T) {
+		r := renderCellIdentity(t, pinEnv(signedPin(t, 2, pinKey))...)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		var order []string
+		for _, doc := range strings.Split(r.stdout, "\n---\n") {
+			var m map[string]any
+			if err := yaml.Unmarshal([]byte(doc), &m); err != nil || m == nil {
+				continue
+			}
+			order = append(order, fmt.Sprint(m["kind"], "/", lookupOr(m, "metadata", "name")))
+		}
+		idx := func(k string) int { return slices.Index(order, k) }
+		if !(idx("Namespace/cell-identity-system") >= 0 && idx("Namespace/cell-identity-system") < idx("ConfigMap/approvers-pin") && idx("ConfigMap/approvers-pin") < idx("Deployment/celld")) {
+			t.Errorf("the render prints %v, want Namespace cell-identity-system, ConfigMap approvers-pin, Deployment celld in this order", order)
+		}
+	})
+
 	t.Run("the pin changes the pod template", func(t *testing.T) {
-		a, b := annotation(cellObjects(t, "STUB_APPROVERS="+pinDirectory)), annotation(cellObjects(t, "STUB_APPROVERS="+strings.Replace(pinDirectory, "AAAA", "BBBB", 1)))
+		a, b := annotation(cellObjects(t, pinEnv(signedPin(t, 2, pinKey))...)), annotation(cellObjects(t, pinEnv(signedPin(t, 3, pinKey))...))
 		if a == b {
 			t.Errorf("two directories give the checksum %v", a)
 		}
@@ -1179,12 +1229,16 @@ func TestApproversPin(t *testing.T) {
 	}
 
 	t.Run("fails closed", func(t *testing.T) {
+		other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
 		for _, tc := range []struct {
 			name, want string
 			env        []string
 		}{
 			{"read fails", "ConfigMap mgmt-system/approvers could not be read", []string{"STUB_APPROVERS_FAIL=1"}},
-			{"not an object", "is not a JSON object", []string{"STUB_APPROVERS=not json"}},
+			{"not an object", "is not one JSON object", pinEnv("not json")},
+			{"two documents", "is not one JSON object", pinEnv("{}{}")},
+			{"another signer", "carries no signature of mgmtd", pinEnv(signedPin(t, 2, other))},
+			{"another env", "carries no signature of mgmtd", pinEnv(signedPin(t, 2, pinKey, "prod"))},
 		} {
 			r := renderCellIdentity(t, tc.env...)
 			if r.err == nil || !strings.Contains(r.stderr, tc.want) || strings.Contains(r.stdout, "Deployment") {
@@ -1198,7 +1252,7 @@ func TestApproversPin(t *testing.T) {
 // which Role celld-ops already covers, and reads the pin from the mounted file.
 func TestCelldApprovalFlags(t *testing.T) {
 	t.Parallel()
-	args := celldArgs(t, cellObjects(t, "STUB_APPROVERS="+pinDirectory))
+	args := celldArgs(t, cellObjects(t, pinEnv(signedPin(t, 2, pinKey))...))
 	for _, want := range []string{"--approval-state-configmap=cell-ops-system/approval-state", "--approvers-pin=/run/celld/approvers/directory.json"} {
 		if n := strings.Count(strings.Join(args, "\n")+"\n", want+"\n"); n != 1 {
 			t.Errorf("celld args %v hold %s %d times, want once", args, want, n)

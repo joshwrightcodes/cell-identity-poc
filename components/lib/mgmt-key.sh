@@ -84,12 +84,15 @@ mgmt_signing_next_pub() {
   printf '%s\n' "$next"
 }
 
-# mgmt_approvers_pin sets MGMT_APPROVERS_PIN to the exact bytes of key directory.json of ConfigMap mgmt-system/approvers in
-# management, the approver directory envelope that mgmtd holds. A command substitution would drop trailing newlines, so the
-# caller reads the variable. The variable stays empty while the ConfigMap or the key is absent, because mgmtd writes the
-# ConfigMap only after `mgmt -- approvers init`. The helper fails when the value is not a JSON object.
+# mgmt_approvers_pin <env> <key>... sets MGMT_APPROVERS_PIN to the exact bytes of key directory.json of ConfigMap
+# mgmt-system/approvers in management, the approver directory envelope that mgmtd holds. A command substitution would drop
+# trailing newlines, so the caller reads the variable. The variable stays empty while the ConfigMap or the key is absent,
+# because mgmtd writes the ConfigMap only after `mise run approvers -- init`. The helper fails when the value is not one JSON
+# object, or when no signature of mgmtd verifies under one of the keys (the signing key and the staged key), so a writer of the
+# ConfigMap cannot hand a cell a directory that mgmtd did not sign.
 mgmt_approvers_pin() {
-  local out pin
+  local env="$1" out pin
+  shift
   MGMT_APPROVERS_PIN=""
   if ! out="$(kubectl --context kind-management -n mgmt-system get configmap approvers --ignore-not-found -o json 2>/dev/null)"; then
     printf 'error: ConfigMap mgmt-system/approvers could not be read. Run: mise run harness:status\n' >&2
@@ -99,8 +102,14 @@ mgmt_approvers_pin() {
   pin="$(jq -j '.data["directory.json"] // ""' <<<"$out"; printf x)"
   pin="${pin%x}"
   [[ -n "$pin" ]] || return 0
-  if ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$pin"; then
-    printf 'error: key directory.json of mgmt-system/approvers is not a JSON object\n' >&2
+  if ! jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1 <<<"$pin"; then
+    printf 'error: key directory.json of mgmt-system/approvers is not one JSON object\n' >&2
+    return 1
+  fi
+  local keys=() k
+  for k in "$@"; do keys+=(--mgmt-key "$k"); done
+  if ! (cd "$MGMT_KEY_ROOT" && mise run approverctl -- directory verify --envelope /dev/stdin --env "$env" "${keys[@]}" >/dev/null 2>&1) <<<"$pin"; then
+    printf 'error: key directory.json of mgmt-system/approvers carries no signature of mgmtd under the signing key of mgmtd. Run: CELL=management LINK_ONLY=mgmt-api mise run cell:link\n' >&2
     return 1
   fi
   MGMT_APPROVERS_PIN="$pin"

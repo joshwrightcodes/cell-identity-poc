@@ -114,6 +114,7 @@ case "$2" in
     ;;
   pki) shift 3; exec "$STUB_PKIGEN" "$@" ;;
   bundlectl) shift 3; cd "$STUB_REPO" && exec go run ./cmd/bundlectl "$@" ;;
+  approverctl) shift 3; cd "$STUB_REPO" && exec go run ./cmd/approverctl "$@" ;;
   *) exit 2 ;;
 esac
 `

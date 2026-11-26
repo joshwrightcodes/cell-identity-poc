@@ -9,6 +9,7 @@
 //	approverctl directory change --from <file> [--add <id>:<role>[,<role>]:<pubfile>] [--remove <id>] [--set-key <id>:<pubfile>] ...
 //	approverctl directory sign --id <id> --envelope <file> [--expect <file>]
 //	approverctl directory assemble --envelope <file> --sig <id>=<standard base64> ...
+//	approverctl directory verify --envelope <file> --env <env> --mgmt-key <standard base64> ...
 //
 // keygen makes a new key. It writes the public key to the public file, one standard base64 line, and refuses a file that exists.
 // Then it prints the seed line on standard output: APPROVER-ED25519-SEED: and the standard base64 of the 32-byte seed. pub reads a
@@ -28,6 +29,8 @@
 // sign refuses unless the payload bytes equal the canonical line in the expect file, so a caller signs only the change that it made.
 // directory assemble
 // prints a directory envelope with the payload of the file and the given signatures.
+// directory verify checks a directory envelope of any version for env, and prints {"verified":true,"version":...} only when the
+// signature of mgmtd verifies under one of the --mgmt-key values. The render of a cell pin uses it, because celld trusts the pin.
 //
 // The seed moves only through standard input and standard output, so a caller pipes it from or into the secret manager. On failure
 // the command prints one JSON error line on standard output and exits 1. No error line holds a byte of standard input.
@@ -59,7 +62,8 @@ import (
 
 const usage = "usage: approverctl keygen --public-file <path> | pub | show --envelope <file> [--base <file>] | sign --id <id> --envelope <file> | " +
 	"directory init --env <env> --approver <id>:<role>:<pubfile>... | directory change --from <file> [--add <id>:<role>:<pubfile>] [--remove <id>] [--set-key <id>:<pubfile>] | " +
-	"directory sign --id <id> --envelope <file> [--expect <file>] | directory assemble --envelope <file> --sig <id>=<base64>..."
+	"directory sign --id <id> --envelope <file> [--expect <file>] | directory assemble --envelope <file> --sig <id>=<base64>... | " +
+	"directory verify --envelope <file> --env <env> --mgmt-key <base64>..."
 
 // maxFile is the largest file that a command reads. An envelope holds at most a statement of 16 KiB or a directory of 8 KiB.
 const maxFile = 128 << 10
@@ -93,6 +97,7 @@ var commands = map[string]command{
 	"directory change":   {single: []string{"from"}, many: []string{"add", "remove", "set-key"}},
 	"directory sign":     {single: []string{"id", "envelope", "expect"}},
 	"directory assemble": {single: []string{"envelope"}, many: []string{"sig"}},
+	"directory verify":   {single: []string{"envelope", "env"}, many: []string{"mgmt-key"}},
 }
 
 func dispatch(args []string, stdin io.Reader, out io.Writer) error {
@@ -143,6 +148,8 @@ func dispatch(args []string, stdin io.Reader, out io.Writer) error {
 		return directoryChange(out, one("from"), *many["add"], *many["remove"], *many["set-key"])
 	case "directory sign":
 		return sign(stdin, out, one("id"), one("envelope"), one("expect"), true)
+	case "directory verify":
+		return directoryVerify(out, one("envelope"), one("env"), *many["mgmt-key"])
 	default:
 		return directoryAssemble(out, one("envelope"), *many["sig"])
 	}
@@ -687,4 +694,48 @@ func directoryAssemble(out io.Writer, path string, sigs []string) error {
 	}
 	_, err = out.Write(append(enc, '\n'))
 	return err
+}
+
+// directoryVerify checks the shape of a directory envelope for env and the signature of mgmtd under one of the keys.
+func directoryVerify(out io.Writer, path, env string, keys []string) error {
+	data, err := readFile("envelope", path)
+	if err != nil {
+		return err
+	}
+	if env == "" || len(keys) == 0 || len(keys) > 2 {
+		return errors.New("directory verify needs --env and one or two --mgmt-key")
+	}
+	var pubs []ed25519.PublicKey
+	for _, k := range keys {
+		raw, err := base64.StdEncoding.Strict().DecodeString(k)
+		if err != nil || len(raw) != ed25519.PublicKeySize {
+			return errors.New("--mgmt-key is the standard base64 of a 32-byte public key")
+		}
+		pubs = append(pubs, raw)
+	}
+	held, err := approve.TrustPin(data, env)
+	if err != nil {
+		return fmt.Errorf("directory verify: %w", err)
+	}
+	_, sigs, err := approve.ParseDirectory(data)
+	if err != nil {
+		return fmt.Errorf("directory verify: %w", err)
+	}
+	body, _, err := record.Signatures(data, approve.DirectoryPayloadType)
+	if err != nil {
+		return fmt.Errorf("directory verify: %w", err)
+	}
+	for _, s := range sigs {
+		if s.KeyID != approve.KeyIDMgmt {
+			continue
+		}
+		for _, k := range pubs {
+			if record.VerifySignature(approve.DirectoryPayloadType, body, s, k) {
+				enc, _ := json.Marshal(map[string]any{"verified": true, "version": held.Directory.Version})
+				_, err := out.Write(append(enc, '\n'))
+				return err
+			}
+		}
+	}
+	return errors.New("directory verify: no valid signature of mgmtd under the given keys")
 }
