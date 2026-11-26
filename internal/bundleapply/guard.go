@@ -57,7 +57,7 @@ type guardState struct {
 // reads the sync revision of the Application root, because the store proxy refuses every read of
 // the tag. It acts only for the source signed, a state of healthy or rolled_back, a free lock, no
 // sync operation on root, a known revision and no pause. It takes the same process lock as Apply.
-// After a restore it waits for Argo CD to start a new sync of root: 60 s, then twice as long for
+// A failed restore waits in the same way, and its error is logged once for each root. After a restore it waits for Argo CD to start a new sync of root: 60 s, then twice as long for
 // each restore that gets no answer, up to 10 min. It restores only a root that the mirror holds.
 func (a *Applier) GuardRoot(ctx context.Context) (GuardResult, error) {
 	res, reason, err := a.guardRun(ctx)
@@ -71,7 +71,7 @@ func (a *Applier) GuardRoot(ctx context.Context) (GuardResult, error) {
 	case res.Outcome == GuardSkipped:
 		a.log.Debug("root_guard_skipped", "reason", reason)
 	}
-	if err == nil {
+	if err == nil && res.Outcome != GuardSkipped {
 		a.guardErrChanged(nil)
 	}
 	return res, err
@@ -162,6 +162,7 @@ func (a *Applier) guardRun(ctx context.Context) (GuardResult, string, error) {
 	}
 	if _, err := ocistore.Fetch(ctx, a.cfg.Mirror, "bundles/"+a.cfg.Target+"/root", root.Digest); err != nil {
 		a.tel.rootRestores.Add(context.WithoutCancel(ctx), 1, outcomeAttr(GuardFailed))
+		a.guardRestored(root.Digest, app)
 		return res, "", fmt.Errorf("the mirror does not hold the root %s: %w", root.Digest, err)
 	}
 	now, reason, err := a.guardGate(ctx)
@@ -173,6 +174,7 @@ func (a *Applier) guardRun(ctx context.Context) (GuardResult, string, error) {
 	}
 	if _, err := a.cfg.Store.PushManifest(ctx, repoRoot, tagCurrent, bundle.MediaTypeManifest, root.Manifest); err != nil {
 		a.tel.rootRestores.Add(context.WithoutCancel(ctx), 1, outcomeAttr(GuardFailed))
+		a.guardRestored(root.Digest, app)
 		return res, "", fmt.Errorf("move the tag %s back: %w", tagCurrent, err)
 	}
 	a.refresh(ctx)

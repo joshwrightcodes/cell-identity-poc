@@ -326,6 +326,44 @@ func TestGuardRefusesRootNotInMirror(t *testing.T) {
 	}
 }
 
+func TestGuardFailureBacksOff(t *testing.T) {
+	te := newTelemetryEnv(t)
+	e := te.env
+	var buf bytes.Buffer
+	cfg := e.cfg
+	cfg.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	cfg.Meter = te.meter
+	e.a = e.applier(cfg)
+	e.applied(1)
+	e.mirrorReg.Lose()
+	e.seen(foreignRoot)
+	store := len(e.storeReg.Requests())
+	for i := range 4 {
+		res, err := e.a.GuardRoot(t.Context())
+		if i == 0 && (err == nil || res.Outcome != GuardFailed) || i > 0 && (err != nil || res.Outcome != GuardSkipped) {
+			t.Fatalf("run %d: %+v, %v", i, res, err)
+		}
+		e.clk.Advance(10 * time.Second)
+	}
+	if got := writesOf(e.storeReg, store); len(got) != 0 {
+		t.Fatalf("store requests = %v", got)
+	}
+	if n := te.sum(t, "bundle.root.restores", attribute.NewSet(attribute.String("outcome", GuardFailed))); n != 1 {
+		t.Errorf("failed = %d, want 1", n)
+	}
+	// The next step after the backoff counts once more, and logs nothing new.
+	e.clk.Advance(time.Minute)
+	if _, err := e.a.GuardRoot(t.Context()); err == nil {
+		t.Fatal("the guard did not try again after the backoff")
+	}
+	if n := te.sum(t, "bundle.root.restores", attribute.NewSet(attribute.String("outcome", GuardFailed))); n != 2 {
+		t.Errorf("failed = %d, want 2", n)
+	}
+	if n := strings.Count(buf.String(), "root_guard_failed"); n != 1 {
+		t.Errorf("root_guard_failed logged %d times, want 1:\n%s", n, buf.String())
+	}
+}
+
 func TestGuardBacksOffWhileArgoStuck(t *testing.T) {
 	te := newTelemetryEnv(t)
 	e := te.env
