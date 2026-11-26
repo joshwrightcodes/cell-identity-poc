@@ -6,6 +6,11 @@
 #       mirror (bundlectl push), ask mgmtd to sign the set (mgmt -- bundle sign), push the root of the set to the mirror
 #       (bundlectl push-root), and attach the Sigstore bundle to that root (bundlectl attach). The Sigstore bundle is public
 #       data, and the script keeps it in build/<target>/sigstore-<counter>.json. The script prints one JSON line for each target.
+#       For a cell, the signature carries the author POC_AUTHOR (default harness). While mgmtd holds an approver directory, it holds
+#       the set as pending. The script then pushes the root and attaches the Sigstore bundle, and approves the set as POC_APPROVER
+#       (scripts/approve.sh sign --yes). When the approval does not serve the set at once, because another operation is open, it
+#       asks mgmtd to serve the set every BUNDLE_WAIT_POLL seconds. Without POC_APPROVER the script prints the approve command and
+#       exits 3, and the set stays pending. A target of role cp has no approval, no author and no pending set.
 #       With --wait, it then polls mgmt -- bundle get every 10 s, for up to 15 min, until the operation of each target has a
 #       result. It exits 1 unless that result is applied or already_applied, and on both it writes build/<target>/published.env.
 #       A cluster of role open has no signed sets: it keeps cell:publish.
@@ -28,7 +33,7 @@
 #       root Application, and wait until every Application of the good root is Synced and Healthy at its digest. It prints one JSON line.
 #       The Mac administrator applies the bundles, and no new signature covers the act. A verified root whose signed version is lower than the
 #       version that the state records for good[0] is refused, because repair would roll the cluster back to older signed content, unless
-#       --allow-older is given.
+#       --allow-older is given. A verified root below the floor that a cell holds (ConfigMap approval-state) is always refused.
 #
 # publish and repair take the cluster lock of each target, in sorted order, and hold it until the end. cell:up holds it and runs publish,
 # so a nested call passes. BUNDLE_WAIT_SECONDS is one bound for every target.
@@ -108,19 +113,55 @@ _check() {
   [[ "${BUNDLE_CHECK_FRESH:-}" != 1 ]] || { [[ -d "$BUNDLES" ]] || die "no hydrated bundles for $CELL_NAME. Run: CELL=$CELL_NAME mise run cell:hydrate"; check_build_fresh; }
 }
 
+# approve_pending <signed answer> approves the pending set of this target as POC_APPROVER, and waits until mgmtd serves it. It prints the
+# operation ID. A refusal, an approval that cannot serve the set, or a deadline stops the publish.
+approve_pending() {
+  local approved op end answer
+  approved="$("$here/approve.sh" sign --target "$CELL_NAME" --as "$POC_APPROVER" --yes)" \
+    || die "the approval of the set of $CELL_NAME as $POC_APPROVER failed: $(jq -r '.error // empty' <<<"$approved" 2>/dev/null || true). The set stays pending. Read it with: mise run approve -- show --target $CELL_NAME"
+  if [[ "$(jq -r '.served // false' <<<"$approved")" == true ]]; then
+    op="$(jq -r '.opId // ""' <<<"$approved")"
+    [[ -n "$op" ]] || die "mgmtd served the set of $CELL_NAME and named no operation"
+    printf '%s' "$op"
+    return 0
+  fi
+  [[ "$(jq -r '.waiting // ""' <<<"$approved")" == bundle_open ]] \
+    || die "the approval of $POC_APPROVER does not serve the set of $CELL_NAME yet: waiting $(jq -r '.waiting // "unknown"' <<<"$approved"). Another approver can sign: mise run approve -- sign --target $CELL_NAME --as <id>"
+  # Another operation of the target is open. The approval stays, and mgmtd serves the set when that operation ends.
+  end=$((SECONDS + ${BUNDLE_WAIT_SECONDS:-900}))
+  while :; do
+    if answer="$(CELL=management mise run mgmt -- bundle serve --target "$CELL_NAME")"; then
+      op="$(jq -r '.opId // ""' <<<"$answer")"
+      [[ -n "$op" ]] || die "mgmtd served the set of $CELL_NAME and named no operation"
+      printf '%s' "$op"
+      return 0
+    fi
+    [[ "$answer" == *bundle_open* ]] || die "mgmtd does not serve the approved set of $CELL_NAME: $(jq -r '.error // empty' <<<"$answer" 2>/dev/null || true)"
+    ((SECONDS < end)) || die "timeout: another operation of $CELL_NAME stayed open for ${BUNDLE_WAIT_SECONDS:-900}s, so the approved set is still pending. Serve it with: mise run mgmt -- bundle serve --target $CELL_NAME"
+    sleep "${BUNDLE_WAIT_POLL:-10}"
+  done
+}
+
 _publish() {
-  local role mirror set signed root_digest file pushed
+  local role mirror set signed root_digest file pushed pending op author sign_args=()
   _check
   role="$(bundle_role)"
   [[ -d "$BUNDLES" ]] || die "no hydrated bundles for $CELL_NAME. Run: CELL=$CELL_NAME mise run cell:hydrate"
   check_build_fresh
   mirror="$(mirror_host)" || exit 1
+  # Only a cell takes an author and approvals. dev-cp keeps the signature and the serve of M8.
+  if [[ "$role" == cell ]]; then
+    load_local_settings POC_AUTHOR POC_APPROVER
+    author="${POC_AUTHOR:-harness}"
+    sign_args=(--author "$author")
+  fi
   bundle_state_bootstrap
   set="$(mise run bundlectl -- push --target "$CELL_NAME" --registry "$mirror" --build "$BUILD_ROOT" --root "$ROOT" "${COMPONENTS[@]}")" \
     || die "bundlectl push failed for $CELL_NAME: $set"
-  signed="$(printf '%s' "$set" | CELL=management mise run mgmt -- bundle sign --target "$CELL_NAME")" \
+  signed="$(printf '%s' "$set" | CELL=management mise run mgmt -- bundle sign --target "$CELL_NAME" ${sign_args[@]+"${sign_args[@]}"})" \
     || die "mgmtd did not sign the set of $CELL_NAME: $signed"
-  jq -e '.opId and .rootDigest and .version and .sigstoreBundle' >/dev/null <<<"$signed" || die "the answer of mgmtd for $CELL_NAME is incomplete"
+  jq -e '.rootDigest and .version and .sigstoreBundle and ((.pending // false) or ((.opId // "") != ""))' >/dev/null <<<"$signed" || die "the answer of mgmtd for $CELL_NAME is incomplete"
+  pending="$(jq -r '.pending // false' <<<"$signed")"
   root_digest="$(jq -r '.rootDigest' <<<"$signed")"
   pushed="$(printf '%s' "$set" | mise run bundlectl -- push-root --role "$role" --target "$CELL_NAME" --set - --registry "$mirror")" \
     || die "bundlectl push-root failed for $CELL_NAME: $pushed"
@@ -128,7 +169,17 @@ _publish() {
     || die "the root that bundlectl pushed for $CELL_NAME ($(jq -r '.digest // ""' <<<"$pushed")) differs from the root that mgmtd signed ($root_digest)"
   file="$(attach_sigstore "$signed" "$mirror")"
   log "signed set $(jq -c '.version' <<<"$signed") for $CELL_NAME, root $root_digest, Sigstore bundle $file"
-  jq -c --arg target "$CELL_NAME" '{target: $target, opId, version, rootDigest}' <<<"$signed"
+  op="$(jq -r '.opId // ""' <<<"$signed")"
+  if [[ "$pending" == true ]]; then
+    # The root and the Sigstore bundle are on the mirror, so an approval from here on can serve the set.
+    if [[ -z "${POC_APPROVER:-}" ]]; then
+      jq -c --arg target "$CELL_NAME" '{target: $target, pending: true, version, rootDigest}' <<<"$signed"
+      printf 'error: the set of %s is signed and pending, and POC_APPROVER names no approver. Approve it as an approver who is not the author: mise run approve -- sign --target %s --as <id>. For the harness, set POC_APPROVER in .envrc.local\n' "$CELL_NAME" "$CELL_NAME" >&2
+      exit 3
+    fi
+    op="$(approve_pending)" || exit 1
+  fi
+  jq -c --arg target "$CELL_NAME" --arg op "$op" '{target: $target, opId: $op, version, rootDigest}' <<<"$signed"
 }
 
 _wait() {
@@ -233,13 +284,27 @@ _verify() {
     subjects: [.subject[] | {name, digest: ("sha256:" + .digest.sha256)}]}' "$work/statement.json"
 }
 
-# check_not_older <good[0] as JSON> <statement file> refuses a verified root whose signed version is lower than the version that the state records
-# for good[0], unless BUNDLE_ALLOW_OLDER=1. The signature proves that mgmtd signed the root once, and not that it is the newest good one.
+# check_not_older <good[0] as JSON> <statement file> refuses a verified root whose signed version is below the floor that the cell holds, always,
+# and a verified root whose signed version is lower than the version that the state records for good[0], unless BUNDLE_ALLOW_OLDER=1. The
+# signature proves that mgmtd signed the root once, and not that it is the newest good one. The floor is the security floor of the approvers, and
+# celld refuses every set below it with version_old, so no flag lowers it.
 check_not_older() {
-  local recorded signed older
+  local recorded signed older raw floor below
+  signed="$(jq -c '.predicate.version // empty' "$2")"
+  if [[ "$(bundle_role)" == cell ]]; then
+    raw="$(k -n cell-ops-system get configmap approval-state --ignore-not-found -o 'jsonpath={.data.floor\.json}')" \
+      || die "could not read ConfigMap approval-state in cell-ops-system of $CELL_NAME, so the floor is unknown"
+    if [[ -n "$raw" ]]; then
+      floor="$(jq -c '.floor // empty' <<<"$raw")" || die "the floor in ConfigMap approval-state of $CELL_NAME is not readable"
+      if [[ -n "$floor" && "$floor" != null ]]; then
+        [[ -n "$signed" ]] || die "the signed statement of $CELL_NAME holds no version, so it cannot be compared with the floor"
+        below="$(jq -n --argjson s "$signed" --argjson f "$floor" '($s.epoch < $f.epoch) or ($s.epoch == $f.epoch and $s.counter < $f.counter)')"
+        [[ "$below" != true ]] || die "the verified root is signed at version $(jq -r '"\(.epoch)/\(.counter)"' <<<"$signed"), which is below the floor $(jq -r '"\(.epoch)/\(.counter)"' <<<"$floor") that $CELL_NAME holds. celld refuses a set below the floor, so repair does not restore it, and --allow-older does not lower the floor"
+      fi
+    fi
+  fi
   recorded="$(jq -c '.version // empty' <<<"$1")"
   [[ -n "$recorded" ]] || return 0
-  signed="$(jq -c '.predicate.version // empty' "$2")"
   [[ -n "$signed" ]] || die "the signed statement of $CELL_NAME holds no version"
   older="$(jq -n --argjson s "$signed" --argjson r "$recorded" '($s.epoch < $r.epoch) or ($s.epoch == $r.epoch and $s.counter < $r.counter)')"
   [[ "$older" == true ]] || return 0
@@ -423,8 +488,11 @@ case "$cmd" in
   publish)
     ops=()
     for t in "${targets[@]}"; do
-      line="$(run_for "$t" _publish)" || exit 1
-      printf '%s\n' "$line"
+      # Status 3 means a pending set that nobody approved. Its line still prints, and the later targets wait for the approval.
+      rc=0
+      line="$(run_for "$t" _publish)" || rc=$?
+      [[ -z "$line" ]] || printf '%s\n' "$line"
+      ((rc == 0)) || exit "$rc"
       ops+=("$(jq -r '.opId' <<<"$line")")
     done
     ((wait)) || exit 0

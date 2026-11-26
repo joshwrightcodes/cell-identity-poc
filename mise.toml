@@ -391,6 +391,14 @@ run = "scripts/approver-key.sh check"
 description = "Rotate the key of one approver, with --id <id> [--emergency]: a new seed, a directory change that two other approvers sign, and keys.env. Refuses while mgmtd holds a pending directory"
 run = "scripts/approver-key.sh rotate"
 
+[tasks.approve]
+description = "Show and approve the signed set that mgmtd holds for a cell, with the arguments after --: show --target <cell>, sign --target <cell> [--as <id>] [--yes] [--print-only] (asks on a terminal unless --yes, refuses the author, posts the signature) or pending [--target <cell>]. See scripts/approve.sh"
+run = "scripts/approve.sh"
+
+[tasks.approvers]
+description = "Make, read and restore the approver directory of mgmtd, with the arguments after --: init (the genesis from build/approvers/keys.env), show, propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> (signed by POC_APPROVER and one other approver) or restore (from build/approvers/directory.json, else from a live cell). See scripts/approvers.sh"
+run = "scripts/approvers.sh"
+
 [tasks.revoke]
 description = "Revoke a cell with the operator key, with the arguments after --: local --cell <cell> (sign an entry for the record that envd holds and write it to envd-system/local-revocations), list (each entry with its envd state), reapply (write build/operator/revocations.log back) or clean (delete the stale and settled entries). Prints JSON lines. See scripts/revoke.sh"
 run = "scripts/revoke.sh"
