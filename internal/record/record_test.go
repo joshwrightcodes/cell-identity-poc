@@ -1,6 +1,7 @@
 package record
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -390,5 +391,77 @@ func TestVerifyErrorsMatchOneSentinel(t *testing.T) {
 				t.Fatalf("%v matches %d sentinels, want 1", err, n)
 			}
 		})
+	}
+}
+
+func sigKey(b byte) ed25519.PrivateKey {
+	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, ed25519.SeedSize))
+}
+
+func TestSignaturesKeepsKeyIDs(t *testing.T) {
+	env, err := SignEnvelopeAs("t/x", "one", []byte("body"), sigKey(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err = AddSignature(env, "t/x", "two", sigKey(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, sigs, err := Signatures(env, "t/x")
+	if err != nil || string(body) != "body" || len(sigs) != 2 {
+		t.Fatalf("body %q sigs %d err %v", body, len(sigs), err)
+	}
+	if sigs[0].KeyID != "one" || sigs[1].KeyID != "two" {
+		t.Errorf("keyids %q %q", sigs[0].KeyID, sigs[1].KeyID)
+	}
+	pub := func(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
+	if !VerifySignature("t/x", body, sigs[1], pub(sigKey(2))) || VerifySignature("t/x", body, sigs[1], pub(sigKey(1))) {
+		t.Error("VerifySignature does not follow the key")
+	}
+	if VerifySignature("t/y", body, sigs[0], pub(sigKey(1))) || VerifySignature("t/x", []byte("other"), sigs[0], pub(sigKey(1))) {
+		t.Error("VerifySignature ignores the payload type or body")
+	}
+	if _, _, err := Signatures(env, "t/y"); !errors.Is(err, ErrPayloadType) {
+		t.Errorf("payload type: %v", err)
+	}
+	if _, _, err := Signatures([]byte(`{"payloadType":"t/x","payload":"","signatures":[],"x":1}`), "t/x"); !errors.Is(err, ErrDecode) {
+		t.Errorf("unknown field: %v", err)
+	}
+	if _, _, err := Signatures([]byte(`{"payloadType":"t/x","payload":"","signatures":[]}`), "t/x"); !errors.Is(err, ErrSignature) {
+		t.Errorf("no signatures: %v", err)
+	}
+}
+
+func TestAddSignatureKeepsPayload(t *testing.T) {
+	env, _ := SignEnvelopeAs("t/x", "one", []byte("body"), sigKey(1))
+	var before envelope
+	_ = json.Unmarshal(env, &before)
+	out, err := AddSignature(env, "t/x", "two", sigKey(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after envelope
+	_ = json.Unmarshal(out, &after)
+	if after.Payload != before.Payload || after.Signatures[0] != before.Signatures[0] || len(after.Signatures) != 2 {
+		t.Error("AddSignature changes the payload or the first signature")
+	}
+	if _, err := AddSignature(env, "t/y", "two", sigKey(2)); !errors.Is(err, ErrPayloadType) {
+		t.Errorf("payload type: %v", err)
+	}
+	if _, err := AddSignature(env, "t/x", "two", sigKey(2)[:3]); err == nil {
+		t.Error("short key accepted")
+	}
+}
+
+func TestSignaturesCap(t *testing.T) {
+	env, _ := SignEnvelopeAs("t/x", "k0", []byte("b"), sigKey(0))
+	var err error
+	for i := 1; i < MaxSignatures; i++ {
+		if env, err = AddSignature(env, "t/x", "k", sigKey(byte(i))); err != nil {
+			t.Fatalf("signature %d: %v", i+1, err)
+		}
+	}
+	if _, err = AddSignature(env, "t/x", "k", sigKey(9)); err == nil {
+		t.Error("a fifth signature is accepted")
 	}
 }
