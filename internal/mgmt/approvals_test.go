@@ -228,7 +228,7 @@ func TestApproveRefusesBadSignatures(t *testing.T) {
 	wantApprovalRefused(t, err, mgmtapi.ReasonApprovalMissing, approve.DetailUnknown)
 	_, err = r.plane.ApproveBundle(t.Context(), cell1, "mgmtd", approvalOf(t, other.Envelope, keys[0]), false)
 	wantApprovalRefused(t, err, mgmtapi.ReasonPayloadInvalid, "id")
-	_, err = r.plane.ApproveBundle(t.Context(), "dev-cp", "approver-a", nil, false)
+	_, err = r.plane.ApproveBundle(t.Context(), "dev-cp", "approver-a", make([]byte, 64), false)
 	wantApprovalRefused(t, err, mgmtapi.ReasonPayloadInvalid, "no_pending")
 }
 
@@ -475,9 +475,7 @@ func TestPendingAfterRotationIsStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := r.approve(keys[0], res.Envelope)
-	if err != nil {
-		t.Fatalf("approval of a set from before the rotation: %v", err)
-	}
+	wantApprovalRefused(t, err, mgmtapi.ReasonPayloadInvalid, "stale")
 	if r.servedOps() != 0 {
 		t.Fatal("a set that the new key does not sign was served")
 	}
@@ -511,5 +509,89 @@ func TestCosignBundleMgmtOnly(t *testing.T) {
 	}
 	if _, err := sigstoreBundle(cos.Envelope, fingerprint(r.plane.PublicKey())); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestServeEnvelopeRefusesDevCp(t *testing.T) {
+	r, _ := approvalRig(t, false)
+	cp, err := r.plane.SignBundle(t.Context(), cpTarget, cpComps(), 0, false, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.plane.ServeBundle(t.Context(), cpTarget, false, cp.Envelope)
+	wantApprovalRefused(t, err, mgmtapi.ReasonPayloadInvalid, "target")
+	if len(r.plane.OpenOps().PlaneBundle) != 0 {
+		t.Fatal("a replay served the control plane")
+	}
+}
+
+func TestApproveRefusesUnboundCell(t *testing.T) {
+	r, keys := approvalRig(t, true)
+	res := r.signPending(platformChange(), "gate-m10", false)
+	if err := r.plane.commit(func(t *txn) error {
+		delete(t.st.Cells, cell1)
+		t.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.approve(keys[0], res.Envelope)
+	if ReasonOf(err) != mgmtapi.ReasonNotBound {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, err := r.plane.ServeBundle(t.Context(), cell1, false, nil); ReasonOf(err) != mgmtapi.ReasonNotBound {
+		t.Fatalf("serve: %v", err)
+	}
+}
+
+func TestApproveBadNoCheckDoesNotBlock(t *testing.T) {
+	r, keys := approvalRig(t, true)
+	res := r.signPending(platformChange(), "gate-m10", false)
+	if _, err := r.plane.ApproveBundle(t.Context(), cell1, "approver-a", make([]byte, 64), true); err != nil {
+		t.Fatal(err)
+	}
+	v := r.wantApproved(keys[0], res.Envelope)
+	if !v.Served || len(v.Approvals) != 1 {
+		t.Fatalf("a valid approval after a bad one: %+v", v)
+	}
+	// A signature of the wrong size is refused in both modes.
+	r2, _ := approvalRig(t, true)
+	r2.signPending(platformChange(), "gate-m10", false)
+	for _, noCheck := range []bool{false, true} {
+		_, err := r2.plane.ApproveBundle(t.Context(), cell1, "approver-a", make([]byte, 65), noCheck)
+		wantApprovalRefused(t, err, mgmtapi.ReasonPayloadInvalid, "signature")
+		_, err = r2.plane.ApproveBundle(t.Context(), cell1, "approver-a", nil, noCheck)
+		wantApprovalRefused(t, err, mgmtapi.ReasonPayloadInvalid, "signature")
+	}
+}
+
+func TestApproveAnswersWaiting(t *testing.T) {
+	r, keys := approvalRig(t, true)
+	res := r.signPending(platformChange(), "gate-m10", false)
+	if v := r.wantApproved(keys[2], res.Envelope); v.Waiting != approve.DetailRole {
+		t.Fatalf("waiting %q", v.Waiting)
+	}
+	r2, keys2 := approvalRig(t, true)
+	first := r2.signPending(platformChange(), "gate-m10", false)
+	v := r2.wantApproved(keys2[0], first.Envelope)
+	want(t, r2.one(r2.resultItem(r2.bundleResult(v.OpID, op.OutcomeApplied), r2.signers[cell1])), mgmtapi.OutcomeAccepted, "", "")
+	second := r2.signPending(appChange(), "gate-m10", false)
+	if _, err := r2.plane.ServeBundle(t.Context(), cell1, false, v.Envelope); err != nil {
+		t.Fatal(err)
+	}
+	if got := r2.wantApproved(keys2[0], second.Envelope); got.Served || got.Waiting != mgmtapi.ReasonBundleOpen {
+		t.Fatalf("waiting %+v", got)
+	}
+}
+
+func TestClassBaseIsLastApplied(t *testing.T) {
+	r, keys := approvalRig(t, true)
+	res := r.signPending(platformChange(), "gate-m10", false)
+	v := r.wantApproved(keys[0], res.Envelope)
+	want(t, r.one(r.resultItem(r.bundleResult(v.OpID, op.OutcomeRefused), r.signers[cell1])), mgmtapi.OutcomeAccepted, "", "")
+	// The refused set is not the base, so an app-only change from the applied set needs any role.
+	next := r.signPending(appChange(), "gate-m10", false)
+	if got := r.wantApproved(keys[2], next.Envelope); !got.Served {
+		t.Fatalf("the base moved to a set that did not apply: %+v", got)
 	}
 }

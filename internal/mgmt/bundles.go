@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -527,7 +528,7 @@ func (t *txn) pendingOf(p *Plane, target string) (*BundleState, error) {
 	}
 	bs := t.st.Bundles[target]
 	if role != roleCell || bs == nil || bs.Pending == nil {
-		return nil, refuse(mgmtapi.ReasonPayloadInvalid, "no_pending")
+		return nil, refuse(mgmtapi.ReasonPayloadInvalid, detailNoPending)
 	}
 	return bs, nil
 }
@@ -547,11 +548,17 @@ func (p *Plane) ApproveBundle(ctx context.Context, target, id string, sig []byte
 	if id == "" || len(id) > 64 || id == approve.KeyIDMgmt {
 		return mgmtapi.PendingBundle{}, refuse(mgmtapi.ReasonPayloadInvalid, "id")
 	}
+	if len(sig) != ed25519.SignatureSize {
+		return mgmtapi.PendingBundle{}, refuse(mgmtapi.ReasonPayloadInvalid, "signature")
+	}
 	var view mgmtapi.PendingBundle
 	err := p.commit(func(t *txn) error {
 		bs, err := t.pendingOf(p, target)
 		if err != nil {
 			return err
+		}
+		if t.st.Cells[target] == nil {
+			return refuse(mgmtapi.ReasonNotBound, "")
 		}
 		ps := bs.Pending
 		body, sigs, err := record.Signatures(ps.Envelope, bundle.PayloadType)
@@ -560,7 +567,11 @@ func (p *Plane) ApproveBundle(ctx context.Context, target, id string, sig []byte
 		}
 		s := record.Signature{KeyID: id, Sig: sig}
 		var h approve.Held
+		var pub ed25519.PublicKey
 		if !noCheck {
+			if ps.Version.Epoch != t.st.Last.Epoch {
+				return refuse(mgmtapi.ReasonPayloadInvalid, "stale")
+			}
 			if h, err = t.held(); err != nil {
 				return err
 			}
@@ -573,11 +584,19 @@ func (p *Plane) ApproveBundle(ctx context.Context, target, id string, sig []byte
 			case id == ps.Author:
 				return refuse(mgmtapi.ReasonApprovalMissing, approve.DetailSelf)
 			}
+			pub = h.Directory.Approvers[i].PublicKey
 		}
 		merged := ps.Envelope
-		if !slices.ContainsFunc(sigs, func(x record.Signature) bool { return x.KeyID == id }) {
+		have := slices.IndexFunc(sigs, func(x record.Signature) bool { return x.KeyID == id })
+		switch {
+		case have < 0:
 			if merged, err = record.AppendSignature(ps.Envelope, bundle.PayloadType, s); err != nil {
 				return refuse(mgmtapi.ReasonTooManyApprovals, "")
+			}
+		case pub != nil && !record.VerifySignature(bundle.PayloadType, body, sigs[have], pub):
+			// A checked approval replaces an earlier signature of the same ID that does not verify.
+			if merged, err = replaceSignature(ps.Envelope, s); err != nil {
+				return refuse(mgmtapi.ReasonPayloadInvalid, "set")
 			}
 		}
 		next := *ps
@@ -588,7 +607,12 @@ func (p *Plane) ApproveBundle(ctx context.Context, target, id string, sig []byte
 		if noCheck {
 			return nil
 		}
-		if detail, _ := t.checkPending(bs); detail != "" || t.bundleOpen(target) || next.Version.Epoch != t.st.Last.Epoch {
+		if detail, _ := t.checkPending(bs); detail != "" {
+			view.Waiting = detail
+			return nil
+		}
+		if t.bundleOpen(target) {
+			view.Waiting = mgmtapi.ReasonBundleOpen
 			return nil
 		}
 		res, err := t.wrapSet(target, bs, merged, next.Version, next.Components, next.ContentSHA256, next.RootDigest, next.TTL)
@@ -627,6 +651,9 @@ func (p *Plane) ServeBundle(ctx context.Context, target string, force bool, enve
 			return refuse(mgmtapi.ReasonNotBound, "")
 		}
 		if len(envelope) > 0 {
+			if role != roleCell {
+				return refuse(mgmtapi.ReasonPayloadInvalid, "target")
+			}
 			return t.serveEnvelope(target, role, envelope, &res)
 		}
 		bs, err := t.pendingOf(p, target)
@@ -670,4 +697,23 @@ func (t *txn) serveEnvelope(target, role string, envelope []byte, res *mgmtapi.B
 	bs.Pending = pending
 	*res = r
 	return err
+}
+
+// replaceSignature returns the envelope with the signature of s.KeyID set to s. It keeps the
+// payload text and every other signature.
+func replaceSignature(envelope []byte, s record.Signature) ([]byte, error) {
+	var env struct {
+		PayloadType string          `json:"payloadType"`
+		Payload     string          `json:"payload"`
+		Signatures  []dsseSignature `json:"signatures"`
+	}
+	if err := json.Unmarshal(envelope, &env); err != nil {
+		return nil, err
+	}
+	for i := range env.Signatures {
+		if env.Signatures[i].KeyID == s.KeyID {
+			env.Signatures[i].Sig = base64.StdEncoding.EncodeToString(s.Sig)
+		}
+	}
+	return json.Marshal(env)
 }

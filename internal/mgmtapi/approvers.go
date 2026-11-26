@@ -34,6 +34,9 @@ type PendingBundle struct {
 	// Served and OpID are set when the answer to an approval served the set.
 	Served bool   `json:"served,omitempty"`
 	OpID   string `json:"opId,omitempty"`
+	// Waiting names why a checked approval did not serve the set: bundle_open, or the detail of
+	// the approval policy.
+	Waiting string `json:"waiting,omitempty"`
 }
 
 // ApprovalRequest adds one approval to a pending set. Signature is one DSSE signature over the
