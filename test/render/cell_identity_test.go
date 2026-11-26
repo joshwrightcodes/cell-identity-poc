@@ -24,6 +24,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/clusterjwt"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool"
 )
 
@@ -1095,24 +1096,45 @@ var pinKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
 
 var pinKeyPub = base64.StdEncoding.EncodeToString(pinKey.Public().(ed25519.PublicKey))
 
-// signedPin returns a directory envelope for env dev (or the env given) at the given counter, signed by key as mgmtd.
+// pinApprover returns the key of an approver of the pin tests: seed 1 is approver-a, seed 2 is approver-b.
+func pinApprover(seed byte) ed25519.PrivateKey {
+	return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32))
+}
+
+// signedPin returns a directory envelope for env dev (or the env given) at the given counter, with the shape that mgmtd
+// publishes: a signature of mgmtd under key, and the signatures of both approvers. Counter 1 is the genesis.
 func signedPin(t *testing.T, counter uint64, key ed25519.PrivateKey, env ...string) string {
 	t.Helper()
-	pub := func(seed byte) ed25519.PublicKey {
-		return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32)).Public().(ed25519.PublicKey)
-	}
+	return string(pinEnvelope(t, counter, key, true, env...))
+}
+
+func pinEnvelope(t *testing.T, counter uint64, key ed25519.PrivateKey, withMgmt bool, env ...string) []byte {
+	t.Helper()
 	e := "dev"
 	if len(env) > 0 {
 		e = env[0]
 	}
 	d := approve.Directory{Env: e, Version: approve.Version{Epoch: 1, Counter: counter}, Approvers: []approve.Approver{
-		{ID: "approver-a", Roles: []string{approve.RolePlatform}, PublicKey: pub(1)},
-		{ID: "approver-b", Roles: []string{approve.RoleApp}, PublicKey: pub(2)}}}
-	out, err := approve.SignDirectory(d, approve.KeyIDMgmt, key)
+		{ID: "approver-a", Roles: []string{approve.RolePlatform}, PublicKey: pinApprover(1).Public().(ed25519.PublicKey)},
+		{ID: "approver-b", Roles: []string{approve.RoleApp}, PublicKey: pinApprover(2).Public().(ed25519.PublicKey)}}}
+	id, signer := "approver-a", pinApprover(1)
+	if withMgmt {
+		id, signer = approve.KeyIDMgmt, key
+	}
+	out, err := approve.SignDirectory(d, id, signer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(out)
+	rest := map[string]ed25519.PrivateKey{"approver-a": pinApprover(1), "approver-b": pinApprover(2)}
+	for _, a := range []string{"approver-a", "approver-b"} {
+		if !withMgmt && a == "approver-a" {
+			continue
+		}
+		if out, err = record.AddSignature(out, approve.DirectoryPayloadType, a, rest[a]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
 }
 
 // pinEnv returns the stub variables of a render whose ConfigMap approvers holds value and whose mgmtd key is pinKey.
@@ -1227,6 +1249,21 @@ func TestApproversPin(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("genesis", func(t *testing.T) {
+		genesis := signedPin(t, 1, pinKey)
+		if !strings.Contains(genesis, "approver-b") || strings.Count(genesis, `"keyid"`) != 3 {
+			t.Fatalf("the genesis fixture has the wrong signatures: %s", genesis)
+		}
+		objs := cellObjects(t, pinEnv(genesis)...)
+		if cm := objs["ConfigMap cell-identity-system/approvers-pin"]; cm == nil || get[string](t, cm, "data", "directory.json") != genesis {
+			t.Errorf("the render dropped or changed a genesis with the signatures of mgmtd and both approvers")
+		}
+		r := renderCellIdentity(t, pinEnv(string(pinEnvelope(t, 1, pinKey, false)))...)
+		if r.err == nil || !strings.Contains(r.stderr, "no valid signature of mgmtd under the given keys") {
+			t.Errorf("a genesis with approver signatures only must fail: err %v, stderr %q", r.err, r.stderr)
+		}
+	})
 
 	t.Run("a pin signed by the staged key", func(t *testing.T) {
 		staged := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{6}, 32))
