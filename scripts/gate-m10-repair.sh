@@ -280,21 +280,21 @@ for id in $ids; do
 done
 
 # Step 5: the floors that a test raised.
-celld_scale() { kubectl --context "kind-$1" -n cell-identity-system scale deployment/celld --replicas="$2" >/dev/null; }
+celld_scale() { "${HARNESS_REPLICAS:-$ROOT/scripts/harness-replicas.sh}" "$1" cell-identity-system deployment/celld "$2" >/dev/null; }
 ids="$(crumb_floors)" || exit 1
 if [[ -n "$ids" ]]; then
   while read -r target version; do
     [[ -n "$target" ]] || continue
     log "writing the floor $version back into the approval state of $target"
     # A running celld keeps the higher floor in memory and writes it back to the ConfigMap, so the write happens while no celld pod runs.
-    celld_scale "$target" 0 || die "could not scale celld of $target to 0"
+    celld_scale "$target" 0 || die "could not scale celld of $target to 0. Run: scripts/harness-replicas.sh $target cell-identity-system deployment/celld 1"
     kubectl --context "kind-$target" -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s >/dev/null \
       || die "a celld pod of $target is still there after 120s, so the floor stays as it is"
     want="$(jq -nc --arg v "$version" '{floor: {epoch: ($v | split(".")[0] | tonumber), counter: ($v | split(".")[1] | tonumber)}}')"
     kubectl --context "kind-$target" -n cell-ops-system patch configmap approval-state --type=merge \
       -p "$(jq -nc --arg f "$want" '{data: {"floor.json": $f}}')" >/dev/null \
       || die "could not write the floor of $target"
-    celld_scale "$target" 1 || die "could not scale celld of $target to 1"
+    celld_scale "$target" 1 || die "could not scale celld of $target to 1. Run: scripts/harness-replicas.sh $target cell-identity-system deployment/celld 1"
     kubectl --context "kind-$target" -n cell-identity-system rollout status deployment/celld --timeout=300s >/dev/null \
       || die "celld of $target is not Ready after 300s"
     got="$(kubectl --context "kind-$target" -n cell-ops-system get configmap approval-state -o 'jsonpath={.data.floor\.json}')" || die "could not read the floor of $target"

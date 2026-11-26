@@ -38,9 +38,8 @@ func m10FloorRead(t *testing.T, cell string) bundle.Version {
 // m10CelldScale sets the replicas of celld in the cell, and when it scales to 0 waits until no pod of celld is left.
 func m10CelldScale(t *testing.T, cell string, replicas int) {
 	t.Helper()
-	if _, err := kubectl(t, cell, "", "-n", celldNamespace, "scale", "deployment/"+celldDeployment, fmt.Sprintf("--replicas=%d", replicas)); err != nil {
-		t.Fatalf("scale celld of %s to %d: %v", cell, replicas, err)
-	}
+	// Only the harness-replicas field manager may change the replicas of a harness Deployment, so the call goes through setReplicas.
+	setReplicas(t, cell, celldNamespace, "deployment/"+celldDeployment, replicas)
 	if replicas == 0 {
 		waitFor(t, "no celld pod in "+cell, 3*time.Minute, func() (bool, string) {
 			out, err := kubectl(t, cell, "", "-n", celldNamespace, "get", "pods", "-l", "app.kubernetes.io/name="+celldDeployment, "-o", "name")

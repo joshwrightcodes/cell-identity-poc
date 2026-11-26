@@ -298,7 +298,7 @@ case " $* " in
       prev="$a"
     done ;;
   *" get configmap approval-state "*) cat "$d/floor-$ctx" 2>/dev/null; exit 0 ;;
-  *" scale deployment/celld "*|*" wait --for=delete pod "*|*" rollout status deployment/celld "*) ;;
+  *" patch deployment/celld --subresource=scale "*|*" wait --for=delete pod "*|*" rollout status deployment/celld "*) ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac
 `
@@ -338,7 +338,7 @@ func (r *m9Rig) m10Traces() {
 }
 
 // m10Mutations are the call log parts of a repair that changes something.
-var m10Mutations = []string{"partition heal", "approvers -- restore", "approvers -- propose", "approvers restore", "patch configmap", "scale deployment", "cell:restart", "mgmt -- op close", "bundle -- publish", "annotate configmap", "delete namespace"}
+var m10Mutations = []string{"partition heal", "approvers -- restore", "approvers -- propose", "approvers restore", "patch configmap", "patch deployment", "cell:restart", "mgmt -- op close", "bundle -- publish", "annotate configmap", "delete namespace"}
 
 // TestGateM10RepairOrder: gate-m10-repair.sh heals every cut, restores a forced directory, adds a removed approver again, closes the expired operations and
 // waits for the open one, publishes each recorded target as POC_APPROVER, removes a guard pause, deletes the m10- namespaces and runs harness:status, in that
@@ -364,7 +364,7 @@ func TestGateM10RepairOrder(t *testing.T) {
 	d2 := callAt(calls, "kind-dev-cp", "delete namespace m10-ef34ab")
 	status := callAt(calls, "mise run harness:status")
 	floor := callAt(calls, "kind-dev-cell-1 -n cell-ops-system patch configmap approval-state")
-	restart := callAt(calls, "kind-dev-cell-1 -n cell-identity-system scale deployment/celld --replicas=1")
+	restart := callAt(calls, "kind-dev-cell-1 -n cell-identity-system patch deployment/celld --subresource=scale", `"replicas":1`)
 	order := []int{heal, restore, dropPending, propose, closeOp, lastList, floor, restart, publish, annotate, d1, status}
 	for i := range order {
 		if order[i] < 0 || (i > 0 && order[i] < order[i-1]) {
@@ -791,9 +791,9 @@ func TestGateM10RepairFloors(t *testing.T) {
 		if patch < 0 {
 			patch = callAt(calls, "kind-dev-cell-1 -n cell-ops-system patch configmap approval-state", "counter")
 		}
-		down := callAt(calls, "kind-dev-cell-1 -n cell-identity-system scale deployment/celld --replicas=0")
+		down := callAt(calls, "kind-dev-cell-1 -n cell-identity-system patch deployment/celld --subresource=scale", `"replicas":0`)
 		gone := callAt(calls, "kind-dev-cell-1 -n cell-identity-system wait --for=delete pod")
-		restart := callAt(calls, "kind-dev-cell-1 -n cell-identity-system scale deployment/celld --replicas=1")
+		restart := callAt(calls, "kind-dev-cell-1 -n cell-identity-system patch deployment/celld --subresource=scale", `"replicas":1`)
 		ready := callAt(calls, "kind-dev-cell-1 -n cell-identity-system rollout status deployment/celld")
 		publish := callAt(calls, "mise run bundle -- publish --target dev-cell-1")
 		if code != 0 || down < 0 || gone < down || patch < gone || restart < patch || ready < restart || publish < ready || r.exists("build/gate/m10-floors") {
