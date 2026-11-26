@@ -60,7 +60,7 @@
       "id": 1,
       "type": "bargauge",
       "title": "Refusals by service",
-      "description": "Refusals in the time range, one bar for each service. The variable Service filters the log table only. Reads cellgw_refusals_total, envd_spec_refusals_total, envd_revocations_refused_total, cellctl_refusals_total, store_proxy_denials_total, cell_proxy_tunnel_refused_requests_total, cellproxy_gateway_exports_denied_total, cluster_jwt_attestations_total, relay_connections_total.",
+      "description": "Refusals in the time range, one bar for each service. The variable Service filters the log table only. Reads bundle_approval_checks_total, celld_approvers_refused_total, cellgw_refusals_total, envd_spec_refusals_total, envd_revocations_refused_total, cellctl_refusals_total, store_proxy_denials_total, cell_proxy_tunnel_refused_requests_total, cellproxy_gateway_exports_denied_total, cluster_jwt_attestations_total, relay_connections_total.",
       "gridPos": {
         "h": 10,
         "w": 12,
@@ -74,62 +74,76 @@
       "targets": [
         {
           "refId": "A",
+          "expr": "(sum(((bundle_approval_checks_total{k8s_cluster_name=~\"$cluster\", outcome=\"refused\", service_name!=\"m15-synthetic\"} unless bundle_approval_checks_total{k8s_cluster_name=~\"$cluster\", outcome=\"refused\", service_name!=\"m15-synthetic\"} offset $__range) or increase(bundle_approval_checks_total{k8s_cluster_name=~\"$cluster\", outcome=\"refused\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
+          "instant": true,
+          "legendFormat": "approval checks",
+          "eventOnly": true
+        },
+        {
+          "refId": "B",
+          "expr": "(sum(((celld_approvers_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} unless celld_approvers_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} offset $__range) or increase(celld_approvers_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
+          "instant": true,
+          "legendFormat": "approver directory",
+          "eventOnly": true
+        },
+        {
+          "refId": "C",
           "expr": "(sum(((cellgw_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless cellgw_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cellgw_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "cellgw",
           "eventOnly": true
         },
         {
-          "refId": "B",
+          "refId": "D",
           "expr": "(sum(((envd_spec_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless envd_spec_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(envd_spec_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "envd spec",
           "eventOnly": true
         },
         {
-          "refId": "C",
+          "refId": "E",
           "expr": "(sum(((envd_revocations_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless envd_revocations_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(envd_revocations_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "envd revocations",
           "eventOnly": true
         },
         {
-          "refId": "D",
+          "refId": "F",
           "expr": "(sum(((cellctl_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless cellctl_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cellctl_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "cellctl",
           "eventOnly": true
         },
         {
-          "refId": "E",
+          "refId": "G",
           "expr": "(sum(((store_proxy_denials_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} unless store_proxy_denials_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} offset $__range) or increase(store_proxy_denials_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "store proxy",
           "eventOnly": true
         },
         {
-          "refId": "F",
+          "refId": "H",
           "expr": "(sum(((cell_proxy_tunnel_refused_requests_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} unless cell_proxy_tunnel_refused_requests_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cell_proxy_tunnel_refused_requests_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "cell proxy tunnel",
           "eventOnly": true
         },
         {
-          "refId": "G",
+          "refId": "I",
           "expr": "(sum(((cellproxy_gateway_exports_denied_total{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"} unless cellproxy_gateway_exports_denied_total{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cellproxy_gateway_exports_denied_total{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "telemetry gateway",
           "eventOnly": true
         },
         {
-          "refId": "H",
+          "refId": "J",
           "expr": "(sum(((cluster_jwt_attestations_total{k8s_cluster_name=\"dev-cp\", result=\"refused\", service_name!=\"m15-synthetic\"} unless cluster_jwt_attestations_total{k8s_cluster_name=\"dev-cp\", result=\"refused\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cluster_jwt_attestations_total{k8s_cluster_name=\"dev-cp\", result=\"refused\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "cluster_jwt",
           "eventOnly": true
         },
         {
-          "refId": "I",
+          "refId": "K",
           "expr": "(sum(((relay_connections_total{k8s_cluster_name=\"dev-cp\", result=~\"overloaded|source_limit|upstream_write_failed\", service_name!=\"m15-synthetic\"} unless relay_connections_total{k8s_cluster_name=\"dev-cp\", result=~\"overloaded|source_limit|upstream_write_failed\", service_name!=\"m15-synthetic\"} offset $__range) or increase(relay_connections_total{k8s_cluster_name=\"dev-cp\", result=~\"overloaded|source_limit|upstream_write_failed\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "relay",
@@ -245,6 +259,62 @@
           }
         }
       ]
+    },
+    {
+      "id": 3,
+      "type": "bargauge",
+      "title": "Approval refusals",
+      "description": "Approval checks that the appliers refused in the time range (bundle_approval_checks_total, outcome refused), by cell and detail. The directory refusals of celld_approvers_refused_total use the details record, unpinned and state. Reads bundle_approval_checks_total, celld_approvers_refused_total.",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (k8s_cluster_name, detail) (((bundle_approval_checks_total{k8s_cluster_name=~\"$cluster\", outcome=\"refused\", service_name!=\"m15-synthetic\"} unless bundle_approval_checks_total{k8s_cluster_name=~\"$cluster\", outcome=\"refused\", service_name!=\"m15-synthetic\"} offset $__range) or increase(bundle_approval_checks_total{k8s_cluster_name=~\"$cluster\", outcome=\"refused\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{k8s_cluster_name}} {{detail}}",
+          "eventOnly": true
+        },
+        {
+          "refId": "B",
+          "expr": "(sum by (k8s_cluster_name, detail) (((celld_approvers_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} unless celld_approvers_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} offset $__range) or increase(celld_approvers_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{k8s_cluster_name}} directory {{detail}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "color": {
+            "fixedColor": "#fab219",
+            "mode": "fixed"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      }
     }
   ]
 }

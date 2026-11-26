@@ -35,5 +35,7 @@ func argocdBoard() Dashboard {
 		event(instant("histogram_quantile(0.5, sum by (k8s_cluster_name, le) (increase("+S("bundle_sync_delay_seconds_bucket", clusterRe)+"["+rng+"])))", "{{k8s_cluster_name}}"), true))))
 	b.add(coloured(timeSeries("Sync operations per hour", "Argo CD sync operations in each hour.", 0, 13, 24, 8, "none",
 		series("sum by (k8s_cluster_name) (increase("+S("argocd_app_sync_total", clusterRe)+"[1h]))", "{{k8s_cluster_name}}"))))
+	b.add(coloured(barGauge("Root tag restores", "Times that the root guard moved the root tag back to the signed root in the time range (bundle_root_restores_total, outcome restored).", 0, 21, 24, 6, "none",
+		event(instant("sum by (k8s_cluster_name) ("+Born(S("bundle_root_restores_total", clusterRe, `outcome="restored"`), rng)+")", "{{k8s_cluster_name}}"), true))))
 	return b.d
 }

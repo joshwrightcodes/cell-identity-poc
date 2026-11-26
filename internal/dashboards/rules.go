@@ -42,6 +42,15 @@ func ruleSpecs() []ruleSpec {
 		{"poc-tag-overwrite", "Source tag overwritten",
 			`sum by (sender_cluster) (` + Born(`cellproxy_gateway_attribute_overwrites_total{k8s_cluster_name="management", sender_cluster!=""}`, "5m") + `)`,
 			"gt", "The telemetry gateway overwrote the source tag of sender {{ $labels.sender_cluster }}.", "critical", "0s", 0},
+		{"poc-approval-refused", "Approval refused",
+			`sum by (k8s_cluster_name) (` + Born(`bundle_approval_checks_total{outcome="refused", k8s_cluster_name!=""}`, "5m") + `)`,
+			"gt", "The applier in {{ $labels.k8s_cluster_name }} refused a set for a missing approval.", "warning", "0s", 0},
+		{"poc-root-tag-restored", "Root tag restored",
+			`sum by (k8s_cluster_name) (` + Born(`bundle_root_restores_total{outcome="restored", k8s_cluster_name!=""}`, "5m") + `)`,
+			"gt", "The root guard in {{ $labels.k8s_cluster_name }} moved the root tag back to the signed root.", "warning", "0s", 0},
+		{"poc-approvers-lag", "Approvers behind mgmtd",
+			`scalar(max(` + fresh(`mgmtd_approvers_version{k8s_cluster_name="management"}`, freshFast) + `)) - max by (platform_cell) (` + fresh(`celld_approvers_version{platform_cell!=""}`, freshSlow) + `)`,
+			"gt", "Cell {{ $labels.platform_cell }} holds an older approver directory than mgmtd for 10 minutes.", "warning", "10m", 0},
 		{"poc-tunnel-down", "Kiali tunnel down",
 			`min by (cell) (cell_proxy_tunnel_up{k8s_cluster_name="management", side="hub", cell!=""})`,
 			"lt", "The Kiali tunnel of cell {{ $labels.cell }} is down.", "warning", "5m", 1},
@@ -52,6 +61,7 @@ func ruleSpecs() []ruleSpec {
 var ruleGroupLabel = map[string]string{
 	"poc-svid-low": "platform_cell", "poc-island": "cluster", "poc-intermediate-ca": "trust_domain", "poc-attest-refusals": "cell",
 	"poc-set-not-applied": "k8s_cluster_name", "poc-collector-queue": "k8s_cluster_name", "poc-tag-overwrite": "sender_cluster", "poc-tunnel-down": "cell",
+	"poc-approval-refused": "k8s_cluster_name", "poc-root-tag-restored": "k8s_cluster_name", "poc-approvers-lag": "platform_cell",
 }
 
 // marked adds the label synthetic="true" to each series whose group label holds a value of the gate (m15-<hex>).

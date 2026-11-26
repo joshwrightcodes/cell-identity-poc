@@ -43,12 +43,12 @@ func TestBoardsMatchMockup(t *testing.T) {
 			"Attestations", "Refused attestations", "Agents per cell", "Intermediate CA expires", "Key checks", "Agent bans",
 			"Attestation refusals by reason", "SVIDs issued per 10 min", "unknown_kid hints per hour", "Trust anchors"}},
 		{"argocd-bundles.json", "poc-argocd-bundles", "Argo CD and bundle sets", "now-48h", []string{
-			"Applications synced", "Applications healthy", "Rollbacks 48 h", "Store denials", "Signed sets by target", "Sync time after a tag move", "Sync operations per hour"}},
+			"Applications synced", "Applications healthy", "Rollbacks 48 h", "Store denials", "Signed sets by target", "Sync time after a tag move", "Sync operations per hour", "Root tag restores"}},
 		{"mesh.json", "poc-mesh", "Mesh and Kiali", "now-6h", []string{
 			"mTLS share of requests", "Request success", "Kiali tunnels up", "Shortest proxy cert life", "Requests per second by mesh", "Tunnel answers to Kiali"}},
 		{"islands.json", "poc-islands", "Islands and revocation", "now-24h", []string{
 			"Link state by layer", "Outbox during the island", "dev-cp collector queue", "Overlay entries", "Revoked streams closed"}},
-		{"refusals.json", "poc-refusals", "Refusals across the PoC", "now-24h", []string{"Refusals by service", "Latest refusals"}},
+		{"refusals.json", "poc-refusals", "Refusals across the PoC", "now-24h", []string{"Refusals by service", "Latest refusals", "Approval refusals"}},
 		{"work.json", "poc-work", "Work and provisioning steps", "now-24h", []string{
 			"Queue depth", "Claims 24 h", "Throttled reports", "Steps in flight", "Operation results by outcome", "Step stages, last provision"}},
 		{"telemetry.json", "poc-telemetry", "Telemetry pipeline", "now-6h", []string{
@@ -130,7 +130,7 @@ func TestClusterColours(t *testing.T) {
 			perCluster := false
 			for _, tg := range p.Targets {
 				for _, n := range names {
-					perCluster = perCluster || strings.Contains(tg.LegendFormat, n)
+					perCluster = perCluster || tg.LegendFormat == n
 				}
 			}
 			if perCluster {
@@ -240,6 +240,7 @@ func TestVanishingGaugesAreFresh(t *testing.T) {
 	gauges := map[string]string{
 		"cellgw_streams": "1m", "agentban_agents": "1m", "mgmtd_cell_state": "1m", "cellgw_queue_depth": "1m",
 		"trust_ca_not_after_seconds": "2m", "bundle_set_applied_seconds": "2m", "cellctl_steps_open": "2m",
+		"celld_approvers_version": "2m", "mgmtd_approvers_version": "1m",
 	}
 	seen := map[string]int{}
 	for _, q := range promQueries(Boards(), RuleFile{}) {
@@ -395,7 +396,7 @@ func TestSpecificPanels(t *testing.T) {
 	})
 	t.Run("cell state sorts by number", func(t *testing.T) {
 		p := panelByTitle(t, boardByUID(t, "poc-cell-health"), "Cells")
-		if len(p.Targets) != 9 || p.Targets[0].Format != "table" {
+		if len(p.Targets) != 11 || p.Targets[0].Format != "table" {
 			t.Errorf("cells table has %d targets", len(p.Targets))
 		}
 	})

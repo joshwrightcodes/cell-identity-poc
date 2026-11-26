@@ -8,6 +8,8 @@ func refusalSources() []refusalSource {
 		return "sum(" + Born(S(name, matchers...), rng) + ")"
 	}
 	return []refusalSource{
+		{"approval checks", inc("bundle_approval_checks_total", clusterRe, `outcome="refused"`)},
+		{"approver directory", inc("celld_approvers_refused_total", clusterRe)},
 		{"cellgw", inc("cellgw_refusals_total", pinCP)},
 		{"envd spec", inc("envd_spec_refusals_total", pinCP)},
 		{"envd revocations", inc("envd_revocations_refused_total", pinCP)},
@@ -52,5 +54,11 @@ func refusalsBoard() Dashboard {
 		}},
 	}
 	b.add(logs)
+
+	approvals := barGauge("Approval refusals", "Approval checks that the appliers refused in the time range (bundle_approval_checks_total, outcome refused), by cell and detail. The directory refusals of celld_approvers_refused_total use the details record, unpinned and state.", 0, 10, 24, 9, "none",
+		event(instant("sum by (k8s_cluster_name, detail) ("+Born(S("bundle_approval_checks_total", clusterRe, `outcome="refused"`), rng)+")", "{{k8s_cluster_name}} {{detail}}"), true),
+		event(instant("sum by (k8s_cluster_name, detail) ("+Born(S("celld_approvers_refused_total", clusterRe), rng)+")", "{{k8s_cluster_name}} directory {{detail}}"), true))
+	approvals.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}
+	b.add(approvals)
 	return b.d
 }

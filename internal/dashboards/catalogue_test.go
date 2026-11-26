@@ -164,3 +164,22 @@ func makeTree(t *testing.T, root, dir string) {
 		}
 	}
 }
+
+// TestEveryInstrumentHasACatalogueEntry is the reverse of TestCatalogueMatchesInstruments: each instrument in the source has an entry.
+func TestEveryInstrumentHasACatalogueEntry(t *testing.T) {
+	found, err := ScanInstruments(repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[string]bool{}
+	for _, m := range Catalogue {
+		if !m.ThirdParty {
+			have[m.Instrument] = true
+		}
+	}
+	for _, in := range found {
+		if !have[in.Name] {
+			t.Errorf("instrument %q (%s) has no catalogue entry", in.Name, in.Kind)
+		}
+	}
+}

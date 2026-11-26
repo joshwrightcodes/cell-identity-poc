@@ -29,7 +29,7 @@ func ruleExpr(r Rule) string {
 	return ""
 }
 
-func TestEightRules(t *testing.T) {
+func TestElevenRules(t *testing.T) {
 	f := Rules()
 	if f.APIVersion != 1 || len(f.Groups) != 1 {
 		t.Fatalf("file = %+v", f)
@@ -49,6 +49,9 @@ func TestEightRules(t *testing.T) {
 		{"poc-set-not-applied", "Set not applied, or a rollback", "0s", "warning", "gt", 0},
 		{"poc-collector-queue", "Collector queue over 80% of its cap", "1m", "warning", "gt", 0.8},
 		{"poc-tag-overwrite", "Source tag overwritten", "0s", "critical", "gt", 0},
+		{"poc-approval-refused", "Approval refused", "0s", "warning", "gt", 0},
+		{"poc-root-tag-restored", "Root tag restored", "0s", "warning", "gt", 0},
+		{"poc-approvers-lag", "Approvers behind mgmtd", "10m", "warning", "gt", 0},
 		{"poc-tunnel-down", "Kiali tunnel down", "5m", "warning", "lt", 1},
 	}
 	if len(g.Rules) != len(want) {
@@ -115,6 +118,7 @@ var ruleGroupLabels = map[string]string{
 	"poc-svid-low": "platform_cell", "poc-island": "platform_cell", "poc-intermediate-ca": "trust_domain",
 	"poc-attest-refusals": "k8s_cluster_name", "poc-set-not-applied": "k8s_cluster_name", "poc-collector-queue": "k8s_cluster_name",
 	"poc-tag-overwrite": "k8s_cluster_name", "poc-tunnel-down": "k8s_cluster_name",
+	"poc-approval-refused": "k8s_cluster_name", "poc-root-tag-restored": "k8s_cluster_name", "poc-approvers-lag": "platform_cell",
 }
 
 func TestRuleSelectorsNameEmitterOrGroupLabel(t *testing.T) {
@@ -149,7 +153,7 @@ func TestRuleFileParses(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 8 {
+	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 11 {
 		t.Errorf("round trip lost rules: %+v", back)
 	}
 	seen := map[string]bool{}
@@ -163,9 +167,11 @@ func TestRuleFileParses(t *testing.T) {
 
 func TestEventRulesCountANewSeries(t *testing.T) {
 	for uid, born := range map[string]string{
-		"poc-attest-refusals": Born(`cluster_jwt_attestations_total{k8s_cluster_name="dev-cp", result="refused"}`, "5m"),
-		"poc-set-not-applied": Born(`bundle_apply_outcomes_total{outcome="rolled_back", k8s_cluster_name!=""}`, "10m"),
-		"poc-tag-overwrite":   Born(`cellproxy_gateway_attribute_overwrites_total{k8s_cluster_name="management", sender_cluster!=""}`, "5m"),
+		"poc-attest-refusals":   Born(`cluster_jwt_attestations_total{k8s_cluster_name="dev-cp", result="refused"}`, "5m"),
+		"poc-set-not-applied":   Born(`bundle_apply_outcomes_total{outcome="rolled_back", k8s_cluster_name!=""}`, "10m"),
+		"poc-tag-overwrite":     Born(`cellproxy_gateway_attribute_overwrites_total{k8s_cluster_name="management", sender_cluster!=""}`, "5m"),
+		"poc-approval-refused":  Born(`bundle_approval_checks_total{outcome="refused", k8s_cluster_name!=""}`, "5m"),
+		"poc-root-tag-restored": Born(`bundle_root_restores_total{outcome="restored", k8s_cluster_name!=""}`, "5m"),
 	} {
 		if expr := ruleExpr(ruleByUID(t, uid)); !strings.Contains(expr, born) || !strings.Contains(born, " unless ") || !strings.Contains(born, " offset ") {
 			t.Errorf("%s lacks the new-series term: %s", uid, expr)

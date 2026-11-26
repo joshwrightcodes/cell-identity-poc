@@ -768,6 +768,100 @@
           "sort": "desc"
         }
       }
+    },
+    {
+      "id": 8,
+      "type": "bargauge",
+      "title": "Root tag restores",
+      "description": "Times that the root guard moved the root tag back to the signed root in the time range (bundle_root_restores_total, outcome restored). Reads bundle_root_restores_total.",
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (k8s_cluster_name) (((bundle_root_restores_total{k8s_cluster_name=~\"$cluster\", outcome=\"restored\", service_name!=\"m15-synthetic\"} unless bundle_root_restores_total{k8s_cluster_name=~\"$cluster\", outcome=\"restored\", service_name!=\"m15-synthetic\"} offset $__range) or increase(bundle_root_restores_total{k8s_cluster_name=~\"$cluster\", outcome=\"restored\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{k8s_cluster_name}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#3987e5",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-2"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#d95926",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cp"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#199e70",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      }
     }
   ]
 }

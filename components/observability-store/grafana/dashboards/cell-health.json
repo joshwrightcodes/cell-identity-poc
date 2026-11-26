@@ -422,7 +422,7 @@
       "id": 7,
       "type": "table",
       "title": "Cells",
-      "description": "One row for each cluster. A column that does not apply shows n/a. Reads mgmtd_cell_state, celld_svid_remaining_seconds, celld_upstream_age_seconds, envd_upstream_age_seconds, cellgw_streams, argocd_app_info, bundle_set_applied_seconds, cellproxy_gateway_last_export_time_seconds, cell_proxy_tunnel_up.",
+      "description": "One row for each cluster. A column that does not apply shows n/a. Reads mgmtd_cell_state, celld_svid_remaining_seconds, celld_upstream_age_seconds, envd_upstream_age_seconds, cellgw_streams, argocd_app_info, bundle_set_applied_seconds, cellproxy_gateway_last_export_time_seconds, celld_approvers_version, mgmtd_approvers_version, cell_proxy_tunnel_up.",
       "gridPos": {
         "h": 9,
         "w": 24,
@@ -484,6 +484,18 @@
         },
         {
           "refId": "I",
+          "expr": "max by (cluster) (label_replace(last_over_time(celld_approvers_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m]), \"cluster\", \"$1\", \"platform_cell\", \"(.+)\"))",
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "J",
+          "expr": "max by (cluster) (label_replace(scalar(max(last_over_time(mgmtd_approvers_version{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[1m]))) - last_over_time(celld_approvers_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m]), \"cluster\", \"$1\", \"platform_cell\", \"(.+)\"))",
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "K",
           "expr": "max by (cluster) (label_replace(cell_proxy_tunnel_up{k8s_cluster_name=\"management\", side=\"hub\", cell=~\"$cell\", service_name!=\"m15-synthetic\"}, \"cluster\", \"$1\", \"cell\", \"(.+)\"))",
           "instant": true,
           "format": "table"
@@ -714,6 +726,30 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Approvers"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Approvers lag"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Apps synced"
             },
             "properties": [
@@ -890,7 +926,9 @@
                 "root_digest",
                 "Value #G",
                 "Value #H",
-                "Value #I"
+                "Value #I",
+                "Value #J",
+                "Value #K"
               ]
             }
           }
@@ -909,6 +947,8 @@
               "Value #G": 9,
               "Value #H": 10,
               "Value #I": 11,
+              "Value #J": 12,
+              "Value #K": 13,
               "cluster": 0,
               "root_digest": 8,
               "version": 7
@@ -922,7 +962,9 @@
               "Value #F": "Apps total",
               "Value #G": "Bundle applied",
               "Value #H": "Last telemetry",
-              "Value #I": "Mesh tunnel",
+              "Value #I": "Approvers",
+              "Value #J": "Approvers lag",
+              "Value #K": "Mesh tunnel",
               "cluster": "Cell",
               "root_digest": "Bundle digest",
               "version": "Bundle version"
