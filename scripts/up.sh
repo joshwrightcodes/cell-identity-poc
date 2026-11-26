@@ -77,6 +77,13 @@ CELL_UP_SKIP_LINK=1 CELL_UP_SKIP_LATE=1 "$ROOT/scripts/hydrate.sh"
 state_source="$(bundle_state_source)" || die "could not read the bundle state of $CELL_NAME, so cell:up cannot tell the bootstrap path from the signed path"
 if [[ "$state_source" == signed ]]; then
   log "the bundle state of $CELL_NAME has source signed: publishing a signed set, with no bootstrap apply"
+  # celld refuses a changed set while it holds no pin of the approver directory, and ConfigMap approvers-pin travels with cell-identity.
+  # So cell-identity goes first, and a cell that has no pin yet can accept the set that follows.
+  for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+    [[ "${entry%%:*}" == cell-identity ]] || continue
+    harness_apply cell-identity
+    wait_component cell-identity "${entry#*:}"
+  done
   log "running scripts/bundle.sh publish --target $CELL_NAME --wait"
   "$ROOT/scripts/bundle.sh" publish --target "$CELL_NAME" --wait
   # envd holds the harness plane policies of dev-cp, and the signed set no longer carries the rules that they replace. So a signed publish in

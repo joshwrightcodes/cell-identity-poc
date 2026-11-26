@@ -146,8 +146,20 @@ func TestUpSignedPathSkipsBootstrapApply(t *testing.T) {
 		}
 		pub := callIndex(calls, "bundle.sh publish --target dev-cell-1 --wait")
 		harness := harnessApplyIndex(calls, "cell-identity")
-		if pub < 0 || harness < 0 || pub > harness {
-			t.Errorf("want bundle.sh publish before the harness apply (%d, %d):\n%s", pub, harness, calls)
+		if pub < 0 || harness < 0 || harness > pub {
+			t.Errorf("want the apply of cell-identity (the approver pin) before bundle.sh publish (%d, %d):\n%s", pub, harness, calls)
+		}
+		applies, afterPublish := 0, 0
+		for i, l := range strings.Split(calls, "\n") {
+			if strings.Contains(l, "apply --server-side --force-conflicts -f ") && strings.Contains(l, "/build/dev-cell-1/bundles/cell-identity/manifests.yaml") {
+				applies++
+				if i > pub {
+					afterPublish++
+				}
+			}
+		}
+		if applies != 2 || afterPublish != 1 {
+			t.Errorf("cell-identity applied %d times, %d after the publish, want 2 and 1:\n%s", applies, afterPublish, calls)
 		}
 		if n := strings.Count(calls, "bundle.sh "); n != 1 {
 			t.Errorf("bundle.sh ran %d times, want once", n)
