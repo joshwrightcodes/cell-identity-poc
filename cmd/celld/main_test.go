@@ -1254,6 +1254,43 @@ func TestSvidLifetime(t *testing.T) {
 	}
 }
 
+func TestApprovalStoreReachesTheEngine(t *testing.T) {
+	for name, tc := range map[string]struct {
+		flags []string
+		want  bool
+	}{
+		"with the state flag":    {append(slices.Clone(bundleFlags), "--approval-state-configmap", "cell-ops-system/approval-state"), true},
+		"without the state flag": {bundleFlags, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var got bundleapply.Approvals
+			seen := false
+			d := testDeps(testTelemetry(discard()))
+			d.newApplier = func(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T, a bundleapply.Approvals) (*bundleapply.Applier, error) {
+				mu.Lock()
+				got, seen = a, true
+				mu.Unlock()
+				return newBundleApplier(o, kube, dyn, tel, a)
+			}
+			_, addr := serveWorkloadAPI(t)
+			t.Setenv("SPIFFE_ENDPOINT_SOCKET", addr)
+			ctx, cancel := context.WithCancel(t.Context())
+			out := &syncBuffer{}
+			done := make(chan int, 1)
+			go func() { done <- execute(ctx, bundleArgs(t, tc.flags...), out, d) }()
+			waitForLines(t, out, "watching the workload api", 1)
+			cancel()
+			<-done
+			mu.Lock()
+			defer mu.Unlock()
+			if !seen || (got != nil) != tc.want {
+				t.Fatalf("applier built %v with approvals %v, want approvals %v", seen, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestApprovalStoreReachesTheEngineConfig(t *testing.T) {
 	o, err := parseOptions(bundleArgs(t, bundleFlags...), testEnv)
 	if err != nil {

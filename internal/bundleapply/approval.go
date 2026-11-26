@@ -31,15 +31,33 @@ const (
 type approvalCheck struct{ outcome, detail string }
 
 // classBase returns the components that the class rule compares a set with: those of a healthy
-// state, else those of good[0], else none.
+// state, else those of good[0], else none. A state that no signed set made has no base, and neither
+// has a good[0] entry that records the bootstrap root (it has no content digest).
 func classBase(s *State) map[string]string {
+	if s.Source != sourceSigned {
+		return nil
+	}
 	switch {
 	case s.State == stateHealthy:
 		return maps.Clone(s.Components)
-	case len(s.Good) > 0:
+	case len(s.Good) > 0 && s.Good[0].ContentSHA256 != "":
 		return maps.Clone(s.Good[0].Components)
 	}
 	return nil
+}
+
+// belowFloor reports whether good is a set below the held floor, which a rollback must not run. A
+// failed read of the floor goes to *readErr and counts as below, so that the caller returns it.
+func (a *Applier) belowFloor(ctx context.Context, good *Good, readErr *error) bool {
+	if a.cfg.Approvals == nil || good == nil {
+		return false
+	}
+	floor, err := a.cfg.Approvals.Floor(ctx)
+	if err != nil {
+		*readErr = fmt.Errorf("read the floor: %w", err)
+		return true
+	}
+	return good.Version.Compare(floor) < 0
 }
 
 // classOf returns the class name of a component in the role of the applier. A component that the

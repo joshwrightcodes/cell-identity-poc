@@ -107,6 +107,8 @@ type deps struct {
 	dynamicClient func() (dynamic.Interface, error)
 	bindRun       func(ctx context.Context, cfg bind.Config) error
 	streamRun     func(ctx context.Context, cfg executor.StreamConfig) error
+	// newApplier builds the bundle applier. Nil takes newBundleApplier.
+	newApplier func(options, kubernetes.Interface, dynamic.Interface, *telemetry.T, bundleapply.Approvals) (*bundleapply.Applier, error)
 	// effectGrace is how long an effect may run after the first signal. Zero takes effectGrace.
 	effectGrace time.Duration
 }
@@ -406,7 +408,11 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		if store != nil {
 			approvals = store
 		}
-		if applier, err = newBundleApplier(opts, kube, dyn, tel, approvals); err != nil {
+		build := d.newApplier
+		if build == nil {
+			build = newBundleApplier
+		}
+		if applier, err = build(opts, kube, dyn, tel, approvals); err != nil {
 			tel.Log.Error("celld failed", "error", err.Error())
 			return 1
 		}

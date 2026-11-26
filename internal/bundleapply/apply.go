@@ -385,14 +385,6 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 			out = Outcome{s.Result.Outcome, s.Result.Reason, s.Result.Detail}
 			return errNoWrite
 		}
-		var err error
-		if out, check, err = a.gate(ctx, r, s); err != nil {
-			return err
-		}
-		if out != (Outcome{}) {
-			s.Result = a.result(r.opID, out)
-			return nil
-		}
 		mark := s.Version
 		if s.KeySHA256 != "" && !trusted[s.KeySHA256] {
 			mark, reset = bundle.Version{}, true
@@ -401,6 +393,16 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 		resume := same && (s.State == stateApplying || s.State == stateRollingBack)
 		if resume && s.State == stateRollingBack {
 			r.rollingBack, r.failed = true, s.Failed
+		}
+		if !resume {
+			var err error
+			if out, check, err = a.gate(ctx, r, s); err != nil {
+				return err
+			}
+			if out != (Outcome{}) {
+				s.Result = a.result(r.opID, out)
+				return nil
+			}
 		}
 		if !resume {
 			switch cmp := r.set.Version.Compare(mark); {
@@ -1143,8 +1145,12 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 		good = &st.Good[0]
 	}
 	detail := failed
+	var floorErr error
 	switch {
 	case good == nil || sha256Digest(good.Root.Manifest) != good.Root.Digest:
+		detail = detailRollback
+	case a.belowFloor(rctx, good, &floorErr):
+		a.log.Warn("bundle rollback refused below the floor", "version", good.Version)
 		detail = detailRollback
 	default:
 		before, err := listApps(rctx, cfg.Dynamic)
@@ -1179,6 +1185,9 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 		if left != "" {
 			detail = detailRollback
 		}
+	}
+	if floorErr != nil {
+		return Outcome{}, floorErr
 	}
 	out := Outcome{Outcome: op.OutcomeRolledBack, Reason: op.ReasonUnhealthy, Detail: detail}
 	err = a.finish(rctx, r, out, func(s *State) {

@@ -5,7 +5,9 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"maps"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -111,6 +113,14 @@ func (e *env) setSigned(counter uint64, specs []spec, author string, floor bundl
 	return b
 }
 
+// signedBase applies a platform-approved set that holds the bootstrap digests, so that the state
+// has a signed base for the class rule. The next counter is 2.
+func (e *env) signedBase(t *testing.T, keys approvers) {
+	t.Helper()
+	b := e.setSigned(1, appOnly("boot"), "alice", bundle.Version{}, keys, "approver-a")
+	wantOutcome(t, e.apply("opBase", b), op.OutcomeApplied, "", "")
+}
+
 func TestApplyUnapprovedRefused(t *testing.T) {
 	e, _, keys := approvalEnv(t)
 	b := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys)
@@ -171,13 +181,15 @@ func TestApplyAppOnlyAnyRole(t *testing.T) {
 	for _, id := range []string{"approver-a", "approver-c"} {
 		t.Run(id, func(t *testing.T) {
 			e, _, keys := approvalEnv(t)
-			b := e.setSigned(1, appOnly("a"), "alice", bundle.Version{}, keys, id)
+			e.signedBase(t, keys)
+			b := e.setSigned(2, appOnly("a"), "alice", bundle.Version{}, keys, id)
 			wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
 		})
 	}
 	t.Run("no change", func(t *testing.T) {
 		e, _, keys := approvalEnv(t)
-		b := e.setSigned(1, appOnly("boot"), "alice", bundle.Version{}, keys, "approver-c")
+		e.signedBase(t, keys)
+		b := e.setSigned(2, appOnly("boot"), "alice", bundle.Version{}, keys, "approver-c")
 		wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
 	})
 }
@@ -203,27 +215,52 @@ func TestApplyClassBaseStates(t *testing.T) {
 	t.Run("rolled_back", func(t *testing.T) {
 		e, _, keys := approvalEnv(t)
 		st := e.state()
-		st.State, st.Version = stateRolledBack, bundle.Version{Epoch: 1, Counter: 5}
-		st.Good = []Good{{Root: st.Root, Components: e.boot.digests()}}
+		st.Source, st.State, st.Version = sourceSigned, stateRolledBack, bundle.Version{Epoch: 1, Counter: 5}
+		st.Good = []Good{{ContentSHA256: "signed", Root: st.Root, Components: e.boot.digests()}}
 		st.Components = map[string]string{"apps-sample": "sha256:other", "network-policy": "sha256:other"}
 		e.mustWriteState(st)
 		b := e.setSigned(6, appOnly("a"), "alice", bundle.Version{}, keys, "approver-c")
 		wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
 	})
 	t.Run("applying", func(t *testing.T) {
+		// A stale applying state names another set, so the set below is new and good[0] is its base.
 		e, _, keys := approvalEnv(t)
-		b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys, "approver-c")
 		st := e.state()
-		st.State, st.Version, st.ContentSHA256 = stateApplying, b.set.Version, bundle.ContentSHA256(b.set)
-		st.Good = []Good{{Root: st.Root, Components: e.boot.digests()}}
+		st.Source, st.State, st.Version, st.ContentSHA256 = sourceSigned, stateApplying, bundle.Version{Epoch: 1, Counter: 2}, "other"
+		st.Good = []Good{{ContentSHA256: "signed", Root: st.Root, Components: e.boot.digests()}}
+		b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys, "approver-c")
 		st.Components = b.digests()
 		e.mustWriteState(st)
 		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
 	})
 	t.Run("bootstrap", func(t *testing.T) {
+		// The state that scripts/lib.sh writes: healthy, with components and no signed set.
 		e, _, keys := approvalEnv(t)
-		e.mustWriteState(State{Source: "bootstrap"})
+		if st := e.state(); st.Source != "bootstrap" || st.State != stateHealthy || len(st.Components) == 0 || len(st.Good) != 0 {
+			t.Fatalf("bootstrap state = %+v", st)
+		}
 		b := e.setSigned(1, appOnly("a"), "alice", bundle.Version{}, keys, "approver-c")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
+		b = e.setSigned(1, appOnly("a"), "alice", bundle.Version{}, keys, "approver-b")
+		wantOutcome(t, e.apply("op2", b), op.OutcomeApplied, "", "")
+	})
+	t.Run("rolled_back over the bootstrap root", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		st := e.state()
+		st.Source, st.State, st.Version = sourceSigned, stateRolledBack, bundle.Version{Epoch: 1, Counter: 1}
+		st.Good = []Good{{Root: st.Root, Components: e.boot.digests()}}
+		e.mustWriteState(st)
+		b := e.setSigned(2, appOnly("a"), "alice", bundle.Version{}, keys, "approver-c")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
+	})
+	t.Run("unknown component leaves", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		st := e.state()
+		st.Source, st.State, st.Version, st.ContentSHA256 = sourceSigned, stateHealthy, bundle.Version{Epoch: 1, Counter: 1}, "signed"
+		st.Components = maps.Clone(e.boot.digests())
+		st.Components["not-in-policy"] = "sha256:gone"
+		e.mustWriteState(st)
+		b := e.setSigned(2, appOnly("boot"), "alice", bundle.Version{}, keys, "approver-c")
 		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
 	})
 }
@@ -257,6 +294,23 @@ func TestApplyBelowFloor(t *testing.T) {
 			wantOutcome(t, e.apply("op2", ok), op.OutcomeApplied, "", "")
 		})
 	}
+	t.Run("below the mark and the floor", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		fa.floor = floor
+		st := e.state()
+		st.Version = bundle.Version{Epoch: 1, Counter: 8}
+		e.mustWriteState(st)
+		b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonVersionOld, approve.DetailFloor)
+	})
+	t.Run("unapproved below the mark", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		st := e.state()
+		st.Version = bundle.Version{Epoch: 1, Counter: 8}
+		e.mustWriteState(st)
+		b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys)
+		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailNone)
+	})
 	t.Run("floor before approvals", func(t *testing.T) {
 		e, fa, keys := approvalEnv(t)
 		fa.floor = floor
@@ -405,5 +459,149 @@ func TestApprovalChecksMetric(t *testing.T) {
 	}
 	if n := check("approved", ""); n != 1 {
 		t.Errorf("approved = %d", n)
+	}
+}
+
+// crashed leaves a set in applying, as a pod that died after the tag move would, then returns a
+// second applier whose directory no longer holds the approver of the set.
+func (e *env) crashedAfterTag(t *testing.T, fa *fakeApprovals, b built, health func(root, app string) (string, string)) *Applier {
+	t.Helper()
+	e.health = func(string, string) (string, string) { return "Synced", "Progressing" }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	e.hook = func(n int) {
+		if n == 2 {
+			e.gate.fail.Store(true)
+			cancel()
+		}
+	}
+	if _, err := e.a.Apply(ctx, "op1", tTarget, b.att); err == nil {
+		t.Fatal("canceled apply succeeded")
+	}
+	e.gate.fail.Store(false)
+	e.hook, e.health = nil, health
+	_, other := newApprovers(t)
+	fa.held = other
+	cfg := e.cfg
+	cfg.Holder = "pod-b"
+	e.clk.Advance(time.Hour)
+	return e.applier(cfg)
+}
+
+func TestApplyResumeIsNotGated(t *testing.T) {
+	t.Run("applying", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		b := e.setSigned(1, std("v1"), "alice", bundle.Version{}, keys, "approver-a")
+		second := e.crashedAfterTag(t, fa, b, nil)
+		if st := e.state(); st.State != stateApplying {
+			t.Fatalf("setup: state %s", st.State)
+		}
+		out, err := second.Apply(t.Context(), "op1", tTarget, b.att)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOutcome(t, out, op.OutcomeApplied, "", "")
+		if st := e.state(); st.State != stateHealthy {
+			t.Fatalf("state = %s", st.State)
+		}
+	})
+	t.Run("applying then unhealthy", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		b := e.setSigned(1, std("v1"), "alice", bundle.Version{}, keys, "approver-a")
+		second := e.crashedAfterTag(t, fa, b, func(root, app string) (string, string) {
+			if root == b.root.Digest && app == "apps-sample" {
+				return "Synced", "Degraded"
+			}
+			return "Synced", "Healthy"
+		})
+		out, err := second.Apply(t.Context(), "op1", tTarget, b.att)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOutcome(t, out, op.OutcomeRolledBack, op.ReasonUnhealthy, "apps-sample:Synced/Degraded")
+	})
+	t.Run("rolling_back", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+		wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+		b := e.setSigned(2, std("b"), "alice", bundle.Version{}, keys, "approver-a")
+		e.health = func(root, app string) (string, string) {
+			if root == b.root.Digest && app == "apps-sample" {
+				return "Synced", "Degraded"
+			}
+			return "Synced", "Healthy"
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		e.hook = func(int) {
+			if e.currentRoot() == a.root.Digest {
+				e.gate.fail.Store(true)
+				cancel()
+			}
+		}
+		if _, err := e.a.Apply(ctx, "opB", tTarget, b.att); err == nil {
+			t.Fatal("canceled apply succeeded")
+		}
+		e.gate.fail.Store(false)
+		e.hook = nil
+		if st := e.state(); st.State != stateRollingBack {
+			t.Fatalf("setup: state %s", st.State)
+		}
+		e.storeReg.SeedManifest("bundles/root", "current", bundle.MediaTypeManifest, b.root.Manifest)
+		_, other := newApprovers(t)
+		fa.held = other
+		cfg := e.cfg
+		cfg.Holder = "pod-b"
+		second := e.applier(cfg)
+		e.clk.Advance(time.Hour)
+		out, err := second.Apply(t.Context(), "opB", tTarget, b.att)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOutcome(t, out, op.OutcomeRolledBack, op.ReasonUnhealthy, "apps-sample:Synced/Degraded")
+		if st := e.state(); st.State != stateRolledBack || e.currentRoot() != a.root.Digest {
+			t.Fatalf("state = %s, tag shows a: %v", st.State, e.currentRoot() == a.root.Digest)
+		}
+	})
+}
+
+// raiseThenFail raises the floor, then makes the state store refuse writes, as a pod that dies
+// between the floor write and the healthy write would.
+type raiseThenFail struct {
+	*fakeApprovals
+	e *env
+}
+
+func (r raiseThenFail) RaiseFloor(ctx context.Context, v bundle.Version) error {
+	err := r.fakeApprovals.RaiseFloor(ctx, v)
+	r.e.gate.fail.Store(true)
+	return err
+}
+
+func TestRollbackNeverCrossesTheFloor(t *testing.T) {
+	e, fa, keys := approvalEnv(t)
+	a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+	wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+	e.cfg.Approvals = raiseThenFail{fa, e}
+	e.a = e.applier(e.cfg)
+	b := e.setSigned(2, std("b"), "alice", bundle.Version{Epoch: 1, Counter: 2}, keys, "approver-a")
+	if _, err := e.a.Apply(t.Context(), "opB", tTarget, b.att); err == nil {
+		t.Fatal("want an error from the failed healthy write")
+	}
+	e.gate.fail.Store(false)
+	e.cfg.Approvals = fa
+	e.a = e.applier(e.cfg)
+	e.clk.Advance(time.Hour)
+	e.health = func(root, app string) (string, string) {
+		if app == "apps-sample" {
+			return "Synced", "Degraded"
+		}
+		return "Synced", "Healthy"
+	}
+	e.step()
+	out := e.apply("opB", b)
+	wantOutcome(t, out, op.OutcomeRolledBack, op.ReasonUnhealthy, detailRollback)
+	if st := e.state(); st.Root.Digest == a.root.Digest || e.currentRoot() == a.root.Digest {
+		t.Fatalf("the rollback ran a set below the floor %v", fa.floor)
 	}
 }
