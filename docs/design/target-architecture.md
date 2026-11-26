@@ -735,9 +735,10 @@ SVID with the wrong ID, including one minted by the environment's own CA.
 
 Rows 16 and 40d in the PoC form:
 
-- The PoC has no approver signatures and no signed security floor. The management plane signs every set alone, so row 16 stays with the later increment that adds approvals.
-- M8 gives row 40d the version rule of row 14 only. A set below the mark gets `version_old`, and no floor binds a set above the mark. A writer of the state ConfigMap can lower the mark.
-- The attestation envelope can carry approver signatures later, and the engine then checks them locally.
+- M10 gives row 16 a PoC form for bundle sets of a cell. `celld` refuses a set with no approval from the directory that it holds, with `approval_missing`.
+- The PoC checks no approval on `dev-cp` sets, on the steps of the host service or on `demo.append` operations.
+- M10 gives row 40d a signed floor for each target. A set below the floor gets `version_old` with the detail `floor`. A writer of ConfigMaps in `cell-ops-system` can lower the floor.
+- The attestation envelope carries the approver signatures, and `celld` checks them locally.
 
 Rows 28 and 37, and the two island rows of the survivability tests, in the PoC form:
 

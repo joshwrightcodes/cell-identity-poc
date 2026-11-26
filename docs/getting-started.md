@@ -39,6 +39,9 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 | `POC_SECRET_READ_CMD`, `POC_SECRET_WRITE_CMD` | Read and write one remote key on the Mac. Give them a write identity, not the cluster access token |
 | `POC_OPERATOR_KEY` | The prefix of the remote keys that hold the operator key |
 | `POC_ROOT_CA_BUNDLE` | The remote key of the root CA bundle |
+| `POC_APPROVER_KEY` | The prefix of the remote keys that hold the approver keys |
+| `POC_APPROVER` | The ID of the approver that signs each publish and each gate run. It has no default |
+| `POC_AUTHOR` | The author name in each set. The default is `harness`. The author never approves its own set |
 
 ## Start the PoC
 
@@ -89,6 +92,40 @@ mise run operator:restore-key
 Next, run the commands that `harness:up` printed when it stopped, in the same order.
 These are steps 3 to 8 of the table above.
 Run `mise run operator:check-key` after step 4. It prints `"match":true` when every pin holds the key.
+
+### The approver keys
+
+A cell takes a bundle set only with an approval from a person.
+The last step of `harness:up` publishes a set for each cell, so it needs the approver keys first.
+[Approvals in the cell](../README.md#approvals-in-the-cell) describes the rules.
+
+On the first setup on this Mac, make at least two approvers, and give two of them the role `platform`:
+
+```sh
+mise run approver:create-key -- --id approver-a --role platform
+mise run approver:create-key -- --id approver-b --role platform
+mise run approver:create-key -- --id approver-c --role app
+```
+
+Each seed goes to the secret manager through `POC_SECRET_WRITE_CMD`, and no file holds it.
+`build/approvers/keys.env` holds the public keys.
+
+`harness:up` stops before the final publish while `mgmtd` holds no approver directory.
+Make the directory once:
+
+```sh
+mise run approvers -- init
+```
+
+Then run the other commands that `harness:up` printed.
+
+Set `POC_APPROVER` in `.envrc.local` to one approver ID, for example `approver-a`.
+Then `bundle -- publish` and the gates sign each set with that approver.
+Without `POC_APPROVER`, the publish exits with status 3, and the set stays pending.
+Run `mise run approver:check-key` afterwards. It prints `"match":true` when each seed fits `keys.env` and the directory.
+
+After a rebuild on the same Mac, `harness:up` restores the directory from `build/approvers/directory.json`.
+Run `mise run approvers -- restore` when that file is absent and a live cell holds the directory.
 
 ### Check the health
 
@@ -151,7 +188,7 @@ Each dashboard answers one question:
 - **Work and provisioning steps:** does the work queue move?
 - **Refusals across the PoC:** which service refuses requests, and why?
 
-Eight alert rules sit in the folder `Cell identity PoC alerts`. They send no notification. The dashboards are read-only, so a change in the UI does not persist.
+Eleven alert rules sit in the folder `Cell identity PoC alerts`. They send no notification. The dashboards are read-only, so a change in the UI does not persist.
 [Dashboards and alert rules](../README.md#dashboards-and-alert-rules) gives the details.
 
 For a quick check, open Explore. Choose the Prometheus data source. Run this query:
@@ -208,6 +245,7 @@ mise run harness:up
 
 `harness:up` then stops at the operator key. Run `mise run operator:restore-key`.
 Then continue as [The operator key](#the-operator-key) describes.
+The approver directory comes back from `build/approvers/directory.json`, as [The approver keys](#the-approver-keys) describes.
 [Restart of the VM](../README.md#restart-of-the-vm) explains why the clusters do not recover.
 
 A Mac sleep of more than about 30 seconds lets the agent SVIDs expire, because their lifetime is 1 minute.
@@ -223,6 +261,9 @@ Keep the Mac awake while you use the PoC. [SVID lifetimes and sleep](../README.m
 | `build/operator/key.env exists, so an operator key exists` | This Mac created a key before. Run `mise run operator:restore-key` |
 | `build/operator/key.env is absent, so no earlier operator key is known` | This Mac has no key yet. Run `mise run operator:create-key` |
 | `Run in a second shell: CELL=dev-cp mise run secrets:connect` | `POC_SECRET_TOKEN_CMD` is not set. Run the command in a second shell |
+| `mgmtd holds no approver directory, and build/approvers/directory.json does not exist` | The owner makes the directory once. See [The approver keys](#the-approver-keys) |
+| `sign needs --as <id>, or POC_APPROVER in .envrc.local`, or `bundle -- publish` exits with status 3 | `POC_APPROVER` is not set. Set it in `.envrc.local`. The set stays pending until an approver signs it |
+| `approval_missing` with the detail `self` | The approver is the author of the set. Use another approver, or change `POC_AUTHOR` |
 | `FAIL: <tool> is <version>, expected <version>` | A tool version differs from `harness/versions.env`. Run `mise install` |
 | `harness:down` fails with a Docker error after a restart | The VM does not run. Run `mise run vm:up` first |
 | `cell_needs_step: cell <cell> has no cluster` | Only the portal creates a cell. Run the portal command in the message |
