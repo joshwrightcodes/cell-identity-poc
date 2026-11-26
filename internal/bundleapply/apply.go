@@ -1152,7 +1152,6 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 		detail = detailRollback
 	case a.belowFloor(rctx, good, &floor, &floorErr):
 		a.log.Warn("bundle rollback refused below the floor", "version", good.Version, "floor", floor)
-		a.tel.recordApproval(rctx, checkRefused, approve.DetailFloor)
 		detail = approve.DetailFloor
 	default:
 		before, err := listApps(rctx, cfg.Dynamic)
@@ -1207,6 +1206,9 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 		}
 		s.Checked, s.CheckedBy = a.boundChecked(s, by, nil), by
 	})
+	if err == nil && detail == approve.DetailFloor {
+		a.tel.recordApproval(rctx, checkRefused, approve.DetailFloor)
+	}
 	return out, err
 }
 

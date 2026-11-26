@@ -635,7 +635,12 @@ func (f floorReadFails) Floor(ctx context.Context) (bundle.Version, error) {
 }
 
 func TestRollbackFloorReadFails(t *testing.T) {
-	e, fa, keys := approvalEnv(t)
+	te := newTelemetryEnv(t)
+	e := te.env
+	keys, held := newApprovers(t)
+	fa := &fakeApprovals{held: held}
+	e.cfg.Approvals, e.cfg.Meter = fa, te.meter
+	e.a = e.applier(e.cfg)
 	a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
 	wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
 	fail := false
@@ -660,6 +665,10 @@ func TestRollbackFloorReadFails(t *testing.T) {
 	}
 	if st := e.state(); st.State != stateRollingBack || e.currentRoot() == a.root.Digest {
 		t.Fatalf("state = %s, tag shows a: %v", st.State, e.currentRoot() == a.root.Digest)
+	}
+	floorRefusals := attribute.NewSet(attribute.String("outcome", "refused"), attribute.String("detail", approve.DetailFloor))
+	if n := te.sum(t, "bundle.approval.checks", floorRefusals); n != 0 {
+		t.Errorf("refused/floor after a failed floor read = %d, want 0", n)
 	}
 }
 
