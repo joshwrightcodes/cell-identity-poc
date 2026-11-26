@@ -31,6 +31,12 @@ type StoreRefiller interface {
 	RunRefill(ctx context.Context, every time.Duration)
 }
 
+// RootGuarder is the part of bundleapply.Applier that guards the root tag. An Applier that has it
+// gets the guard loop of Plane.RunGuard.
+type RootGuarder interface {
+	RunGuard(ctx context.Context, every time.Duration)
+}
+
 // PlaneConfig holds what a Plane needs. Keys returns the keys that sign operations, read again for
 // each envelope. A nil Now uses the real clock and a nil Log uses the default logger.
 type PlaneConfig struct {
@@ -41,6 +47,8 @@ type PlaneConfig struct {
 	Log          *slog.Logger
 	// RefillEvery is the time between probes of the bundle store. Zero turns the refill off.
 	RefillEvery time.Duration
+	// GuardEvery is the time between checks of the root tag. Zero turns the root guard off.
+	GuardEvery time.Duration
 }
 
 // Plane applies the signed bundle set for the cluster of envd. The management plane hands the open
@@ -91,6 +99,16 @@ func (p *Plane) RunRefill(ctx context.Context) {
 		return
 	}
 	r.RunRefill(ctx, p.cfg.RefillEvery)
+}
+
+// RunGuard checks the root tag every GuardEvery and moves it back after a foreign sync, until ctx
+// ends. It returns at once when GuardEvery is zero or the Applier has no root guard.
+func (p *Plane) RunGuard(ctx context.Context) {
+	g, ok := p.cfg.Applier.(RootGuarder)
+	if !ok || p.cfg.GuardEvery <= 0 {
+		return
+	}
+	g.RunGuard(ctx, p.cfg.GuardEvery)
 }
 
 // Offer hands the open plane envelope of the ops pull to the plane, or nil when the pull holds none.

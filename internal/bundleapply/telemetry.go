@@ -34,6 +34,7 @@ const (
 	metricSetApplied        = "bundle.set.applied"
 	metricSyncDelay         = "bundle.sync.delay"
 	metricApprovalChecks    = "bundle.approval.checks"
+	metricRootRestores      = "bundle.root.restores"
 
 	// rootDigestChars is the number of hex digits of the root digest in the root.digest attribute.
 	rootDigestChars = 12
@@ -129,6 +130,7 @@ type telemetry struct {
 	refills           metric.Int64Counter
 	syncDelay         metric.Float64Histogram
 	approvalChecks    metric.Int64Counter
+	rootRestores      metric.Int64Counter
 	role              string
 	snap              *setSnapshot
 }
@@ -167,6 +169,11 @@ func newTelemetry(role string, tr trace.Tracer, m metric.Meter) (telemetry, erro
 	if err != nil {
 		return telemetry{}, err
 	}
+	rootRestores, err := m.Int64Counter(metricRootRestores,
+		metric.WithDescription("Times that the root guard moved the root tag back to the signed root."))
+	if err != nil {
+		return telemetry{}, err
+	}
 	snap := &setSnapshot{}
 	_, err = m.Int64ObservableGauge(metricSetApplied, metric.WithUnit("s"),
 		metric.WithDescription("Unix time at which the current signed set reached its state."),
@@ -182,7 +189,7 @@ func newTelemetry(role string, tr trace.Tracer, m metric.Meter) (telemetry, erro
 		return telemetry{}, err
 	}
 	return telemetry{tracer: tr, outcomes: outcomes, duration: duration, terminateFailures: terminateFailures, refills: refills,
-		syncDelay: syncDelay, approvalChecks: approvalChecks, role: role, snap: snap}, nil
+		syncDelay: syncDelay, approvalChecks: approvalChecks, rootRestores: rootRestores, role: role, snap: snap}, nil
 }
 
 // step starts a child span and returns the function that ends it. The function records err on the span.

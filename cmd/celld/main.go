@@ -78,6 +78,8 @@ const (
 	defaultBundleHealthTimeout = 5 * time.Minute
 	// defaultBundleRefillEvery is how often celld probes the in-cluster bundle store and refills it.
 	defaultBundleRefillEvery = time.Minute
+	// defaultRootGuardEvery is how often celld checks the root tag against the signed root.
+	defaultRootGuardEvery = 10 * time.Second
 	// bundleStateName names the ConfigMap of the bundle state in the operations namespace.
 	bundleStateName = "bundle-state"
 )
@@ -116,6 +118,8 @@ type options struct {
 	bundleMirror, bundleStore, bundleStoreToken                          string
 	bundleHealthTimeout, bundleRefillEvery                               time.Duration
 	bundleRefillSet                                                      bool
+	rootGuardEvery                                                       time.Duration
+	rootGuardSet                                                         bool
 	approversPin                                                         string
 	approvalNS, approvalName                                             string
 	pod                                                                  struct{ name, uid, namespace, serviceAccount string }
@@ -139,6 +143,7 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	fs.StringVar(&o.bundleStoreToken, "bundle-store-token", "", "file with the projected token for the bundle store")
 	fs.DurationVar(&o.bundleHealthTimeout, "bundle-health-timeout", defaultBundleHealthTimeout, "time that a new bundle set has to become healthy")
 	fs.DurationVar(&o.bundleRefillEvery, "bundle-refill-every", defaultBundleRefillEvery, "time between probes of the bundle store, which refills it after a loss; 0 turns the probe off")
+	fs.DurationVar(&o.rootGuardEvery, "root-guard-every", defaultRootGuardEvery, "time between checks of the root tag, which the guard moves back after a foreign sync; 0 turns the guard off")
 	fs.StringVar(&o.approversPin, "approvers-pin", "", "file with the approver directory envelope of the render pin; the file may be absent")
 	fs.StringVar(&approvalState, "approval-state-configmap", "", "ConfigMap that holds the approver directory and the floor, as <namespace>/<name>; turns on approver directories")
 	if err := fs.Parse(args); err != nil {
@@ -147,7 +152,10 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	if fs.NArg() > 0 {
 		return o, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	fs.Visit(func(f *flag.Flag) { o.bundleRefillSet = o.bundleRefillSet || f.Name == "bundle-refill-every" })
+	fs.Visit(func(f *flag.Flag) {
+		o.bundleRefillSet = o.bundleRefillSet || f.Name == "bundle-refill-every"
+		o.rootGuardSet = o.rootGuardSet || f.Name == "root-guard-every"
+	})
 	if err := checkBundleFlags(o); err != nil {
 		return o, err
 	}
@@ -220,8 +228,8 @@ func loadOpKeys(dir string) ([]ed25519.PublicKey, error) {
 // checkBundleFlags makes sure that the bundle flags are all set or all unset, and that they hold values.
 func checkBundleFlags(o options) error {
 	if o.bundleMirror == "" {
-		if o.bundleStore != "" || o.bundleStoreToken != "" || o.bundleRefillSet {
-			return errors.New("--bundle-store, --bundle-store-token and --bundle-refill-every need --bundle-mirror")
+		if o.bundleStore != "" || o.bundleStoreToken != "" || o.bundleRefillSet || o.rootGuardSet {
+			return errors.New("--bundle-store, --bundle-store-token, --bundle-refill-every and --root-guard-every need --bundle-mirror")
 		}
 		return nil
 	}
@@ -233,6 +241,9 @@ func checkBundleFlags(o options) error {
 	}
 	if o.bundleRefillEvery < 0 {
 		return errors.New("--bundle-refill-every must not be negative")
+	}
+	if o.rootGuardEvery < 0 {
+		return errors.New("--root-guard-every must not be negative")
 	}
 	return nil
 }
@@ -425,6 +436,9 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	}()
 	if applier != nil && opts.bundleRefillEvery > 0 {
 		background.Go(func() { applier.RunRefill(bgCtx, opts.bundleRefillEvery) })
+	}
+	if applier != nil && opts.rootGuardEvery > 0 {
+		background.Go(func() { applier.RunGuard(bgCtx, opts.rootGuardEvery) })
 	}
 	background.Add(2)
 	go func() {

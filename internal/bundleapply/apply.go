@@ -116,6 +116,8 @@ type Applier struct {
 	// being logged at every tick.
 	refillMu  sync.Mutex
 	refillErr string
+	// guardErr is the text of the error of the latest root guard run, under refillMu.
+	guardErr string
 	// maxSetBytes limits the layer bytes that one apply reads from the mirror and holds.
 	maxSetBytes int
 }

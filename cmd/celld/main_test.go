@@ -1137,6 +1137,28 @@ func TestCelldRefillFlag(t *testing.T) {
 	}
 }
 
+func TestCelldRootGuardFlag(t *testing.T) {
+	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t"}
+	parse := func(extra ...string) (options, error) {
+		return parseOptions(bundleArgs(t, append(slices.Clone(mirror), extra...)...), testEnv)
+	}
+	if o, err := parse(); err != nil || o.rootGuardEvery != 10*time.Second {
+		t.Fatalf("default = %s, %v", o.rootGuardEvery, err)
+	}
+	if o, err := parse("--root-guard-every", "30s"); err != nil || o.rootGuardEvery != 30*time.Second {
+		t.Fatalf("30s = %s, %v", o.rootGuardEvery, err)
+	}
+	if o, err := parse("--root-guard-every", "0s"); err != nil || o.rootGuardEvery != 0 {
+		t.Fatalf("0s = %s, %v", o.rootGuardEvery, err)
+	}
+	if _, err := parse("--root-guard-every", "-1s"); err == nil || !strings.Contains(err.Error(), "--root-guard-every") {
+		t.Fatalf("negative: %v", err)
+	}
+	if _, err := parseOptions(bundleArgs(t, "--root-guard-every", "30s"), testEnv); err == nil || !strings.Contains(err.Error(), "--bundle-mirror") {
+		t.Fatalf("without the mirror: %v", err)
+	}
+}
+
 // The gauge reports the seconds until the SVID expires, 0 while there is none, and 0 and never
 // negative after expiry.
 func TestCelldSvidRemaining(t *testing.T) {

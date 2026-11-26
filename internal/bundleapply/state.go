@@ -72,6 +72,26 @@ type ConfigMapStore struct {
 
 const stateKey = "state.json"
 
+// PauseAnnotation, with the value PauseValue, pauses the root guard. Every write of the state
+// builds a new ConfigMap object, so a write of the engine removes the pause.
+const (
+	PauseAnnotation = "cell.poc.internal/root-guard"
+	PauseValue      = "paused"
+)
+
+// Paused reports whether the state ConfigMap carries the pause annotation of the root guard. A
+// ConfigMap that does not exist is not paused.
+func (s *ConfigMapStore) Paused(ctx context.Context) (bool, error) {
+	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read bundle state: %w", err)
+	}
+	return cm.Annotations[PauseAnnotation] == PauseValue, nil
+}
+
 // Read returns the state and its resource version. A ConfigMap that does not exist gives the empty
 // state and an empty resource version.
 func (s *ConfigMapStore) Read(ctx context.Context) (State, string, error) {
