@@ -16,6 +16,7 @@ import (
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approvestore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 )
@@ -52,6 +53,9 @@ type Config struct {
 	Meter                             metric.Meter
 	// Bundle, when set, adds the kind bundle.apply to Kinds.
 	Bundle *bundleapply.Applier
+	// Approvals, when set, keeps the approver directory and the floor. A nil value turns the
+	// intake of record frames off.
+	Approvals *approvestore.Store
 }
 
 // Executor applies signed operations to one cell.
@@ -61,6 +65,8 @@ type Executor struct {
 	// statusTimeout is the one deadline for the reads of a status.
 	statusTimeout time.Duration
 	results       metric.Int64Counter
+	refusedDirs   metric.Int64Counter
+	refusedLog    refusedLog
 
 	applied, refused, forged, rolledBack, alreadyApplied atomic.Uint64
 
@@ -95,6 +101,9 @@ func New(cfg Config) *Executor {
 		e.cfg.Kinds = withBundle(cfg.Kinds, cfg.Bundle)
 	}
 	e.results, _ = cfg.Meter.Int64Counter("celld.ops.results")
+	if cfg.Approvals != nil {
+		e.registerApprovals()
+	}
 	return e
 }
 

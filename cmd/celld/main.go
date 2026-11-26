@@ -11,6 +11,10 @@
 // token in --bundle-store-token, and waits up to --bundle-health-timeout for health. All three
 // address flags go together.
 //
+// With --approval-state-configmap <namespace>/<name>, celld keeps the approver directory and the floor
+// in that ConfigMap. --approvers-pin names the file of the render pin, which seeds the first
+// directory. Later directories come from the signed record of the cell.
+//
 // The bind loop and the stream run in their own goroutines and never stop the SVID watch. The
 // environment names the pod: POD_NAME, POD_UID, POD_NAMESPACE and SERVICE_ACCOUNT. Each *.pub file
 // in --op-key-dir holds the standard base64 of one operation public key.
@@ -50,6 +54,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approvestore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bind"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
@@ -111,12 +116,14 @@ type options struct {
 	bundleMirror, bundleStore, bundleStoreToken                          string
 	bundleHealthTimeout, bundleRefillEvery                               time.Duration
 	bundleRefillSet                                                      bool
+	approversPin                                                         string
+	approvalNS, approvalName                                             string
 	pod                                                                  struct{ name, uid, namespace, serviceAccount string }
 }
 
 func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options, error) {
 	var o options
-	var gatewayID string
+	var gatewayID, approvalState string
 	fs := flag.NewFlagSet("celld", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&o.cell, "cell", "", "name of this cell")
@@ -132,6 +139,8 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	fs.StringVar(&o.bundleStoreToken, "bundle-store-token", "", "file with the projected token for the bundle store")
 	fs.DurationVar(&o.bundleHealthTimeout, "bundle-health-timeout", defaultBundleHealthTimeout, "time that a new bundle set has to become healthy")
 	fs.DurationVar(&o.bundleRefillEvery, "bundle-refill-every", defaultBundleRefillEvery, "time between probes of the bundle store, which refills it after a loss; 0 turns the probe off")
+	fs.StringVar(&o.approversPin, "approvers-pin", "", "file with the approver directory envelope of the render pin; the file may be absent")
+	fs.StringVar(&approvalState, "approval-state-configmap", "", "ConfigMap that holds the approver directory and the floor, as <namespace>/<name>; turns on approver directories")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -141,6 +150,16 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	fs.Visit(func(f *flag.Flag) { o.bundleRefillSet = o.bundleRefillSet || f.Name == "bundle-refill-every" })
 	if err := checkBundleFlags(o); err != nil {
 		return o, err
+	}
+	if approvalState != "" {
+		ns, name, ok := strings.Cut(approvalState, "/")
+		if !ok || ns == "" || name == "" || strings.Contains(name, "/") {
+			return o, errors.New("--approval-state-configmap must be <namespace>/<name>")
+		}
+		o.approvalNS, o.approvalName = ns, name
+	}
+	if o.approversPin != "" && o.approvalName == "" {
+		return o, errors.New("--approvers-pin needs --approval-state-configmap")
 	}
 	for _, f := range []struct{ name, value string }{
 		{"cell", o.cell}, {"env", o.env}, {"gateway", o.gateway}, {"gateway-bind", o.gatewayBind},
@@ -371,7 +390,14 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		}
 		execCfg.Bundle = applier
 	}
+	if opts.approvalName != "" {
+		execCfg.Approvals = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName}
+	}
 	exec := executor.New(execCfg)
+	if err := takePin(ctx, opts.approversPin, exec, tel.Log); err != nil {
+		tel.Log.Error("celld failed", "error", err.Error())
+		return 1
+	}
 	bundle := bind.FileBundle(opts.trustBundle, opts.gatewayID.TrustDomain())
 
 	bgCtx, stopBackground := context.WithCancel(ctx)
@@ -428,6 +454,44 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	}
 	tel.Log.Info("stopped")
 	return 0
+}
+
+const (
+	pinTries = 5
+	pinWait  = 2 * time.Second
+)
+
+// takePin gives the directory of the render pin to the executor. A pin file that is absent or empty
+// is no pin: the mount is optional, and the render writes it only when mgmtd holds a directory. A
+// pin that the cell refuses is counted and logged, and celld starts without it. A failed read of the
+// approval state is tried again, and then ends the start, because a cell that cannot read its state
+// would take a pin as its first directory.
+func takePin(ctx context.Context, path string, exec *executor.Executor, log *slog.Logger) error {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(strings.TrimSpace(string(raw))) == 0) {
+		log.Info("no approvers pin", "path", path)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("--approvers-pin: %w", err)
+	}
+	for i := 1; ; i++ {
+		err = exec.TakePin(ctx, []byte(strings.TrimSpace(string(raw))))
+		if err == nil {
+			return nil
+		}
+		if i == pinTries {
+			return fmt.Errorf("take the approvers pin: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pinWait):
+		}
+	}
 }
 
 // svidWatcher logs each new default X.509 SVID once, as "x509 svid updated", and counts it. The

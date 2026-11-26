@@ -249,6 +249,13 @@ func (l *loop) handle(f gwapi.Frame) error {
 		l.claimDue = time.Time{}
 	case gwapi.TypeWork:
 		l.wantClaim = true
+	case gwapi.TypeRecord:
+		// The frame is handled here, before the next frame, so a lease that follows sees the directory.
+		if len(f.Envelope) == 0 {
+			c.Log.DebugContext(l.ctx, "record frame without an envelope")
+			return nil
+		}
+		c.Exec.TakeRecord(l.ctx, f.Envelope)
 	case gwapi.TypeAck:
 		if len(l.ackDue) > 0 {
 			l.ackDue = l.ackDue[1:]
