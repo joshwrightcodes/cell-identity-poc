@@ -75,7 +75,7 @@ var Catalogue = []Metric{
 	own("agentban.agents", KindGauge, "{agent}", ClusterControlPlane),
 	own("agentban.bans", KindCounter, "", ClusterControlPlane),
 
-	own("bundle.approval.checks", KindCounter, "", cpAndCell...),
+	own("bundle.approval.checks", KindCounter, "", ClusterCell),
 	own("bundle.apply.duration", KindHistogram, "s", cpAndCell...),
 	own("bundle.apply.outcomes", KindCounter, "", cpAndCell...),
 	own("bundle.root.restores", KindCounter, "", cpAndCell...),

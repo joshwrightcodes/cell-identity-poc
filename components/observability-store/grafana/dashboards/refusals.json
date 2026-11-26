@@ -264,7 +264,7 @@
       "id": 3,
       "type": "bargauge",
       "title": "Approval refusals",
-      "description": "Approval checks that the appliers refused in the time range (bundle_approval_checks_total, outcome refused), by cell and detail. The directory refusals of celld_approvers_refused_total use the details record, unpinned and state. Reads bundle_approval_checks_total, celld_approvers_refused_total.",
+      "description": "Floor and approval checks that the appliers refused in the time range (bundle_approval_checks_total, outcome refused), by cell and detail, which includes floor. The directory refusals of celld_approvers_refused_total carry the details of the change rule, and also record, unpinned and state. Reads bundle_approval_checks_total, celld_approvers_refused_total.",
       "gridPos": {
         "h": 9,
         "w": 24,

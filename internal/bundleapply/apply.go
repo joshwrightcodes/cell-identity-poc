@@ -431,7 +431,7 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 	if check != nil {
 		a.tel.recordApproval(ctx, check.outcome, check.detail)
 		if check.outcome == checkRefused {
-			a.log.Warn("bundle refused", "reason", op.ReasonApprovalMissing, "detail", check.detail, "author", r.st.Predicate.Author)
+			a.log.Warn("bundle refused", "reason", out.Reason, "detail", check.detail, "author", r.st.Predicate.Author)
 		}
 	}
 	if proceed && reset {
@@ -1152,6 +1152,7 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 		detail = detailRollback
 	case a.belowFloor(rctx, good, &floor, &floorErr):
 		a.log.Warn("bundle rollback refused below the floor", "version", good.Version, "floor", floor)
+		a.tel.recordApproval(rctx, checkRefused, approve.DetailFloor)
 		detail = approve.DetailFloor
 	default:
 		before, err := listApps(rctx, cfg.Dynamic)

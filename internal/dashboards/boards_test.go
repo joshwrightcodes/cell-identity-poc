@@ -243,7 +243,7 @@ func TestVanishingGaugesAreFresh(t *testing.T) {
 		"celld_approvers_version": "2m", "mgmtd_approvers_version": "1m",
 	}
 	seen := map[string]int{}
-	for _, q := range promQueries(Boards(), RuleFile{}) {
+	for _, q := range promQueries(Boards(), Rules()) {
 		if q.Kind == kindVariable {
 			continue
 		}
@@ -524,4 +524,48 @@ func TestTablesKeepNAAndMockupColumns(t *testing.T) {
 			t.Errorf("%s columns = %v, want %v", c.title, got, c.want)
 		}
 	}
+}
+
+func TestBoardsApprovalPanels(t *testing.T) {
+	exprs := func(p Panel) string {
+		var all []string
+		for _, tg := range p.Targets {
+			all = append(all, tg.Expr)
+		}
+		return strings.Join(all, "\n")
+	}
+	t.Run("approval refusals", func(t *testing.T) {
+		p := panelByTitle(t, boardByUID(t, "poc-refusals"), "Approval refusals")
+		e := exprs(p)
+		for _, want := range []string{`bundle_approval_checks_total{`, `outcome="refused"`, "sum by (k8s_cluster_name, detail)", `celld_approvers_refused_total{`} {
+			if !strings.Contains(e, want) {
+				t.Errorf("no %s in %s", want, e)
+			}
+		}
+		if strings.Contains(e, `outcome="approved"`) {
+			t.Errorf("reads approved checks: %s", e)
+		}
+	})
+	t.Run("refusals by service", func(t *testing.T) {
+		e := exprs(panelByTitle(t, boardByUID(t, "poc-refusals"), "Refusals by service"))
+		for _, want := range []string{`bundle_approval_checks_total{`, `outcome="refused"`, `celld_approvers_refused_total{`} {
+			if !strings.Contains(e, want) {
+				t.Errorf("no %s in %s", want, e)
+			}
+		}
+	})
+	t.Run("root tag restores", func(t *testing.T) {
+		e := exprs(panelByTitle(t, boardByUID(t, "poc-argocd-bundles"), "Root tag restores"))
+		if !strings.Contains(e, `bundle_root_restores_total{`) || !strings.Contains(e, `outcome="restored"`) || !strings.Contains(e, "sum by (k8s_cluster_name)") {
+			t.Errorf("expr = %s", e)
+		}
+	})
+	t.Run("cells approvers columns", func(t *testing.T) {
+		e := exprs(panelByTitle(t, boardByUID(t, "poc-cell-health"), "Cells"))
+		for _, want := range []string{"last_over_time(celld_approvers_version{", "last_over_time(mgmtd_approvers_version{"} {
+			if !strings.Contains(e, want) {
+				t.Errorf("no %s in the Cells table", want)
+			}
+		}
+	})
 }

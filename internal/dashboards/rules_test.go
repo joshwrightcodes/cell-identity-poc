@@ -288,3 +288,27 @@ func TestNoRangeOverRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestRulesApproval(t *testing.T) {
+	refused := ruleExpr(ruleByUID(t, "poc-approval-refused"))
+	if !strings.Contains(refused, `bundle_approval_checks_total{outcome="refused"`) || strings.Contains(refused, `outcome="approved"`) {
+		t.Errorf("poc-approval-refused: %s", refused)
+	}
+	restored := ruleExpr(ruleByUID(t, "poc-root-tag-restored"))
+	if !strings.Contains(restored, `bundle_root_restores_total{outcome="restored"`) {
+		t.Errorf("poc-root-tag-restored: %s", restored)
+	}
+	lag := ruleExpr(ruleByUID(t, "poc-approvers-lag"))
+	for _, want := range []string{
+		"last_over_time(mgmtd_approvers_version{k8s_cluster_name=\"management\"}[" + freshFast + "])",
+		"last_over_time(celld_approvers_version{platform_cell!=\"\"}[" + freshSlow + "])",
+		"scalar(max(",
+	} {
+		if !strings.Contains(lag, want) {
+			t.Errorf("poc-approvers-lag lacks %s: %s", want, lag)
+		}
+	}
+	if r := ruleByUID(t, "poc-approvers-lag"); r.For != "10m" {
+		t.Errorf("poc-approvers-lag holds %s", r.For)
+	}
+}

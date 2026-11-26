@@ -55,7 +55,7 @@ func refusalsBoard() Dashboard {
 	}
 	b.add(logs)
 
-	approvals := barGauge("Approval refusals", "Approval checks that the appliers refused in the time range (bundle_approval_checks_total, outcome refused), by cell and detail. The directory refusals of celld_approvers_refused_total use the details record, unpinned and state.", 0, 10, 24, 9, "none",
+	approvals := barGauge("Approval refusals", "Floor and approval checks that the appliers refused in the time range (bundle_approval_checks_total, outcome refused), by cell and detail, which includes floor. The directory refusals of celld_approvers_refused_total carry the details of the change rule, and also record, unpinned and state.", 0, 10, 24, 9, "none",
 		event(instant("sum by (k8s_cluster_name, detail) ("+Born(S("bundle_approval_checks_total", clusterRe, `outcome="refused"`), rng)+")", "{{k8s_cluster_name}} {{detail}}"), true),
 		event(instant("sum by (k8s_cluster_name, detail) ("+Born(S("celld_approvers_refused_total", clusterRe), rng)+")", "{{k8s_cluster_name}} directory {{detail}}"), true))
 	approvals.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}

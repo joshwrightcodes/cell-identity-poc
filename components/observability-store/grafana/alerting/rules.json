@@ -468,7 +468,7 @@
             "severity": "warning"
           },
           "annotations": {
-            "summary": "The applier in {{ $labels.k8s_cluster_name }} refused a set for a missing approval."
+            "summary": "The applier in {{ $labels.k8s_cluster_name }} refused a set at the floor or approval check."
           }
         },
         {

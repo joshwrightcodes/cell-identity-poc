@@ -439,7 +439,8 @@ func TestApprovalsNilKeepsM8(t *testing.T) {
 func TestApprovalChecksMetric(t *testing.T) {
 	te := newTelemetryEnv(t)
 	keys, held := newApprovers(t)
-	te.cfg.Approvals = &fakeApprovals{held: held}
+	fa := &fakeApprovals{held: held}
+	te.cfg.Approvals = fa
 	cfg := te.cfg
 	cfg.Tracer, cfg.Meter = nil, te.meter
 	te.a = te.applier(cfg)
@@ -459,6 +460,11 @@ func TestApprovalChecksMetric(t *testing.T) {
 	}
 	if n := check("approved", ""); n != 1 {
 		t.Errorf("approved = %d", n)
+	}
+	fa.floor = bundle.Version{Epoch: 1, Counter: 5}
+	wantOutcome(t, te.apply("op4", te.setSigned(3, std("a"), "alice", bundle.Version{}, keys, "approver-a")), op.OutcomeRefused, op.ReasonVersionOld, approve.DetailFloor)
+	if n := check("refused", approve.DetailFloor); n != 1 {
+		t.Errorf("refused/floor = %d", n)
 	}
 }
 
@@ -658,7 +664,12 @@ func TestRollbackFloorReadFails(t *testing.T) {
 }
 
 func TestRollbackRefusedByFloorLeavesNoGoodRoot(t *testing.T) {
-	e, fa, keys := approvalEnv(t)
+	te := newTelemetryEnv(t)
+	e := te.env
+	keys, held := newApprovers(t)
+	fa := &fakeApprovals{held: held}
+	e.cfg.Approvals, e.cfg.Meter = fa, te.meter
+	e.a = e.applier(e.cfg)
 	a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
 	wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
 	e.cfg.Approvals = raiseThenFail{fa, e}
@@ -684,6 +695,9 @@ func TestRollbackRefusedByFloorLeavesNoGoodRoot(t *testing.T) {
 	}
 	e.step()
 	wantOutcome(t, e.apply("opB", b), op.OutcomeRolledBack, op.ReasonUnhealthy, approve.DetailFloor)
+	if n := te.sum(t, "bundle.approval.checks", attribute.NewSet(attribute.String("outcome", "refused"), attribute.String("detail", approve.DetailFloor))); n != 1 {
+		t.Errorf("refused/floor after the rollback = %d, want 1", n)
+	}
 	if st := e.state(); len(st.Good) != 0 {
 		t.Fatalf("good = %+v, want none", st.Good)
 	}

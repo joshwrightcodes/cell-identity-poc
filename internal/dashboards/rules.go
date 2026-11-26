@@ -44,7 +44,7 @@ func ruleSpecs() []ruleSpec {
 			"gt", "The telemetry gateway overwrote the source tag of sender {{ $labels.sender_cluster }}.", "critical", "0s", 0},
 		{"poc-approval-refused", "Approval refused",
 			`sum by (k8s_cluster_name) (` + Born(`bundle_approval_checks_total{outcome="refused", k8s_cluster_name!=""}`, "5m") + `)`,
-			"gt", "The applier in {{ $labels.k8s_cluster_name }} refused a set for a missing approval.", "warning", "0s", 0},
+			"gt", "The applier in {{ $labels.k8s_cluster_name }} refused a set at the floor or approval check.", "warning", "0s", 0},
 		{"poc-root-tag-restored", "Root tag restored",
 			`sum by (k8s_cluster_name) (` + Born(`bundle_root_restores_total{outcome="restored", k8s_cluster_name!=""}`, "5m") + `)`,
 			"gt", "The root guard in {{ $labels.k8s_cluster_name }} moved the root tag back to the signed root.", "warning", "0s", 0},

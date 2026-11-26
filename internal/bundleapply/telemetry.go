@@ -165,7 +165,7 @@ func newTelemetry(role string, tr trace.Tracer, m metric.Meter) (telemetry, erro
 		return telemetry{}, err
 	}
 	approvalChecks, err := m.Int64Counter(metricApprovalChecks,
-		metric.WithDescription("Approval checks of the applier, by outcome and detail."))
+		metric.WithDescription("Checks of the floor and the approvals by the applier, by outcome and detail."))
 	if err != nil {
 		return telemetry{}, err
 	}

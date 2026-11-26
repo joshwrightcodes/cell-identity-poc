@@ -278,8 +278,8 @@ func TestM15DashboardFilesParse(t *testing.T) {
 	if len(ds) != 8 || len(targets) == 0 {
 		t.Fatalf("found %d dashboards and %d targets", len(ds), len(targets))
 	}
-	if n := len(m15RuleUIDs(t)); n != 8 {
-		t.Fatalf("found %d alert rules, want 8", n)
+	if n := len(m15RuleUIDs(t)); n != 11 {
+		t.Fatalf("found %d alert rules, want 11", n)
 	}
 	for _, tg := range targets {
 		if strings.Contains(tg.Expr, "$") && !strings.Contains(tg.Expr, "$1") {

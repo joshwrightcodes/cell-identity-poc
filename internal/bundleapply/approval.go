@@ -81,7 +81,7 @@ func (a *Applier) gate(ctx context.Context, r *run, s *State) (Outcome, *approva
 		return Outcome{}, nil, fmt.Errorf("read the floor: %w", err)
 	}
 	if reason, detail := approve.FloorCheck(r.set.Version, floor, r.st.Predicate.Floor); reason != "" {
-		return refused(reason, detail), nil, nil
+		return refused(reason, detail), &approvalCheck{checkRefused, detail}, nil
 	}
 	held, err := ap.Held(ctx)
 	if err != nil {
