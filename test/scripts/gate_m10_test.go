@@ -292,6 +292,7 @@ case " $* " in
   *" get configmap bundle-state "*) cat "$d/guard-$ctx" 2>/dev/null; exit 0 ;;
   *" annotate configmap bundle-state cell.poc.internal/root-guard- "*) rm -f "$d/guard-$ctx" ;;
   *" patch configmap approval-state "*)
+    case " $* " in *" --field-manager=harness-floor "*) ;; *) echo "approval-state patch without --field-manager=harness-floor: $*" >&2; exit 2 ;; esac
     prev=""
     for a in "$@"; do
       [[ "$prev" == -p ]] && jq -r '.data["floor.json"]' <<<"$a" >"$d/floor-$ctx"
@@ -798,6 +799,9 @@ func TestGateM10RepairFloors(t *testing.T) {
 		publish := callAt(calls, "mise run bundle -- publish --target dev-cell-1")
 		if code != 0 || down < 0 || gone < down || patch < gone || restart < patch || ready < restart || publish < ready || r.exists("build/gate/m10-floors") {
 			t.Fatalf("exit %d, stderr %s, calls %s; want scale to 0, wait, the floor, scale to 1, the rollout and then the publish, and no file", code, errOut, calls)
+		}
+		if !strings.Contains(calls, "patch configmap approval-state --type=merge --field-manager=harness-floor") {
+			t.Errorf("the floor write carries no --field-manager=harness-floor:\n%s", calls)
 		}
 		if !strings.Contains(calls, "epoch") || !strings.Contains(calls, "floor.json") {
 			t.Errorf("the patch carries no floor.json with an epoch:\n%s", calls)

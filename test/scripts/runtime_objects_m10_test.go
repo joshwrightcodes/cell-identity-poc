@@ -28,10 +28,16 @@ func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
 		}
 		return `{"metadata":{"name":"approvers","labels":{` + labels + `},"managedFields":[{"manager":"` + manager + `","operation":"Update"}]}}`
 	}
-	// approvalState is the live shape that celld writes: no label, no marker and the field manager celld.
-	approvalState := func(manager string) string {
-		return `{"metadata":{"name":"approval-state","managedFields":[{"manager":"` + manager + `","operation":"Update"}]}}`
+	// approvalFields is an approval-state with one managed field entry: the manager, the operation and the fieldsV1 content, if any.
+	approvalFields := func(manager, operation, fields string) string {
+		f := ""
+		if fields != "" {
+			f = `,"fieldsV1":` + fields
+		}
+		return `{"metadata":{"name":"approval-state","managedFields":[{"manager":"` + manager + `","operation":"` + operation + `"` + f + `}]}}`
 	}
+	// approvalState is the live shape that celld writes: no label, no marker and the field manager celld.
+	approvalState := func(manager string) string { return approvalFields(manager, "Update", "") }
 	for _, tc := range []struct {
 		name, cluster, comp, ns, object, want string
 		bundled                               []string
@@ -40,6 +46,13 @@ func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
 		{"approvers of another manager", "management", "mgmt-api", "mgmt-system", approvers(true, "kubectl-edit"), "approvers", []string{"mgmt-intent", "operator-key"}},
 		{"approvers without the marker", "management", "mgmt-api", "mgmt-system", approvers(false, "mgmtd"), "approvers", []string{"mgmt-intent", "operator-key"}},
 		{"approval-state", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("celld"), "", []string{"celld-config"}},
+		// The harness lowers a floor under its own manager. The entry must own floor.json and nothing else, and it must be an Update.
+		{"approval-state floor by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:floor.json":{}}}`), "", []string{"celld-config"}},
+		{"approval-state directory by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:directory.json":{}}}`), "approval-state", []string{"celld-config"}},
+		{"approval-state floor and directory by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:floor.json":{},"f:directory.json":{}}}`), "approval-state", []string{"celld-config"}},
+		{"approval-state by the harness as an apply", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Apply", `{"f:data":{"f:floor.json":{}}}`), "approval-state", []string{"celld-config"}},
+		// A write by kubectl under the name celld has the same entry as a write by celld, and the check cannot tell them apart. The name is all that the entry holds.
+		{"approval-state written by kubectl as celld", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("celld", "Update", `{"f:data":{"f:floor.json":{}}}`), "", []string{"celld-config"}},
 		{"approval-state of another manager", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("kubectl-edit"), "approval-state", []string{"celld-config"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

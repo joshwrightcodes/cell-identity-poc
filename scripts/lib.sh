@@ -1239,7 +1239,9 @@ check_plane_pods() {
 # cell:up creates it with kubectl create and the marker poc.internal/made-by=bundle-bootstrap, and celld
 # updates it and changes the marker to celld. In dev-cp, the ConfigMap envd-system/bundle-state of envd follows the same rule,
 # with the field manager and marker envd. celld also writes ConfigMap cell-ops-system/approval-state (the held approver directory and
-# the floor) with the field manager celld, no harness label and no marker.
+# the floor) with the field manager celld, no harness label and no marker. Only the harness lowers a floor (the engine never does), and
+# it writes under the field manager harness-floor, which the check accepts on approval-state as an Update that owns exactly f:data.f:floor.json.
+# A harness-floor entry that owns another field, such as directory.json, is flagged.
 # The fifth case: namespace cell-controller-system holds two ConfigMaps with two writers. envd writes cell-steps with the field
 # manager envd and the marker label poc.internal/made-by=envd, and the cell controller writes step-status with the field manager
 # cell-controller and the marker label poc.internal/made-by=cell-controller. Neither carries the harness label.
@@ -1264,7 +1266,7 @@ runtime_objects() {
     jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["celld", "kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}},
-      {names: "^approval-state$", managers: ["celld"], labels: []}]'
+      {names: "^approval-state$", managers: ["celld", "harness-floor"], labels: [], fields: {"harness-floor": {"f:data": {"f:floor.json": {}}}}}]'
     return
   fi
   if [[ "$1" == envd && "$2" == envd-system && "$3" == ConfigMap ]]; then
@@ -1318,7 +1320,8 @@ check_harness_objects() {
             and ($o.metadata.name | test($c.names))
             and (($c.marker // null) == null or $o.metadata.labels[$c.marker.key] == $c.marker.value)
             and (($o.metadata.managedFields // []) | length) > 0
-            and all($o.metadata.managedFields[]; .manager as $m | $c.managers | index($m) != null)) | not)
+            and all($o.metadata.managedFields[]; . as $f | $f.manager as $m | ($c.managers | index($m) != null)
+              and ((($c.fields // {})[$m]) as $want | $want == null or ($f.operation == "Update" and ($f.subresource // null) == null and $f.fieldsV1 == $want)))) | not)
         | select((.metadata.labels[$label] // "") != ""
           or any(.metadata.managedFields[]?; .manager != "kube-controller-manager" and .manager != "pilot-discovery"))
         | .metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects in $ns"; return 1; }
@@ -1335,7 +1338,8 @@ check_harness_objects() {
           | select(any($runtime[]; . as $c | ($o.metadata.name | test($c.names))
             and ((($c.marker // null) == null) or $o.metadata.labels[$c.marker.key] == $c.marker.value)
             and (($o.metadata.managedFields // []) | length) > 0
-            and all($o.metadata.managedFields[]; .manager as $m | $c.managers | index($m) != null)) | not)
+            and all($o.metadata.managedFields[]; . as $f | $f.manager as $m | ($c.managers | index($m) != null)
+              and ((($c.fields // {})[$m]) as $want | $want == null or ($f.operation == "Update" and ($f.subresource // null) == null and $f.fieldsV1 == $want)))) | not)
           | .metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects in $ns"; return 1; }
         [[ -z "$stray" ]] || problems+=("$ns has the runtime $kind objects '$stray' that a person or another manager wrote")
       fi
