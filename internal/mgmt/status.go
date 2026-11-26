@@ -45,6 +45,8 @@ type Status struct {
 	// version of a proposal that waits for approvals. Both are absent when empty.
 	Approvers        bundle.Version `json:"approvers,omitzero"`
 	PendingApprovers bundle.Version `json:"pendingApprovers,omitzero"`
+	// ApproversAdoptedAt is the time of the last adoption, and is absent with no directory.
+	ApproversAdoptedAt time.Time `json:"approversAdoptedAt,omitzero"`
 
 	// Gateway is the last gateway status that envd reported. DroppedAt is the time that the dropped
 	// count last rose, and EpochChangedAt the time that the queue epoch last changed. StagedKey is
@@ -322,7 +324,7 @@ func (p *Plane) Status() Status {
 		StagedKey: st.StagedKeySHA256,
 	}
 	if a := st.Approvers; a != nil {
-		s.Approvers = a.Version
+		s.Approvers, s.ApproversAdoptedAt = a.Version, a.AdoptedAt
 		if h, _, err := approve.ParseDirectory(a.Pending); err == nil {
 			s.PendingApprovers = h.Directory.Version
 		}

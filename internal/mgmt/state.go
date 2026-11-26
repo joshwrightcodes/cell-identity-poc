@@ -132,6 +132,12 @@ type ApproverState struct {
 	Version  approve.Version   `json:"version"`
 	Chain    []json.RawMessage `json:"chain,omitempty"`
 	Pending  json.RawMessage   `json:"pending,omitempty"`
+	// AdoptedAt is the time of the adoption of Envelope.
+	AdoptedAt time.Time `json:"adoptedAt,omitzero"`
+	// Prior is the directory before the first forced change, and is nil while no forced change
+	// stands. A restore of its payload puts it back. While it is set, Chain stays the chain of Prior,
+	// so a forced directory never enters the chain that records carry.
+	Prior *ApproverState `json:"prior,omitempty"`
 }
 
 // PendingRevoke is a revoke that waits for its revision. Source is mgmtapi.RevocationSourceAdmin or

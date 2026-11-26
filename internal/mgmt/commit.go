@@ -183,6 +183,9 @@ func (t *txn) signCell(name string) error {
 		}
 		chain = chain[1:]
 	}
+	if kept := len(chain); kept < len(t.chain()) {
+		t.p.cfg.Log.Warn("approvers_chain_trimmed", "cell", name, "kept", kept, "held", len(t.chain()))
+	}
 	if len(env) > maxRecordBytes {
 		return refuse(mgmtapi.ReasonKeysUntrusted, "record_too_large")
 	}
@@ -269,9 +272,15 @@ func (p *Plane) resignAll(fp string) func(*txn) error {
 	return func(t *txn) error {
 		t.reset = true
 		t.st.Served = 0
-		if a := t.st.Approvers; a != nil && len(a.Pending) > 0 {
+		if a := t.st.Approvers; a != nil {
 			// The pending directory carries a signature of the old key, so a new proposal replaces it.
-			t.st.Approvers = &ApproverState{Envelope: a.Envelope, Version: a.Version, Chain: a.Chain}
+			// The held directory, its chain and the saved prior directory keep their approver signatures
+			// and take a signature of the new key, so that a cell that lags still verifies them.
+			re, err := resignState(a, t.key)
+			if err != nil {
+				return err
+			}
+			t.st.Approvers = re
 		}
 		t.st.KeySHA256 = fp
 		if err := t.revise(); err != nil {

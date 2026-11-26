@@ -43,23 +43,88 @@ func chainField(chain []json.RawMessage) json.RawMessage {
 	return b
 }
 
-// nextChain returns the chain after the adoption of h. The genesis starts an empty chain, a
-// directory that follows the held one extends its chain, and any other directory starts a chain of
-// its own. The chain keeps the newest directoryChainLen envelopes.
+// nextChain returns the chain after the adoption of h. The genesis starts an empty chain. A
+// directory extends the chain of the held directory only when it is the next version and its
+// previousSHA256 is the digest of the held payload, and only while no forced change stands. Any
+// other directory starts a chain of its own. The chain keeps the newest directoryChainLen envelopes.
 func nextChain(prev *ApproverState, h approve.Held) []json.RawMessage {
 	v := h.Directory.Version
 	if v == (approve.Version{Epoch: 1, Counter: 1}) {
 		return nil
 	}
 	var chain []json.RawMessage
-	if prev != nil && prev.Version.Epoch == v.Epoch && prev.Version.Counter+1 == v.Counter {
-		chain = slices.Clone(prev.Chain)
+	if prev != nil && prev.Prior == nil && prev.Version.Epoch == v.Epoch && prev.Version.Counter+1 == v.Counter {
+		if ph, _, err := approve.ParseDirectory(prev.Envelope); err == nil && ph.PayloadSHA256 == h.Directory.PreviousSHA256 {
+			chain = slices.Clone(prev.Chain)
+		}
 	}
 	chain = append(chain, slices.Clone(h.Envelope))
 	if n := len(chain); n > directoryChainLen {
 		chain = chain[n-directoryChainLen:]
 	}
 	return chain
+}
+
+// resignDirectory replaces the signature of mgmtd on a directory envelope with one of key and keeps
+// every signature that has another keyid. An envelope with no signature of mgmtd stays as it is.
+func resignDirectory(envelope json.RawMessage, key ed25519.PrivateKey) (json.RawMessage, error) {
+	body, sigs, err := record.Signatures(envelope, approve.DirectoryPayloadType)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(sigs, func(s record.Signature) bool { return s.KeyID == approve.KeyIDMgmt }) {
+		return envelope, nil
+	}
+	out, err := record.SignEnvelopeAs(approve.DirectoryPayloadType, approve.KeyIDMgmt, body, key)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range sigs {
+		if s.KeyID == approve.KeyIDMgmt {
+			continue
+		}
+		if out, err = record.AppendSignature(out, approve.DirectoryPayloadType, s); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// resignState returns a copy of a with the signature of key on the envelope, every chain link and
+// the prior directory, and with no pending proposal.
+func resignState(a *ApproverState, key ed25519.PrivateKey) (*ApproverState, error) {
+	c := *a
+	c.Pending = nil
+	var err error
+	if c.Envelope, err = resignDirectory(a.Envelope, key); err != nil {
+		return nil, err
+	}
+	c.Chain = make([]json.RawMessage, len(a.Chain))
+	for i, l := range a.Chain {
+		if c.Chain[i], err = resignDirectory(l, key); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.Chain) == 0 {
+		c.Chain = nil
+	}
+	if a.Prior != nil {
+		if c.Prior, err = resignState(a.Prior, key); err != nil {
+			return nil, err
+		}
+	}
+	return &c, nil
+}
+
+// operationKey refuses a directory that lists the signing key of the plane or the staged key as
+// an approver key, because the plane alone could then sign as that approver.
+func (t *txn) operationKey(d approve.Directory) error {
+	for _, a := range d.Approvers {
+		if fp := fingerprint(a.PublicKey); fp == t.st.KeySHA256 || t.st.StagedKeySHA256 != "" && fp == t.st.StagedKeySHA256 {
+			return refuse(mgmtapi.ReasonApproversInvalid, approve.DetailSigners)
+		}
+	}
+	return nil
 }
 
 // chain returns the chain of the held directory, or nil when the plane holds none.
@@ -74,12 +139,43 @@ func invalidDirectory(err error) error {
 	return refuse(mgmtapi.ReasonApproversInvalid, approve.RefusalDetail(err))
 }
 
-// adoptDirectory makes h the held directory and signs every record in one new revision.
-func (t *txn) adoptDirectory(h approve.Held) error {
+// adoptDirectory makes h the held directory and signs every record in one new revision. A forced
+// directory keeps the chain of the held one and saves the held directory, so that a restore can
+// put it back.
+func (t *txn) adoptDirectory(h approve.Held, forced bool) error {
 	if err := t.revise(); err != nil {
 		return err
 	}
-	t.st.Approvers = &ApproverState{Envelope: slices.Clone(h.Envelope), Version: h.Directory.Version, Chain: nextChain(t.st.Approvers, h)}
+	st := &ApproverState{Envelope: slices.Clone(h.Envelope), Version: h.Directory.Version, AdoptedAt: t.now}
+	switch prev := t.st.Approvers; {
+	case forced && prev != nil:
+		st.Chain, st.Prior = prev.Chain, prev.Prior
+		if st.Prior == nil {
+			saved := *prev
+			saved.Pending = nil
+			st.Prior = &saved
+		}
+	case forced:
+		st.Chain = nextChain(nil, h)
+	default:
+		st.Chain = nextChain(prev, h)
+	}
+	t.st.Approvers = st
+	return t.signAllCells()
+}
+
+// undoForce puts the directory before the forced change back, with its chain.
+func (t *txn) undoForce() error {
+	if err := t.revise(); err != nil {
+		return err
+	}
+	prior := *t.st.Approvers.Prior
+	prior.Pending, prior.Prior, prior.AdoptedAt = nil, nil, t.now
+	t.st.Approvers = &prior
+	return t.signAllCells()
+}
+
+func (t *txn) signAllCells() error {
 	for _, name := range sortedKeys(t.st.Cells) {
 		if err := t.signCell(name); err != nil {
 			return err
@@ -100,8 +196,16 @@ func (t *txn) held() (approve.Held, error) {
 	return h, nil
 }
 
-func (p *Plane) adopted(h approve.Held) {
-	p.cfg.Log.Info("approvers_adopted", "epoch", h.Directory.Version.Epoch, "counter", h.Directory.Version.Counter)
+// The ways that the plane adopts a directory, for the log.
+const (
+	viaApproval = "approved"
+	viaForce    = "forced"
+	viaRestore  = "restored"
+)
+
+func (p *Plane) adopted(h approve.Held, via string) {
+	p.cfg.Log.Info("approvers_adopted", "epoch", h.Directory.Version.Epoch, "counter", h.Directory.Version.Counter,
+		"forced", via == viaForce, "restored", via == viaRestore)
 	p.notifyApprovers()
 }
 
@@ -156,11 +260,14 @@ func (p *Plane) InitApprovers(ctx context.Context, envelope []byte) error {
 		if t.st.Approvers != nil {
 			return refuse(mgmtapi.ReasonApproversExist, "")
 		}
-		return t.adoptDirectory(h)
+		if err := t.operationKey(h.Directory); err != nil {
+			return err
+		}
+		return t.adoptDirectory(h, false)
 	}); err != nil {
 		return err
 	}
-	p.adopted(h)
+	p.adopted(h, viaApproval)
 	return nil
 }
 
@@ -173,6 +280,7 @@ func (p *Plane) ProposeApprovers(ctx context.Context, next approve.Directory, fo
 		return mgmtapi.ApproversView{}, err
 	}
 	var adopted *approve.Held
+	via := viaApproval
 	err := p.commit(func(t *txn) error {
 		cur, err := t.held()
 		if err != nil {
@@ -189,9 +297,12 @@ func (p *Plane) ProposeApprovers(ctx context.Context, next approve.Directory, fo
 		if err != nil {
 			return invalidDirectory(err)
 		}
+		if err := t.operationKey(next); err != nil {
+			return err
+		}
 		if force {
-			adopted = &h
-			return t.adoptDirectory(h)
+			adopted, via = &h, viaForce
+			return t.adoptDirectory(h, true)
 		}
 		cv := cur.Directory.Version
 		if next.Version.Epoch != cv.Epoch || next.Version.Counter != cv.Counter+1 {
@@ -200,8 +311,9 @@ func (p *Plane) ProposeApprovers(ctx context.Context, next approve.Directory, fo
 		if next.PreviousSHA256 != cur.PayloadSHA256 {
 			return refuse(mgmtapi.ReasonApproversInvalid, approve.DetailPrevious)
 		}
-		a := t.st.Approvers
-		t.st.Approvers = &ApproverState{Envelope: a.Envelope, Version: cv, Chain: a.Chain, Pending: env}
+		a := *t.st.Approvers
+		a.Pending = env
+		t.st.Approvers = &a
 		t.dirty = true
 		return nil
 	})
@@ -209,7 +321,7 @@ func (p *Plane) ProposeApprovers(ctx context.Context, next approve.Directory, fo
 		return mgmtapi.ApproversView{}, err
 	}
 	if adopted != nil {
-		p.adopted(*adopted)
+		p.adopted(*adopted, via)
 	}
 	view, _ := p.Approvers()
 	return view, nil
@@ -264,8 +376,9 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 		}
 		if countApprovers(cur.Directory, body, msigs) < needApprovals {
 			if !bytes.Equal(merged, pending) {
-				a := t.st.Approvers
-				t.st.Approvers = &ApproverState{Envelope: a.Envelope, Version: a.Version, Chain: a.Chain, Pending: merged}
+				a := *t.st.Approvers
+				a.Pending = merged
+				t.st.Approvers = &a
 				t.dirty = true
 			}
 			return nil
@@ -278,13 +391,13 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 			return nil
 		}
 		adopted = &h
-		return t.adoptDirectory(h)
+		return t.adoptDirectory(h, false)
 	})
 	if err != nil {
 		return mgmtapi.ApproversView{}, err
 	}
 	if adopted != nil {
-		p.adopted(*adopted)
+		p.adopted(*adopted, viaApproval)
 	}
 	view, _ := p.Approvers()
 	return view, nil
@@ -322,10 +435,19 @@ func (p *Plane) RestoreApprovers(ctx context.Context, envelope []byte) error {
 	}
 	changed := false
 	err = p.commit(func(t *txn) error {
-		if t.st.Approvers != nil {
+		if err := t.operationKey(h.Directory); err != nil {
+			return err
+		}
+		if a := t.st.Approvers; a != nil {
 			cur, err := t.held()
 			if err != nil {
 				return err
+			}
+			if a.Prior != nil {
+				if ph, _, err := approve.ParseDirectory(a.Prior.Envelope); err == nil && ph.PayloadSHA256 == h.PayloadSHA256 {
+					changed = true
+					return t.undoForce()
+				}
 			}
 			switch c := h.Directory.Version.Compare(cur.Directory.Version); {
 			case c < 0:
@@ -337,13 +459,13 @@ func (p *Plane) RestoreApprovers(ctx context.Context, envelope []byte) error {
 			}
 		}
 		changed = true
-		return t.adoptDirectory(h)
+		return t.adoptDirectory(h, false)
 	})
 	if err != nil {
 		return err
 	}
 	if changed {
-		p.adopted(h)
+		p.adopted(h, viaRestore)
 	}
 	return nil
 }

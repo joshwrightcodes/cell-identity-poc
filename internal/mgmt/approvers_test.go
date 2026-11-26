@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
@@ -361,8 +362,12 @@ func TestProposeForceAdopts(t *testing.T) {
 	if approve.RefusalDetail(err) != approve.DetailSigners {
 		t.Fatalf("a cell adopts the forced directory: %v", err)
 	}
-	if rec := r.verifyRecord(cell1); !bytes.Equal(lastOf(t, rec.Approvers), view.Envelope) {
-		t.Fatal("the record does not carry the forced directory")
+	// A forced link never enters the chain that records carry: a cell would refuse the whole chain.
+	if rec := r.verifyRecord(cell1); rec.Approvers != nil {
+		t.Fatalf("the record carries %s after a force", rec.Approvers)
+	}
+	if a := r.plane.snap.Load().st.Approvers; a.Prior == nil || a.Prior.Version.Counter != 1 {
+		t.Fatalf("prior %+v", a.Prior)
 	}
 }
 
@@ -415,12 +420,29 @@ func (r *rig) force(t *testing.T, keys []apprKey) []byte {
 	return view.Envelope
 }
 
+// change adopts the next version through a proposal and two approvals, and returns its envelope.
+func (r *rig) change(t *testing.T, keys []apprKey) []byte {
+	t.Helper()
+	next := r.nextDirectory(t, keys)
+	if _, err := r.plane.ProposeApprovers(t.Context(), next, false); err != nil {
+		t.Fatal(err)
+	}
+	var view mgmtapi.ApproversView
+	var err error
+	for i := range 2 {
+		if view, err = r.plane.ApproveDirectory(t.Context(), keys[i].id, signedAs(t, next, keys[i])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return view.Envelope
+}
+
 func TestRecordsCarryDirectory(t *testing.T) {
 	r := boundRigTwo(t)
 	keys := newApprKeys(t)
 	r.initApprovers(t, keys)
-	v2 := r.force(t, keys[:2])
-	v3 := r.force(t, keys)
+	v2 := r.change(t, keys[:2])
+	v3 := r.change(t, keys[:2])
 	check := func(when string, want ...[]byte) {
 		t.Helper()
 		for _, c := range []string{cell1, cell2} {
@@ -445,7 +467,14 @@ func TestRecordsCarryDirectory(t *testing.T) {
 	if _, err := r.plane.RotateKey(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	check("rotation", v2, v3)
+	// The rotation signs the links again with the new key, so the payloads stay and the bytes change.
+	for _, c := range []string{cell1, cell2} {
+		chain := chainOf(t, r.verifyRecord(c).Approvers)
+		if len(chain) != 2 || !bytes.Equal(heldPayload(t, chain[0]), heldPayload(t, v2)) || !bytes.Equal(heldPayload(t, chain[1]), heldPayload(t, v3)) {
+			t.Fatalf("rotation changed the chain of %s", c)
+		}
+	}
+	v2, v3 = lastLinks(t, r)
 	r.restart(nil)
 	check("restart", v2, v3)
 }
@@ -456,7 +485,7 @@ func TestRecordChainKeepsLastEight(t *testing.T) {
 	r.initApprovers(t, keys)
 	var all [][]byte
 	for range 10 {
-		all = append(all, r.force(t, keys))
+		all = append(all, r.change(t, keys))
 	}
 	chain := chainOf(t, r.verifyRecord(cell2).Approvers)
 	if len(chain) != directoryChainLen {
@@ -477,7 +506,7 @@ func TestRecordChainFitsTheRecordLimit(t *testing.T) {
 	keys := newApprKeys(t)
 	r.initApprovers(t, keys)
 	for range 3 {
-		r.force(t, keys)
+		r.change(t, keys)
 	}
 	full := len(r.plane.Records()[cell1])
 	old := maxRecordBytes
@@ -485,14 +514,25 @@ func TestRecordChainFitsTheRecordLimit(t *testing.T) {
 	// A limit that holds two of the three envelopes drops the oldest.
 	one := len(r.plane.snap.Load().st.Approvers.Chain[0])
 	maxRecordBytes = full - one/2
-	newest := r.force(t, keys)
+	newest := r.change(t, keys)
 	chain := chainOf(t, r.verifyRecord(cell1).Approvers)
 	if raw := r.plane.Records()[cell1]; len(raw) > maxRecordBytes || len(chain) == 0 || len(chain) >= 4 || !bytes.Equal(chain[len(chain)-1], newest) {
 		t.Fatalf("record of %d bytes (limit %d) holds %d envelopes", len(raw), maxRecordBytes, len(chain))
 	}
+	if r.logs.count("approvers_chain_trimmed") == 0 {
+		t.Fatal("dropped links left no log line")
+	}
 	// A limit below one envelope refuses the change.
 	maxRecordBytes = one / 2
-	_, err := r.plane.ProposeApprovers(t.Context(), r.nextDirectory(t, keys), true)
+	next := r.nextDirectory(t, keys)
+	if _, err := r.plane.ProposeApprovers(t.Context(), next, false); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.plane.ApproveDirectory(t.Context(), keys[0].id, signedAs(t, next, keys[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.plane.ApproveDirectory(t.Context(), keys[1].id, signedAs(t, next, keys[1]))
 	if reason, detail := reasonDetail(err); reason != mgmtapi.ReasonKeysUntrusted || detail != "record_too_large" {
 		t.Fatalf("error %v", err)
 	}
@@ -505,25 +545,27 @@ func TestRecordWithFullDirectory(t *testing.T) {
 		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 		keys = append(keys, apprKey{fmt.Sprintf("approver-%02d", i), approve.RolePlatform, pub, priv})
 	}
-	d := dirOf(keys, approve.Version{Epoch: 1, Counter: 3}, strings.Repeat("c", 64))
-	env, err := approve.SignDirectory(d, "mgmtd", r.plane.key)
+	g, err := approve.SignDirectory(dirOf(keys, approve.Version{Epoch: 1, Counter: 1}, ""), approve.KeyIDMgmt, r.plane.key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < record.MaxSignatures-1; i++ {
-		if env, err = record.AddSignature(env, approve.DirectoryPayloadType, keys[i].id, keys[i].priv); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := r.plane.RestoreApprovers(t.Context(), env); err != nil {
+	if err := r.plane.RestoreApprovers(t.Context(), g); err != nil {
 		t.Fatalf("a directory of 16 approvers: %v", err)
+	}
+	var last []byte
+	for range approve.MaxChain {
+		last = r.change(t, keys)
 	}
 	raw := r.plane.Records()[cell1]
 	if len(raw) >= maxRecordBytes {
 		t.Fatalf("record of %d bytes, limit %d", len(raw), maxRecordBytes)
 	}
-	if rec := r.verifyRecord(cell1); !bytes.Equal(lastOf(t, rec.Approvers), env) {
-		t.Fatal("record lacks the full directory")
+	rec := r.verifyRecord(cell1)
+	if chain := chainOf(t, rec.Approvers); len(chain) != approve.MaxChain || !bytes.Equal(lastOf(t, rec.Approvers), last) {
+		t.Fatalf("record holds %d links", len(chain))
+	}
+	if r.logs.count("approvers_chain_trimmed") != 0 {
+		t.Fatal("a record of full directories lost links")
 	}
 }
 
@@ -720,4 +762,236 @@ func boundRigTwo(t *testing.T) *rig {
 	t.Helper()
 	r, _ := boundRig(t, cell1, cell2)
 	return r
+}
+
+func TestInitApproversRefusesMgmtdKey(t *testing.T) {
+	r := newRig(t)
+	keys := newApprKeys(t)
+	keys[0].priv = r.plane.key
+	keys[0].pub = r.plane.key.Public().(ed25519.PublicKey)
+	wantInvalid(t, r.plane.InitApprovers(t.Context(), genesis(t, keys)), approve.DetailSigners)
+	wantInvalid(t, r.plane.RestoreApprovers(t.Context(), genesis(t, keys)), approve.DetailSigners)
+	if _, ok := r.plane.Approvers(); ok {
+		t.Fatal("a directory with the plane key was adopted")
+	}
+	// A change that lists the plane key or the staged key, forced or not.
+	good := newApprKeys(t)
+	r.initApprovers(t, good)
+	staged, err := r.plane.StageKey(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, pub := range map[string]ed25519.PublicKey{"signing": keys[0].pub, "staged": staged} {
+		bad := append([]apprKey(nil), good...)
+		bad[2].pub = pub
+		for _, force := range []bool{false, true} {
+			_, err := r.plane.ProposeApprovers(t.Context(), r.nextDirectory(t, bad), force)
+			if reason, detail := reasonDetail(err); reason != mgmtapi.ReasonApproversInvalid || detail != approve.DetailSigners {
+				t.Errorf("%s key, force %v: %v", name, force, err)
+			}
+		}
+		dir := dirOf(bad, approve.Version{Epoch: 1, Counter: 9}, "")
+		env, _ := approve.SignDirectory(dir, approve.KeyIDMgmt, r.plane.key)
+		wantInvalid(t, r.plane.RestoreApprovers(t.Context(), env), approve.DetailSigners)
+	}
+}
+
+func TestRestoreUndoesForce(t *testing.T) {
+	r := boundRigTwo(t)
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	good := r.change(t, keys[:2])
+	before := chainOf(t, r.verifyRecord(cell1).Approvers)
+	stranger := apprKey{id: "approver-z", role: approve.RolePlatform}
+	stranger.pub, stranger.priv, _ = ed25519.GenerateKey(rand.Reader)
+	forced := r.force(t, []apprKey{keys[0], keys[1], stranger})
+	if v := r.plane.Status().Approvers; v.Counter != 3 {
+		t.Fatalf("held %v", v)
+	}
+	// Cells hold the directory before the force, so records keep carrying the chain up to it.
+	held := heldOf(t, genesis(t, keys))
+	chain := chainOf(t, r.verifyRecord(cell2).Approvers)
+	if len(chain) != len(before) || !bytes.Equal(lastOf(t, r.verifyRecord(cell2).Approvers), good) {
+		t.Fatalf("chain after force: %d links", len(chain))
+	}
+	var links [][]byte
+	for _, l := range chain {
+		links = append(links, l)
+	}
+	if got, _, err := approve.AdoptChain(&held, links, "dev", []ed25519.PublicKey{r.plane.PublicKey()}); err != nil || got.Directory.Version.Counter != 2 {
+		t.Fatalf("a cell cannot follow the chain after a force: %v", err)
+	}
+	if err := r.plane.RestoreApprovers(t.Context(), good); err != nil {
+		t.Fatalf("restore of the pre-force directory: %v", err)
+	}
+	v, _ := r.plane.Approvers()
+	if v.Version.Counter != 2 || bytes.Equal(v.Envelope, forced) || !bytes.Equal(v.Envelope, good) {
+		t.Fatalf("view %+v", v.Version)
+	}
+	if a := r.plane.snap.Load().st.Approvers; a.Prior != nil {
+		t.Fatal("prior stays after the restore")
+	}
+	for _, c := range []string{cell1, cell2} {
+		if got := chainOf(t, r.verifyRecord(c).Approvers); len(got) != len(before) {
+			t.Fatalf("record of %s holds %d links", c, len(got))
+		}
+	}
+	// A following approved change adopts and extends the chain.
+	next := r.change(t, keys[:2])
+	if got := chainOf(t, r.verifyRecord(cell1).Approvers); len(got) != 2 || !bytes.Equal(got[1], next) {
+		t.Fatalf("chain after the next change: %d links", len(got))
+	}
+	// Nothing to undo now: a lower directory is refused again.
+	wantInvalid(t, r.plane.RestoreApprovers(t.Context(), good), approve.DetailVersion)
+}
+
+func TestForceThenApprovedChangeClearsPrior(t *testing.T) {
+	r := boundRigTwo(t)
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	r.force(t, keys[:2])
+	r.force(t, keys[:2])
+	a := r.plane.snap.Load().st.Approvers
+	if a.Prior == nil || a.Prior.Version.Counter != 1 {
+		t.Fatalf("a second force moved the prior: %+v", a.Prior)
+	}
+	// An approved change on top of a forced directory restarts the chain, and the undo is gone.
+	r.change(t, keys[:2])
+	a = r.plane.snap.Load().st.Approvers
+	if a.Prior != nil || len(a.Chain) != 1 {
+		t.Fatalf("prior %v chain %d", a.Prior, len(a.Chain))
+	}
+}
+
+func TestChainAfterRotation(t *testing.T) {
+	r := boundRigTwo(t)
+	keys := newApprKeys(t)
+	g := r.initApprovers(t, keys)
+	r.change(t, keys[:2])
+	r.change(t, keys)
+	r.force(t, keys)
+	oldPub := r.plane.PublicKey()
+	if _, err := r.plane.RotateKey(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	newPub := r.plane.PublicKey()
+	var links [][]byte
+	for _, l := range chainOf(t, r.verifyRecord(cell1).Approvers) {
+		links = append(links, l)
+	}
+	held := heldOf(t, g)
+	got, _, err := approve.AdoptChain(&held, links, "dev", []ed25519.PublicKey{newPub})
+	if err != nil || got.Directory.Version.Counter != 3 {
+		t.Fatalf("a lagging cell with only the new key: %v", err)
+	}
+	if _, _, err := approve.AdoptChain(&held, links, "dev", []ed25519.PublicKey{oldPub}); err == nil {
+		t.Fatal("the old key still verifies the chain")
+	}
+	// The approver signatures stay, and the held envelope and the prior directory carry the new key.
+	a := r.plane.snap.Load().st.Approvers
+	for name, env := range map[string][]byte{"held": a.Envelope, "prior": a.Prior.Envelope} {
+		_, sigs, err := record.Signatures(env, approve.DirectoryPayloadType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mg := 0
+		for _, s := range sigs {
+			if s.KeyID == approve.KeyIDMgmt {
+				mg++
+				if !record.VerifySignature(approve.DirectoryPayloadType, heldPayload(t, env), s, newPub) {
+					t.Errorf("%s: the mgmtd signature is not the new key", name)
+				}
+			}
+		}
+		if mg != 1 || name == "prior" && len(sigs) < 3 {
+			t.Errorf("%s: %d mgmtd signatures among %d", name, mg, len(sigs))
+		}
+	}
+	// A restore of the prior directory after the rotation still undoes the force.
+	if err := r.plane.RestoreApprovers(t.Context(), a.Prior.Envelope); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r.plane.Approvers(); v.Version.Counter != 3 || r.plane.snap.Load().st.Approvers.Prior != nil {
+		t.Fatalf("version %v", v.Version)
+	}
+}
+
+func lastLinks(t *testing.T, r *rig) ([]byte, []byte) {
+	t.Helper()
+	chain := chainOf(t, r.verifyRecord(cell1).Approvers)
+	return chain[0], chain[1]
+}
+
+func heldPayload(t *testing.T, env []byte) []byte {
+	t.Helper()
+	body, _, err := record.Signatures(env, approve.DirectoryPayloadType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestStatusShowsAdoptedAt(t *testing.T) {
+	r := boundRigTwo(t)
+	if !r.plane.Status().ApproversAdoptedAt.IsZero() {
+		t.Fatal("adoptedAt with no directory")
+	}
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	first := r.plane.Status().ApproversAdoptedAt
+	if first.IsZero() || !first.Equal(r.clk.Now()) {
+		t.Fatalf("adoptedAt %v, now %v", first, r.clk.Now())
+	}
+	r.clk.Advance(time.Hour)
+	r.change(t, keys[:2])
+	if got := r.plane.Status().ApproversAdoptedAt; !got.Equal(first.Add(time.Hour)) {
+		t.Fatalf("adoptedAt %v after the change", got)
+	}
+	// A proposal that waits does not move it.
+	r.clk.Advance(time.Hour)
+	if _, err := r.plane.ProposeApprovers(t.Context(), r.nextDirectory(t, keys), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.plane.Status().ApproversAdoptedAt; !got.Equal(first.Add(time.Hour)) {
+		t.Fatalf("adoptedAt %v moved by a proposal", got)
+	}
+	r.restart(nil)
+	if got := r.plane.Status().ApproversAdoptedAt; !got.Equal(first.Add(time.Hour)) {
+		t.Fatalf("adoptedAt %v after a restart", got)
+	}
+}
+
+func TestRestoreOffChainStartsAChain(t *testing.T) {
+	r := boundRigTwo(t)
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	r.change(t, keys[:2])
+	// The next version with another previous digest cannot extend the chain of the cells.
+	off := dirOf(keys[:2], approve.Version{Epoch: 1, Counter: 3}, strings.Repeat("e", 64))
+	env, err := approve.SignDirectory(off, approve.KeyIDMgmt, r.plane.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.plane.RestoreApprovers(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if chain := chainOf(t, r.verifyRecord(cell1).Approvers); len(chain) != 1 {
+		t.Fatalf("an off-chain directory extended the chain to %d links", len(chain))
+	}
+}
+
+func TestAdoptedLogsHowItAdopted(t *testing.T) {
+	r := boundRigTwo(t)
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	r.force(t, keys[:2])
+	if err := r.plane.RestoreApprovers(t.Context(), genesis(t, keys)); err != nil {
+		t.Fatal(err)
+	}
+	logs := r.logs.buf.String()
+	for _, want := range []string{`"forced":true,"restored":false`, `"forced":false,"restored":true`, `"forced":false,"restored":false`} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("no approvers_adopted line with %s", want)
+		}
+	}
 }
