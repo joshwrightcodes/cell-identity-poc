@@ -147,6 +147,11 @@ func (t *txn) adoptDirectory(h approve.Held, forced bool) error {
 	if err := t.revise(); err != nil {
 		return err
 	}
+	if env, err := t.withMgmtSignature(h.Envelope); err == nil {
+		h.Envelope = env
+	} else {
+		return err
+	}
 	st := &ApproverState{Envelope: slices.Clone(h.Envelope), Version: h.Directory.Version, AdoptedAt: t.now}
 	switch prev := t.st.Approvers; {
 	case forced && prev != nil:
@@ -169,6 +174,20 @@ func (t *txn) adoptDirectory(h approve.Held, forced bool) error {
 	}
 	t.st.Approvers = st
 	return t.signAllCells()
+}
+
+// withMgmtSignature adds a signature of the plane key to a directory envelope that has none, so
+// that every directory that the plane holds or publishes carries one. An envelope that has a
+// signature of mgmtd already, or that holds the most signatures, stays as it is.
+func (t *txn) withMgmtSignature(envelope []byte) ([]byte, error) {
+	_, sigs, err := record.Signatures(envelope, approve.DirectoryPayloadType)
+	if err != nil {
+		return nil, invalidDirectory(err)
+	}
+	if len(sigs) >= record.MaxSignatures || slices.ContainsFunc(sigs, func(s record.Signature) bool { return s.KeyID == approve.KeyIDMgmt }) {
+		return envelope, nil
+	}
+	return record.AddSignature(envelope, approve.DirectoryPayloadType, approve.KeyIDMgmt, t.key)
 }
 
 // undoForce puts the directory before the forced change back, with its chain.

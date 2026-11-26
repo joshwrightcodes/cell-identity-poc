@@ -403,6 +403,8 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 		return nil, err
 	}
 	p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch)
+	// The rotation signed the held directory again, so the pin source gets the new envelope.
+	p.notifyApprovers()
 	return p.PublicKey(), nil
 }
 

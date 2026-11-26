@@ -86,7 +86,8 @@ func (r *rig) initApprovers(t *testing.T, keys []apprKey) []byte {
 	if err := r.plane.InitApprovers(t.Context(), env); err != nil {
 		t.Fatalf("InitApprovers: %v", err)
 	}
-	return env
+	view, _ := r.plane.Approvers()
+	return view.Envelope
 }
 
 func signedAs(t *testing.T, d approve.Directory, k apprKey) []byte {
@@ -134,7 +135,7 @@ func TestInitApproversGenesis(t *testing.T) {
 	keys := newApprKeys(t)
 	env := r.initApprovers(t, keys)
 	view, ok := r.plane.Approvers()
-	if !ok || view.Version != (approve.Version{Epoch: 1, Counter: 1}) || !bytes.Equal(view.Envelope, env) || len(view.Approvers) != 3 {
+	if !ok || view.Version != (approve.Version{Epoch: 1, Counter: 1}) || !bytes.Equal(heldPayload(t, view.Envelope), heldPayload(t, env)) || len(view.Approvers) != 3 {
 		t.Fatalf("view %+v ok %v", view, ok)
 	}
 	if view.Approvers[2].ID != "approver-c" || view.Approvers[2].Roles[0] != approve.RoleApp {
@@ -153,7 +154,7 @@ func TestInitApproversGenesis(t *testing.T) {
 		}
 	}
 	r.restart(nil)
-	if v2, ok := r.plane.Approvers(); !ok || !bytes.Equal(v2.Envelope, env) {
+	if v2, ok := r.plane.Approvers(); !ok || !bytes.Equal(heldPayload(t, v2.Envelope), heldPayload(t, env)) {
 		t.Fatal("the directory did not survive a restart")
 	}
 }
@@ -384,7 +385,7 @@ func TestRestoreApprovers(t *testing.T) {
 	if err := r.plane.RestoreApprovers(t.Context(), env); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := r.plane.Approvers(); !ok || !bytes.Equal(v.Envelope, env) {
+	if v, ok := r.plane.Approvers(); !ok || !bytes.Equal(heldPayload(t, v.Envelope), heldPayload(t, env)) {
 		t.Fatal("restore did not adopt")
 	}
 	seq := r.plane.Status().Seq
@@ -1053,5 +1054,99 @@ func TestAdoptedLogsHowItAdopted(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Errorf("no approvers_adopted line with %s", want)
 		}
+	}
+}
+
+// mgmtSigned reports whether the envelope has one signature of mgmtd that verifies under pub, and
+// whether every other signature is still there.
+func mgmtSigned(t *testing.T, env []byte, pub ed25519.PublicKey) bool {
+	t.Helper()
+	body, sigs, err := record.Signatures(env, approve.DirectoryPayloadType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, s := range sigs {
+		if s.KeyID == approve.KeyIDMgmt && record.VerifySignature(approve.DirectoryPayloadType, body, s, pub) {
+			n++
+		}
+	}
+	return n == 1
+}
+
+func TestGenesisCarriesMgmtSignature(t *testing.T) {
+	r := boundRigTwo(t)
+	var got [][]byte
+	r.mod = func(c *Config) { c.OnApprovers = func(e []byte) { got = append(got, e) } }
+	r.restart(nil)
+	keys := newApprKeys(t)
+	in := genesis(t, keys)
+	if err := r.plane.InitApprovers(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	view, _ := r.plane.Approvers()
+	if !mgmtSigned(t, view.Envelope, r.plane.PublicKey()) {
+		t.Fatal("the held genesis has no signature of mgmtd")
+	}
+	if len(got) != 1 || !bytes.Equal(got[0], view.Envelope) {
+		t.Fatal("the pin source did not get the signed genesis")
+	}
+	_, sigs, _ := record.Signatures(view.Envelope, approve.DirectoryPayloadType)
+	if len(sigs) != 4 {
+		t.Fatalf("%d signatures, want the 3 approvers and mgmtd", len(sigs))
+	}
+	// Cells take it as a pin and follow the chain from it.
+	pin, err := approve.TrustPin(view.Envelope, "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.change(t, keys[:2])
+	var links [][]byte
+	for _, l := range chainOf(t, r.verifyRecord(cell1).Approvers) {
+		links = append(links, l)
+	}
+	if h, _, err := approve.AdoptChain(&pin, links, "dev", []ed25519.PublicKey{r.plane.PublicKey()}); err != nil || h.Directory.Version.Counter != 2 {
+		t.Fatalf("a cell cannot follow the chain from the signed genesis: %v", err)
+	}
+	// A restore of an envelope with no signature of mgmtd gets one too.
+	r2 := newRig(t)
+	if err := r2.plane.RestoreApprovers(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r2.plane.Approvers(); !mgmtSigned(t, v.Envelope, r2.plane.PublicKey()) {
+		t.Fatal("a restored genesis has no signature of mgmtd")
+	}
+}
+
+func TestRotationRepublishesTheDirectory(t *testing.T) {
+	var got [][]byte
+	r := boundRigTwo(t)
+	r.mod = func(c *Config) { c.OnApprovers = func(e []byte) { got = append(got, e) } }
+	r.restart(nil)
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	r.change(t, keys[:2])
+	oldPub := r.plane.PublicKey()
+	n := len(got)
+	if _, err := r.plane.RotateKey(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	newPub := r.plane.PublicKey()
+	if len(got) != n+1 {
+		t.Fatalf("%d callbacks after the rotation, want %d", len(got), n+1)
+	}
+	last := got[len(got)-1]
+	if !mgmtSigned(t, last, newPub) || mgmtSigned(t, last, oldPub) {
+		t.Fatal("the republished directory is not signed by the new key")
+	}
+	if v, _ := r.plane.Approvers(); !bytes.Equal(v.Envelope, last) {
+		t.Fatal("the republished directory is not the held one")
+	}
+	// An emergency rotation republishes too.
+	if _, err := r.plane.RotateKeyEmergency(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != n+2 || !mgmtSigned(t, got[len(got)-1], r.plane.PublicKey()) {
+		t.Fatal("an emergency rotation did not republish")
 	}
 }
