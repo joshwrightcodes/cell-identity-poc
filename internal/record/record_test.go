@@ -432,6 +432,21 @@ func TestSignaturesKeepsKeyIDs(t *testing.T) {
 	}
 }
 
+func TestSignaturesRefuseBadBase64(t *testing.T) {
+	env, _ := SignEnvelopeAs("t/x", "one", []byte("body"), sigKey(1))
+	var e envelope
+	_ = json.Unmarshal(env, &e)
+	good := e.Signatures[0].Sig
+	for name, text := range map[string]string{"junk_after": good + "!!!!", "raw": strings.TrimRight(good, "="), "url_alphabet": strings.NewReplacer("+", "-", "/", "_").Replace(good) + "x"} {
+		e.Signatures[0].Sig = text
+		bad, _ := json.Marshal(e)
+		_, sigs, err := Signatures(bad, "t/x")
+		if err != nil || len(sigs) != 1 || sigs[0].Sig != nil {
+			t.Errorf("%s: sig %v err %v", name, sigs, err)
+		}
+	}
+}
+
 func TestAddSignatureKeepsPayload(t *testing.T) {
 	env, _ := SignEnvelopeAs("t/x", "one", []byte("body"), sigKey(1))
 	var before envelope
@@ -463,6 +478,16 @@ func TestSignaturesCap(t *testing.T) {
 	}
 	if _, err = AddSignature(env, "t/x", "k", sigKey(9)); err == nil {
 		t.Error("a fifth signature is accepted")
+	}
+	var e envelope
+	_ = json.Unmarshal(env, &e)
+	e.Signatures = append(e.Signatures, e.Signatures[0])
+	five, _ := json.Marshal(e)
+	if _, _, err := Signatures(five, "t/x"); !errors.Is(err, ErrDecode) {
+		t.Errorf("Signatures reads five signatures: %v", err)
+	}
+	if _, err := AddSignature(five, "t/x", "k", sigKey(9)); err == nil {
+		t.Error("AddSignature extends five signatures")
 	}
 }
 

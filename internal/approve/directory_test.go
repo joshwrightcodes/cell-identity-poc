@@ -63,7 +63,7 @@ func add(t *testing.T, env []byte, id string, k ed25519.PrivateKey) []byte {
 	return out
 }
 
-// genesisEnv is a genesis signed by mgmtd and the three approvers... as 3 approvers + mgmtd = 4.
+// genesisEnv is a genesis that mgmtd and the three approvers sign: 4 signatures, the cap.
 func genesisEnv(t *testing.T) []byte {
 	env := mustSign(t, genesisDir(), KeyIDMgmt, keyM)
 	env = add(t, env, "approver-a", keyA)
@@ -96,7 +96,7 @@ func TestDirectoryRules(t *testing.T) {
 		d := genesisDir()
 		d.Approvers = nil
 		for i := range n {
-			d.Approvers = append(d.Approvers, Approver{ID: fmt.Sprintf("a%02d", i), Roles: []string{RoleApp}, PublicKey: pub(key(byte(20 + i)))})
+			d.Approvers = append(d.Approvers, Approver{ID: fmt.Sprintf("a%02d", i), Roles: []string{RolePlatform}, PublicKey: pub(key(byte(20 + i)))})
 		}
 		return d
 	}
@@ -108,6 +108,8 @@ func TestDirectoryRules(t *testing.T) {
 		{"duplicate_id", mut(func(d *Directory) { d.Approvers[1].ID = d.Approvers[0].ID })},
 		{"duplicate_key", mut(func(d *Directory) { d.Approvers[1].PublicKey = d.Approvers[0].PublicKey })},
 		{"unknown_role", mut(func(d *Directory) { d.Approvers[0].Roles = []string{"root"} })},
+		{"repeated_role", mut(func(d *Directory) { d.Approvers[0].Roles = []string{RolePlatform, RolePlatform} })},
+		{"no_platform", mut(func(d *Directory) { d.Approvers[0].Roles = []string{RoleApp}; d.Approvers[1].Roles = []string{RoleApp} })},
 		{"no_role", mut(func(d *Directory) { d.Approvers[0].Roles = nil })},
 		{"one_approver", mut(func(d *Directory) { d.Approvers = d.Approvers[:1] })},
 		{"seventeen", many(17)},
@@ -137,6 +139,17 @@ func TestDirectoryRules(t *testing.T) {
 		body := fmt.Sprintf(good, ka, kb)
 		body = strings.Replace(body, `"env":"dev"`, `"env":"dev","pad":"`+pad+`"`, 1)
 		if _, _, err := ParseDirectory(rawEnvelope(t, body)); err == nil || !strings.Contains(err.Error(), "above") {
+			t.Errorf("err %v", err)
+		}
+	})
+	t.Run("five_signatures", func(t *testing.T) {
+		if _, _, err := ParseDirectory(fiveSigs(t, genesisEnv(t))); err == nil || RefusalDetail(err) != DetailDecode {
+			t.Errorf("err %v", err)
+		}
+	})
+	t.Run("bad_base64_signature", func(t *testing.T) {
+		env := badBase64(t, mustSign(t, genesisDir(), "approver-a", keyA))
+		if _, err := VerifyGenesis(env, "dev"); err == nil || RefusalDetail(err) != DetailSigners {
 			t.Errorf("err %v", err)
 		}
 	})
@@ -231,9 +244,6 @@ func TestDirectoryChainRules(t *testing.T) {
 		env := mustSign(t, d, KeyIDMgmt, keyM)
 		ks := map[string]ed25519.PrivateKey{"approver-a": keyA, "approver-b": keyB, "approver-c": keyC, "approver-d": key(4), "x": key(77)}
 		for _, s := range signers {
-			if s == "mgmtd-key-as-approver" {
-				continue
-			}
 			env = add(t, env, s, ks[s])
 		}
 		return env
@@ -293,18 +303,127 @@ func TestDirectoryChainRules(t *testing.T) {
 			t.Errorf("changed %v err %v", changed, err)
 		}
 	})
-	t.Run("genesis_on_trust", func(t *testing.T) {
-		got, changed, err := Adopt(nil, genesisEnv(t), "dev", mgmtKeys)
-		if err != nil || !changed || got.Directory.Version.Counter != 1 {
-			t.Fatalf("changed %v err %v", changed, err)
-		}
-		if _, _, err := Adopt(nil, signed(okDir, "approver-a", "approver-b"), "dev", mgmtKeys); RefusalDetail(err) != DetailVersion {
-			t.Errorf("non-genesis on trust: %v", err)
-		}
-		if _, _, err := Adopt(nil, genesisEnv(t), "prod", mgmtKeys); RefusalDetail(err) != DetailEnv {
-			t.Errorf("other env on trust: %v", err)
+	t.Run("nil_held_unpinned", func(t *testing.T) {
+		for _, env := range [][]byte{genesisEnv(t), signed(okDir, "approver-a", "approver-b")} {
+			if _, changed, err := Adopt(nil, env, "dev", mgmtKeys); changed || RefusalDetail(err) != DetailUnpinned {
+				t.Errorf("changed %v err %v", changed, err)
+			}
 		}
 	})
+	t.Run("approver_key_is_mgmtd_key", func(t *testing.T) {
+		d := mod(func(d *Directory) { d.Approvers[2].PublicKey = pub(keyM) })
+		if _, _, err := Adopt(h, signed(d, "approver-a", "approver-b"), "dev", mgmtKeys); RefusalDetail(err) != DetailSigners {
+			t.Errorf("err %v", err)
+		}
+	})
+	t.Run("trust_pin", func(t *testing.T) {
+		later, _, err := Adopt(h, signed(okDir, "approver-a", "approver-b"), "dev", mgmtKeys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, env := range [][]byte{genesisEnv(t), later.Envelope} {
+			got, err := TrustPin(env, "dev")
+			if err != nil || !bytes.Equal(got.Envelope, env) || len(got.PayloadSHA256) != 64 {
+				t.Errorf("TrustPin: %v", err)
+			}
+		}
+		if _, err := TrustPin(later.Envelope, "prod"); RefusalDetail(err) != DetailEnv {
+			t.Errorf("other env: %v", err)
+		}
+		if _, err := TrustPin([]byte("{}"), "dev"); RefusalDetail(err) != DetailDecode {
+			t.Errorf("garbage: %v", err)
+		}
+	})
+}
+
+// chainOf returns n directory envelopes after the genesis. Change i renames the env label of
+// approver-c's key owner by adding then removing approver-d, so each change is a valid step.
+func chainOf(t *testing.T, g *Held, n int) [][]byte {
+	t.Helper()
+	var chain [][]byte
+	cur := *g
+	for i := range n {
+		d := cur.Directory
+		d.Version.Counter++
+		d.PreviousSHA256 = cur.PayloadSHA256
+		if i%2 == 0 {
+			d.Approvers = append(append([]Approver(nil), d.Approvers...), Approver{ID: "approver-d", Roles: []string{RoleApp}, PublicKey: pub(key(4))})
+		} else {
+			d.Approvers = d.Approvers[:3]
+		}
+		env := mustSign(t, d, KeyIDMgmt, keyM)
+		env = add(t, env, "approver-a", keyA)
+		env = add(t, env, "approver-b", keyB)
+		next, ch, err := Adopt(&cur, env, "dev", mgmtKeys)
+		if err != nil || !ch {
+			t.Fatalf("link %d: %v", i, err)
+		}
+		chain, cur = append(chain, env), next
+	}
+	return chain
+}
+
+func TestAdoptChain(t *testing.T) {
+	g := heldGenesis(t)
+	chain := chainOf(t, g, 9)
+	for _, n := range []int{1, 2, 3, 8} {
+		t.Run(fmt.Sprintf("behind_%d", n), func(t *testing.T) {
+			got, changed, err := AdoptChain(g, chain[:n], "dev", mgmtKeys)
+			if err != nil || !changed || got.Directory.Version.Counter != uint64(1+n) {
+				t.Fatalf("changed %v err %v", changed, err)
+			}
+		})
+	}
+	t.Run("ahead_of_part", func(t *testing.T) {
+		mid, _, err := AdoptChain(g, chain[:2], "dev", mgmtKeys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, changed, err := AdoptChain(&mid, chain[:4], "dev", mgmtKeys)
+		if err != nil || !changed || got.Directory.Version.Counter != 5 {
+			t.Fatalf("changed %v err %v", changed, err)
+		}
+		same, changed, err := AdoptChain(&got, chain[:4], "dev", mgmtKeys)
+		if err != nil || changed || same.PayloadSHA256 != got.PayloadSHA256 {
+			t.Errorf("repeat: changed %v err %v", changed, err)
+		}
+	})
+	t.Run("nine_links", func(t *testing.T) {
+		if _, _, err := AdoptChain(g, chain, "dev", mgmtKeys); RefusalDetail(err) != DetailDecode {
+			t.Errorf("err %v", err)
+		}
+	})
+	t.Run("gap", func(t *testing.T) {
+		if _, changed, err := AdoptChain(g, chain[1:3], "dev", mgmtKeys); changed || RefusalDetail(err) != DetailVersion {
+			t.Errorf("changed %v err %v", changed, err)
+		}
+	})
+	t.Run("bad_link_changes_nothing", func(t *testing.T) {
+		bad := append([][]byte(nil), chain[:3]...)
+		bad[2] = mustSign(t, mustParse(t, chain[2]).Directory, KeyIDMgmt, keyM)
+		if _, changed, err := AdoptChain(g, bad, "dev", mgmtKeys); changed || RefusalDetail(err) != DetailSigners {
+			t.Errorf("changed %v err %v", changed, err)
+		}
+	})
+	t.Run("nil_held", func(t *testing.T) {
+		if _, _, err := AdoptChain(nil, chain[:1], "dev", mgmtKeys); RefusalDetail(err) != DetailUnpinned {
+			t.Errorf("err %v", err)
+		}
+	})
+	t.Run("empty", func(t *testing.T) {
+		if got, changed, err := AdoptChain(g, nil, "dev", mgmtKeys); err != nil || changed || got.PayloadSHA256 != g.PayloadSHA256 {
+			t.Errorf("changed %v err %v", changed, err)
+		}
+	})
+}
+
+func mustParse(t *testing.T, env []byte) Held {
+	t.Helper()
+	h, _, err := ParseDirectory(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }
 
 func TestDirectorySameEnvelopeNoop(t *testing.T) {

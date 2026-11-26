@@ -48,6 +48,7 @@ const (
 	DetailVersion  = "version"
 	DetailPrevious = "previous"
 	DetailConflict = "conflict"
+	DetailUnpinned = "unpinned"
 )
 
 // Version orders the directories of one environment. It is the version of a bundle set.
@@ -122,7 +123,9 @@ func (d Directory) validate() error {
 	if len(d.Approvers) > MaxApprovers {
 		return refuse(DetailDecode, "directory: %d approvers, at most %d", len(d.Approvers), MaxApprovers)
 	}
+	platform := false
 	for i, a := range d.Approvers {
+		platform = platform || slices.Contains(a.Roles, RolePlatform)
 		if !idRE.MatchString(a.ID) || len(a.ID) > maxIDLen || a.ID == KeyIDMgmt {
 			return refuse(DetailDecode, "directory: approver %d has an invalid ID", i)
 		}
@@ -150,6 +153,9 @@ func (d Directory) validate() error {
 				return refuse(DetailDecode, "directory: approver %q has an unknown or repeated role", a.ID)
 			}
 		}
+	}
+	if !platform {
+		return refuse(DetailDecode, "directory: no approver has role %s", RolePlatform)
 	}
 	return nil
 }
@@ -250,11 +256,24 @@ func VerifyGenesis(envelope []byte, env string) (Held, error) {
 	return h, nil
 }
 
-// Adopt applies a directory envelope to held. With a nil held it takes a well-formed genesis for
-// env on trust. Otherwise the change rule holds: the same epoch, counter plus one, the digest of the
-// held payload as previous, a signature of mgmtd under mgmtKeys, and valid signatures of two
-// distinct approvers of the held directory. It returns the new directory and true when it changed.
-// The same payload as the held one returns held and false with no error. The error carries a
+// TrustPin takes a well-formed directory of any version for env on trust. Only the render pin
+// calls it, because the pin writer is trusted for the first directory. It checks no signature.
+func TrustPin(envelope []byte, env string) (Held, error) {
+	h, _, err := ParseDirectory(envelope)
+	if err != nil {
+		return Held{}, err
+	}
+	if h.Directory.Env != env {
+		return Held{}, refuse(DetailEnv, "directory: env %q, want %q", h.Directory.Env, env)
+	}
+	return h, nil
+}
+
+// Adopt applies a directory envelope to held. The change rule holds: the same epoch, counter plus
+// one, the digest of the held payload as previous, a signature of mgmtd under mgmtKeys, valid
+// signatures of two distinct approvers of the held directory, and no approver key that is a key of
+// mgmtd. It returns the new directory and true when it changed. The same payload as the held one
+// returns held and false with no error. A nil held refuses with detail unpinned. The error carries a
 // RefusalDetail.
 func Adopt(held *Held, envelope []byte, env string, mgmtKeys []ed25519.PublicKey) (Held, bool, error) {
 	h, sigs, err := ParseDirectory(envelope)
@@ -266,10 +285,7 @@ func Adopt(held *Held, envelope []byte, env string, mgmtKeys []ed25519.PublicKey
 		return Held{}, false, refuse(DetailEnv, "directory: env %q, want %q", d.Env, env)
 	}
 	if held == nil {
-		if !isGenesis(d) {
-			return Held{}, false, refuse(DetailVersion, "directory: not a genesis")
-		}
-		return h, true, nil
+		return Held{}, false, refuse(DetailUnpinned, "directory: no held directory")
 	}
 	cur := held.Directory
 	if cur.Env != env {
@@ -301,8 +317,46 @@ func Adopt(held *Held, envelope []byte, env string, mgmtKeys []ed25519.PublicKey
 	if !mgmt {
 		return Held{}, false, refuse(DetailSigners, "directory: no valid signature of %s", KeyIDMgmt)
 	}
+	for _, a := range d.Approvers {
+		if slices.ContainsFunc(mgmtKeys, func(k ed25519.PublicKey) bool { return k.Equal(a.PublicKey) }) {
+			return Held{}, false, refuse(DetailSigners, "directory: approver %q has a key of %s", a.ID, KeyIDMgmt)
+		}
+	}
 	if got := signedBy(cur, body, sigs); len(got) < needChangeApprovers {
 		return Held{}, false, refuse(DetailSigners, "directory: %d approvers of the held directory signed, need %d", len(got), needChangeApprovers)
 	}
 	return h, true, nil
+}
+
+// MaxChain is the most links that a record carries after the genesis.
+const MaxChain = 8
+
+// AdoptChain applies the links of a chain to held in order. It checks each link against the
+// directory that it holds at that step. A link below the held version is skipped, so a cell that is
+// ahead of part of the chain still takes the rest. A chain of more than MaxChain links is refused
+// with detail decode. A refused link refuses the whole chain and changes nothing. It returns the
+// directory reached and true when any link changed it.
+func AdoptChain(held *Held, chain [][]byte, env string, mgmtKeys []ed25519.PublicKey) (Held, bool, error) {
+	if held == nil {
+		return Held{}, false, refuse(DetailUnpinned, "directory: no held directory")
+	}
+	if len(chain) > MaxChain {
+		return Held{}, false, refuse(DetailDecode, "directory chain: %d links, at most %d", len(chain), MaxChain)
+	}
+	cur, changed := *held, false
+	for _, link := range chain {
+		h, _, err := ParseDirectory(link)
+		if err != nil {
+			return Held{}, false, err
+		}
+		if h.Directory.Version.Compare(cur.Directory.Version) < 0 && h.Directory.Env == env {
+			continue
+		}
+		next, ch, err := Adopt(&cur, link, env, mgmtKeys)
+		if err != nil {
+			return Held{}, false, err
+		}
+		cur, changed = next, changed || ch
+	}
+	return cur, changed, nil
 }

@@ -7,7 +7,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
-// The details of an approval refusal, besides DetailNoDirectory and DetailNone.
+// The details of an approval refusal and of a floor refusal.
 const (
 	DetailNoDirectory = "no_directory"
 	DetailSignature   = "signature"

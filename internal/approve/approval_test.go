@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
@@ -31,12 +32,19 @@ func addA(t *testing.T, env []byte, id string, k ed25519.PrivateKey) []byte {
 
 func TestApprovalRules(t *testing.T) {
 	dir := heldGenesis(t)
-	base := func() []byte { return attest(t, `{"s":1}`, KeyIDMgmt, keyM) }
+	const body = `{"s":1}`
+	base := func() []byte { return attest(t, body, KeyIDMgmt, keyM) }
 	other := attest(t, `{"s":2}`, "approver-a", keyA)
 	_, otherSigs, _ := record.Signatures(other, bundle.PayloadType)
-	// A signature that approver-a made over a directory payload, then moved onto an attestation.
-	dirEnv := mustSign(t, genesisDir(), "approver-a", keyA)
-	_, dirSigs, _ := record.Signatures(dirEnv, DirectoryPayloadType)
+	// The same key signs the same body under another payload type. Each signature moves onto the attestation.
+	asType := func(payloadType string) record.Signature {
+		env, err := record.SignEnvelopeAs(payloadType, "approver-a", []byte(body), keyA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sigs, _ := record.Signatures(env, payloadType)
+		return sigs[0]
+	}
 	forge := func(sig record.Signature) []byte { return replaceSig(t, base(), sig) }
 	rows := []struct {
 		name   string
@@ -48,7 +56,11 @@ func TestApprovalRules(t *testing.T) {
 	}{
 		{"none", base(), "x", "", nil, DetailNone},
 		{"signature", forge(otherSigs[0]), "x", "", nil, DetailSignature},
-		{"other_payload_type", forge(dirSigs[0]), "x", "", nil, DetailSignature},
+		{"directory_payload_type", forge(asType(DirectoryPayloadType)), "x", "", nil, DetailSignature},
+		{"operation_payload_type", forge(asType(op.PayloadType)), "x", "", nil, DetailSignature},
+		{"same_payload_type_control", forge(asType(bundle.PayloadType)), "x", "", []string{"approver-a"}, ""},
+		{"five_signatures", fiveSigs(t, addA(t, base(), "approver-b", keyB)), "x", "", nil, DetailSignature},
+		{"bad_base64", badBase64(t, addA(t, base(), "approver-b", keyB)), "x", "", nil, DetailSignature},
 		{"unknown_approver", addA(t, base(), "approver-z", key(50)), "x", "", nil, DetailUnknown},
 		{"self", addA(t, base(), "approver-a", keyA), "approver-a", "", nil, DetailSelf},
 		{"role", addA(t, base(), "approver-c", keyC), "x", RolePlatform, nil, DetailRole},
@@ -126,5 +138,39 @@ func replaceSig(t *testing.T, env []byte, sig record.Signature) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return out
+}
+
+// fiveSigs returns env with its last signature repeated until it holds five.
+func fiveSigs(t *testing.T, env []byte) []byte {
+	t.Helper()
+	var m struct {
+		PayloadType string              `json:"payloadType"`
+		Payload     string              `json:"payload"`
+		Signatures  []map[string]string `json:"signatures"`
+	}
+	if err := json.Unmarshal(env, &m); err != nil {
+		t.Fatal(err)
+	}
+	for len(m.Signatures) < 5 {
+		m.Signatures = append(m.Signatures, m.Signatures[len(m.Signatures)-1])
+	}
+	out, _ := json.Marshal(m)
+	return out
+}
+
+// badBase64 returns env with junk after the base64 of its last signature.
+func badBase64(t *testing.T, env []byte) []byte {
+	t.Helper()
+	var m struct {
+		PayloadType string              `json:"payloadType"`
+		Payload     string              `json:"payload"`
+		Signatures  []map[string]string `json:"signatures"`
+	}
+	if err := json.Unmarshal(env, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Signatures[len(m.Signatures)-1]["sig"] += "!!!!"
+	out, _ := json.Marshal(m)
 	return out
 }

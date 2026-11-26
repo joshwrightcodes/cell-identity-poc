@@ -87,7 +87,10 @@ func Signatures(data []byte, payloadType string) (body []byte, sigs []Signature,
 		return nil, nil, err
 	}
 	for _, s := range env.Signatures {
-		raw, _ := base64.StdEncoding.DecodeString(s.Sig)
+		raw, err := base64.StdEncoding.Strict().DecodeString(s.Sig)
+		if err != nil {
+			raw = nil
+		}
 		sigs = append(sigs, Signature{KeyID: s.KeyID, Sig: raw})
 	}
 	return body, sigs, nil
@@ -115,6 +118,20 @@ func AddSignature(envelopeData []byte, payloadType, keyID string, key ed25519.Pr
 	}
 	sig := ed25519.Sign(key, pae(payloadType, body))
 	env.Signatures = append(env.Signatures, signature{KeyID: keyID, Sig: base64.StdEncoding.EncodeToString(sig)})
+	return json.Marshal(env)
+}
+
+// AppendSignature returns the envelope with the signature s added. It keeps the payload text and
+// every signature, and it verifies nothing. It refuses an envelope that holds MaxSignatures already.
+func AppendSignature(envelopeData []byte, payloadType string, s Signature) ([]byte, error) {
+	env, _, err := decodeEnvelope(envelopeData, payloadType)
+	if err != nil {
+		return nil, err
+	}
+	if len(env.Signatures) >= MaxSignatures {
+		return nil, fmt.Errorf("%w envelope: already has %d signatures", ErrDecode, MaxSignatures)
+	}
+	env.Signatures = append(env.Signatures, signature{KeyID: s.KeyID, Sig: base64.StdEncoding.EncodeToString(s.Sig)})
 	return json.Marshal(env)
 }
 
