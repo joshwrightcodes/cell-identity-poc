@@ -33,7 +33,6 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/proof"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
-	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/telemetry"
 )
 
@@ -116,7 +115,7 @@ type StreamHandler struct {
 	mux   *http.ServeMux
 	hints hintBook
 
-	// beforeClaim runs between the record check and the claim. Tests use it.
+	// beforeClaim runs between the revocation check and the claim. Tests use it.
 	beforeClaim func()
 
 	mu      sync.Mutex
@@ -550,9 +549,6 @@ func (h *StreamHandler) handle(ctx context.Context, cell string, me *stream, o o
 			refuse(gwapi.ReasonCellRevoked, "pod", me.pod)
 			return errEndStream
 		}
-		if err := h.syncRecord(ctx, cell, o, rs); err != nil {
-			return err
-		}
 		if h.beforeClaim != nil {
 			h.beforeClaim()
 		}
@@ -568,6 +564,9 @@ func (h *StreamHandler) handle(ctx context.Context, cell string, me *stream, o o
 			return o.send(gwapi.Frame{Type: gwapi.TypeNone})
 		}
 		h.ins.claims.Add(ctx, 1, metric.WithAttributes(cellAttr(cell)))
+		if err := h.syncRecord(ctx, cell, o, rs); err != nil {
+			return err
+		}
 		return o.send(gwapi.Frame{Type: gwapi.TypeLease, LeaseID: l.ID, OpID: l.OpID, Envelope: json.RawMessage(l.Envelope), Fence: l.Fence, Until: l.Until})
 	case gwapi.TypeResult:
 		if f.Item == nil || f.Item.Kind != gwapi.KindResult || f.Item.Cell != cell {
@@ -603,27 +602,32 @@ func (h *StreamHandler) handle(ctx context.Context, cell string, me *stream, o o
 	return errEndStream
 }
 
-// recordState is the revision of the record that the stream last offered to celld.
+// recordState is the digest of the record that the stream checked last.
 type recordState struct {
-	offered bool
-	rev     spec.Revision
+	digest string
 }
 
 // syncRecord sends the record frame of cell when the record carries an approver directory and its
-// revision is above the one that the stream offered last. A frame that would pass the frame limit
-// is skipped and logged, and the revision counts as offered.
+// digest differs from the one that the stream checked last. A digest that changes with a revision
+// that falls or repeats, as after a key reset, sends too. A frame that would pass the frame limit
+// is skipped and logged, and the digest counts as checked. The record is read in full only when
+// its digest changes.
 func (h *StreamHandler) syncRecord(ctx context.Context, cell string, o out, rs *recordState) error {
-	env, rev, ok, err := h.st.RecordEnvelope(ctx, cell)
-	if err != nil || !ok {
+	d, found, err := h.st.recordDigest(ctx, cell)
+	if err != nil || !found || d == rs.digest {
 		return err
 	}
-	if rs.offered && rev.Compare(rs.rev) <= 0 {
+	env, rev, d, ok, err := h.st.recordRead(ctx, cell)
+	if err != nil {
+		return err
+	}
+	rs.digest = d
+	if !ok {
 		return nil
 	}
-	rs.offered, rs.rev = true, rev
 	err = o.send(gwapi.Frame{Type: gwapi.TypeRecord, Envelope: json.RawMessage(env)})
 	if errors.Is(err, gwapi.ErrFrameTooLarge) {
-		h.log.WarnContext(ctx, "record_frame_skipped", "cell", cell, "bytes", len(env), "limit", gwapi.MaxFrame)
+		h.log.WarnContext(ctx, "record_frame_skipped", "cell", cell, "epoch", rev.Epoch, "counter", rev.Counter, "bytes", len(env), "limit", gwapi.MaxFrame)
 		return nil
 	}
 	return err

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,9 +91,10 @@ func TestStreamSendsRecordAfterWelcome(t *testing.T) {
 	c := e.open(addr, cell1, openOpts{pod: "uid-a"})
 	c.hello(opFence())
 	c.expect(gwapi.TypeWelcome)
-	f := c.expect(gwapi.TypeRecord)
-	if !bytesEqualCompact(t, f.Envelope, recs[cell1]) {
-		t.Fatal("the record frame carries another envelope")
+	// The tick is 1 s away, so only the send after welcome meets this wait.
+	f, err := c.recv(pollEvery / 2)
+	if err != nil || f.Type != gwapi.TypeRecord || !bytesEqualCompact(t, f.Envelope, recs[cell1]) {
+		t.Fatalf("the frame after welcome: %+v, %v", f, err)
 	}
 	c.send(gwapi.Frame{Type: gwapi.TypeClaim})
 	if f := c.next(); f.Type != gwapi.TypeLease {
@@ -201,8 +203,9 @@ func TestRecordFrameSkippedAtFrameLimit(t *testing.T) {
 	c.send(gwapi.Frame{Type: gwapi.TypePing})
 	c.expect(gwapi.TypePong)
 	c.quiet(pollEvery + 500*time.Millisecond)
-	if !strings.Contains(e.logs.String(), "record_frame_skipped") {
-		t.Fatal("no record_frame_skipped log line")
+	c.quiet(pollEvery)
+	if n := strings.Count(e.logs.String(), "record_frame_skipped"); n != 1 {
+		t.Fatalf("%d record_frame_skipped log lines, want 1", n)
 	}
 }
 
@@ -211,4 +214,47 @@ func opFence() op.Fence { return op.Fence{} }
 func bytesEqualCompact(t *testing.T, a, b []byte) bool {
 	t.Helper()
 	return bytes.Equal(compact(t, a), compact(t, b))
+}
+
+// A record change that lands between the revocation check and the claim reaches celld before the lease.
+func TestStreamRecordChangeDuringClaim(t *testing.T) {
+	e := newGwEnv(t)
+	e.syncAt(2, directoryOf("d1", 10))
+	h, addr := e.serveStream(StreamConfig{})
+	c := e.open(addr, cell1, openOpts{pod: "uid-a"})
+	c.hello(opFence())
+	c.expect(gwapi.TypeWelcome)
+	c.expect(gwapi.TypeRecord)
+	e.enqueue(1, cell1)
+	var once sync.Once
+	var recs map[string]json.RawMessage
+	h.beforeClaim = func() { once.Do(func() { recs = e.syncAt(3, directoryOf("d2", 10)) }) }
+	c.send(gwapi.Frame{Type: gwapi.TypeClaim})
+	f := c.next()
+	if f.Type != gwapi.TypeRecord || !bytesEqualCompact(t, f.Envelope, recs[cell1]) {
+		t.Fatalf("first frame after a claim that raced a record change: %s", f.Type)
+	}
+	if f := c.next(); f.Type != gwapi.TypeLease {
+		t.Fatalf("after the record: %s", f.Type)
+	}
+}
+
+// After a key reset the store takes records from revision 1,1 again. An open stream sends the new
+// record although its revision is below the one sent before.
+func TestStreamResendsRecordAfterKeyReset(t *testing.T) {
+	e := newGwEnv(t)
+	e.syncAt(5, directoryOf("d1", 10))
+	_, addr := e.serveStream(StreamConfig{})
+	c := e.open(addr, cell1, openOpts{pod: "uid-a"})
+	c.hello(opFence())
+	c.expect(gwapi.TypeWelcome)
+	c.expect(gwapi.TypeRecord)
+	g2 := newSigner(t)
+	g2.jwks = e.g.jwks
+	e.g = g2
+	recs := e.syncAt(1, directoryOf("d2", 10))
+	f, err := c.recv(2*pollEvery + time.Second)
+	if err != nil || f.Type != gwapi.TypeRecord || !bytesEqualCompact(t, f.Envelope, recs[cell1]) {
+		t.Fatalf("resend after a key reset: %+v, %v", f, err)
+	}
 }
