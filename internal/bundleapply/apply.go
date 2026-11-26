@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/ocistore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
@@ -87,8 +88,11 @@ type Config struct {
 	Policy        bundle.Policy
 	// Keys returns the keys that sign attestations, read again for each apply. An error or an empty
 	// list makes Apply return an error, so the caller tries the operation again.
-	Keys                                                func() ([]crypto.PublicKey, error)
-	State                                               Store
+	Keys  func() ([]crypto.PublicKey, error)
+	State Store
+	// Approvals holds the approver directory and the floor. A nil value keeps the rules of M8, as
+	// envd needs: no approval check and no floor.
+	Approvals                                           Approvals
 	HealthTimeout, DegradedGrace, RollbackTimeout, Poll time.Duration
 	Now                                                 func() time.Time
 	Log                                                 *slog.Logger
@@ -275,6 +279,7 @@ func (a *Applier) keys() ([]crypto.PublicKey, error) {
 // run is one apply under the lock.
 type run struct {
 	opID    string
+	att     []byte
 	set     bundle.Set
 	st      bundle.Statement
 	content string
@@ -319,6 +324,8 @@ func (a *Applier) apply(ctx context.Context, opID, opTarget string, att []byte) 
 		return refused(op.ReasonSignatureInvalid, ""), nil
 	case errors.Is(err, bundle.ErrSubjects):
 		return refused(op.ReasonPayloadInvalid, "subjects"), nil
+	case errors.Is(err, bundle.ErrFloor):
+		return refused(op.ReasonPayloadInvalid, approve.DetailFloor), nil
 	case err != nil:
 		return refused(op.ReasonPayloadInvalid, "statement"), nil
 	case st.Predicate.Target != cfg.Target || st.Predicate.Target != opTarget:
@@ -326,7 +333,7 @@ func (a *Applier) apply(ctx context.Context, opID, opTarget string, att []byte) 
 	case st.Predicate.Env != cfg.Env:
 		return refused(op.ReasonEnvMismatch, ""), nil
 	}
-	r := &run{opID: opID, set: set, st: st, content: bundle.ContentSHA256(set), keySHA: signer(att, keys)}
+	r := &run{opID: opID, att: att, set: set, st: st, content: bundle.ContentSHA256(set), keySHA: signer(att, keys)}
 	trusted := map[string]bool{}
 	for _, k := range keys {
 		trusted[keySHA(k)] = true
@@ -363,8 +370,9 @@ func (a *Applier) apply(ctx context.Context, opID, opTarget string, att []byte) 
 func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (Outcome, bool, error) {
 	var out Outcome
 	var proceed, reset bool
+	var check *approvalCheck
 	err := a.update(ctx, func(s *State) error {
-		out, proceed, reset = Outcome{}, false, false
+		out, proceed, reset, check = Outcome{}, false, false, nil
 		r.rollingBack, r.failed = false, ""
 		now := a.cfg.Now()
 		if s.Holder != "" && s.Holder != a.cfg.Holder && now.Before(s.Until) {
@@ -373,6 +381,14 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 		if s.Result != nil && s.Result.OpID == r.opID {
 			out = Outcome{s.Result.Outcome, s.Result.Reason, s.Result.Detail}
 			return errNoWrite
+		}
+		var err error
+		if out, check, err = a.gate(ctx, r, s); err != nil {
+			return err
+		}
+		if out != (Outcome{}) {
+			s.Result = a.result(r.opID, out)
+			return nil
 		}
 		mark := s.Version
 		if s.KeySHA256 != "" && !trusted[s.KeySHA256] {
@@ -406,6 +422,12 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 	})
 	if err != nil {
 		return Outcome{}, false, err
+	}
+	if check != nil {
+		a.tel.recordApproval(ctx, check.outcome, check.detail)
+		if check.outcome == checkRefused {
+			a.log.Warn("bundle refused", "reason", op.ReasonApprovalMissing, "detail", check.detail, "author", r.st.Predicate.Author)
+		}
 	}
 	if proceed && reset {
 		a.log.Warn("bundle_version_reset", "target", a.cfg.Target, "key", r.snap.KeySHA256)
@@ -810,6 +832,9 @@ func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 	}
 	a.tel.recordSync(ctx, detail, cfg.Now().Sub(moved.since))
 	if detail == "" {
+		if err := a.raiseFloor(ctx, r); err != nil {
+			return Outcome{}, err
+		}
 		out := Outcome{Outcome: op.OutcomeApplied}
 		err = a.finish(ctx, r, out, func(s *State) {
 			s.State = stateHealthy

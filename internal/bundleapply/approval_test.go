@@ -1,0 +1,409 @@
+package bundleapply
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"testing"
+
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
+)
+
+type fakeApprovals struct {
+	held                *approve.Held
+	floor               bundle.Version
+	heldErr, floorErr   error
+	raiseErr            error
+	raised              []bundle.Version
+	heldReads, floorGet int
+}
+
+func (f *fakeApprovals) Held(context.Context) (*approve.Held, error) {
+	f.heldReads++
+	return f.held, f.heldErr
+}
+
+func (f *fakeApprovals) Floor(context.Context) (bundle.Version, error) {
+	f.floorGet++
+	return f.floor, f.floorErr
+}
+
+func (f *fakeApprovals) RaiseFloor(_ context.Context, v bundle.Version) error {
+	if f.raiseErr != nil {
+		return f.raiseErr
+	}
+	f.raised = append(f.raised, v)
+	if v.Compare(f.floor) > 0 {
+		f.floor = v
+	}
+	return nil
+}
+
+// approvers holds the keys of the test directory: a and b are platform approvers, c an app approver.
+type approvers map[string]ed25519.PrivateKey
+
+func newApprovers(t *testing.T) (approvers, *approve.Held) {
+	t.Helper()
+	keys := approvers{}
+	dir := approve.Directory{Env: tEnv, Version: bundle.Version{Epoch: 1, Counter: 1}}
+	for _, id := range []string{"approver-a", "approver-b", "approver-c"} {
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[id] = priv
+		roles := []string{approve.RolePlatform}
+		if id == "approver-c" {
+			roles = []string{approve.RoleApp}
+		}
+		dir.Approvers = append(dir.Approvers, approve.Approver{ID: id, Roles: roles, PublicKey: pub})
+	}
+	return keys, &approve.Held{Directory: dir}
+}
+
+// signApproved signs b with the key of mgmtd, the author and floor, then adds one approval for each
+// id. A key of other replaces the key of the listed ID, so that the approval does not verify.
+func (e *env) signApproved(b built, author string, floor bundle.Version, keys approvers, ids ...string) []byte {
+	e.t.Helper()
+	st := bundle.NewStatement(tEnv, tTarget, b.set, b.root.Digest)
+	st.Predicate.Author, st.Predicate.Floor = author, floor
+	att, err := bundle.SignAttestation(st, e.priv)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, id := range ids {
+		if att, err = record.AddSignature(att, bundle.PayloadType, id, keys[id]); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	return att
+}
+
+// approvalEnv returns an env whose applier holds the fake approvals.
+func approvalEnv(t *testing.T) (*env, *fakeApprovals, approvers) {
+	t.Helper()
+	e := newEnv(t)
+	keys, held := newApprovers(t)
+	fa := &fakeApprovals{held: held}
+	e.cfg.Approvals = fa
+	e.a = e.applier(e.cfg)
+	return e, fa, keys
+}
+
+// appOnly changes only the application component of the bootstrap set.
+func appOnly(v string) []spec {
+	return []spec{
+		{"apps-sample", "apps-sample", cmap("apps-sample", "app", v)},
+		{"network-policy", "cell-system", cmap("cell-system", "np", "boot")},
+	}
+}
+
+func (e *env) setSigned(counter uint64, specs []spec, author string, floor bundle.Version, keys approvers, ids ...string) built {
+	e.t.Helper()
+	b := e.build(tTarget, bundle.Version{Epoch: 1, Counter: counter}, specs)
+	b.att = e.signApproved(b, author, floor, keys, ids...)
+	return b
+}
+
+func TestApplyUnapprovedRefused(t *testing.T) {
+	e, _, keys := approvalEnv(t)
+	b := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys)
+	before := e.state()
+	writes := len(e.storeWrites())
+	wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, "none")
+	if len(e.storeWrites()) != writes || e.tagWrites() != 0 {
+		t.Fatal("a refused set wrote to the store or moved the tag")
+	}
+	st := e.state()
+	if st.Version != before.Version || st.Root.Digest != before.Root.Digest || st.State != stateHealthy {
+		t.Fatalf("a refusal moved the state: %+v", st)
+	}
+	if st.Result == nil || st.Result.OpID != "op1" || st.Result.Reason != op.ReasonApprovalMissing || st.Result.Detail != "none" {
+		t.Fatalf("result = %+v", st.Result)
+	}
+	// The same operation ID answers from the stored result.
+	wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, "none")
+}
+
+func TestApplyApprovalDetails(t *testing.T) {
+	cases := []struct {
+		name   string
+		noDir  bool
+		author string
+		sign   func(keys approvers) (ids []string)
+		other  bool
+		detail string
+	}{
+		{name: "no_directory", noDir: true, author: "alice", detail: approve.DetailNoDirectory, sign: func(approvers) []string { return []string{"approver-a"} }},
+		{name: "signature", author: "alice", other: true, detail: approve.DetailSignature, sign: func(approvers) []string { return []string{"approver-a"} }},
+		{name: "unknown_approver", author: "alice", detail: approve.DetailUnknown, sign: func(approvers) []string { return []string{"approver-z"} }},
+		{name: "self", author: "approver-a", detail: approve.DetailSelf, sign: func(approvers) []string { return []string{"approver-a"} }},
+		{name: "role", author: "alice", detail: approve.DetailRole, sign: func(approvers) []string { return []string{"approver-c"} }},
+		{name: "none", author: "alice", detail: approve.DetailNone, sign: func(approvers) []string { return nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, fa, keys := approvalEnv(t)
+			if tc.noDir {
+				fa.held = nil
+			}
+			keys["approver-z"] = keys["approver-a"]
+			if tc.other {
+				_, k, _ := ed25519.GenerateKey(nil)
+				keys["approver-a"] = k
+			}
+			b := e.setSigned(1, std("a"), tc.author, bundle.Version{}, keys, tc.sign(keys)...)
+			wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, tc.detail)
+			if e.tagWrites() != 0 {
+				t.Fatal("the tag moved")
+			}
+		})
+	}
+}
+
+func TestApplyAppOnlyAnyRole(t *testing.T) {
+	for _, id := range []string{"approver-a", "approver-c"} {
+		t.Run(id, func(t *testing.T) {
+			e, _, keys := approvalEnv(t)
+			b := e.setSigned(1, appOnly("a"), "alice", bundle.Version{}, keys, id)
+			wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+		})
+	}
+	t.Run("no change", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		b := e.setSigned(1, appOnly("boot"), "alice", bundle.Version{}, keys, "approver-c")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+	})
+}
+
+func TestApplyPlatformNeedsPlatform(t *testing.T) {
+	e, _, keys := approvalEnv(t)
+	b := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-c")
+	wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
+	b = e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-c", "approver-b")
+	wantOutcome(t, e.apply("op2", b), op.OutcomeApplied, "", "")
+}
+
+func TestApplyClassBaseStates(t *testing.T) {
+	t.Run("healthy", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+		wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+		// The healthy state holds the platform component of a, so a change of the app alone needs no role.
+		app := []spec{{"apps-sample", "apps-sample", cmap("apps-sample", "app", "z")}, std("a")[1]}
+		b := e.setSigned(2, app, "alice", bundle.Version{}, keys, "approver-c")
+		wantOutcome(t, e.apply("opB", b), op.OutcomeApplied, "", "")
+	})
+	t.Run("rolled_back", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		st := e.state()
+		st.State, st.Version = stateRolledBack, bundle.Version{Epoch: 1, Counter: 5}
+		st.Good = []Good{{Root: st.Root, Components: e.boot.digests()}}
+		st.Components = map[string]string{"apps-sample": "sha256:other", "network-policy": "sha256:other"}
+		e.mustWriteState(st)
+		b := e.setSigned(6, appOnly("a"), "alice", bundle.Version{}, keys, "approver-c")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+	})
+	t.Run("applying", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys, "approver-c")
+		st := e.state()
+		st.State, st.Version, st.ContentSHA256 = stateApplying, b.set.Version, bundle.ContentSHA256(b.set)
+		st.Good = []Good{{Root: st.Root, Components: e.boot.digests()}}
+		st.Components = b.digests()
+		e.mustWriteState(st)
+		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
+	})
+	t.Run("bootstrap", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		e.mustWriteState(State{Source: "bootstrap"})
+		b := e.setSigned(1, appOnly("a"), "alice", bundle.Version{}, keys, "approver-c")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
+	})
+}
+
+func TestApplyBelowFloor(t *testing.T) {
+	floor := bundle.Version{Epoch: 1, Counter: 5}
+	cases := []struct {
+		name  string
+		state func(st *State)
+	}{
+		{"with_approvals", func(*State) {}},
+		{"after_key_reset", func(st *State) {
+			st.KeySHA256, st.Version = "other-key", bundle.Version{Epoch: 1, Counter: 9}
+		}},
+		{"mark_lowered", func(st *State) { st.Version = bundle.Version{Epoch: 1, Counter: 1} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, fa, keys := approvalEnv(t)
+			fa.floor = floor
+			st := e.state()
+			tc.state(&st)
+			e.mustWriteState(st)
+			b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+			wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonVersionOld, approve.DetailFloor)
+			if e.tagWrites() != 0 {
+				t.Fatal("the tag moved")
+			}
+			// A set at the floor passes.
+			ok := e.setSigned(5, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+			wantOutcome(t, e.apply("op2", ok), op.OutcomeApplied, "", "")
+		})
+	}
+	t.Run("floor before approvals", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		fa.floor = floor
+		b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys)
+		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonVersionOld, approve.DetailFloor)
+	})
+}
+
+func TestFloorAboveVersionRefused(t *testing.T) {
+	for _, withApprovals := range []bool{true, false} {
+		for name, floor := range map[string]bundle.Version{
+			"above":       {Epoch: 1, Counter: 9},
+			"other_epoch": {Epoch: 2, Counter: 1},
+		} {
+			t.Run(fmt.Sprintf("%s/approvals=%v", name, withApprovals), func(t *testing.T) {
+				e, fa, _ := approvalEnv(t)
+				if !withApprovals {
+					e.cfg.Approvals = nil
+					e.a = e.applier(e.cfg)
+				}
+				att := e.signRaw(t, func(st *bundle.Statement) { st.Predicate.Floor = floor })
+				out, err := e.a.Apply(t.Context(), "op1", tTarget, att)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantOutcome(t, out, op.OutcomeRefused, op.ReasonPayloadInvalid, approve.DetailFloor)
+				if fa.floorGet != 0 || fa.heldReads != 0 {
+					t.Fatal("the store was read for a statement that does not parse")
+				}
+			})
+		}
+	}
+}
+
+func TestFloorRaisedOnHealthyOnly(t *testing.T) {
+	t.Run("healthy raises", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		b := e.setSigned(2, std("a"), "alice", bundle.Version{Epoch: 1, Counter: 2}, keys, "approver-a")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+		if fmt.Sprint(fa.raised) != fmt.Sprint([]bundle.Version{{Epoch: 1, Counter: 2}}) {
+			t.Fatalf("raised = %v", fa.raised)
+		}
+	})
+	t.Run("admit raises nothing", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		b := e.setSigned(2, std("a"), "alice", bundle.Version{Epoch: 1, Counter: 2}, keys, "approver-a")
+		e.hook = func(int) {
+			if len(fa.raised) != 0 {
+				t.Errorf("floor raised before the set was healthy: %v", fa.raised)
+			}
+		}
+		wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+	})
+	t.Run("rolled back raises nothing", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+		wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+		b := e.setSigned(2, std("b"), "alice", bundle.Version{Epoch: 1, Counter: 2}, keys, "approver-a")
+		e.health = func(root, app string) (string, string) {
+			if root == b.root.Digest && app == "apps-sample" {
+				return "Synced", "Degraded"
+			}
+			return "Synced", "Healthy"
+		}
+		wantOutcome(t, e.apply("opB", b), op.OutcomeRolledBack, op.ReasonUnhealthy, "apps-sample:Synced/Degraded")
+		if len(fa.raised) != 0 || fa.floor != (bundle.Version{}) {
+			t.Fatalf("a rolled back set raised the floor: %v", fa.raised)
+		}
+	})
+	t.Run("no floor in the statement", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		b := e.setSigned(2, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+		wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+		if len(fa.raised) != 0 {
+			t.Fatalf("raised = %v", fa.raised)
+		}
+	})
+	t.Run("raise failure retries", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		fa.raiseErr = errors.New("write failed")
+		b := e.setSigned(2, std("a"), "alice", bundle.Version{Epoch: 1, Counter: 2}, keys, "approver-a")
+		if _, err := e.a.Apply(t.Context(), "op1", tTarget, b.att); err == nil {
+			t.Fatal("a failed raise gave no error")
+		}
+		if st := e.state(); st.State == stateHealthy && st.Version == b.set.Version {
+			t.Fatalf("the set is healthy while the floor did not rise: %+v", st)
+		}
+		fa.raiseErr = nil
+		wantOutcome(t, e.apply("op2", b), op.OutcomeApplied, "", "")
+		if len(fa.raised) != 1 {
+			t.Fatalf("raised = %v", fa.raised)
+		}
+	})
+}
+
+func TestApplyReadErrorRetries(t *testing.T) {
+	for _, name := range []string{"held", "floor"} {
+		t.Run(name, func(t *testing.T) {
+			e, fa, keys := approvalEnv(t)
+			b := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+			before := e.state()
+			if name == "held" {
+				fa.heldErr = errors.New("read failed")
+			} else {
+				fa.floorErr = errors.New("read failed")
+			}
+			if _, err := e.a.Apply(t.Context(), "op1", tTarget, b.att); err == nil {
+				t.Fatal("a failed read gave no error")
+			}
+			if st := e.state(); st.Result != before.Result || st.Holder != "" {
+				t.Fatalf("a failed read changed the state: %+v", st)
+			}
+			fa.heldErr, fa.floorErr = nil, nil
+			wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+		})
+	}
+}
+
+func TestApprovalsNilKeepsM8(t *testing.T) {
+	e := newEnv(t)
+	b := e.build(tTarget, bundle.Version{Epoch: 1, Counter: 3}, std("a"))
+	b.att = e.signApproved(b, "alice", bundle.Version{Epoch: 1, Counter: 3}, nil)
+	wantOutcome(t, e.apply("op1", b), op.OutcomeApplied, "", "")
+}
+
+func TestApprovalChecksMetric(t *testing.T) {
+	te := newTelemetryEnv(t)
+	keys, held := newApprovers(t)
+	te.cfg.Approvals = &fakeApprovals{held: held}
+	cfg := te.cfg
+	cfg.Tracer, cfg.Meter = nil, te.meter
+	te.a = te.applier(cfg)
+	check := func(outcome, detail string) int64 {
+		return te.sum(t, "bundle.approval.checks", attribute.NewSet(attribute.String("outcome", outcome), attribute.String("detail", detail)))
+	}
+	wantOutcome(t, te.apply("op1", te.setSigned(1, std("a"), "alice", bundle.Version{}, keys)), op.OutcomeRefused, op.ReasonApprovalMissing, "none")
+	wantOutcome(t, te.apply("op2", te.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-c")), op.OutcomeRefused, op.ReasonApprovalMissing, "role")
+	wantOutcome(t, te.apply("op3", te.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")), op.OutcomeApplied, "", "")
+	// A repeated operation ID answers from the stored result and counts nothing.
+	wantOutcome(t, te.apply("op3", te.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")), op.OutcomeApplied, "", "")
+	if n := check("refused", "none"); n != 1 {
+		t.Errorf("refused/none = %d", n)
+	}
+	if n := check("refused", "role"); n != 1 {
+		t.Errorf("refused/role = %d", n)
+	}
+	if n := check("approved", ""); n != 1 {
+		t.Errorf("approved = %d", n)
+	}
+}

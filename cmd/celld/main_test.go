@@ -46,6 +46,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approvestore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bind"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
@@ -1086,7 +1087,7 @@ func TestBundleFlagsReachTheEngineConfig(t *testing.T) {
 	tel := &telemetry.T{Log: slog.New(slog.DiscardHandler), Tracer: tracenoop.NewTracerProvider().Tracer("t"), Meter: noop.NewMeterProvider().Meter("t")}
 	build := func(o options) bundleapply.Config {
 		t.Helper()
-		cfg, err := bundleConfig(o, fake.NewClientset(), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), tel)
+		cfg, err := bundleConfig(o, fake.NewClientset(), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), tel, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1228,5 +1229,22 @@ func TestSvidLifetime(t *testing.T) {
 	leaf := svid.Certificates[0]
 	if got, want := read(), leaf.NotAfter.Sub(leaf.NotBefore).Seconds(); got != want || got <= 0 {
 		t.Fatalf("lifetime %v, want %v", got, want)
+	}
+}
+
+func TestApprovalStoreReachesTheEngineConfig(t *testing.T) {
+	o, err := parseOptions(bundleArgs(t, bundleFlags...), testEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tel := &telemetry.T{Log: slog.New(slog.DiscardHandler), Tracer: tracenoop.NewTracerProvider().Tracer("t"), Meter: noop.NewMeterProvider().Meter("t")}
+	kube := fake.NewClientset()
+	store := &approvestore.Store{Client: kube, Namespace: "cell-ops-system", Name: "approval-state"}
+	cfg, err := bundleConfig(o, kube, dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), tel, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Approvals != bundleapply.Approvals(store) {
+		t.Errorf("engine approvals = %v, want the store of the executor", cfg.Approvals)
 	}
 }

@@ -33,6 +33,7 @@ const (
 	metricRefills           = "bundle.store.refills"
 	metricSetApplied        = "bundle.set.applied"
 	metricSyncDelay         = "bundle.sync.delay"
+	metricApprovalChecks    = "bundle.approval.checks"
 
 	// rootDigestChars is the number of hex digits of the root digest in the root.digest attribute.
 	rootDigestChars = 12
@@ -127,6 +128,7 @@ type telemetry struct {
 	terminateFailures metric.Int64Counter
 	refills           metric.Int64Counter
 	syncDelay         metric.Float64Histogram
+	approvalChecks    metric.Int64Counter
 	role              string
 	snap              *setSnapshot
 }
@@ -160,6 +162,11 @@ func newTelemetry(role string, tr trace.Tracer, m metric.Meter) (telemetry, erro
 	if err != nil {
 		return telemetry{}, err
 	}
+	approvalChecks, err := m.Int64Counter(metricApprovalChecks,
+		metric.WithDescription("Approval checks of the applier, by outcome and detail."))
+	if err != nil {
+		return telemetry{}, err
+	}
 	snap := &setSnapshot{}
 	_, err = m.Int64ObservableGauge(metricSetApplied, metric.WithUnit("s"),
 		metric.WithDescription("Unix time at which the current signed set reached its state."),
@@ -175,7 +182,7 @@ func newTelemetry(role string, tr trace.Tracer, m metric.Meter) (telemetry, erro
 		return telemetry{}, err
 	}
 	return telemetry{tracer: tr, outcomes: outcomes, duration: duration, terminateFailures: terminateFailures, refills: refills,
-		syncDelay: syncDelay, role: role, snap: snap}, nil
+		syncDelay: syncDelay, approvalChecks: approvalChecks, role: role, snap: snap}, nil
 }
 
 // step starts a child span and returns the function that ends it. The function records err on the span.
@@ -202,4 +209,10 @@ func (t telemetry) record(ctx context.Context, role, outcome, reason string, too
 func (t telemetry) recordSync(ctx context.Context, detail string, took time.Duration) {
 	t.syncDelay.Record(context.WithoutCancel(ctx), took.Seconds(), metric.WithAttributes(
 		attribute.String("role", t.role), attribute.String("result", syncResult(detail))))
+}
+
+// recordApproval counts one approval check. The detail is empty for an approved set.
+func (t telemetry) recordApproval(ctx context.Context, outcome, detail string) {
+	t.approvalChecks.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(
+		attribute.String("outcome", outcome), attribute.String("detail", detail)))
 }

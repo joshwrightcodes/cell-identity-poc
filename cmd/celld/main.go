@@ -272,16 +272,17 @@ func bundleKeys(dir string) func() ([]crypto.PublicKey, error) {
 
 // newBundleApplier builds the applier of bundle.apply: it reads from the mirror, writes to the
 // in-cluster store with the projected token, and keeps its state in the operations namespace.
-func newBundleApplier(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T) (*bundleapply.Applier, error) {
-	cfg, err := bundleConfig(o, kube, dyn, tel)
+func newBundleApplier(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T, approvals bundleapply.Approvals) (*bundleapply.Applier, error) {
+	cfg, err := bundleConfig(o, kube, dyn, tel, approvals)
 	if err != nil {
 		return nil, err
 	}
 	return bundleapply.New(cfg), nil
 }
 
-// bundleConfig returns the engine configuration that the flags give.
-func bundleConfig(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T) (bundleapply.Config, error) {
+// bundleConfig returns the engine configuration that the flags give. A nil approvals keeps the
+// rules of M8.
+func bundleConfig(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T, approvals bundleapply.Approvals) (bundleapply.Config, error) {
 	mirror, err := ocistore.New(ocistore.Client{Base: o.bundleMirror})
 	if err != nil {
 		return bundleapply.Config{}, fmt.Errorf("--bundle-mirror: %w", err)
@@ -295,6 +296,7 @@ func bundleConfig(o options, kube kubernetes.Interface, dyn dynamic.Interface, t
 		Mirror: mirror, Store: store, Dynamic: dyn, Client: kube,
 		Policy: bundle.DefaultPolicy(), Keys: bundleKeys(o.opKeyDir),
 		State:         &bundleapply.ConfigMapStore{Client: kube, Namespace: o.opsNamespace, Name: bundleStateName, MadeBy: "celld"},
+		Approvals:     approvals,
 		HealthTimeout: o.bundleHealthTimeout,
 		Log:           tel.Log, Tracer: tel.Tracer, Meter: tel.Meter,
 	}, nil
@@ -377,6 +379,11 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		Cell: opts.cell, Env: opts.env, Pod: opts.pod.name, PodUID: opts.pod.uid, Namespace: opts.opsNamespace,
 		Keys: keys, Client: kube, Log: tel.Log, Meter: tel.Meter,
 	}
+	var store *approvestore.Store
+	if opts.approvalName != "" {
+		store = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName}
+		execCfg.Approvals = store
+	}
 	var applier *bundleapply.Applier
 	if opts.bundleMirror != "" {
 		dyn, err := d.dynamicClient()
@@ -384,14 +391,15 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 			tel.Log.Error("celld failed", "error", err.Error())
 			return 1
 		}
-		if applier, err = newBundleApplier(opts, kube, dyn, tel); err != nil {
+		var approvals bundleapply.Approvals
+		if store != nil {
+			approvals = store
+		}
+		if applier, err = newBundleApplier(opts, kube, dyn, tel, approvals); err != nil {
 			tel.Log.Error("celld failed", "error", err.Error())
 			return 1
 		}
 		execCfg.Bundle = applier
-	}
-	if opts.approvalName != "" {
-		execCfg.Approvals = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName}
 	}
 	exec := executor.New(execCfg)
 	if err := takePin(ctx, opts.approversPin, exec, tel.Log); err != nil {
