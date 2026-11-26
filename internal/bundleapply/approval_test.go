@@ -716,3 +716,20 @@ func TestRollbackRefusedByFloorLeavesNoGoodRoot(t *testing.T) {
 		t.Fatalf("the guard put back good[1]: %v", err)
 	}
 }
+
+func TestStatusReportsTheFloor(t *testing.T) {
+	e, fa, _ := approvalEnv(t)
+	want := bundle.Version{Epoch: 1, Counter: 5}
+	fa.floor = want
+	s, err := e.a.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Floor != want {
+		t.Fatalf("status floor = %v, want %v", s.Floor, want)
+	}
+	fa.floorErr = errors.New("read failed")
+	if _, err := e.a.Status(t.Context()); err == nil {
+		t.Fatal("status hid a floor read error")
+	}
+}

@@ -205,7 +205,13 @@ func (a *Applier) Status(ctx context.Context) (*op.BundleStatus, error) {
 		return nil, err
 	}
 	a.tel.snap.observeRead(st, a.cfg.Now(), gen)
-	return &op.BundleStatus{Version: st.Version, RootDigest: st.Root.Digest, State: st.State, AllowSHA256: bundle.AllowSHA256()}, nil
+	out := &op.BundleStatus{Version: st.Version, RootDigest: st.Root.Digest, State: st.State, AllowSHA256: bundle.AllowSHA256()}
+	if a.cfg.Approvals != nil {
+		if out.Floor, err = a.cfg.Approvals.Floor(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // Recorded returns the final result that the state holds for the operation opID: the stored result,
