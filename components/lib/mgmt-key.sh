@@ -83,3 +83,25 @@ mgmt_signing_next_pub() {
   fi
   printf '%s\n' "$next"
 }
+
+# mgmt_approvers_pin sets MGMT_APPROVERS_PIN to the exact bytes of key directory.json of ConfigMap mgmt-system/approvers in
+# management, the approver directory envelope that mgmtd holds. A command substitution would drop trailing newlines, so the
+# caller reads the variable. The variable stays empty while the ConfigMap or the key is absent, because mgmtd writes the
+# ConfigMap only after `mgmt -- approvers init`. The helper fails when the value is not a JSON object.
+mgmt_approvers_pin() {
+  local out pin
+  MGMT_APPROVERS_PIN=""
+  if ! out="$(kubectl --context kind-management -n mgmt-system get configmap approvers --ignore-not-found -o json 2>/dev/null)"; then
+    printf 'error: ConfigMap mgmt-system/approvers could not be read. Run: mise run harness:status\n' >&2
+    return 1
+  fi
+  [[ -n "$out" ]] || return 0
+  pin="$(jq -j '.data["directory.json"] // ""' <<<"$out"; printf x)"
+  pin="${pin%x}"
+  [[ -n "$pin" ]] || return 0
+  if ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$pin"; then
+    printf 'error: key directory.json of mgmt-system/approvers is not a JSON object\n' >&2
+    return 1
+  fi
+  MGMT_APPROVERS_PIN="$pin"
+}

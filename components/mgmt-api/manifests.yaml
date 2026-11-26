@@ -21,8 +21,8 @@ metadata:
   namespace: mgmt-system
 automountServiceAccountToken: false
 ---
-# mgmtd publishes its public key as ConfigMap mgmt-signing-pub. Create cannot name the object, and
-# get and update name only that one.
+# mgmtd publishes its public key as ConfigMap mgmt-signing-pub and the approver directory as ConfigMap approvers.
+# Create cannot name the object, and get and update name only these two.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -34,7 +34,7 @@ rules:
     verbs: [create]
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [mgmt-signing-pub]
+    resourceNames: [mgmt-signing-pub, approvers]
     verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -107,6 +107,8 @@ spec:
             - --hostsvc-server-name=host.docker.internal
             - --hostsvc-pin=/etc/mgmtd/hostsvc-pin/hostsvc.crt
             - --public-configmap=mgmt-system/mgmt-signing-pub
+            # mgmtd publishes the approver directory only while it holds one. The cell renders pin it from this ConfigMap.
+            - --approvers-configmap=mgmt-system/approvers
             # mgmtd publishes ConfigMap cell-registry into the namespaces of the view servers. The Role
             # cell-registry-publish of each view component lets it write there.
             - --registry-namespaces=central-view-system,observability-system,mesh-view-system

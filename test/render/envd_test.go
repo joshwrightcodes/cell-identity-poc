@@ -89,7 +89,7 @@ func TestEnvdRender(t *testing.T) {
 			"--steps-configmap=cell-controller-system/cell-steps", "--step-status-configmap=cell-controller-system/step-status",
 			"--cluster=dev-cp", "--bundle-mirror=172.18.0.7:5000", "--bundle-store=bundle-store.cell-system.svc.cluster.local:5000",
 			"--bundle-store-token=/var/run/secrets/bundle-store/token", "--bundle-state-configmap=envd-system/bundle-state", "--bundle-health-timeout=5m",
-			"--report-rate=5", "--bundle-refill-every=60s", "--operator-key-file=/run/envd/operator-key/keys.pub", "--revocations-configmap=envd-system/local-revocations"}
+			"--report-rate=5", "--bundle-refill-every=60s", "--root-guard-every=10s", "--operator-key-file=/run/envd/operator-key/keys.pub", "--revocations-configmap=envd-system/local-revocations"}
 		if got := fmt.Sprint(get[[]any](t, ctr, "args")); got != fmt.Sprint(wantArgs) {
 			t.Errorf("envd args are %s, want %v", got, wantArgs)
 		}
@@ -491,5 +491,19 @@ func TestRenderRefusesPinChange(t *testing.T) {
 				t.Errorf("the %s render does not pin the key of operator-pub alone", tc.render)
 			}
 		})
+	}
+}
+
+// TestEnvdRootGuardFlag: the root guard of envd runs every 10 s, explicitly, once.
+func TestEnvdRootGuardFlag(t *testing.T) {
+	t.Parallel()
+	var got []string
+	for _, a := range get[[]any](t, envdContainer(t, envdObjects(t)), "args") {
+		if strings.HasPrefix(a.(string), "--root-guard-every") {
+			got = append(got, a.(string))
+		}
+	}
+	if !slices.Equal(got, []string{"--root-guard-every=10s"}) {
+		t.Errorf("envd has the guard flags %v, want --root-guard-every=10s once", got)
 	}
 }

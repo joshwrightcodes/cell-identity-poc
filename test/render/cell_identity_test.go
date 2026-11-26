@@ -153,7 +153,7 @@ func TestRenderCellIdentity(t *testing.T) {
 			}
 			return out
 		}
-		if m := mounts("celld"); !slices.Equal(m, []string{"agent-socket", "spire-trust-bundle", "mgmt-op-key", "celld-api-token", "bundle-store-token"}) {
+		if m := mounts("celld"); !slices.Equal(m, []string{"agent-socket", "spire-trust-bundle", "mgmt-op-key", "approvers-pin", "celld-api-token", "bundle-store-token"}) {
 			t.Fatalf("celld mounts %v", m)
 		}
 		if m := mounts("spire-agent"); !slices.Contains(m, "api-token") || !slices.Contains(m, "agent-socket") || !slices.Contains(m, "trust-bundle") {
@@ -182,6 +182,9 @@ func TestRenderCellIdentity(t *testing.T) {
 		}
 		for _, v := range get[[]any](t, pod, "volumes") {
 			if name, ok := lookup(v, "configMap", "name"); ok {
+				if opt, _ := lookup(v, "configMap", "optional"); opt == true {
+					continue
+				}
 				if _, found := objs["ConfigMap/"+name.(string)]; !found {
 					t.Fatalf("volume uses ConfigMap %v, which the render does not print", name)
 				}
@@ -588,7 +591,7 @@ func TestCelldBundleFlags(t *testing.T) {
 	if len(args) < 8 {
 		t.Fatalf("celld has %d args", len(args))
 	}
-	if got, want := fmt.Sprint(args[8:]), fmt.Sprint([]string{
+	if got, want := fmt.Sprint(args[8:13]), fmt.Sprint([]string{
 		"--bundle-mirror=172.18.0.7:5000",
 		"--bundle-store=bundle-store.cell-system.svc.cluster.local:5000",
 		"--bundle-store-token=/var/run/secrets/bundle-store/token",
@@ -596,8 +599,9 @@ func TestCelldBundleFlags(t *testing.T) {
 		"--bundle-refill-every=60s"}); got != want {
 		t.Errorf("the bundle flags are %s, want %s", got, want)
 	}
-	if len(args) != 13 {
-		t.Errorf("celld has %d args, want 13", len(args))
+	// The root guard flag and the two approval flags follow (TestCelldRootGuardFlag, TestCelldApprovalFlags).
+	if len(args) != 16 {
+		t.Errorf("celld has %d args, want 16", len(args))
 	}
 	other := cellObjects(t, "STUB_REGISTRY_IP=172.18.0.99")
 	otherArgs := get[[]any](t, named(t, get[[]any](t, get[map[string]any](t, other["Deployment cell-identity-system/celld"], "spec", "template", "spec"), "containers"), "celld"), "args")
@@ -1080,5 +1084,155 @@ func TestCelldRefillFlag(t *testing.T) {
 	}
 	if !slices.Equal(refill, []string{"--bundle-refill-every=60s"}) {
 		t.Errorf("celld has the refill flags %v, want --bundle-refill-every=60s once", refill)
+	}
+}
+
+const pinDirectory = `{"payloadType":"application/vnd.poc.approvers+json","payload":"e30=","signatures":[{"keyid":"mgmtd","sig":"AAAA"}]}`
+
+func celldContainerOf(t *testing.T, objs map[string]object) map[string]any {
+	t.Helper()
+	pod := get[map[string]any](t, objs["Deployment cell-identity-system/celld"], "spec", "template", "spec")
+	return named(t, get[[]any](t, pod, "containers"), "celld")
+}
+
+func celldArgs(t *testing.T, objs map[string]object) []string {
+	t.Helper()
+	return containerArgs(t, celldContainerOf(t, objs))
+}
+
+// TestApproversPin: the render copies directory.json of ConfigMap mgmt-system/approvers byte for byte into ConfigMap
+// approvers-pin, mounts it optional (celld starts before mgmtd writes the source), and puts the SHA-256 of the bytes on
+// the pod template, because celld reads the pin only at start. Without a source the render prints no ConfigMap, logs one
+// line, and the annotation is absent.
+func TestApproversPin(t *testing.T) {
+	t.Parallel()
+	sum := func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+	annotation := func(objs map[string]object) any {
+		return lookupOr(objs["Deployment cell-identity-system/celld"], "spec", "template", "metadata", "annotations", "poc.internal/approvers-pin-sha256")
+	}
+
+	t.Run("with a directory", func(t *testing.T) {
+		// Quotes, a newline and a trailing newline must survive.
+		exact := pinDirectory + "\n\n"
+		objs := cellObjects(t, "STUB_APPROVERS="+exact)
+		cm := objs["ConfigMap cell-identity-system/approvers-pin"]
+		if cm == nil {
+			t.Fatalf("no ConfigMap approvers-pin in %v", keysOfObjects(objs))
+		}
+		data := get[map[string]any](t, cm, "data")
+		if len(data) != 1 || data["directory.json"] != exact {
+			t.Errorf("approvers-pin holds %q, want only directory.json with %q", data, exact)
+		}
+		if got := annotation(objs); got != sum(exact) || lookupOr(cm, "metadata", "annotations", "poc.internal/approvers-pin-sha256") != sum(exact) {
+			t.Errorf("checksums are %v (pod) and %v (ConfigMap), want %s", got, lookupOr(cm, "metadata", "annotations", "poc.internal/approvers-pin-sha256"), sum(exact))
+		}
+		if got := lookupOr(cm, "metadata", "labels", "cell.poc.internal/harness"); got != "cell-identity" {
+			t.Errorf("approvers-pin has the harness label %v", got)
+		}
+	})
+
+	t.Run("mount", func(t *testing.T) {
+		objs := cellObjects(t, "STUB_APPROVERS="+pinDirectory)
+		pod := get[map[string]any](t, objs["Deployment cell-identity-system/celld"], "spec", "template", "spec")
+		vol := named(t, get[[]any](t, pod, "volumes"), "approvers-pin")
+		if get[string](t, vol, "configMap", "name") != "approvers-pin" || lookupOr(vol, "configMap", "optional") != true {
+			t.Errorf("volume approvers-pin is %v, want ConfigMap approvers-pin with optional: true", vol)
+		}
+		mount := named(t, get[[]any](t, celldContainerOf(t, objs), "volumeMounts"), "approvers-pin")
+		if get[string](t, mount, "mountPath") != "/run/celld/approvers" || lookupOr(mount, "readOnly") != true {
+			t.Errorf("mount of approvers-pin is %v", mount)
+		}
+	})
+
+	t.Run("the pin changes the pod template", func(t *testing.T) {
+		a, b := annotation(cellObjects(t, "STUB_APPROVERS="+pinDirectory)), annotation(cellObjects(t, "STUB_APPROVERS="+strings.Replace(pinDirectory, "AAAA", "BBBB", 1)))
+		if a == b {
+			t.Errorf("two directories give the checksum %v", a)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{{"no ConfigMap", nil}, {"ConfigMap without a key", []string{"STUB_APPROVERS_EMPTY=1"}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := renderCellIdentity(t, tc.env...)
+			if r.err != nil {
+				t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+			}
+			objs := objectsIn(t, r.stdout)
+			if objs["ConfigMap cell-identity-system/approvers-pin"] != nil {
+				t.Error("the render printed approvers-pin without a source")
+			}
+			if got := annotation(objs); got != "absent" {
+				t.Errorf("the pin checksum is %v, want absent", got)
+			}
+			// The volume stays, so celld starts with no file.
+			pod := get[map[string]any](t, objs["Deployment cell-identity-system/celld"], "spec", "template", "spec")
+			if lookupOr(named(t, get[[]any](t, pod, "volumes"), "approvers-pin"), "configMap", "optional") != true {
+				t.Error("volume approvers-pin is not optional")
+			}
+			if n := strings.Count(r.stderr, "holds no directory"); n != 1 {
+				t.Errorf("the render logged %d lines about the missing directory, want 1:\n%s", n, r.stderr)
+			}
+		})
+	}
+
+	t.Run("fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, want string
+			env        []string
+		}{
+			{"read fails", "ConfigMap mgmt-system/approvers could not be read", []string{"STUB_APPROVERS_FAIL=1"}},
+			{"not an object", "is not a JSON object", []string{"STUB_APPROVERS=not json"}},
+		} {
+			r := renderCellIdentity(t, tc.env...)
+			if r.err == nil || !strings.Contains(r.stderr, tc.want) || strings.Contains(r.stdout, "Deployment") {
+				t.Errorf("%s: err %v, stderr %q, want a failure that holds %q and prints nothing", tc.name, r.err, r.stderr, tc.want)
+			}
+		}
+	})
+}
+
+// TestCelldApprovalFlags: celld keeps the approver directory and the floor in ConfigMap cell-ops-system/approval-state,
+// which Role celld-ops already covers, and reads the pin from the mounted file.
+func TestCelldApprovalFlags(t *testing.T) {
+	t.Parallel()
+	args := celldArgs(t, cellObjects(t, "STUB_APPROVERS="+pinDirectory))
+	for _, want := range []string{"--approval-state-configmap=cell-ops-system/approval-state", "--approvers-pin=/run/celld/approvers/directory.json"} {
+		if n := strings.Count(strings.Join(args, "\n")+"\n", want+"\n"); n != 1 {
+			t.Errorf("celld args %v hold %s %d times, want once", args, want, n)
+		}
+	}
+	objs := cellObjects(t)
+	if !slices.Contains(celldArgs(t, objs), "--approvers-pin=/run/celld/approvers/directory.json") {
+		t.Error("celld loses the pin flag when mgmtd holds no directory, though the mount is optional")
+	}
+	rules := get[[]any](t, objs["Role cell-ops-system/celld-ops"], "rules")
+	if len(rules) != 1 || fmt.Sprint(lookupOr(rules[0], "resources"), lookupOr(rules[0], "verbs")) != "[configmaps] [create get list update delete]" {
+		t.Errorf("Role celld-ops is %v, want one rule on configmaps in cell-ops-system", rules)
+	}
+	for key, o := range objs {
+		if o["kind"] == "Role" && lookupOr(o, "metadata", "namespace") == "argocd" {
+			for _, r := range get[[]any](t, o, "rules") {
+				if !slices.Equal(get[[]any](t, r, "verbs"), []any{"list"}) && !slices.Equal(get[[]any](t, r, "verbs"), []any{"patch"}) {
+					t.Errorf("%s has the rule %v, and the guard needs no right beyond list and patch", key, r)
+				}
+			}
+		}
+	}
+}
+
+// TestCelldRootGuardFlag: the root guard runs every 10 s, explicitly, once.
+func TestCelldRootGuardFlag(t *testing.T) {
+	t.Parallel()
+	var got []string
+	for _, a := range celldArgs(t, cellObjects(t)) {
+		if strings.HasPrefix(a, "--root-guard-every") {
+			got = append(got, a)
+		}
+	}
+	if !slices.Equal(got, []string{"--root-guard-every=10s"}) {
+		t.Errorf("celld has the guard flags %v, want --root-guard-every=10s once", got)
 	}
 }
