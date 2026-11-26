@@ -54,7 +54,8 @@
 # The management field also holds approvers and approversAdoptedAt, the version of the approver directory of mgmtd as {epoch, counter} (null while it holds
 # none) and the time of its last adoption, and each cell of the field holds approvers, the version that the celld of the cell reported (null when it holds
 # none). A cell that is bound, with a status from the last 2 minutes, is a problem while mgmtd holds a directory and the cell holds none, and while the cell holds an
-# older version than mgmtd for more than 10 minutes after approversAdoptedAt.
+# older version than mgmtd for more than 10 minutes after approversAdoptedAt. The advice to delete the approval state of a cell is for a cell more than 8 changes
+# behind. mgmtd holds none while a connected cell holds one: the problem names approvers -- restore. pendingApprovers is the version of a pending directory.
 # The problems of the signed bundle sets name each cell and dev-cp with: a live cluster with no signed bundle state, the state rolled_back (with the
 # command bundle -- publish, or bundle -- repair when the rollback itself failed with rollback_unhealthy), a state applying or rolling_back with an
 # until more than 10 minutes in the past, an Application root at another digest than root.digest of a healthy state, an AppProject whose annotation
@@ -168,7 +169,7 @@ management_plane() {
   opsFailed=false
   jq -e 'type == "object" and has("ops")' >/dev/null 2>&1 <<<"$ops" || { ops='{"ops":[]}'; opsFailed=true; }
   jq -c --argjson hs "$hs" --arg check "$check" --argjson ops "$ops" --argjson opsFailed "$opsFailed" '{env, signed, applied, appliedAt, lagSince, lastReportAt, lastRefusal, storeError,
-    restoreActive, pendingDrops, approvers: (.approvers // null), approversAdoptedAt: (.approversAdoptedAt // null),
+    restoreActive, pendingDrops, approvers: (.approvers // null), approversAdoptedAt: (.approversAdoptedAt // null), pendingApprovers: (.pendingApprovers // null),
     cells: [.cells[]? | {name, bound, lastCheck, lastStatusAt, unreported, oldestUnreportedAt, records, openOps, expiredOps, forgedSeen, lastRefusal, lastHintCheck, approvers: (.approvers // null)}],
     opsFailed: $opsFailed,
     expiredOps: [$ops.ops[]? | select(.state == "expired" and ((.kind == "bundle.apply" and .served == false) | not)) | {id, cell, expiredAt}],
@@ -205,13 +206,17 @@ management_problems() {
         (.cells[] | select(.lastHintCheck == "error") | "the hint check of \(.name) is error. Run: mise run mgmt -- keycheck --cell \(.name)"),
         (.cells[] | select(.bound and ($now - ((.lastStatusAt // "") | ts)) > 120)
           | "no status from the celld of \(.name) in the last 2 minutes. Run: CELL=\(.name) mise run cell:verify"),
-        (. as $mm | (if $mm.approvers == null then empty else ($mm.approvers | rev) as $held
-          | .cells[] | select(.bound and ($now - ((.lastStatusAt // "") | ts)) <= 120)
-          | if .approvers == null then
-              "\(.name) reports no approver directory, and mgmtd holds version \($held). Run: CELL=\(.name) mise run cell:up, which pins the current directory"
-            elif ([.approvers.epoch, .approvers.counter] < [$mm.approvers.epoch, $mm.approvers.counter]) and ($now - (($mm.approversAdoptedAt // "") | ts)) > 600
-              then "\(.name) holds approver directory version \(.approvers | rev), and mgmtd has held version \($held) since \($mm.approversAdoptedAt), more than 10 minutes ago. A cell more than 8 changes behind recovers when you delete ConfigMap cell-ops-system/approval-state with: mise x -- kubectl --context kind-\(.name) -n cell-ops-system delete configmap approval-state. Then run: CELL=\(.name) mise run cell:restart"
-            else empty end end)),
+        (. as $mm | ($mm.cells[] | select(.bound and ($now - ((.lastStatusAt // "") | ts)) <= 120)) as $c
+          | if $mm.approvers == null then
+              (if $c.approvers != null then "\($c.name) holds approver directory version \($c.approvers | rev), and mgmtd holds none, so a cell publish has no approver directory to check. Run: mise run approvers -- restore" else empty end)
+            elif $c.approvers == null then
+              "\($c.name) reports no approver directory, and mgmtd holds version \($mm.approvers | rev). Run: CELL=\($c.name) mise run cell:up, which pins the current directory"
+            elif ([$c.approvers.epoch, $c.approvers.counter] < [$mm.approvers.epoch, $mm.approvers.counter]) and ($now - (($mm.approversAdoptedAt // "") | ts)) > 600 then
+              "\($c.name) holds approver directory version \($c.approvers | rev), and mgmtd has held version \($mm.approvers | rev) since \($mm.approversAdoptedAt), more than 10 minutes ago. "
+              + (if $c.approvers.epoch != $mm.approvers.epoch or ($mm.approvers.counter - $c.approvers.counter) > 8
+                 then "The cell is more than 8 changes behind, so it cannot catch up from a record frame. Delete ConfigMap cell-ops-system/approval-state, which also drops the held floor, with: mise x -- kubectl --context kind-\($c.name) -n cell-ops-system delete configmap approval-state. Then run: CELL=\($c.name) mise run cell:restart"
+                 else "The cell catches up on its next record frame. Read the reason in the log of celld, the line approvers_refused: mise x -- kubectl --context kind-\($c.name) -n cell-identity-system logs deploy/celld. A forced directory keeps every cell behind, so restore it with: mise run gate:m10:repair" end)
+            else empty end),
         (.cells[] | select((.unreported // 0) > 0 and ((.oldestUnreportedAt // "") | ts) > 1000000000 and ($now - (.oldestUnreportedAt | ts)) > 300)
           | "\(.name) has \(.unreported) unreported items, the oldest from \(.oldestUnreportedAt), more than 5 minutes ago. Run: CELL=\(.name) mise run cell:verify"),
         (.cells[] | select((.records // 0) > 800) | "\(.name) holds \(.records) operation records, above 800. Run: CELL=\(.name) mise run cell:verify"),

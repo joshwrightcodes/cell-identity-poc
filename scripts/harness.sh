@@ -11,8 +11,9 @@
 # after the cells are valid. The last step publishes a signed bundle set to dev-cp and to each cell (bundle -- publish --wait). When a step
 # fails, the script prints that step and every later one. harness:down stops the host service first.
 # A new mgmtd holds no approver directory, and a cell that the portal creates pins the directory of mgmtd. So the step before the portal request
-# reads the directory of mgmtd. While it holds none, the step runs approvers -- restore, which reads build/approvers/directory.json (public data)
-# and else the approval-state of a live cell. When nothing can restore it, the script stops before the portal step and names the owner action.
+# reads the directory of mgmtd. While it holds none, the step runs approvers -- restore, which reads build/approvers/directory.json (public data).
+# With no cache, the script stops before the portal step and names the owner action. It never takes a directory from a cell on its own, because a
+# writer of the approval state of a cell could plant one. A person can choose that source with: mise run approvers -- restore.
 source "$(dirname "$0")/lib.sh"
 
 cd "$ROOT"
@@ -89,9 +90,13 @@ case "${1:-}" in
         log "mgmtd did not answer the read of its approver directory. Run: mise run harness:status"
         return 1
       fi
-      log "mgmtd holds no approver directory, so approvers -- restore puts it back"
-      if CELL=management mise run approvers -- restore >&2; then return 0; fi
-      printf 'error: mgmtd holds no approver directory, and build/approvers/directory.json and the live cells hold none to restore. The owner makes the directory once: mise run approver:create-key -- --id <id> --role <role> for each approver, then mise run approvers -- init. Then run the commands below\n' >&2
+      if [[ -s "$BUILD_ROOT/approvers/directory.json" ]]; then
+        log "mgmtd holds no approver directory, so approvers -- restore restores it from build/approvers/directory.json"
+        CELL=management mise run approvers -- restore >&2 && return 0
+        printf 'error: mgmtd refused the directory of build/approvers/directory.json. Read the error above, then run the commands below\n' >&2
+        return 1
+      fi
+      printf 'error: mgmtd holds no approver directory, and build/approvers/directory.json does not exist. The owner makes the directory once: mise run approver:create-key -- --id <id> --role <role> for each approver, then mise run approvers -- init. To take the directory from the approval state of a live cell instead, a person runs: mise run approvers -- restore. Then run the commands below\n' >&2
       return 1
     }
     for i in "${!steps[@]}"; do

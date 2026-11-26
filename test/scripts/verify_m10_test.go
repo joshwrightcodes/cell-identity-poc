@@ -66,7 +66,7 @@ func TestVerifyApproversPin(t *testing.T) {
 		{name: "a pin that names another env", pin: directoryEnvelope("prod", 1, 1), held: directoryEnvelope("dev", 1, 1),
 			want: []string{"names the env prod", "runs the env dev", "CELL=dev-cell-1 mise run cell:up"}},
 		{name: "a pin above the held version", pin: directoryEnvelope("dev", 1, 3), held: directoryEnvelope("dev", 1, 2),
-			want: []string{"version 1.3", "above version 1.2", "CELL=dev-cell-1 mise run cell:up"}},
+			want: []string{"version 1.3", "above version 1.2", "approvers_refused", "mise run harness:status"}},
 		{name: "a pin in a later epoch", pin: directoryEnvelope("dev", 2, 1), held: directoryEnvelope("dev", 1, 9),
 			want: []string{"version 2.1", "above version 1.9"}},
 		{name: "a held directory that does not parse", pin: directoryEnvelope("dev", 1, 1), held: "{",
@@ -130,7 +130,7 @@ func TestVerifyRootGuardPause(t *testing.T) {
 				}
 				return
 			}
-			for _, w := range []string{fmt.Sprintf("root-guard=%s", tc.guard), "mise run bundle -- publish --target dev-cell-1 --wait", "mise run gate:m10:repair"} {
+			for _, w := range []string{fmt.Sprintf("root-guard=%s", tc.guard), "mise run bundle -- publish --target dev-cell-1 --wait", "-n cell-ops-system annotate configmap bundle-state cell.poc.internal/root-guard-"} {
 				if !strings.Contains(out, w) {
 					t.Errorf("output %q lacks %q", out, w)
 				}

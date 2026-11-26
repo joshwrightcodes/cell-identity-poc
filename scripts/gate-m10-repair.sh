@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
-# Repair what a gate:m10 run can leave behind. The M10 tests cut links, force a directory, remove an approver, lower the mark of a bundle
-# state, move the root tag and sign sets that stay open, and they run probe objects in namespaces m10-<name>. The script
+# Repair what a gate:m10 run can leave behind. The M10 tests cut links, force a directory, remove an approver, raise a floor, lower the mark of a
+# bundle state, move the root tag and sign sets that stay open, and they run probe objects in namespaces m10-<name>. The script
 #   1. heals every cut of the partition tool (scripts/partition.sh heal --all), because a M10 test cuts a link with the helpers of M9;
-#   2. when build/gate/m10-forced exists (a test writes it before it forces a directory into mgmtd), runs mise run approvers -- restore, which puts the
-#      newest adopted directory back, and removes the marker;
+#   2. when build/gate/m10-forced exists (a test writes it before it forces a directory into mgmtd), runs mise run approvers -- restore, which restores
+#      the newest adopted directory, and removes the marker. When mgmtd holds a pending directory, which an interrupted change leaves, it posts the
+#      held directory again through mgmt -- approvers restore, and that drops the pending one;
 #   3. when build/gate/m10-removed names an approver (one ID on each line, written before a test removes it), proposes that approver again from its
-#      entry in build/approvers/keys.env, unless the directory holds it, and removes the marker. POC_APPROVER and one other approver sign the change;
+#      entry in build/approvers/keys.env, unless the directory holds it, and removes the marker. POC_APPROVER and one other approver sign the change.
+#      Then it waits until each bound cell with a recent status reports the version of mgmtd (GATE_M10_DIRECTORY_WAIT, default 180 s);
 #   4. closes each bundle.apply operation that expired with no final result (mise run mgmt -- op close), and waits until no operation is open;
-#   5. publishes the hydrated set of each target in build/gate/m10-targets (one cluster on each line, written before a test lowers the mark of its bundle
+#   5. writes the floor back for each line of build/gate/m10-floors (<target> <epoch>.<counter>, the floor before a test raised it) into ConfigMap
+#      approval-state of the target and restarts celld, which reads the ConfigMap at start. The engine never lowers a floor, so only this step does;
+#   6. publishes the hydrated set of each target in build/gate/m10-targets (one cluster on each line, written before a test lowers the mark of its bundle
 #      state or signs a set for it), as POC_APPROVER, so that the version rises above a mark that a test lowered. It removes the file when every publish ended;
-#   6. removes the annotation cell.poc.internal/root-guard from ConfigMap bundle-state of each target, which the break glass of the root guard sets;
-#   7. deletes each namespace m10-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
-#   8. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
+#   7. removes the annotation cell.poc.internal/root-guard from ConfigMap bundle-state of each target, which the break glass of the root guard sets;
+#   8. deletes each namespace m10-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
+#   9. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
 # It touches no object without the label and none with another prefix. It is safe to run again.
 #
 # Usage: gate-m10-repair.sh [--check]
-#   --check lists each trace with the repair command, and exits 1 when it finds one. It changes nothing. An expired operation that no served set
-#   used is only information. It exits 0 when it finds no trace.
+#   --check lists each trace with the repair command, and exits 1 when it finds one. A pending directory and a bound cell that reports another
+#   version than mgmtd are traces. It changes nothing. An expired operation that no served set used is only information. It exits 0 when it finds no trace.
 # GATE_M10_WAIT bounds the wait for the namespaces in seconds (default 180), GATE_M10_OPEN_WAIT the wait for an open operation (default 2100, as long as
-# the expiry of a served set plus margin), and GATE_M10_POLL the seconds between two reads (default 5).
-# The step 5 needs POC_APPROVER (from the environment or .envrc.local, with no default). The script stops with status 3 without it.
+# the expiry of a served set plus margin), GATE_M10_DIRECTORY_WAIT the wait for the cell versions (default 180), and GATE_M10_POLL the seconds between two reads (default 5).
+# The steps 3 and 6 need POC_APPROVER (from the environment or .envrc.local, with no default). The script stops with status 3 without it.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
 source "$ROOT/scripts/approver-lib.sh"
@@ -36,10 +40,12 @@ test_label="cell.poc.internal/e2e"
 forced="$BUILD_ROOT/gate/m10-forced"
 removed="$BUILD_ROOT/gate/m10-removed"
 recorded="$BUILD_ROOT/gate/m10-targets"
+floors="$BUILD_ROOT/gate/m10-floors"
 guard_annotation="cell.poc.internal/root-guard"
 wait_seconds="${GATE_M10_WAIT:-180}"
 open_wait="${GATE_M10_OPEN_WAIT:-2100}"
 poll="${GATE_M10_POLL:-5}"
+directory_wait="${GATE_M10_DIRECTORY_WAIT:-180}"
 
 existing="$(existing_clusters)" || die "could not list the clusters. Run: mise run harness:status"
 
@@ -71,6 +77,17 @@ crumb_ids() {
   done <"$1"
 }
 
+# crumb_floors prints the lines of build/gate/m10-floors as "<target> <epoch>.<counter>". Another line stops the script.
+crumb_floors() {
+  local line
+  [[ -f "$floors" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?\ [0-9]+\.[0-9]+$ ]] || die "build/gate/m10-floors holds '$line', which is no '<target> <epoch>.<counter>'. Fix the file, then run: $repair"
+    printf '%s\n' "$line"
+  done <"$floors"
+}
+
 # pause_of <target> prints the value of the guard annotation of ConfigMap bundle-state in the target, and nothing when it is absent.
 pause_of() {
   local ns
@@ -93,7 +110,34 @@ op_ids() {
   jq -r ".ops[]? | select(.kind == \"bundle.apply\" and ($1)) | .id" <<<"$ops" || die "mise run mgmt -- op list printed no operation list"
 }
 open_ops() { op_ids '.state == "open"'; }
-expired_ops() { op_ids '.state == "expired"'; }
+expired_ops() { op_ids '.state == "expired" and .served == true'; }
+unserved_ops() { op_ids '.state == "expired" and .served != true'; }
+
+# directory_view prints the answer of mgmt -- approvers get, and nothing while mgmtd holds no directory. Another failure stops the script.
+directory_view() {
+  local out
+  if out="$(mise run mgmt -- approvers get 2>/dev/null)"; then printf '%s\n' "$out"; return 0; fi
+  [[ "$out" == *no_directory* ]] || die "mise run mgmt -- approvers get failed, so the directory of mgmtd is unknown. Run: mise run harness:status"
+}
+
+# status_json prints mise run mgmt -- status, and stops the script when it fails.
+status_json() {
+  mise run mgmt -- status 2>/dev/null || die "mise run mgmt -- status failed. Run: mise run harness:status"
+}
+
+# cell_gaps prints "<cell> <version of the cell or none> <version of mgmtd>" for each bound cell with a status from the last 2 minutes whose version
+# differs from the version of mgmtd or is absent. It prints nothing while mgmtd holds no directory.
+cell_gaps() {
+  local status now
+  status="$(status_json)" || exit 1
+  now="$(node_now)" || die "could not read the time of the node dev-cp-control-plane. Run: mise run harness:status"
+  jq -r --argjson now "$now" 'def ts: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0;
+    def v: "\(.epoch).\(.counter)";
+    (.approvers // null) as $m | if $m == null then empty else
+    .cells[]? | select(.bound and ($now - ((.lastStatusAt // "") | ts)) <= 120)
+    | select((.approvers // null) == null or ([.approvers.epoch, .approvers.counter] < [$m.epoch, $m.counter]))
+    | "\(.name) \(if .approvers == null then "none" else (.approvers | v) end) \($m | v)" end' <<<"$status"
+}
 
 # traces prints one line for each trace of a stopped run. Each read that fails stops the script, because a failed read in a loop list would hide a trace.
 traces() {
@@ -113,6 +157,14 @@ traces() {
   for id in $ids; do
     echo "build/gate/m10-targets names $id, so a test changed its signed set or lowered the mark of its bundle state"
   done
+  out="$(directory_view)" || exit 1
+  if [[ -n "$out" ]] && jq -e '(.pending // null) != null' >/dev/null <<<"$out"; then
+    echo "mgmtd holds a pending approver directory, which an interrupted change left, so it refuses a new proposal"
+  fi
+  ids="$(crumb_floors)" || exit 1
+  while read -r target version; do
+    [[ -z "$target" ]] || echo "build/gate/m10-floors names $target, so a test raised its floor above $version and did not write it back"
+  done <<<"$ids"
   ids="$(open_ops)" || exit 1
   for id in $ids; do
     echo "the bundle.apply operation $id is open, so mgmtd refuses a new set for its cell until it ends"
@@ -121,6 +173,10 @@ traces() {
   for id in $ids; do
     echo "the bundle.apply operation $id expired with no final result"
   done
+  out="$(cell_gaps)" || exit 1
+  while read -r c have want; do
+    [[ -z "$c" ]] || echo "$c reports the approver directory version $have, and mgmtd holds version $want"
+  done <<<"$out"
   for c in "${targets[@]}"; do
     out="$(pause_of "$c")" || exit 1
     [[ -z "$out" ]] || echo "ConfigMap bundle-state of $c carries the annotation $guard_annotation, so its root guard is paused"
@@ -135,6 +191,8 @@ traces() {
 
 if ((check)); then
   found="$(traces)" || exit 1
+  unserved="$(unserved_ops)" || exit 1
+  for id in $unserved; do echo "info: the operation $id expired and was never served. It is no failure. $repair closes it" >&2; done
   [[ -n "$found" ]] || exit 0
   printf '%s\n' "$found" >&2
   die "a run of gate:m10 left traces. Run: $repair"
@@ -160,19 +218,31 @@ if [[ -x "$ROOT/scripts/partition.sh" ]]; then
   "$ROOT/scripts/partition.sh" heal --all >/dev/null || die "the partition tool could not heal every cut"
 fi
 
-# Step 2: a forced directory.
+# Step 2: a forced directory, and a pending one.
+changed=0
 if [[ -e "$forced" ]]; then
   log "the marker build/gate/m10-forced exists, so the directory is restored"
-  mise run approvers -- restore >/dev/null || die "mise run approvers -- restore failed"
+  out="$(mise run approvers -- restore)" || die "mise run approvers -- restore failed: $(jq -r '.error // empty' <<<"$out" 2>/dev/null || true)"
   rm -f "$forced"
+  changed=1
+fi
+view="$(directory_view)" || exit 1
+if [[ -n "$view" ]] && jq -e '(.pending // null) != null' >/dev/null <<<"$view"; then
+  log "mgmtd holds a pending directory, so the held directory is posted again, which drops the pending one"
+  out="$(jq -c '.envelope' <<<"$view" | mise run mgmt -- approvers restore)" \
+    || die "mise run mgmt -- approvers restore failed: $(jq -r '.error // empty' <<<"$out" 2>/dev/null || true)"
+  changed=1
 fi
 
 # Step 3: a removed approver.
 ids="$(crumb_ids "$removed")" || exit 1
 if [[ -n "$ids" ]]; then
-  held="$(mise run approvers -- show)" || die "mise run approvers -- show failed, so the directory is unknown: $(jq -r '.error // empty' <<<"$held" 2>/dev/null || true)"
+  require_approver
+  view="$(directory_view)" || exit 1
+  [[ -n "$view" ]] || die "mgmtd holds no directory, so no approver can be added again. Run: mise run approvers -- restore"
+  held="$(jq -r '.envelope.payload | @base64d | fromjson | .approvers[].id' <<<"$view")" || die "the directory of mgmtd holds no readable payload"
   for id in $ids; do
-    if jq -e --arg id "$id" 'any(.approvers[]?; .id == $id)' >/dev/null <<<"$held"; then
+    if grep -qx -- "$id" <<<"$held"; then
       log "the directory holds $id already"
       continue
     fi
@@ -180,13 +250,21 @@ if [[ -n "$ids" ]]; then
     pub="$(env_value "$id" PUB)"
     [[ -n "$roles" && -n "$pub" ]] || die "build/approvers/keys.env holds no roles or public key of $id, so it cannot be added again. Create the key with: mise run approver:create-key -- --id $id --role <role>"
     log "adding $id to the directory again"
-    mise run approvers -- propose --add "$id:$roles:$pub" >/dev/null || die "mise run approvers -- propose --add for $id failed"
+    out="$(mise run approvers -- propose --add "$id:$roles:$pub")" || die "mise run approvers -- propose --add for $id failed: $(jq -r '.error // empty' <<<"$out" 2>/dev/null || true)"
+    changed=1
   done
   rm -f "$removed"
 fi
 
+# The cells adopt a change from their next record frame. A cell that stays behind needs the recovery that harness:status names.
+no_gaps() { local out; out="$(cell_gaps 2>/dev/null)" && [[ -z "$out" ]]; }
+if ((changed)); then
+  wait_until "$directory_wait" "each bound cell reports the directory version of mgmtd" no_gaps \
+    || die "after ${directory_wait}s these cells report another directory version than mgmtd ($(cell_gaps 2>&1 | paste -sd';' -)). Read their problems with: mise run harness:status"
+fi
+
 # Step 4: the operations. mgmtd refuses a new set while a served one is open.
-ids="$(expired_ops)" || exit 1
+ids="$(op_ids '.state == "expired"')" || exit 1
 for id in $ids; do
   log "closing the expired operation $id"
   mise run mgmt -- op close "$id" >/dev/null || die "could not close the operation $id. Run: mise run mgmt -- op close $id"
@@ -194,12 +272,26 @@ done
 no_open() { local out; out="$(open_ops 2>/dev/null)" && [[ -z "$out" ]]; }
 wait_until "$open_wait" "no bundle.apply operation is open" no_open \
   || die "a bundle.apply operation is still open after ${open_wait}s, and mgmtd refuses a new set until it ends. Read it with: mise run mgmt -- op list"
-ids="$(expired_ops)" || exit 1
+ids="$(op_ids '.state == "expired"')" || exit 1
 for id in $ids; do
   mise run mgmt -- op close "$id" >/dev/null || die "could not close the operation $id. Run: mise run mgmt -- op close $id"
 done
 
-# Step 5: the hydrated set of each recorded target, which raises the version above a lowered mark.
+# Step 5: the floors that a test raised.
+ids="$(crumb_floors)" || exit 1
+if [[ -n "$ids" ]]; then
+  while read -r target version; do
+    [[ -n "$target" ]] || continue
+    log "writing the floor $version back into the approval state of $target"
+    kubectl --context "kind-$target" -n cell-ops-system patch configmap approval-state --type=merge \
+      -p "$(jq -nc --arg v "$version" '{data: {"floor.json": ({floor: {epoch: ($v | split(".")[0] | tonumber), counter: ($v | split(".")[1] | tonumber)}} | tojson)}}')" >/dev/null \
+      || die "could not write the floor of $target"
+    CELL="$target" mise run cell:restart >/dev/null || die "CELL=$target mise run cell:restart failed, so celld does not read the floor"
+  done <<<"$ids"
+  rm -f "$floors"
+fi
+
+# Step 6: the hydrated set of each recorded target, which raises the version above a lowered mark.
 ids="$(crumb_ids "$recorded")" || exit 1
 if [[ -n "$ids" ]]; then
   require_approver
@@ -216,7 +308,7 @@ if [[ -n "$ids" ]]; then
   rm -f "$recorded"
 fi
 
-# Step 6: a guard pause.
+# Step 7: a guard pause.
 for c in "${targets[@]}"; do
   out="$(pause_of "$c")" || exit 1
   [[ -n "$out" ]] || continue
@@ -226,7 +318,7 @@ for c in "${targets[@]}"; do
     || die "could not remove the annotation $guard_annotation from ConfigMap bundle-state of $c"
 done
 
-# Step 7: the test namespaces.
+# Step 8: the test namespaces.
 for c in $existing; do
   namespaces="$(m10_namespaces "$c")" || die "could not list the namespaces of $c"
   for ns in $namespaces; do
@@ -242,6 +334,6 @@ no_namespaces() {
 }
 wait_until "$wait_seconds" "no test namespace m10-* is left" no_namespaces || die "a test namespace m10-* is still there after ${wait_seconds}s"
 
-# Step 8: harness:status.
+# Step 9: harness:status.
 harness_status_settled || die "harness:status reports a bad value after the repair. Read its problems"
 log "every trace of a run of gate:m10 is repaired"

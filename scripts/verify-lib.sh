@@ -966,13 +966,13 @@ check_approvers_pin() {
   [[ -n "$held" ]] || return 0
   hv="$(approvers_version_of "$held")" || { echo "ConfigMap approval-state of $CELL_NAME holds no approver directory envelope that parses. Delete it with: mise x -- kubectl --context kind-$CELL_NAME -n cell-ops-system delete configmap approval-state. Then run: CELL=$CELL_NAME mise run cell:restart"; return 1; }
   if ! jq -en --arg p "${pv#* }" --arg h "${hv#* }" '($p | split(".") | map(tonumber)) as $a | ($h | split(".") | map(tonumber)) as $b | $a <= $b' >/dev/null; then
-    echo "the pin of $CELL_NAME is version ${pv#* }, which is above version ${hv#* } that celld holds. A pin above the held directory cannot be a directory that celld adopted. Run: CELL=$CELL_NAME mise run cell:up"
+    echo "the pin of $CELL_NAME is version ${pv#* }, which is above version ${hv#* } that celld holds, so celld has refused the directory or has not read it yet. Read the line approvers_refused in the log of celld: mise x -- kubectl --context kind-$CELL_NAME -n cell-identity-system logs deploy/celld. Then run: mise run harness:status. A cell more than 8 changes behind needs: mise x -- kubectl --context kind-$CELL_NAME -n cell-ops-system delete configmap approval-state, then CELL=$CELL_NAME mise run cell:restart"
     return 1
   fi
 }
 
 # check_root_guard succeeds when ConfigMap bundle-state of the cluster carries no annotation cell.poc.internal/root-guard. The break glass of
-# BUNDLE_PUBLISH_UNSIGNED=1 sets it, and the next write of the bundle engine drops it. While it stays, the root guard does not put a moved root tag back.
+# BUNDLE_PUBLISH_UNSIGNED=1 sets it, and the next write of the bundle engine drops it. While it stays, the root guard does not restore a moved root tag.
 check_root_guard() {
   local role ns value
   role="$(bundle_role)" || return 1
@@ -980,8 +980,8 @@ check_root_guard() {
   value="$(k -n "$ns" get configmap bundle-state --ignore-not-found -o 'jsonpath={.metadata.annotations.cell\.poc\.internal/root-guard}')" \
     || { echo "could not read ConfigMap bundle-state in $ns of $CELL_NAME. Run: mise run harness:status"; return 1; }
   [[ -z "$value" ]] && return 0
-  echo "ConfigMap bundle-state of $CELL_NAME carries cell.poc.internal/root-guard=$value, so the root guard does not put a moved root tag back."
-  echo "Run: mise run bundle -- publish --target $CELL_NAME --wait, or remove the pause with: mise run gate:m10:repair"
+  echo "ConfigMap bundle-state of $CELL_NAME carries cell.poc.internal/root-guard=$value, so the root guard does not restore a moved root tag."
+  echo "Run: mise run bundle -- publish --target $CELL_NAME --wait, or remove the pause with: mise x -- kubectl --context kind-$CELL_NAME -n $ns annotate configmap bundle-state cell.poc.internal/root-guard-"
   return 1
 }
 

@@ -3,6 +3,7 @@ package scripts
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -205,31 +206,50 @@ func TestGateM10Budget(t *testing.T) {
 }
 
 // m10Mise stands in for mise in the repair tests of M10. The state in stub/:
-//   - dir-ids: the IDs that the directory of mgmtd holds (default approver-a approver-b approver-c). approvers -- show prints them.
+//   - dir-ids: the IDs that the directory of mgmtd holds (default approver-a approver-b approver-c). mgmt -- approvers get prints them in the payload
+//     of the envelope, with a pending proposal while stub/pending exists, and fails with no_directory while stub/no-directory exists.
+//     mgmt -- approvers restore drops stub/pending.
+//   - mgmt-version: the directory version of mgmtd as <epoch>.<counter> (default none). cell-versions: one "<cell> <version or none>" line for each bound
+//     cell, shown for the first gap-reads reads of mgmt -- status (default 1000), and the version of mgmtd after that.
 //   - ops: one "<id> <state> <served>" line for each bundle.apply operation. A line with the state open shows for the first open-reads reads of
 //     the list, and no more after that. op close removes the line of an expired operation. stub/op-list-fail makes the list fail.
-//   - <name>-fail: the call fails, for restore, propose, publish and harness-status.
+//   - <name>-fail: the call fails, for restore, propose, publish and status.
 const m10Mise = `#!/usr/bin/env bash
 d="$STUB_DIR"
-echo "mise $* approver=${POC_APPROVER:-}" >>"$d/calls"
+echo "mise $* approver=${POC_APPROVER:-} cell=${CELL:-}" >>"$d/calls"
 case "$1 $2 $3" in
   "run approvers --")
     case "$4" in
       restore) [[ ! -e "$d/restore-fail" ]] || { echo '{"error":"nothing to restore"}'; exit 1; }; echo '{"restored":true}' ;;
-      show)
-        ids="$(cat "$d/dir-ids" 2>/dev/null || echo "approver-a approver-b approver-c")"
-        jq -nc --arg ids "$ids" '{version: {epoch: 1, counter: 3}, approvers: [$ids | split(" ")[] | select(length > 0) | {id: ., roles: ["platform"]}]}' ;;
       propose) [[ ! -e "$d/propose-fail" ]] || { echo '{"error":"mgmtd holds a pending directory"}'; exit 1; }; echo '{"proposed":true}' ;;
       *) echo "unexpected approvers call: $*" >&2; exit 2 ;;
     esac ;;
   "run mgmt --")
     case "$4" in
+      approvers)
+        case "$5" in
+          get)
+            [[ ! -e "$d/no-directory" ]] || { echo '{"error":"no_directory"}'; exit 1; }
+            ids="$(cat "$d/dir-ids" 2>/dev/null || echo "approver-a approver-b approver-c")"
+            jq -nc --arg ids "$ids" --argjson pending "$([[ -e "$d/pending" ]] && echo '{"payload":"x"}' || echo null)" \
+              '{version: {epoch: 1, counter: 3}, envelope: {payload: ({approvers: [$ids | split(" ")[] | select(length > 0) | {id: .}]} | tojson | @base64)}, pending: $pending}' ;;
+          restore) cat >/dev/null; rm -f "$d/pending"; echo '{"restored":true}' ;;
+          *) echo "unexpected approvers call: $*" >&2; exit 2 ;;
+        esac ;;
+      status)
+        [[ ! -e "$d/status-fail" ]] || { echo '{"error":"mgmtd is not Ready"}'; exit 1; }
+        mv_="$(cat "$d/mgmt-version" 2>/dev/null || true)"
+        reads="$(cat "$d/gap-reads" 2>/dev/null || echo 1000)"
+        lines=""
+        if [[ -s "$d/cell-versions" && "$reads" -gt 0 ]]; then lines="$(cat "$d/cell-versions")"; echo $((reads - 1)) >"$d/gap-reads"
+        elif [[ -n "$mv_" ]]; then lines="$(printf 'dev-cell-1 %s\ndev-cell-2 %s\n' "$mv_" "$mv_")"; fi
+        jq -nc --arg mv "$mv_" --arg lines "$lines" --argjson now "$(cat "$d/now")" 'def v: if . == "none" or . == "" then null else {epoch: (split(".")[0] | tonumber), counter: (split(".")[1] | tonumber)} end;
+          {approvers: ($mv | v), cells: [$lines | split("\n")[] | select(length > 0) | split(" ") | {name: .[0], bound: true, lastStatusAt: ($now | todate), approvers: (.[1] | v)}]}' ;;
       op)
         case "$5" in
           list)
             [[ ! -e "$d/op-list-fail" ]] || { echo '{"error":"mgmtd is not Ready"}'; exit 1; }
             reads="$(cat "$d/open-reads" 2>/dev/null || echo 0)"
-            shown=0
             jq -Rn --argjson reads "$reads" '{ops: [inputs | select(length > 0) | split(" ") | select(.[1] != "open" or $reads > 0)
               | {id: .[0], cell: "dev-cell-1", kind: "bundle.apply", state: .[1], served: (.[2] == "true")}]}' "$d/ops" 2>/dev/null || echo '{"ops":[]}'
             ((reads <= 0)) || echo $((reads - 1)) >"$d/open-reads" ;;
@@ -241,8 +261,9 @@ case "$1 $2 $3" in
   "run bundle --")
     [[ ! -e "$d/publish-fail" ]] || { echo "error: bundle_open: a set is open" >&2; echo "[bundle] ERROR task failed" >&2; exit 1; }
     echo '{"outcome":"applied"}' ;;
+  "run cell:restart"*) ;;
   "run harness:status "*|"run harness:status")
-    [[ ! -e "$d/status-fail" ]] || { echo '{"cluster":"dev-cp","ok":false}'; exit 1; }
+    [[ ! -e "$d/status-run-fail" ]] || { echo '{"cluster":"dev-cp","ok":false}'; exit 1; }
     echo '{"cluster":"dev-cp","ok":true}' ;;
   *) echo "unexpected mise call: $*" >&2; exit 2 ;;
 esac
@@ -270,6 +291,7 @@ case " $* " in
     done ;;
   *" get configmap bundle-state "*) cat "$d/guard-$ctx" 2>/dev/null; exit 0 ;;
   *" annotate configmap bundle-state cell.poc.internal/root-guard- "*) rm -f "$d/guard-$ctx" ;;
+  *" patch configmap approval-state "*) ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac
 `
@@ -298,13 +320,18 @@ func (r *m9Rig) m10Traces() {
 	r.state("ops", "0123456789abcdef0123456789abcdef expired true\nfedcba9876543210fedcba9876543210 open true\n")
 	r.state("open-reads", "2\n")
 	r.write("build/gate/m10-targets", "dev-cell-1\n")
+	r.write("build/gate/m10-floors", "dev-cell-1 1.2\n")
+	r.state("pending", "")
+	r.state("mgmt-version", "1.3\n")
+	r.state("cell-versions", "dev-cell-1 1.2\ndev-cell-2 none\n")
+	r.state("gap-reads", "2\n")
 	r.state("guard-dev-cell-2", "paused")
 	r.state("ns-dev-cell-1", "namespace/m10-ab12cd\nnamespace/m9-keep\n")
 	r.state("ns-dev-cp", "namespace/m10-ef34ab\n")
 }
 
 // m10Mutations are the call log parts of a repair that changes something.
-var m10Mutations = []string{"partition heal", "approvers -- restore", "approvers -- propose", "mgmt -- op close", "bundle -- publish", "annotate configmap", "delete namespace"}
+var m10Mutations = []string{"partition heal", "approvers -- restore", "approvers -- propose", "approvers restore", "patch configmap", "cell:restart", "mgmt -- op close", "bundle -- publish", "annotate configmap", "delete namespace"}
 
 // TestGateM10RepairOrder: gate-m10-repair.sh heals every cut, restores a forced directory, adds a removed approver again, closes the expired operations and
 // waits for the open one, publishes each recorded target as POC_APPROVER, removes a guard pause, deletes the m10- namespaces and runs harness:status, in that
@@ -320,7 +347,7 @@ func TestGateM10RepairOrder(t *testing.T) {
 	}
 	heal := callAt(calls, "partition heal --all")
 	restore := callAt(calls, "mise run approvers -- restore")
-	show := callAt(calls, "mise run approvers -- show")
+	dropPending := callAt(calls, "mise run mgmt -- approvers restore")
 	propose := callAt(calls, "mise run approvers -- propose --add approver-c:app:"+m10Pub)
 	closeOp := callAt(calls, "mise run mgmt -- op close 0123456789abcdef0123456789abcdef")
 	lastList := lastCallAt(calls, "mise run mgmt -- op list")
@@ -329,10 +356,12 @@ func TestGateM10RepairOrder(t *testing.T) {
 	d1 := callAt(calls, "kind-dev-cell-1", "delete namespace m10-ab12cd")
 	d2 := callAt(calls, "kind-dev-cp", "delete namespace m10-ef34ab")
 	status := callAt(calls, "mise run harness:status")
-	order := []int{heal, restore, show, propose, closeOp, lastList, publish, annotate, d1, status}
+	floor := callAt(calls, "kind-dev-cell-1 -n cell-ops-system patch configmap approval-state")
+	restart := callAt(calls, "mise run cell:restart", "cell=dev-cell-1")
+	order := []int{heal, restore, dropPending, propose, closeOp, lastList, floor, restart, publish, annotate, d1, status}
 	for i := range order {
 		if order[i] < 0 || (i > 0 && order[i] < order[i-1]) {
-			t.Fatalf("want heal, restore, show, propose, close, the last read of the operations, publish, annotate, delete, harness:status (%v):\n%s", order, calls)
+			t.Fatalf("want heal, restore, drop the pending directory, propose, close, the last read of the operations, floor, celld restart, publish, annotate, delete, harness:status (%v):\n%s", order, calls)
 		}
 	}
 	if d2 < annotate || d2 > status {
@@ -344,7 +373,7 @@ func TestGateM10RepairOrder(t *testing.T) {
 	if strings.Contains(calls, "m9-keep") || strings.Contains(calls, "publish --target dev-cell-2") || strings.Contains(calls, "publish --target dev-cp") {
 		t.Errorf("the repair touched a target or a namespace that no test recorded:\n%s", calls)
 	}
-	for _, rel := range []string{"build/gate/m10-forced", "build/gate/m10-removed", "build/gate/m10-targets", "stub/guard-dev-cell-2"} {
+	for _, rel := range []string{"build/gate/m10-forced", "build/gate/m10-removed", "build/gate/m10-targets", "build/gate/m10-floors", "stub/guard-dev-cell-2"} {
 		if r.exists(rel) {
 			t.Errorf("%s is still there", rel)
 		}
@@ -376,7 +405,7 @@ func TestGateM10RepairSteps(t *testing.T) {
 		t.Parallel()
 		r := newRepairM10Rig(t)
 		r.write("build/gate/m10-removed", "approver-c\n")
-		if _, errOut, code := r.run("gate-m10-repair.sh", nil); code != 0 || strings.Contains(r.calls(), "propose") || r.exists("build/gate/m10-removed") {
+		if _, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(r.calls(), "propose") || r.exists("build/gate/m10-removed") {
 			t.Fatalf("exit %d, stderr %s, calls %s; want no proposal and no marker", code, errOut, r.calls())
 		}
 	})
@@ -385,7 +414,7 @@ func TestGateM10RepairSteps(t *testing.T) {
 		r := newRepairM10Rig(t)
 		r.write("build/gate/m10-removed", "approver-b\n")
 		r.state("dir-ids", "approver-a approver-c\n")
-		_, errOut, code := r.run("gate-m10-repair.sh", nil)
+		_, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver})
 		if code == 0 || strings.Contains(r.calls(), "propose") || !r.exists("build/gate/m10-removed") || !strings.Contains(errOut, "approver-b") || !strings.Contains(errOut, "mise run gate:m10:repair") {
 			t.Fatalf("exit %d, stderr %q; want a stop that names approver-b and keeps the marker", code, errOut)
 		}
@@ -407,7 +436,7 @@ func TestGateM10RepairSteps(t *testing.T) {
 		r.write("build/gate/m10-removed", "approver-c\n")
 		r.state("dir-ids", "approver-a approver-b\n")
 		r.state("propose-fail", "")
-		_, errOut, code := r.run("gate-m10-repair.sh", nil)
+		_, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver})
 		if code == 0 || !r.exists("build/gate/m10-removed") || !strings.Contains(errOut, "propose --add for approver-c failed") {
 			t.Fatalf("exit %d, stderr %q; want a stop that keeps the marker", code, errOut)
 		}
@@ -474,7 +503,7 @@ func TestGateM10RepairSteps(t *testing.T) {
 	t.Run("harness:status fails", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM10Rig(t)
-		r.state("status-fail", "")
+		r.state("status-run-fail", "")
 		_, errOut, code := r.run("gate-m10-repair.sh", []string{"HARNESS_STATUS_WAIT=0"})
 		if code == 0 || !strings.Contains(errOut, "harness:status reports a bad value") {
 			t.Fatalf("exit %d, stderr %q; want a failure that names harness:status", code, errOut)
@@ -602,7 +631,7 @@ func TestPocGateFastIncludesM10(t *testing.T) {
 }
 
 // harnessNoDirectoryMise stands in for mise in TestHarnessStopsWithoutDirectory. It logs each call. mgmt -- approvers get answers no_directory until
-// approvers -- restore ran, and a restore fails while stub/no-cache exists. Every other call passes.
+// approvers -- restore ran, and a restore fails while restore-fail exists. Every other call passes.
 const harnessNoDirectoryMise = `#!/usr/bin/env bash
 echo "mise $* | CELL=${CELL:-}" >>"$STUB_LOG"
 state="$(dirname "$STUB_LOG")/directory"
@@ -611,15 +640,15 @@ case "$*" in
     [[ ! -e "$(dirname "$STUB_LOG")/get-fail" ]] || { echo '{"error":"mgmtd did not answer"}'; exit 1; }
     [[ -e "$state" || -e "$(dirname "$STUB_LOG")/held" ]] || { echo '{"error":"no_directory"}'; exit 1; } ;;
   "run approvers -- restore")
-    [[ ! -e "$(dirname "$STUB_LOG")/no-cache" ]] || { echo '{"error":"there is no build/approvers/directory.json"}'; exit 1; }
+    [[ ! -e "$(dirname "$STUB_LOG")/restore-fail" ]] || { echo '{"error":"there is no build/approvers/directory.json"}'; exit 1; }
     : >"$state" ;;
 esac
 exit 0
 `
 
-// TestHarnessStopsWithoutDirectory: harness:up reads the directory of mgmtd before the portal request. While mgmtd holds none, it runs approvers -- restore, and
-// it goes on when that works. When nothing can restore the directory, it stops before the portal step, names the owner action and lists the commands to run
-// after it. A directory that mgmtd holds costs one read. A read that fails stops the run with its own message.
+// TestHarnessStopsWithoutDirectory: harness:up reads the directory of mgmtd before the portal request. While mgmtd holds none and build/approvers/directory.json
+// exists, it runs approvers -- restore and goes on. With no cache it stops before the portal step, runs no restore (a cell could hold a planted directory),
+// names the owner action and lists the commands to run after it. A directory that mgmtd holds costs one read. A read that fails stops the run with its own message.
 func TestHarnessStopsWithoutDirectory(t *testing.T) {
 	t.Parallel()
 	setup := func(t *testing.T, files ...string) (root, calls string) {
@@ -628,12 +657,16 @@ func TestHarnessStopsWithoutDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, f := range files {
-			if err := os.WriteFile(root+"/"+f, nil, 0o644); err != nil {
+			if err := os.MkdirAll(filepath.Dir(root+"/"+f), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(root+"/"+f, []byte("{}\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
 		return root, calls
 	}
+	const cache = "build/approvers/directory.json"
 	t.Run("a directory that mgmtd holds", func(t *testing.T) {
 		t.Parallel()
 		root, calls := setup(t, "held")
@@ -644,7 +677,7 @@ func TestHarnessStopsWithoutDirectory(t *testing.T) {
 	})
 	t.Run("a restore from the cache", func(t *testing.T) {
 		t.Parallel()
-		root, calls := setup(t)
+		root, calls := setup(t, cache)
 		log, errOut, err := runHarness(t, root, calls, "up")
 		if err != nil {
 			t.Fatalf("harness up failed: %v\n%s", err, errOut)
@@ -654,17 +687,25 @@ func TestHarnessStopsWithoutDirectory(t *testing.T) {
 			t.Fatalf("want the read, the restore and then the portal request (%d, %d, %d):\n%s", get, restore, request, log)
 		}
 	})
-	t.Run("nothing to restore", func(t *testing.T) {
+	t.Run("a cache that mgmtd refuses", func(t *testing.T) {
 		t.Parallel()
-		root, calls := setup(t, "no-cache")
+		root, calls := setup(t, cache, "restore-fail")
+		log, errOut, err := runHarness(t, root, calls, "up")
+		if err == nil || strings.Contains(log, "portal -- request") || !strings.Contains(errOut, "refused the directory") {
+			t.Fatalf("err %v, calls\n%s\nstderr %s; want a stop before the portal step", err, log, errOut)
+		}
+	})
+	t.Run("no cache", func(t *testing.T) {
+		t.Parallel()
+		root, calls := setup(t)
 		log, errOut, err := runHarness(t, root, calls, "up")
 		if err == nil {
 			t.Fatalf("harness up passed with no directory to restore:\n%s", log)
 		}
-		if strings.Contains(log, "portal -- request") || strings.Contains(log, "bundle -- publish") {
-			t.Errorf("the run went on after the stop:\n%s", log)
+		if strings.Contains(log, "approvers -- restore") || strings.Contains(log, "portal -- request") || strings.Contains(log, "bundle -- publish") {
+			t.Errorf("the run restored a directory with no cache, or went on after the stop:\n%s", log)
 		}
-		for _, want := range []string{"mise run approvers -- init", "approver:create-key", "mise run approvers -- restore", "mise run portal -- request --cell dev-cell-1 --cell dev-cell-2"} {
+		for _, want := range []string{"mise run approvers -- init", "approver:create-key", "a person runs: mise run approvers -- restore", "mise run portal -- request --cell dev-cell-1 --cell dev-cell-2"} {
 			if !strings.Contains(errOut, want) {
 				t.Errorf("stderr lacks %q:\n%s", want, errOut)
 			}
@@ -675,10 +716,195 @@ func TestHarnessStopsWithoutDirectory(t *testing.T) {
 	})
 	t.Run("a read that fails", func(t *testing.T) {
 		t.Parallel()
-		root, calls := setup(t, "get-fail")
+		root, calls := setup(t, "get-fail", cache)
 		log, errOut, err := runHarness(t, root, calls, "up")
 		if err == nil || strings.Contains(log, "approvers -- restore") || strings.Contains(log, "portal -- request") || !strings.Contains(errOut, "mise run harness:status") {
 			t.Fatalf("err %v, calls\n%s\nstderr %s; want a stop with no restore", err, log, errOut)
 		}
 	})
+}
+
+// TestGateM10RepairPending: an interrupted removal leaves a pending directory. The repair posts the held directory again, which drops it, before it adds
+// the approver again, and --check reports the pending directory.
+func TestGateM10RepairPending(t *testing.T) {
+	t.Parallel()
+	t.Run("repair", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.write("build/gate/m10-removed", "approver-c\n")
+		r.state("dir-ids", "approver-a approver-b\n")
+		r.state("pending", "")
+		_, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver})
+		calls := r.calls()
+		drop, propose := callAt(calls, "mise run mgmt -- approvers restore"), callAt(calls, "mise run approvers -- propose --add approver-c:app:")
+		if code != 0 || drop < 0 || propose < drop || r.exists("stub/pending") {
+			t.Fatalf("exit %d, stderr %s, calls %s; want the pending directory dropped before the proposal", code, errOut, calls)
+		}
+	})
+	t.Run("only a pending directory", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("pending", "")
+		if _, errOut, code := r.run("gate-m10-repair.sh", nil); code != 0 || r.exists("stub/pending") || strings.Contains(r.calls(), "approvers -- restore") {
+			t.Fatalf("exit %d, stderr %s, calls %s; want the pending directory dropped through mgmt only", code, errOut, r.calls())
+		}
+	})
+	t.Run("check", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("pending", "")
+		_, errOut, code := r.run("gate-m10-repair.sh", nil, "--check")
+		if code != 1 || !strings.Contains(errOut, "pending approver directory") || strings.Contains(r.calls(), "approvers restore") {
+			t.Fatalf("exit %d, stderr %q; want a report of the pending directory and no change", code, errOut)
+		}
+	})
+	t.Run("the held directory is read from its payload", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.write("build/gate/m10-removed", "approver-c\n")
+		r.state("pending", "")
+		if _, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(r.calls(), "propose") {
+			t.Fatalf("exit %d, stderr %s; want no proposal for an approver that the payload holds", code, errOut)
+		}
+	})
+}
+
+// TestGateM10RepairFloors: build/gate/m10-floors names each target whose floor a test raised, with the floor before. The repair writes it into the approval
+// state, restarts celld, and removes the file, all before the publish. --check reports it, and a bad line stops the script.
+func TestGateM10RepairFloors(t *testing.T) {
+	t.Parallel()
+	t.Run("repair", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.write("build/gate/m10-floors", "dev-cell-1 1.2\n")
+		r.write("build/gate/m10-targets", "dev-cell-1\n")
+		_, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver})
+		calls := r.calls()
+		patch := callAt(calls, "kind-dev-cell-1 -n cell-ops-system patch configmap approval-state", `\"counter\":2`)
+		if patch < 0 {
+			patch = callAt(calls, "kind-dev-cell-1 -n cell-ops-system patch configmap approval-state", "counter")
+		}
+		restart, publish := callAt(calls, "mise run cell:restart", "cell=dev-cell-1"), callAt(calls, "mise run bundle -- publish --target dev-cell-1")
+		if code != 0 || patch < 0 || restart < patch || publish < restart || r.exists("build/gate/m10-floors") {
+			t.Fatalf("exit %d, stderr %s, calls %s; want the floor, the restart and then the publish, and no file", code, errOut, calls)
+		}
+		if !strings.Contains(calls, "epoch") || !strings.Contains(calls, "floor.json") {
+			t.Errorf("the patch carries no floor.json with an epoch:\n%s", calls)
+		}
+	})
+	t.Run("check", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.write("build/gate/m10-floors", "dev-cell-1 1.2\n")
+		_, errOut, code := r.run("gate-m10-repair.sh", nil, "--check")
+		if code != 1 || !strings.Contains(errOut, "m10-floors names dev-cell-1") || !strings.Contains(errOut, "Run: mise run gate:m10:repair") || strings.Contains(r.calls(), "patch") {
+			t.Fatalf("exit %d, stderr %q; want a report and no change", code, errOut)
+		}
+	})
+	t.Run("a bad line", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.write("build/gate/m10-floors", "dev-cell-1 high\n")
+		_, errOut, code := r.run("gate-m10-repair.sh", nil)
+		if code == 0 || strings.Contains(r.calls(), "patch") || !strings.Contains(errOut, "no '<target> <epoch>.<counter>'") {
+			t.Fatalf("exit %d, stderr %q; want a stop that names the form", code, errOut)
+		}
+	})
+}
+
+// TestGateM10RepairCells: after a change of the directory the repair waits until each bound cell with a recent status reports the version of mgmtd, and it
+// fails with the cell names when one does not. --check reports a cell with another version, and none while mgmtd holds no directory.
+func TestGateM10RepairCells(t *testing.T) {
+	t.Parallel()
+	t.Run("a cell that catches up", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.write("build/gate/m10-forced", "x\n")
+		r.state("mgmt-version", "1.3\n")
+		r.state("cell-versions", "dev-cell-1 1.2\ndev-cell-2 1.3\n")
+		r.state("gap-reads", "3\n")
+		_, errOut, code := r.run("gate-m10-repair.sh", nil)
+		if code != 0 || strings.Count(r.calls(), "mise run mgmt -- status") < 4 {
+			t.Fatalf("exit %d, stderr %s, calls %s; want status reads until the cell caught up", code, errOut, r.calls())
+		}
+	})
+	t.Run("a cell that stays behind", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.write("build/gate/m10-forced", "x\n")
+		r.state("mgmt-version", "1.3\n")
+		r.state("cell-versions", "dev-cell-1 1.3\ndev-cell-2 none\n")
+		_, errOut, code := r.run("gate-m10-repair.sh", []string{"GATE_M10_DIRECTORY_WAIT=10", "GATE_M10_POLL=5"})
+		if code == 0 || !strings.Contains(errOut, "after 10s") || !strings.Contains(errOut, "dev-cell-2 none 1.3") || !strings.Contains(errOut, "harness:status") {
+			t.Fatalf("exit %d, stderr %q; want a failure that names the cell and its versions", code, errOut)
+		}
+	})
+	t.Run("no change, no wait", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("mgmt-version", "1.3\n")
+		if _, errOut, code := r.run("gate-m10-repair.sh", nil); code != 0 || strings.Count(r.calls(), "mise run mgmt -- status") != 0 {
+			t.Fatalf("exit %d, stderr %s, calls %s; want no wait", code, errOut, r.calls())
+		}
+	})
+	t.Run("check", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("mgmt-version", "1.3\n")
+		r.state("cell-versions", "dev-cell-1 1.3\ndev-cell-2 1.1\n")
+		_, errOut, code := r.run("gate-m10-repair.sh", nil, "--check")
+		if code != 1 || !strings.Contains(errOut, "dev-cell-2 reports the approver directory version 1.1, and mgmtd holds version 1.3") || strings.Contains(errOut, "dev-cell-1 reports") {
+			t.Fatalf("exit %d, stderr %q; want the report of dev-cell-2 only", code, errOut)
+		}
+	})
+	t.Run("check with a cell that is ahead", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("mgmt-version", "1.3\n")
+		r.state("cell-versions", "dev-cell-1 1.4\ndev-cell-2 1.3\n")
+		if _, errOut, code := r.run("gate-m10-repair.sh", nil, "--check"); code != 0 {
+			t.Fatalf("exit %d, stderr %q; want a pass", code, errOut)
+		}
+	})
+	t.Run("check with no directory at mgmtd", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("cell-versions", "dev-cell-1 none\ndev-cell-2 none\n")
+		if _, errOut, code := r.run("gate-m10-repair.sh", nil, "--check"); code != 0 {
+			t.Fatalf("exit %d, stderr %q; want a pass", code, errOut)
+		}
+	})
+}
+
+// TestGateM10RepairUnserved: an expired operation that no served set used is information in --check, as in gate-m8-repair.sh, and the repair closes it.
+func TestGateM10RepairUnserved(t *testing.T) {
+	t.Parallel()
+	r := newRepairM10Rig(t)
+	r.state("ops", "0123456789abcdef0123456789abcdef expired false\n")
+	_, errOut, code := r.run("gate-m10-repair.sh", nil, "--check")
+	if code != 0 || !strings.Contains(errOut, "info: the operation 0123456789abcdef0123456789abcdef expired and was never served") {
+		t.Fatalf("exit %d, stderr %q; want a pass with an info line", code, errOut)
+	}
+	if _, errOut, code := r.run("gate-m10-repair.sh", nil); code != 0 || !strings.Contains(r.calls(), "mgmt -- op close 0123456789abcdef0123456789abcdef") {
+		t.Fatalf("exit %d, stderr %s; want the operation closed", code, errOut)
+	}
+}
+
+// TestGateM10RepairAddNeedsApprover: step 3 needs POC_APPROVER too. Without it the script exits with status 3 before any proposal.
+func TestGateM10RepairAddNeedsApprover(t *testing.T) {
+	t.Parallel()
+	r := newRepairM10Rig(t)
+	r.write("build/gate/m10-removed", "approver-c\n")
+	r.state("dir-ids", "approver-a approver-b\n")
+	_, errOut, code := r.run("gate-m10-repair.sh", nil)
+	if code != 3 || strings.Contains(r.calls(), "propose") || !strings.Contains(errOut, "POC_APPROVER") {
+		t.Fatalf("exit %d, stderr %q; want exit 3 that names POC_APPROVER", code, errOut)
+	}
+	r = newRepairM10Rig(t)
+	r.write("build/gate/m10-removed", "approver-c\n")
+	r.state("dir-ids", "approver-a approver-b\n")
+	r.state("propose-fail", "")
+	if _, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver}); code == 0 || !strings.Contains(errOut, "mgmtd holds a pending directory") {
+		t.Fatalf("exit %d, stderr %q; want the cause of the failed proposal", code, errOut)
+	}
 }

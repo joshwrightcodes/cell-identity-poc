@@ -58,6 +58,19 @@ func TestStatusApproversFields(t *testing.T) {
 			}
 		}
 	})
+	t.Run("a pending directory", func(t *testing.T) {
+		t.Parallel()
+		plane := healthyPlane(func(m map[string]any) {
+			m["approvers"] = dirVersion(1, 3)
+			m["approversAdoptedAt"] = timeAgo(time.Hour)
+			m["pendingApprovers"] = dirVersion(1, 4)
+			m["cells"] = []any{planeCell("dev-cell-1", map[string]any{"approvers": dirVersion(1, 3)}), planeCell("dev-cell-2", map[string]any{"approvers": dirVersion(1, 3)})}
+		})
+		byName, _, _, _ := runStatus(t, "STUB_MGMT_STATUS="+plane)
+		if v, _ := mgmtField(byName)["pendingApprovers"].(map[string]any); v["counter"] != float64(4) {
+			t.Errorf("pendingApprovers = %v, want 1.4", mgmtField(byName)["pendingApprovers"])
+		}
+	})
 	t.Run("no directory", func(t *testing.T) {
 		t.Parallel()
 		byName, _, _, code := runStatus(t)
@@ -87,7 +100,7 @@ func TestStatusApproversConditions(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		plane func() string // built when the case runs, because its times are ages from that moment
-		want  []string // empty: the run passes
+		want  []string      // empty: the run passes
 		deny  []string
 	}{
 		{name: "every cell at the version of mgmtd", plane: func() string { return approverPlane(time.Hour, dirVersion(1, 3), dirVersion(1, 3), nil) }},
@@ -96,16 +109,43 @@ func TestStatusApproversConditions(t *testing.T) {
 		{name: "a cell that holds no directory right after the adoption", plane: func() string { return approverPlane(time.Minute, dirVersion(1, 3), nil, nil) },
 			want: []string{"dev-cell-2 reports no approver directory"}},
 		{name: "a cell one change behind for 11 minutes", plane: func() string { return approverPlane(11*time.Minute, dirVersion(1, 3), dirVersion(1, 2), nil) },
-			want: []string{"dev-cell-2 holds approver directory version 1.2", "since", "more than 10 minutes", "delete configmap approval-state", "CELL=dev-cell-2 mise run cell:restart"}},
+			want: []string{"dev-cell-2 holds approver directory version 1.2", "since", "more than 10 minutes"}},
 		{name: "a cell one epoch behind for 11 minutes", plane: func() string { return approverPlane(11*time.Minute, dirVersion(1, 3), dirVersion(0, 9), nil) },
 			want: []string{"dev-cell-2 holds approver directory version 0.9"}},
+		{name: "a cell one change behind for 11 minutes gets no delete advice", plane: func() string { return approverPlane(11*time.Minute, dirVersion(1, 3), dirVersion(1, 2), nil) },
+			want: []string{"catches up on its next record frame", "approvers_refused", "mise run gate:m10:repair"}, deny: []string{"delete configmap", "drops the held floor"}},
+		{name: "a cell nine changes behind", plane: func() string {
+			return healthyPlane(func(m map[string]any) {
+				m["approvers"] = dirVersion(1, 12)
+				m["approversAdoptedAt"] = timeAgo(11 * time.Minute)
+				m["cells"] = []any{planeCell("dev-cell-1", map[string]any{"approvers": dirVersion(1, 12)}), planeCell("dev-cell-2", map[string]any{"approvers": dirVersion(1, 3)})}
+			})
+		}, want: []string{"more than 8 changes behind", "drops the held floor", "delete configmap approval-state", "CELL=dev-cell-2 mise run cell:restart"}, deny: []string{"catches up"}},
+		{name: "a cell eight changes behind", plane: func() string {
+			return healthyPlane(func(m map[string]any) {
+				m["approvers"] = dirVersion(1, 11)
+				m["approversAdoptedAt"] = timeAgo(11 * time.Minute)
+				m["cells"] = []any{planeCell("dev-cell-1", map[string]any{"approvers": dirVersion(1, 11)}), planeCell("dev-cell-2", map[string]any{"approvers": dirVersion(1, 3)})}
+			})
+		}, want: []string{"catches up on its next record frame"}, deny: []string{"delete configmap"}},
+		{name: "mgmtd holds no directory and a cell holds one", plane: func() string {
+			return healthyPlane(func(m map[string]any) {
+				m["cells"] = []any{planeCell("dev-cell-1", map[string]any{"approvers": dirVersion(1, 3)}), planeCell("dev-cell-2", nil)}
+			})
+		}, want: []string{"dev-cell-1 holds approver directory version 1.3, and mgmtd holds none", "mise run approvers -- restore"}},
 		{name: "a cell one change behind for 5 minutes", plane: func() string { return approverPlane(5*time.Minute, dirVersion(1, 3), dirVersion(1, 2), nil) }, deny: []string{"approver directory"}},
 		{name: "a cell ahead of mgmtd", plane: func() string { return approverPlane(time.Hour, dirVersion(1, 3), dirVersion(1, 4), nil) }, deny: []string{"approver directory"}},
-		{name: "a lagging cell with no status for 5 minutes", plane: func() string { return approverPlane(time.Hour, dirVersion(1, 3), dirVersion(1, 1), map[string]any{"lastStatusAt": timeAgo(5 * time.Minute)}) },
+		{name: "a lagging cell with no status for 5 minutes", plane: func() string {
+			return approverPlane(time.Hour, dirVersion(1, 3), dirVersion(1, 1), map[string]any{"lastStatusAt": timeAgo(5 * time.Minute)})
+		},
 			want: []string{"no status from the celld of dev-cell-2"}, deny: []string{"approver directory"}},
-		{name: "a cell with no directory and no status for 5 minutes", plane: func() string { return approverPlane(time.Hour, dirVersion(1, 3), nil, map[string]any{"lastStatusAt": timeAgo(5 * time.Minute)}) },
+		{name: "a cell with no directory and no status for 5 minutes", plane: func() string {
+			return approverPlane(time.Hour, dirVersion(1, 3), nil, map[string]any{"lastStatusAt": timeAgo(5 * time.Minute)})
+		},
 			want: []string{"no status from the celld of dev-cell-2"}, deny: []string{"approver directory"}},
-		{name: "an unbound lagging cell", plane: func() string { return approverPlane(time.Hour, dirVersion(1, 3), dirVersion(1, 1), map[string]any{"bound": false}) },
+		{name: "an unbound lagging cell", plane: func() string {
+			return approverPlane(time.Hour, dirVersion(1, 3), dirVersion(1, 1), map[string]any{"bound": false})
+		},
 			want: []string{"dev-cell-2 is not bound"}, deny: []string{"approver directory"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

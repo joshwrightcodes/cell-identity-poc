@@ -315,7 +315,7 @@ description = "Run the M10 end-to-end tests: approvals for cell sets, the signed
 run = "scripts/gate.sh m10"
 
 [tasks."gate:m10:repair"]
-description = "Repair what a gate:m10 run left: heal the cuts that a test recorded, put back a forced or a removed approver, close the expired operations, publish the hydrated set of each target in build/gate/m10-targets, remove a guard pause and delete the namespaces m10-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
+description = "Repair what a gate:m10 run left: heal every cut of the partition tool, restore a forced directory, drop a pending one, add a removed approver again, close the expired operations, write back a raised floor, publish the hydrated set of each target in build/gate/m10-targets, remove a guard pause and delete the namespaces m10-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
 run = "scripts/gate-m10-repair.sh"
 
 [tasks."gate:m15"]
