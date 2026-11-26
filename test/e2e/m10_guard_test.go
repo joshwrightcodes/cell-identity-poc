@@ -150,11 +150,12 @@ func m10Restored(logs, foreign, want string) []logLine {
 	})
 }
 
-// m10RestoreCount sums the counter of root restores for the cluster. A cluster with no series has made no restore.
+// m10RestoreCount returns the restores of the cluster that the last 5 minutes hold, with the first event of a series counted, as the rule does.
 func m10RestoreCount(t *testing.T, cluster string) float64 {
 	t.Helper()
+	sel := fmt.Sprintf(`bundle_root_restores_total{outcome="restored",k8s_cluster_name=%q}`, cluster)
 	sum := 0.0
-	for _, s := range promSamples(t, fmt.Sprintf(`bundle_root_restores_total{outcome="restored",k8s_cluster_name=%q}`, cluster)) {
+	for _, s := range promSamples(t, fmt.Sprintf(`sum((%[1]s unless %[1]s offset 5m) or increase(%[1]s[5m]))`, sel)) {
 		sum += s.last
 	}
 	return sum
@@ -192,7 +193,6 @@ func m10RootMoved(t *testing.T, target string) {
 	ns := m8StateNamespace(target)
 
 	foreign := m10ForeignRoot(t, signed)
-	before := m10RestoreCount(t, target)
 	m10MoveTag(t, store, foreign)
 	if got := m10TagAt(t, store); got != foreign.Digest {
 		t.Fatalf("the tag resolves to %s after the move, want %s", got, foreign.Digest)
@@ -218,9 +218,9 @@ func m10RootMoved(t *testing.T, target string) {
 		if len(lines) != 1 {
 			t.Errorf("the log of %s holds %d root_tag_restored lines with seen %s and want %s, want 1:\n%s", target, len(lines), foreign.Digest, signed.digest, lastLines(logs, 5))
 		}
-		waitFor(t, "bundle.root.restores of "+target+" to rise above "+fmt.Sprint(before), 5*time.Minute, func() (bool, string) {
+		waitFor(t, "bundle.root.restores of "+target+" to rise", 5*time.Minute, func() (bool, string) {
 			n := m10RestoreCount(t, target)
-			return n > before, fmt.Sprintf("counter %v", n)
+			return n > 0, fmt.Sprintf("restores %v", n)
 		})
 	})
 
@@ -234,16 +234,7 @@ func m10RootMoved(t *testing.T, target string) {
 		if _, err := kubectl(t, target, "", "-n", ns, "annotate", "configmap", "bundle-state", "cell.poc.internal/root-guard=paused", "--overwrite"); err != nil {
 			t.Fatalf("pause the guard of %s: %v", target, err)
 		}
-		t.Cleanup(func() {
-			unpause()
-			end := time.Now().Add(5 * time.Minute)
-			for m10TagAt(t, store) != signed.digest && time.Now().Before(end) {
-				time.Sleep(5 * time.Second)
-			}
-			if got := m10TagAt(t, store); got != signed.digest {
-				t.Errorf("the guard of %s left the tag at %s after the pause ended, want %s", target, got, signed.digest)
-			}
-		})
+		t.Cleanup(unpause)
 		other := m10ForeignRoot(t, signed)
 		start := time.Now()
 		m10MoveTag(t, store, other)
@@ -256,6 +247,14 @@ func m10RootMoved(t *testing.T, target string) {
 		if lines := m10Restored(logs, other.Digest, signed.digest); len(lines) != 0 {
 			t.Errorf("the guard of %s restored the tag while it was paused:\n%s", target, lastLines(logs, 5))
 		}
+	})
+
+	// The pause ended with the subtest above, so the guard puts the signed root back.
+	t.Run("unpaused", func(t *testing.T) {
+		m15Within(t, "UNPAUSED_SECONDS", "the guard of "+target+" to put the signed root back after the pause", time.Now(), 5*time.Minute, func() (bool, string) {
+			got := m10TagAt(t, store)
+			return got == signed.digest, "tag " + got
+		})
 	})
 }
 

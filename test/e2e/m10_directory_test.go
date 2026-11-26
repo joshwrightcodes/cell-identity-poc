@@ -127,11 +127,22 @@ func m10EnsureApprover(t *testing.T, id string, cells []string) {
 	for m10CellsAt(t, cells, mgmtStatus(t).Approvers) != "" && time.Now().Before(end) {
 		time.Sleep(5 * time.Second)
 	}
+	st := mgmtStatus(t)
 	for _, c := range cells {
-		if lag := m10CellsAt(t, []string{c}, mgmtStatus(t).Approvers); lag != "" {
-			t.Logf("%s: recover the cell", lag)
-			m10RecoverCell(t, c)
+		lag := m10CellsAt(t, []string{c}, st.Approvers)
+		if lag == "" {
+			continue
 		}
+		bound := false
+		for _, cs := range st.Cells {
+			bound = bound || (cs.Name == c && cs.Bound)
+		}
+		if !bound {
+			t.Errorf("%s is not bound, so the test does not recover it: %s", c, lag)
+			continue
+		}
+		t.Errorf("%s. The recovery deletes ConfigMap approval-state of %s and with it the floor of the cell", lag, c)
+		m10RecoverCell(t, c)
 	}
 	if !m10Holds(m10View(t), id) {
 		t.Errorf("the directory of mgmtd lacks %s after the restore", id)
@@ -289,7 +300,7 @@ func TestM10DirectoryFirstOnReconnect(t *testing.T) {
 	m8WaitNoOpen(t, target)
 	comps := m10Change(t, target, "app")
 	res := m10Sign(t, target, comps, m10Author, false)
-	m10Attach(t, target, comps, res)
+	m10PushRoot(t, target, comps, res)
 	m10Mark(t, "m10-removed", m10Removed)
 
 	cut := cutLink(t, target, spireCluster, "both", 10*time.Minute)
@@ -301,6 +312,7 @@ func TestM10DirectoryFirstOnReconnect(t *testing.T) {
 	if !p.Served {
 		t.Fatalf("the approval of %s did not serve the set of %s: waiting %q", m10Removed, target, p.Waiting)
 	}
+	m10Cosign(t, target)
 	waitFor(t, "the gateway to queue the set for "+target, 2*time.Minute, func() (bool, string) {
 		s := gwStatus(t)
 		return s.Queued[target] > 0, fmt.Sprintf("queued %v", s.Queued)
@@ -317,6 +329,9 @@ func TestM10DirectoryFirstOnReconnect(t *testing.T) {
 		t.Fatalf("%s reports the new directory %s during the cut", target, m10Version(got))
 	}
 	cut.Heal(t)
+	if !cut.healed {
+		t.Fatalf("the cut %s of %s is not healed", cut.Tag, target)
+	}
 	healed := time.Now()
 
 	t.Run("directory_first", func(t *testing.T) {

@@ -280,13 +280,18 @@ func m10Result(t *testing.T, target, opID string) *op.Result {
 	return m8Wait(t, target, opID, m8SetWait).Result
 }
 
-// m10Attach pushes the root of the set to the mirror, and attaches the Sigstore bundle of the set that mgmtd holds, so that a cell can apply
-// the set. It needs the set signed, pending or not, and it fails the test when the root differs from the root that mgmtd signed.
-func m10Attach(t *testing.T, target string, comps []bundle.Component, res mgmtapi.BundleSignResult) {
+// m10PushRoot pushes the root of the set to the mirror, and fails the test when it differs from the root that mgmtd signed.
+func m10PushRoot(t *testing.T, target string, comps []bundle.Component, res mgmtapi.BundleSignResult) {
 	t.Helper()
 	if pushed := m8PushRoot(t, target, comps); pushed != res.RootDigest {
 		t.Fatalf("the root that bundlectl pushed for %s (%s) differs from the root that mgmtd signed (%s)", target, pushed, res.RootDigest)
 	}
+}
+
+// m10Cosign attaches the Sigstore bundle of the last served set of the target. mgmtd answers for the last served set, and a pending set has no
+// operation, so the call goes after the approval that served the set. The bundle holds the signature of mgmtd only.
+func m10Cosign(t *testing.T, target string) {
+	t.Helper()
 	if err := m8AttachCosign(t, target); err != nil {
 		t.Fatal(err)
 	}
@@ -313,6 +318,11 @@ func m10Change(t *testing.T, target, kind string) []bundle.Component {
 	}
 	switch kind {
 	case "app":
+		// A marker of an earlier applied set is replaced, so that the bundle holds one object of that name.
+		objs = slices.DeleteFunc(objs, func(o map[string]any) bool {
+			meta, _ := o["metadata"].(map[string]any)
+			return o["kind"] == "ConfigMap" && meta["name"] == "m10-marker"
+		})
 		objs = append(objs, m8Objects(t, []byte(m8Marker("m10-marker", "m10-"+run)))...)
 	case "platform":
 		if len(objs) == 0 {
@@ -400,7 +410,11 @@ func m10AlertProof(t *testing.T, creds, title, label string, fire, clear func(v 
 		for {
 			m15Push(t, series(v), start)
 			if done(m15Alerts(t, creds)) {
-				return time.Since(began)
+				d := time.Since(began)
+				if m15Late(d, bound) {
+					t.Fatalf("the rule %q showed its %s for %s after %s, over the limit of %s", title, what, v, d.Round(time.Second), bound)
+				}
+				return d
 			}
 			if time.Since(began) > bound {
 				t.Fatalf("the rule %q did not %s for %s within %s", title, what, v, bound)

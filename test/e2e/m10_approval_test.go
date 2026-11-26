@@ -89,7 +89,7 @@ func m10RunApproval(t *testing.T, target string, c m10Approval) {
 	applied := c.reason == ""
 	res := m10Sign(t, target, comps, author, false)
 	if applied {
-		m10Attach(t, target, comps, res)
+		m10PushRoot(t, target, comps, res)
 	}
 	before := m8Snapshot(t, target)
 	var last string
@@ -105,6 +105,9 @@ func m10RunApproval(t *testing.T, target string, c m10Approval) {
 		last = p.OpID
 		if applied && !p.Served {
 			t.Fatalf("the approval of %s did not serve the set: waiting %q", a.id, p.Waiting)
+		}
+		if applied {
+			m10Cosign(t, target)
 		}
 	}
 	if applied {

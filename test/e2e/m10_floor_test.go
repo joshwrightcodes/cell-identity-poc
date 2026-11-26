@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +35,27 @@ func m10FloorRead(t *testing.T, cell string) bundle.Version {
 	return f.Floor
 }
 
-// m10FloorWrite writes the floor into ConfigMap approval-state, as a writer of the ConfigMap can. celld reads the file at its start.
-func m10FloorWrite(t *testing.T, cell string, v bundle.Version) {
+// m10CelldScale sets the replicas of celld in the cell, and when it scales to 0 waits until no pod of celld is left.
+func m10CelldScale(t *testing.T, cell string, replicas int) {
+	t.Helper()
+	if _, err := kubectl(t, cell, "", "-n", celldNamespace, "scale", "deployment/"+celldDeployment, fmt.Sprintf("--replicas=%d", replicas)); err != nil {
+		t.Fatalf("scale celld of %s to %d: %v", cell, replicas, err)
+	}
+	if replicas == 0 {
+		waitFor(t, "no celld pod in "+cell, 3*time.Minute, func() (bool, string) {
+			out, err := kubectl(t, cell, "", "-n", celldNamespace, "get", "pods", "-l", "app.kubernetes.io/name="+celldDeployment, "-o", "name")
+			return err == nil && strings.TrimSpace(out) == "", out
+		})
+		return
+	}
+	if _, err := kubectl(t, cell, "", "-n", celldNamespace, "rollout", "status", "deployment/"+celldDeployment, "--timeout=300s"); err != nil {
+		t.Fatalf("wait for celld of %s: %v", cell, err)
+	}
+}
+
+// m10FloorPatch writes the floor into ConfigMap approval-state, as a writer of the ConfigMap can. A running celld keeps the higher floor in memory
+// and writes it back (approvestore prepare and flush on each Held and Floor call), so the caller writes only while no celld pod runs.
+func m10FloorPatch(t *testing.T, cell string, v bundle.Version) {
 	t.Helper()
 	raw := m10JSONBody(t, map[string]any{"floor": v})
 	patch := m10JSONBody(t, map[string]any{"data": map[string]string{"floor.json": raw}})
@@ -44,21 +64,28 @@ func m10FloorWrite(t *testing.T, cell string, v bundle.Version) {
 	}
 }
 
-// m10FloorRestore records the floor of the cell in build/gate/m10-floors, and registers the write back in t.Cleanup: the floor goes back to the
-// ConfigMap, celld restarts and reads it, and the ConfigMap is read again before the marker goes. The engine never lowers a floor itself.
+// m10FloorSet writes the floor with celld scaled to 0, scales celld back to 1, waits for the rollout, and reads the floor again.
+func m10FloorSet(t *testing.T, cell string, v bundle.Version) error {
+	t.Helper()
+	m10CelldScale(t, cell, 0)
+	m10FloorPatch(t, cell, v)
+	m10CelldScale(t, cell, 1)
+	if got := m10FloorRead(t, cell); got != v {
+		return fmt.Errorf("the floor of %s is %s after the write, want %s", cell, m10Version(got), m10Version(v))
+	}
+	return nil
+}
+
+// m10FloorRestore records the floor of the cell in build/gate/m10-floors, and registers the write back in t.Cleanup: celld scales to 0, the floor
+// goes back to the ConfigMap, celld scales to 1, and the ConfigMap is read again before the marker goes. The engine never lowers a floor itself.
 func m10FloorRestore(t *testing.T, cell string) {
 	t.Helper()
 	was := m10FloorRead(t, cell)
 	line := cell + " " + m10Version(was)
 	m10Mark(t, "m10-floors", line)
 	t.Cleanup(func() {
-		m10FloorWrite(t, cell, was)
-		if out, err := miseRun(t, 5*time.Minute, []string{"CELL=" + cell}, "cell:restart"); err != nil {
-			t.Errorf("restart celld of %s so that it reads the floor: %v\n%s", cell, err, out)
-			return
-		}
-		if got := m10FloorRead(t, cell); got != was {
-			t.Errorf("the floor of %s is %s after the restore, want %s", cell, m10Version(got), m10Version(was))
+		if err := m10FloorSet(t, cell, was); err != nil {
+			t.Errorf("%v", err)
 			return
 		}
 		m10Unmark(t, "m10-floors", line)
@@ -72,11 +99,12 @@ func m10ApplyApproved(t *testing.T, target string, raiseFloor bool) (mgmtapi.Bun
 	m8WaitNoOpen(t, target)
 	comps := m10Change(t, target, "app")
 	res := m10Sign(t, target, comps, m10Author, raiseFloor)
-	m10Attach(t, target, comps, res)
+	m10PushRoot(t, target, comps, res)
 	p := m10ApproveAs(t, target, "approver-c", res)
 	if !p.Served {
 		t.Fatalf("the approval of approver-c did not serve the set of %s: waiting %q", target, p.Waiting)
 	}
+	m10Cosign(t, target)
 	tb := m8Wait(t, target, p.OpID, m8SetWait)
 	m8WantResult(t, tb.Result, op.OutcomeApplied, "", "*")
 	if t.Failed() {
@@ -127,8 +155,12 @@ func TestM10Floor(t *testing.T) {
 		}
 		above := good.Good[0].Version
 		above.Counter += 1000
-		m10FloorWrite(t, cell, above)
+		// celld stays down while the floor is raised, so that the engine never takes it into memory.
+		m10CelldScale(t, cell, 0)
+		m10FloorPatch(t, cell, above)
 		out, err := m8Command(t, 10*time.Minute, "", "run", "bundle", "--", "repair", "--target", cell)
+		m10FloorPatch(t, cell, want)
+		m10CelldScale(t, cell, 1)
 		if err == nil {
 			t.Errorf("bundle -- repair of %s succeeded with good[0] at %s below the floor %s:\n%s", cell, m10Version(good.Good[0].Version), m10Version(above), out)
 			return

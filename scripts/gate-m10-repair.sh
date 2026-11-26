@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Repair what a gate:m10 run can leave behind. The M10 tests cut links, force a directory, remove an approver, raise a floor, lower the mark of a
-# bundle state, move the root tag and sign sets that stay open, and they run probe objects in namespaces m10-<name>. The script
+# bundle state, move the root tag and sign sets that stay open, and they put probe objects (a marker ConfigMap with the e2e label) in apps-sample, and in a namespace m10-<name> when a test makes one. The script
 #   1. heals every cut of the partition tool (scripts/partition.sh heal --all), because a M10 test cuts a link with the helpers of M9;
 #   2. when build/gate/m10-forced exists (a test writes it before it forces a directory into mgmtd), runs mise run approvers -- restore, which restores
 #      the newest adopted directory, and removes the marker. When mgmtd holds a pending directory, which an interrupted change leaves, it posts the
@@ -10,11 +10,13 @@
 #      Then it waits until each bound cell with a recent status reports the version of mgmtd (GATE_M10_DIRECTORY_WAIT, default 180 s);
 #   4. closes each bundle.apply operation that expired with no final result (mise run mgmt -- op close), and waits until no operation is open;
 #   5. writes the floor back for each line of build/gate/m10-floors (<target> <epoch>.<counter>, the floor before a test raised it) into ConfigMap
-#      approval-state of the target and restarts celld, which reads the ConfigMap at start. The engine never lowers a floor, so only this step does;
+#      approval-state of the target. A running celld keeps the higher floor and writes it back, so the step scales celld to 0, waits until no pod
+#      is left, patches the ConfigMap, scales celld to 1, waits for the rollout and reads the floor again. The engine never lowers a floor, so only
+#      this step does;
 #   6. publishes the hydrated set of each target in build/gate/m10-targets (one cluster on each line, written before a test lowers the mark of its bundle
 #      state or signs a set for it), as POC_APPROVER, so that the version rises above a mark that a test lowered. It removes the file when every publish ended;
 #   7. removes the annotation cell.poc.internal/root-guard from ConfigMap bundle-state of each target, which the break glass of the root guard sets;
-#   8. deletes each namespace m10-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
+#   8. deletes each namespace m10-<name> that a test made, with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   9. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
 # It touches no object without the label and none with another prefix. It is safe to run again.
 #
@@ -278,15 +280,25 @@ for id in $ids; do
 done
 
 # Step 5: the floors that a test raised.
+celld_scale() { kubectl --context "kind-$1" -n cell-identity-system scale deployment/celld --replicas="$2" >/dev/null; }
 ids="$(crumb_floors)" || exit 1
 if [[ -n "$ids" ]]; then
   while read -r target version; do
     [[ -n "$target" ]] || continue
     log "writing the floor $version back into the approval state of $target"
+    # A running celld keeps the higher floor in memory and writes it back to the ConfigMap, so the write happens while no celld pod runs.
+    celld_scale "$target" 0 || die "could not scale celld of $target to 0"
+    kubectl --context "kind-$target" -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s >/dev/null \
+      || die "a celld pod of $target is still there after 120s, so the floor stays as it is"
+    want="$(jq -nc --arg v "$version" '{floor: {epoch: ($v | split(".")[0] | tonumber), counter: ($v | split(".")[1] | tonumber)}}')"
     kubectl --context "kind-$target" -n cell-ops-system patch configmap approval-state --type=merge \
-      -p "$(jq -nc --arg v "$version" '{data: {"floor.json": ({floor: {epoch: ($v | split(".")[0] | tonumber), counter: ($v | split(".")[1] | tonumber)}} | tojson)}}')" >/dev/null \
+      -p "$(jq -nc --arg f "$want" '{data: {"floor.json": $f}}')" >/dev/null \
       || die "could not write the floor of $target"
-    CELL="$target" mise run cell:restart >/dev/null || die "CELL=$target mise run cell:restart failed, so celld does not read the floor"
+    celld_scale "$target" 1 || die "could not scale celld of $target to 1"
+    kubectl --context "kind-$target" -n cell-identity-system rollout status deployment/celld --timeout=300s >/dev/null \
+      || die "celld of $target is not Ready after 300s"
+    got="$(kubectl --context "kind-$target" -n cell-ops-system get configmap approval-state -o 'jsonpath={.data.floor\.json}')" || die "could not read the floor of $target"
+    [[ "$(jq -c '.floor' <<<"$got")" == "$(jq -c '.floor' <<<"$want")" ]] || die "the floor of $target is $got after the write, want $want"
   done <<<"$ids"
   rm -f "$floors"
 fi

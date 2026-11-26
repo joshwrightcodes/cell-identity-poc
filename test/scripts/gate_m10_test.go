@@ -291,7 +291,14 @@ case " $* " in
     done ;;
   *" get configmap bundle-state "*) cat "$d/guard-$ctx" 2>/dev/null; exit 0 ;;
   *" annotate configmap bundle-state cell.poc.internal/root-guard- "*) rm -f "$d/guard-$ctx" ;;
-  *" patch configmap approval-state "*) ;;
+  *" patch configmap approval-state "*)
+    prev=""
+    for a in "$@"; do
+      [[ "$prev" == -p ]] && jq -r '.data["floor.json"]' <<<"$a" >"$d/floor-$ctx"
+      prev="$a"
+    done ;;
+  *" get configmap approval-state "*) cat "$d/floor-$ctx" 2>/dev/null; exit 0 ;;
+  *" scale deployment/celld "*|*" wait --for=delete pod "*|*" rollout status deployment/celld "*) ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac
 `
@@ -331,7 +338,7 @@ func (r *m9Rig) m10Traces() {
 }
 
 // m10Mutations are the call log parts of a repair that changes something.
-var m10Mutations = []string{"partition heal", "approvers -- restore", "approvers -- propose", "approvers restore", "patch configmap", "cell:restart", "mgmt -- op close", "bundle -- publish", "annotate configmap", "delete namespace"}
+var m10Mutations = []string{"partition heal", "approvers -- restore", "approvers -- propose", "approvers restore", "patch configmap", "scale deployment", "cell:restart", "mgmt -- op close", "bundle -- publish", "annotate configmap", "delete namespace"}
 
 // TestGateM10RepairOrder: gate-m10-repair.sh heals every cut, restores a forced directory, adds a removed approver again, closes the expired operations and
 // waits for the open one, publishes each recorded target as POC_APPROVER, removes a guard pause, deletes the m10- namespaces and runs harness:status, in that
@@ -357,7 +364,7 @@ func TestGateM10RepairOrder(t *testing.T) {
 	d2 := callAt(calls, "kind-dev-cp", "delete namespace m10-ef34ab")
 	status := callAt(calls, "mise run harness:status")
 	floor := callAt(calls, "kind-dev-cell-1 -n cell-ops-system patch configmap approval-state")
-	restart := callAt(calls, "mise run cell:restart", "cell=dev-cell-1")
+	restart := callAt(calls, "kind-dev-cell-1 -n cell-identity-system scale deployment/celld --replicas=1")
 	order := []int{heal, restore, dropPending, propose, closeOp, lastList, floor, restart, publish, annotate, d1, status}
 	for i := range order {
 		if order[i] < 0 || (i > 0 && order[i] < order[i-1]) {
@@ -784,9 +791,13 @@ func TestGateM10RepairFloors(t *testing.T) {
 		if patch < 0 {
 			patch = callAt(calls, "kind-dev-cell-1 -n cell-ops-system patch configmap approval-state", "counter")
 		}
-		restart, publish := callAt(calls, "mise run cell:restart", "cell=dev-cell-1"), callAt(calls, "mise run bundle -- publish --target dev-cell-1")
-		if code != 0 || patch < 0 || restart < patch || publish < restart || r.exists("build/gate/m10-floors") {
-			t.Fatalf("exit %d, stderr %s, calls %s; want the floor, the restart and then the publish, and no file", code, errOut, calls)
+		down := callAt(calls, "kind-dev-cell-1 -n cell-identity-system scale deployment/celld --replicas=0")
+		gone := callAt(calls, "kind-dev-cell-1 -n cell-identity-system wait --for=delete pod")
+		restart := callAt(calls, "kind-dev-cell-1 -n cell-identity-system scale deployment/celld --replicas=1")
+		ready := callAt(calls, "kind-dev-cell-1 -n cell-identity-system rollout status deployment/celld")
+		publish := callAt(calls, "mise run bundle -- publish --target dev-cell-1")
+		if code != 0 || down < 0 || gone < down || patch < gone || restart < patch || ready < restart || publish < ready || r.exists("build/gate/m10-floors") {
+			t.Fatalf("exit %d, stderr %s, calls %s; want scale to 0, wait, the floor, scale to 1, the rollout and then the publish, and no file", code, errOut, calls)
 		}
 		if !strings.Contains(calls, "epoch") || !strings.Contains(calls, "floor.json") {
 			t.Errorf("the patch carries no floor.json with an epoch:\n%s", calls)
