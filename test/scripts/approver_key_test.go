@@ -51,6 +51,25 @@ func fakeFail(out io.Writer, msg string) int {
 	return 1
 }
 
+// fakeReorder returns the directory envelope with the same value in other bytes: the keys of the payload in alphabetical order, signed
+// by the key of mgmtd. The approver signatures do not carry over.
+func fakeReorder(env []byte, key ed25519.PrivateKey) []byte {
+	body, _, err := record.Signatures(env, approve.DirectoryPayloadType)
+	if err != nil {
+		return env
+	}
+	var v map[string]any
+	if json.Unmarshal(body, &v) != nil {
+		return env
+	}
+	b, _ := json.Marshal(v)
+	out, err := record.SignEnvelopeAs(approve.DirectoryPayloadType, approve.KeyIDMgmt, b, key)
+	if err != nil {
+		return env
+	}
+	return out
+}
+
 // fakeMgmt answers `approvers get`, `approvers propose` and `approvers approve --id <id>` as mgmtd does.
 func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 	dir := filepath.Join(os.Getenv("STUB_DIR"), "mgmt")
@@ -142,6 +161,9 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		if err != nil {
 			return fakeFail(out, "approvers_invalid shape")
 		}
+		if os.Getenv("STUB_PROPOSE_REORDER") != "" {
+			env = fakeReorder(env, key)
+		}
 		pending = env
 		_ = os.WriteFile(filepath.Join(dir, "pending.env"), env, 0o644)
 		return view()
@@ -170,6 +192,9 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		}
 		if _, changed, err := approve.Adopt(&cur, merged, fakeEnv, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}); err == nil && changed {
 			held, pending = merged, nil
+			if os.Getenv("STUB_ADOPT_REORDER") != "" {
+				held = fakeReorder(merged, key)
+			}
 			_ = os.WriteFile(filepath.Join(dir, "held.env"), held, 0o644)
 			_ = os.Remove(filepath.Join(dir, "pending.env"))
 		} else {

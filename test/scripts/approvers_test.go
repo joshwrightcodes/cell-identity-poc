@@ -234,6 +234,65 @@ func TestApproversProposeTwoSigners(t *testing.T) {
 	}, []string{"POC_APPROVER=approver-a"}, "--remove", "approver-c")
 }
 
+// TestApproversCacheHoldsVerifiedDirectories: the restore cache takes only a directory that this run built or proposed. show never writes it, a
+// forced directory never reaches it, and an adopted payload that differs from the proposal is not cached. The approvers refuse a pending
+// payload that has the same value as the proposal in other bytes.
+func TestApproversCacheHoldsVerifiedDirectories(t *testing.T) {
+	t.Parallel()
+	t.Run("show writes nothing, and a forced directory is not restored", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		h := r.held()
+		next := h.Directory
+		next.Version.Counter, next.PreviousSHA256 = 2, h.PayloadSHA256
+		evil, _ := apGen(t)
+		next.Approvers = append(next.Approvers, approve.Approver{ID: "zz-evil", Roles: []string{"platform"}, PublicKey: evil})
+		forced, err := approve.SignDirectory(next, approve.KeyIDMgmt, r.mgmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.stub, "mgmt", "held.env"), forced, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, errOut, code := r.runS("approvers.sh", nil, "show"); code != 0 {
+			t.Fatalf("show: exit %d\n%s\n%s", code, out, errOut)
+		}
+		if _, err := os.Stat(filepath.Join(r.build, "approvers", "directory.json")); err == nil {
+			t.Fatal("show wrote the cache")
+		}
+		r.withKubectl()
+		r.noDirectory()
+		if out, _, code := r.runS("approvers.sh", nil, "restore"); code == 0 {
+			t.Fatalf("restore took a directory from the cache of a forced view: %s", out)
+		}
+	})
+	t.Run("an adopted payload that differs from the proposal is not cached", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		out, _, code := r.runS("approvers.sh", []string{"POC_APPROVER=approver-b", "STUB_ADOPT_REORDER=1"}, "propose", "--add", "approver-d:app:"+apPubB64(t))
+		if code == 0 || !strings.Contains(out, "not the one this run proposed") {
+			t.Fatalf("exit %d, output %q, want a refusal", code, out)
+		}
+		if _, err := os.Stat(filepath.Join(r.build, "approvers", "directory.json")); err == nil {
+			t.Error("the cache holds a directory that this run did not propose")
+		}
+	})
+	t.Run("a pending payload with other bytes is signed by nobody", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		out, _, code := r.runS("approvers.sh", []string{"POC_APPROVER=approver-b", "STUB_PROPOSE_REORDER=1"}, "propose", "--add", "approver-d:app:"+apPubB64(t))
+		if code == 0 {
+			t.Fatalf("exit 0, output %q, want a refusal", out)
+		}
+		if firstCall(r.calls(), "approvers approve") >= 0 {
+			t.Errorf("an approval reached mgmtd:\n%s", strings.Join(r.calls(), "\n"))
+		}
+	})
+}
+
 // TestApproversRestoreFromCache: restore puts the cached directory back into a mgmtd that lost its state, with no cluster read. Without a cache it
 // takes the directory of the live cell with the highest version, and without both it stops.
 func TestApproversRestoreFromCache(t *testing.T) {
@@ -299,6 +358,33 @@ func TestApproversRestoreFromCache(t *testing.T) {
 		}
 		if r.cache() != compact(t, v2) {
 			t.Errorf("directory.json does not hold the restored envelope: %q", r.cache())
+		}
+	})
+	t.Run("a higher epoch wins over a higher counter", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		r.withKubectl()
+		h := r.held()
+		low := h.Directory
+		low.Version = approve.Version{Epoch: 1, Counter: 9}
+		hi := h.Directory
+		hi.Version = approve.Version{Epoch: 2, Counter: 1}
+		for cell, d := range map[string]approve.Directory{"dev-cell-1": low, "dev-cell-2": hi} {
+			env, err := approve.SignDirectory(d, approve.KeyIDMgmt, r.mgmt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(r.stub, "cells", cell+".json"), env, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.noDirectory()
+		if out, errOut, code := r.runS("approvers.sh", nil, "restore"); code != 0 {
+			t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+		}
+		if got := r.held().Directory.Version; got.Epoch != 2 {
+			t.Errorf("mgmtd holds version %+v, want epoch 2 from dev-cell-2", got)
 		}
 	})
 	t.Run("nothing to restore", func(t *testing.T) {

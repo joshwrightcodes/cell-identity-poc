@@ -8,7 +8,7 @@
 #       data, and the script keeps it in build/<target>/sigstore-<counter>.json. The script prints one JSON line for each target.
 #       For a cell, the signature carries the author POC_AUTHOR (default harness). While mgmtd holds an approver directory, it holds
 #       the set as pending. The script then pushes the root and attaches the Sigstore bundle, and approves the set as POC_APPROVER
-#       (scripts/approve.sh sign --yes). When the approval does not serve the set at once, because another operation is open, it
+#       (scripts/approve.sh sign --yes), bound to the root and the version that it signed. When the approval does not serve the set at once, because another operation is open, it
 #       asks mgmtd to serve the set every BUNDLE_WAIT_POLL seconds. Without POC_APPROVER the script prints the approve command and
 #       exits 3, and the set stays pending. A target of role cp has no approval, no author and no pending set.
 #       With --wait, it then polls mgmt -- bundle get every 10 s, for up to 15 min, until the operation of each target has a
@@ -113,11 +113,12 @@ _check() {
   [[ "${BUNDLE_CHECK_FRESH:-}" != 1 ]] || { [[ -d "$BUNDLES" ]] || die "no hydrated bundles for $CELL_NAME. Run: CELL=$CELL_NAME mise run cell:hydrate"; check_build_fresh; }
 }
 
-# approve_pending <signed answer> approves the pending set of this target as POC_APPROVER, and waits until mgmtd serves it. It prints the
+# approve_pending <root digest> <version epoch.counter> approves the pending set of this target as POC_APPROVER, and waits until mgmtd serves it. It prints the
 # operation ID. A refusal, an approval that cannot serve the set, or a deadline stops the publish.
 approve_pending() {
   local approved op end answer
-  approved="$("$here/approve.sh" sign --target "$CELL_NAME" --as "$POC_APPROVER" --yes)" \
+  # The approval binds to the set that this publish signed: its root and its version.
+  approved="$("$here/approve.sh" sign --target "$CELL_NAME" --as "$POC_APPROVER" --yes --expect-root "$1" --expect-version "$2")" \
     || die "the approval of the set of $CELL_NAME as $POC_APPROVER failed: $(jq -r '.error // empty' <<<"$approved" 2>/dev/null || true). The set stays pending. Read it with: mise run approve -- show --target $CELL_NAME"
   if [[ "$(jq -r '.served // false' <<<"$approved")" == true ]]; then
     op="$(jq -r '.opId // ""' <<<"$approved")"
@@ -177,7 +178,7 @@ _publish() {
       printf 'error: the set of %s is signed and pending, and POC_APPROVER names no approver. Approve it as an approver who is not the author: mise run approve -- sign --target %s --as <id>. For the harness, set POC_APPROVER in .envrc.local\n' "$CELL_NAME" "$CELL_NAME" >&2
       exit 3
     fi
-    op="$(approve_pending)" || exit 1
+    op="$(approve_pending "$root_digest" "$(jq -r '"\(.version.epoch).\(.version.counter)"' <<<"$signed")")" || exit 1
   fi
   jq -c --arg target "$CELL_NAME" --arg op "$op" '{target: $target, opId: $op, version, rootDigest}' <<<"$signed"
 }

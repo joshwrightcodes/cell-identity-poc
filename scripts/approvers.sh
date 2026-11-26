@@ -2,18 +2,17 @@
 # Make, read and restore the approver directory of mgmtd: mise run approvers -- init|show|propose|restore.
 #
 #   init
-#       Make the genesis directory from build/approvers/keys.env (two or three approvers: ID, roles and public key), let each approver
-#       sign it, and post it with mgmt -- approvers init. The read command of the secret manager pipes each seed once into
-#       approverctl directory sign. mgmtd refuses the genesis while it holds a directory.
+#       Make the genesis directory from build/approvers/keys.env (two or three approvers: ID, roles, public key).
+#       Let each approver sign it, and post it with mgmt -- approvers init. The read command pipes each seed once into approverctl.
+#       mgmtd refuses the genesis while it holds a directory. The cache holds the envelope that this run built.
 #   show
-#       Print the directory that mgmtd holds, and the pending change with its diff, if any. It also writes the held envelope to
-#       build/approvers/directory.json.
+#       Print the directory that mgmtd holds, and the pending change with its diff, if any. It changes nothing.
 #   propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role>
 #       Propose the next directory. The roles are platform and app, and <pub> is the standard base64 public key. The proposal is signed
 #       by POC_APPROVER and by one other approver of the directory with a key in keys.env. The removed approver never signs its own
-#       removal. The script refuses while a change is pending, and it checks that before any seed read. The approvers sign only the
-#       pending directory whose payload equals the directory that the script proposed. When mgmtd adopts the directory, the script
-#       writes it to build/approvers/directory.json.
+#       removal. The script refuses while a change is pending, and it checks that before any seed read.
+#       The approvers sign only the pending directory whose payload equals the proposal. The script writes the adopted directory to
+#       build/approvers/directory.json only when its payload equals the proposal too.
 #   restore
 #       Put the newest adopted directory back into a mgmtd that lost its state: from build/approvers/directory.json, else from the
 #       approval-state of the live cell with the highest directory version. The harness runs it after each rebuild.
@@ -69,7 +68,8 @@ cmd_init() {
   mise run approverctl -- directory assemble --envelope "$WORK/genesis.json" "${sigs[@]}" >"$WORK/genesis.env" || fail "the genesis envelope could not be assembled"
   answer="$(mise run mgmt -- approvers init <"$WORK/genesis.env")" \
     || fail "mgmtd refused the genesis directory: $(printf '%s' "$answer" | jq -r '.error // empty' 2>/dev/null || true)"
-  cache_directory "$(printf '%s' "$answer" | jq -c '.envelope')" || fail "mgmtd holds the directory, but build/approvers/directory.json could not be written"
+  # The cache holds the envelope that this run built from the signatures of the approvers.
+  cache_directory "$(jq -c . "$WORK/genesis.env")" || fail "mgmtd holds the directory, but build/approvers/directory.json could not be written"
   log "mgmtd holds the genesis directory of ${ids[*]}"
   printf '%s' "$answer" | jq -c '{initialized: true, version, approvers: [.envelope.payload | @base64d | fromjson | .approvers[].id]}'
 }
@@ -78,7 +78,6 @@ cmd_show() {
   (($# == 0)) || fail "show takes no argument"
   read_view
   [[ "$NO_DIRECTORY" == false ]] || fail "mgmtd holds no directory. Make one with: mise run approvers -- init"
-  cache_directory "$(printf '%s' "$VIEW" | jq -c '.envelope')" || fail "could not write build/approvers/directory.json"
   printf '%s' "$VIEW" | jq -c 'del(.envelope, .pending)'
   if [[ "$(printf '%s' "$VIEW" | jq -r '(.pending // null) | if . == null then "none" else "pending" end')" == pending ]]; then
     make_work
@@ -176,6 +175,9 @@ cmd_propose() {
   if [[ "$(printf '%s' "$VIEW" | jq -r '(.pending // null) | if . == null then "none" else "pending" end')" == pending ]]; then
     step "the directory is still pending after both approvals"
   fi
+  # The cache takes only the directory that the approvers signed in this run. A payload that differs from the proposal is not cached.
+  [[ "$(printf '%s' "$VIEW" | jq -r '.envelope.payload | @base64d')" == "$(cat "$WORK/change.json")" ]] \
+    || fail "mgmtd holds a directory that is not the one this run proposed, so build/approvers/directory.json is unchanged. Look at: mise run approvers -- show"
   cache_directory "$(printf '%s' "$VIEW" | jq -c '.envelope')" || fail "mgmtd holds the new directory, but build/approvers/directory.json could not be written"
   log "mgmtd holds the next directory, signed by ${signers[*]}"
   printf '%s' "$VIEW" | jq -c --arg kind "$kind" --arg signers "${signers[*]}" '{proposed: $kind, adopted: true, version, approvers: [.envelope.payload | @base64d | fromjson | .approvers[] | {id, roles}], signedBy: ($signers | split(" "))}'
@@ -196,7 +198,7 @@ cmd_restore() {
     for cell in $(sed -n 's/^SPIRE_AGENT_CELLS="\(.*\)"$/\1/p' "$ROOT/cells/dev-cp.env"); do
       raw="$(cell_directory "$cell")"
       [[ -n "$raw" ]] || continue
-      counter="$(printf '%s' "$raw" | jq -er '.payload | @base64d | fromjson | .version.counter' 2>/dev/null)" || continue
+      counter="$(printf '%s' "$raw" | jq -er '.payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter' 2>/dev/null)" || continue
       if ((counter > best)); then best="$counter"; envelope="$raw"; from="approval-state of $cell"; fi
     done
   fi

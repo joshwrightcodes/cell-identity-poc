@@ -286,6 +286,52 @@ func TestApproveShowsBeforeSign(t *testing.T) {
 	})
 }
 
+// TestApproveBindsToExpectedSet: with --expect-root and --expect-version, sign refuses any other pending set before it reads a seed, and it
+// reads the author from the signed payload.
+func TestApproveBindsToExpectedSet(t *testing.T) {
+	t.Parallel()
+	for name, args := range map[string][]string{
+		"another root":    {"--expect-root", apDigestB, "--expect-version", "1.5"},
+		"another version": {"--expect-root", apDigestA, "--expect-version", "1.6"},
+		"root only":       {"--expect-root", apDigestB},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newApproveRig(t, "mallory")
+			out, _, code := r.runS("approve.sh", nil, append([]string{"sign", "--target", "dev-cell-1", "--as", "approver-a", "--yes"}, args...)...)
+			if code == 0 || !strings.Contains(out, "nothing was signed") {
+				t.Fatalf("exit %d, output %q, want a refusal", code, out)
+			}
+			for _, bad := range []string{"secret-read", "approverctl -- sign", "bundle approve"} {
+				if firstCall(r.calls(), bad) >= 0 {
+					t.Errorf("%s ran for another set:\n%s", bad, strings.Join(r.calls(), "\n"))
+				}
+			}
+		})
+	}
+	t.Run("the expected set is approved", func(t *testing.T) {
+		t.Parallel()
+		r := newApproveRig(t, "harness")
+		if out, errOut, code := r.runS("approve.sh", nil, "sign", "--target", "dev-cell-1", "--as", "approver-a", "--yes", "--expect-root", apDigestA, "--expect-version", "1.5"); code != 0 {
+			t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+		}
+	})
+	t.Run("the author comes from the signed payload", func(t *testing.T) {
+		t.Parallel()
+		r := newApproveRig(t, "approver-a")
+		// A view that names another author does not hide the author of the payload.
+		b, err := os.ReadFile(filepath.Join(r.stub, "mgmt", "pending-dev-cell-1.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.writeMgmt("pending-dev-cell-1.json", []byte(strings.Replace(string(b), `"author":"approver-a"`, `"author":"harness"`, 1)))
+		out, _, code := r.runS("approve.sh", nil, "sign", "--target", "dev-cell-1", "--as", "approver-a", "--yes")
+		if code == 0 || !strings.Contains(out, "author") || firstCall(r.calls(), "secret-read") >= 0 {
+			t.Fatalf("exit %d, output %q, want the refusal of the author", code, out)
+		}
+	})
+}
+
 // TestApproveRefusesOwnAuthor: the author of a set never approves it. The refusal comes before the first read of the secret manager.
 func TestApproveRefusesOwnAuthor(t *testing.T) {
 	t.Parallel()

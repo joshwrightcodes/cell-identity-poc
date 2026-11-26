@@ -4,12 +4,14 @@
 #   show    --target <cell>
 #       Print what a person approves: approverctl show on the pending set. The class base is the set that the cell applied last
 #       (mgmt -- bundle get). Without an applied set every component counts as changed.
-#   sign    --target <cell> [--as <id>] [--yes] [--print-only]
-#       Show the pending set, then ask on the terminal for a yes. --yes skips the question, and a call with no terminal needs it. Then
-#       the read command of the secret manager pipes the seed of the approver into approverctl sign, and the script posts the
-#       signature with mgmt -- bundle approve. The approver is --as, or POC_APPROVER. The script refuses the author of the set.
-#       --print-only prints {"keyid","sig"} and posts nothing. For the author it only prints a note on standard error, because the
-#       approval then counts for nothing, and the tests use that signature.
+#   sign    --target <cell> [--as <id>] [--yes] [--print-only] [--expect-root <digest> --expect-version <epoch.counter>]
+#       Show the pending set, then ask on the terminal for a yes. --yes skips the question, and a call with no terminal needs it.
+#       Then the read command of the secret manager pipes the seed into approverctl sign. The script posts the signature with
+#       mgmt -- bundle approve. The approver is --as, or POC_APPROVER. The script refuses the author of the set.
+#       --expect-root and --expect-version bind the approval to one set. The script reads the root digest and the version from the
+#       signed payload, and refuses any other pending set before it reads a seed. The harness passes both.
+#       --print-only prints {"keyid","sig"} and posts nothing. For the author it only prints a note on standard error.
+#       The approval then counts for nothing, and the tests use that signature.
 #   pending [--target <cell>]...
 #       Print one JSON line for each cell: the pending set without its envelope, or pending:false.
 #
@@ -71,13 +73,15 @@ cmd_show() {
 }
 
 cmd_sign() {
-  local target="" as="" yes=0 print_only=0 id name author answer sig sigb64 reply
+  local target="" as="" yes=0 print_only=0 id name author answer sig sigb64 reply expect_root="" expect_version="" payload got_root got_version
   while (($#)); do
     case "$1" in
       --target) target="${2:-}"; shift 2 || fail "--target needs a value" ;;
       --as) as="${2:-}"; shift 2 || fail "--as needs a value" ;;
       --yes) yes=1; shift ;;
       --print-only) print_only=1; shift ;;
+      --expect-root) expect_root="${2:-}"; shift 2 || fail "--expect-root needs a value" ;;
+      --expect-version) expect_version="${2:-}"; shift 2 || fail "--expect-version needs a value" ;;
       *) fail "usage: approve.sh sign --target <cell> [--as <id>] [--yes] [--print-only]" ;;
     esac
   done
@@ -94,7 +98,17 @@ cmd_sign() {
   [[ -n "$name" ]] || fail "build/approvers/keys.env holds no key of $id. Create one with: mise run approver:create-key -- --id $id --role <role>"
   need_settings POC_SECRET_READ_CMD
   fetch_pending "$target"
-  author="$(printf '%s' "$PENDING" | jq -r '.author // ""')"
+  # The signed payload is the truth of the set. The fields that mgmtd adds to the view decide nothing.
+  payload="$(printf '%s' "$PENDING" | jq -c '.envelope.payload | @base64d | fromjson')" || fail "the pending envelope of $target holds no payload"
+  author="$(printf '%s' "$payload" | jq -r '.predicate.author // ""')"
+  if [[ -n "$expect_root" || -n "$expect_version" ]]; then
+    got_root="$(printf '%s' "$payload" | jq -r --arg n "bundles/$target/root" '[.subject[]? | select(.name == $n) | "sha256:" + .digest.sha256][0] // ""')"
+    got_version="$(printf '%s' "$payload" | jq -r '.predicate.version | "\(.epoch).\(.counter)"')"
+    [[ -z "$expect_root" || "$got_root" == "$expect_root" ]] \
+      || fail "the pending set of $target has the root '$got_root', and this approval expects '$expect_root', so nothing was signed. Another set replaced the one that was signed"
+    [[ -z "$expect_version" || "$got_version" == "$expect_version" ]] \
+      || fail "the pending set of $target has the version $got_version, and this approval expects $expect_version, so nothing was signed. Another set replaced the one that was signed"
+  fi
   if [[ "$id" == "$author" ]]; then
     if ((print_only)); then
       log "note: $id is the author of the set of $target, so mgmtd and celld refuse this approval. --print-only posts nothing"

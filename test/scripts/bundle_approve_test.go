@@ -40,7 +40,7 @@ func TestPublishCellApprovesAsConfigured(t *testing.T) {
 		callIndex(log, "run mgmt -- bundle sign --target dev-cell-1 --author gate-x | CELL=management"),
 		callIndex(log, "run bundlectl -- push-root --role cell --target dev-cell-1"),
 		callIndex(log, "run bundlectl -- attach --target dev-cell-1 --digest "+stubRootSHA),
-		callIndex(log, "approve sign --target dev-cell-1 --as approver-a --yes"),
+		callIndex(log, "approve sign --target dev-cell-1 --as approver-a --yes --expect-root "+stubRootSHA+" --expect-version 1.3"),
 		callIndex(log, "run mgmt -- bundle get --target dev-cell-1"),
 	}
 	for i, v := range order {
