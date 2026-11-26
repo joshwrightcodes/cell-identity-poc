@@ -52,13 +52,13 @@ func m10CelldScale(t *testing.T, cell string, replicas int) {
 	}
 }
 
-// m10FloorPatch writes the floor into ConfigMap approval-state, as a writer of the ConfigMap can. A running celld keeps the higher floor in memory
+// m10FloorPatch writes the floor into ConfigMap approval-state, as a writer of the ConfigMap can, under the field manager celld, the only one that cell:verify accepts on it. A running celld keeps the higher floor in memory
 // and writes it back (approvestore prepare and flush on each Held and Floor call), so the caller writes only while no celld pod runs.
 func m10FloorPatch(t *testing.T, cell string, v bundle.Version) {
 	t.Helper()
 	raw := m10JSONBody(t, map[string]any{"floor": v})
 	patch := m10JSONBody(t, map[string]any{"data": map[string]string{"floor.json": raw}})
-	if _, err := kubectl(t, cell, "", "-n", "cell-ops-system", "patch", "configmap", m10ApprovalState, "--type=merge", "-p", patch); err != nil {
+	if _, err := kubectl(t, cell, "", "-n", "cell-ops-system", "patch", "configmap", m10ApprovalState, "--type=merge", "--field-manager=celld", "-p", patch); err != nil {
 		t.Fatalf("write the floor %s of %s: %v", m10Version(v), cell, err)
 	}
 }

@@ -291,7 +291,7 @@ if [[ -n "$ids" ]]; then
     kubectl --context "kind-$target" -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s >/dev/null \
       || die "a celld pod of $target is still there after 120s, so the floor stays as it is"
     want="$(jq -nc --arg v "$version" '{floor: {epoch: ($v | split(".")[0] | tonumber), counter: ($v | split(".")[1] | tonumber)}}')"
-    kubectl --context "kind-$target" -n cell-ops-system patch configmap approval-state --type=merge \
+    kubectl --context "kind-$target" -n cell-ops-system patch configmap approval-state --type=merge --field-manager=celld \
       -p "$(jq -nc --arg f "$want" '{data: {"floor.json": $f}}')" >/dev/null \
       || die "could not write the floor of $target"
     celld_scale "$target" 1 || die "could not scale celld of $target to 1. Run: scripts/harness-replicas.sh $target cell-identity-system deployment/celld 1"
