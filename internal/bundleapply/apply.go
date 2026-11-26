@@ -1194,8 +1194,8 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 	err = a.finish(rctx, r, out, func(s *State) {
 		s.State, s.Failed = stateRolledBack, ""
 		if detail == approve.DetailFloor {
-			// No later restore may put back a root that the floor refuses.
-			s.Good = slices.DeleteFunc(s.Good, func(g Good) bool { return g.Version.Compare(floor) < 0 })
+			// good[0] was the only rollback target, so no later restore may take another root.
+			s.Good = nil
 		}
 		if moved {
 			s.Root, s.Components = good.Root, maps.Clone(good.Components)

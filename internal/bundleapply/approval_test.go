@@ -656,3 +656,40 @@ func TestRollbackFloorReadFails(t *testing.T) {
 		t.Fatalf("state = %s, tag shows a: %v", st.State, e.currentRoot() == a.root.Digest)
 	}
 }
+
+func TestRollbackRefusedByFloorLeavesNoGoodRoot(t *testing.T) {
+	e, fa, keys := approvalEnv(t)
+	a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+	wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+	e.cfg.Approvals = raiseThenFail{fa, e}
+	e.a = e.applier(e.cfg)
+	b := e.setSigned(2, std("b"), "alice", bundle.Version{Epoch: 1, Counter: 2}, keys, "approver-a")
+	if _, err := e.a.Apply(t.Context(), "opB", tTarget, b.att); err == nil {
+		t.Fatal("want an error from the failed healthy write")
+	}
+	e.gate.fail.Store(false)
+	// An older healthy set with a higher version, as after a key reset, sits behind good[0].
+	st := e.state()
+	st.Good = append(st.Good, Good{Version: bundle.Version{Epoch: 1, Counter: 10}, ContentSHA256: "old",
+		Root: Root{Digest: e.boot.root.Digest, Manifest: e.boot.root.Manifest}, Components: e.boot.digests()})
+	e.mustWriteState(st)
+	e.cfg.Approvals = fa
+	e.a = e.applier(e.cfg)
+	e.clk.Advance(time.Hour)
+	e.health = func(root, app string) (string, string) {
+		if app == "apps-sample" {
+			return "Synced", "Degraded"
+		}
+		return "Synced", "Healthy"
+	}
+	e.step()
+	wantOutcome(t, e.apply("opB", b), op.OutcomeRolledBack, op.ReasonUnhealthy, approve.DetailFloor)
+	if st := e.state(); len(st.Good) != 0 {
+		t.Fatalf("good = %+v, want none", st.Good)
+	}
+	e.seed(e.mirrorReg, "bundles/"+tTarget+"/root", e.boot.root)
+	e.seen(b.root.Digest)
+	if _, err := e.a.GuardRoot(t.Context()); err != nil || e.currentRoot() == e.boot.root.Digest {
+		t.Fatalf("the guard put back good[1]: %v", err)
+	}
+}
