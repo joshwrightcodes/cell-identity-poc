@@ -23,6 +23,7 @@ const (
 	detailNoPending   = "no_pending"
 	detailUnknown     = "unknown_approver"
 	detailPayload     = "payload"
+	detailForced      = "forced"
 	detailSignature   = "signature"
 )
 
@@ -149,11 +150,17 @@ func (t *txn) adoptDirectory(h approve.Held, forced bool) error {
 	st := &ApproverState{Envelope: slices.Clone(h.Envelope), Version: h.Directory.Version, AdoptedAt: t.now}
 	switch prev := t.st.Approvers; {
 	case forced && prev != nil:
-		st.Chain, st.Prior = prev.Chain, prev.Prior
+		st.Prior = prev.Prior
 		if st.Prior == nil {
 			saved := *prev
 			saved.Pending = nil
 			st.Prior = &saved
+		}
+		// While a force stands, records carry the chain of the prior directory and the forced
+		// envelope, so that each cell sees the forced directory and refuses it.
+		st.Chain = append(slices.Clone(st.Prior.Chain), slices.Clone(h.Envelope))
+		if n := len(st.Chain); n > directoryChainLen {
+			st.Chain = st.Chain[n-directoryChainLen:]
 		}
 	case forced:
 		st.Chain = nextChain(nil, h)
@@ -219,8 +226,17 @@ func (p *Plane) notifyApprovers() {
 	p.cbmu.Lock()
 	defer p.cbmu.Unlock()
 	if a := p.snap.Load().st.Approvers; a != nil {
-		p.cfg.OnApprovers(slices.Clone(a.Envelope))
+		p.cfg.OnApprovers(slices.Clone(pinEnvelope(a)))
 	}
+}
+
+// pinEnvelope returns the directory that the render pins for new cells: the last approved
+// directory, which is the one before the forced change while a force stands.
+func pinEnvelope(a *ApproverState) json.RawMessage {
+	if a.Prior != nil {
+		return a.Prior.Envelope
+	}
+	return a.Envelope
 }
 
 // Approvers returns the held directory, and false while the plane holds none.
@@ -285,6 +301,9 @@ func (p *Plane) ProposeApprovers(ctx context.Context, next approve.Directory, fo
 		cur, err := t.held()
 		if err != nil {
 			return err
+		}
+		if t.st.Approvers.Prior != nil {
+			return refuse(mgmtapi.ReasonApproversInvalid, detailForced)
 		}
 		if next.Env != p.cfg.Intent.Env {
 			return refuse(mgmtapi.ReasonApproversInvalid, approve.DetailEnv)

@@ -362,9 +362,15 @@ func TestProposeForceAdopts(t *testing.T) {
 	if approve.RefusalDetail(err) != approve.DetailSigners {
 		t.Fatalf("a cell adopts the forced directory: %v", err)
 	}
-	// A forced link never enters the chain that records carry: a cell would refuse the whole chain.
-	if rec := r.verifyRecord(cell1); rec.Approvers != nil {
+	// The record carries the forced envelope as its last link, so each cell sees it and refuses it.
+	rec := r.verifyRecord(cell1)
+	chain := chainOf(t, rec.Approvers)
+	if len(chain) != 1 || !bytes.Equal(chain[0], view.Envelope) {
 		t.Fatalf("the record carries %s after a force", rec.Approvers)
+	}
+	_, _, err = approve.AdoptChain(&held, [][]byte{chain[0]}, "dev", []ed25519.PublicKey{r.plane.PublicKey()})
+	if approve.RefusalDetail(err) != approve.DetailSigners {
+		t.Fatalf("a cell adopts the chain with the forced link: %v", err)
 	}
 	if a := r.plane.snap.Load().st.Approvers; a.Prior == nil || a.Prior.Version.Counter != 1 {
 		t.Fatalf("prior %+v", a.Prior)
@@ -808,18 +814,23 @@ func TestRestoreUndoesForce(t *testing.T) {
 	if v := r.plane.Status().Approvers; v.Counter != 3 {
 		t.Fatalf("held %v", v)
 	}
-	// Cells hold the directory before the force, so records keep carrying the chain up to it.
-	held := heldOf(t, genesis(t, keys))
+	// While the force stands, the record chain is the chain before it plus the forced envelope. A cell
+	// that holds the approved directory refuses it, and a cell behind it refuses the whole chain.
+	genesisHeld := heldOf(t, genesis(t, keys))
+	approvedHeld := heldOf(t, good)
 	chain := chainOf(t, r.verifyRecord(cell2).Approvers)
-	if len(chain) != len(before) || !bytes.Equal(lastOf(t, r.verifyRecord(cell2).Approvers), good) {
+	if len(chain) != len(before)+1 || !bytes.Equal(chain[len(chain)-1], forced) {
 		t.Fatalf("chain after force: %d links", len(chain))
 	}
 	var links [][]byte
 	for _, l := range chain {
 		links = append(links, l)
 	}
-	if got, _, err := approve.AdoptChain(&held, links, "dev", []ed25519.PublicKey{r.plane.PublicKey()}); err != nil || got.Directory.Version.Counter != 2 {
-		t.Fatalf("a cell cannot follow the chain after a force: %v", err)
+	for name, h := range map[string]approve.Held{"approved": approvedHeld, "genesis": genesisHeld} {
+		_, _, err := approve.AdoptChain(&h, links, "dev", []ed25519.PublicKey{r.plane.PublicKey()})
+		if approve.RefusalDetail(err) != approve.DetailSigners {
+			t.Fatalf("a cell at the %s directory takes the forced chain: %v", name, err)
+		}
 	}
 	if err := r.plane.RestoreApprovers(t.Context(), good); err != nil {
 		t.Fatalf("restore of the pre-force directory: %v", err)
@@ -836,6 +847,14 @@ func TestRestoreUndoesForce(t *testing.T) {
 			t.Fatalf("record of %s holds %d links", c, len(got))
 		}
 	}
+	// The chain no longer carries the forced link, and a cell at the genesis follows it again.
+	var after [][]byte
+	for _, l := range chainOf(t, r.verifyRecord(cell1).Approvers) {
+		after = append(after, l)
+	}
+	if got, _, err := approve.AdoptChain(&genesisHeld, after, "dev", []ed25519.PublicKey{r.plane.PublicKey()}); err != nil || got.Directory.Version.Counter != 2 {
+		t.Fatalf("a cell cannot follow the chain after the restore: %v", err)
+	}
 	// A following approved change adopts and extends the chain.
 	next := r.change(t, keys[:2])
 	if got := chainOf(t, r.verifyRecord(cell1).Approvers); len(got) != 2 || !bytes.Equal(got[1], next) {
@@ -845,21 +864,56 @@ func TestRestoreUndoesForce(t *testing.T) {
 	wantInvalid(t, r.plane.RestoreApprovers(t.Context(), good), approve.DetailVersion)
 }
 
-func TestForceThenApprovedChangeClearsPrior(t *testing.T) {
+func TestProposeRefusedWhileForced(t *testing.T) {
 	r := boundRigTwo(t)
 	keys := newApprKeys(t)
 	r.initApprovers(t, keys)
 	r.force(t, keys[:2])
-	r.force(t, keys[:2])
-	a := r.plane.snap.Load().st.Approvers
-	if a.Prior == nil || a.Prior.Version.Counter != 1 {
-		t.Fatalf("a second force moved the prior: %+v", a.Prior)
+	for _, force := range []bool{false, true} {
+		_, err := r.plane.ProposeApprovers(t.Context(), r.nextDirectory(t, keys), force)
+		wantInvalid(t, err, detailForced)
 	}
-	// An approved change on top of a forced directory restarts the chain, and the undo is gone.
+	a := r.plane.snap.Load().st.Approvers
+	if a.Prior == nil || a.Prior.Version.Counter != 1 || len(a.Pending) != 0 {
+		t.Fatalf("state %+v", a)
+	}
+	// The restore of the prior directory clears the force, and proposals work again.
+	if err := r.plane.RestoreApprovers(t.Context(), a.Prior.Envelope); err != nil {
+		t.Fatal(err)
+	}
 	r.change(t, keys[:2])
-	a = r.plane.snap.Load().st.Approvers
-	if a.Prior != nil || len(a.Chain) != 1 {
-		t.Fatalf("prior %v chain %d", a.Prior, len(a.Chain))
+}
+
+func TestOnApproversPinsTheApprovedDirectory(t *testing.T) {
+	var got [][]byte
+	r := boundRigTwo(t)
+	r.mod = func(c *Config) { c.OnApprovers = func(e []byte) { got = append(got, e) } }
+	r.restart(nil)
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	good := r.change(t, keys[:2])
+	n := len(got)
+	if n == 0 || !bytes.Equal(got[n-1], good) {
+		t.Fatal("the callback missed the approved directory")
+	}
+	forced := r.force(t, keys)
+	if len(got) != n+1 || !bytes.Equal(got[n], good) || bytes.Equal(got[n], forced) {
+		t.Fatalf("a force reached the pin source: %d callbacks", len(got))
+	}
+	if v, _ := r.plane.Approvers(); !bytes.Equal(v.Envelope, forced) {
+		t.Fatal("GET /approvers lost the held directory")
+	}
+	if err := r.plane.RestoreApprovers(t.Context(), good); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != n+2 || !bytes.Equal(got[n+1], good) {
+		t.Fatalf("callbacks after the restore: %d", len(got))
+	}
+	// A restart during a force hands out the approved directory too.
+	r.force(t, keys)
+	r.restart(nil)
+	if last := got[len(got)-1]; !bytes.Equal(last, good) {
+		t.Fatal("a restart during a force pins the forced directory")
 	}
 }
 
@@ -880,6 +934,12 @@ func TestChainAfterRotation(t *testing.T) {
 		links = append(links, l)
 	}
 	held := heldOf(t, g)
+	// The last link is the forced one, which a cell refuses; the links before it are approved.
+	forcedLink := links[len(links)-1]
+	links = links[:len(links)-1]
+	if _, _, err := approve.AdoptChain(&held, [][]byte{forcedLink}, "dev", []ed25519.PublicKey{newPub}); err == nil {
+		t.Fatal("a cell takes the forced link")
+	}
 	got, _, err := approve.AdoptChain(&held, links, "dev", []ed25519.PublicKey{newPub})
 	if err != nil || got.Directory.Version.Counter != 3 {
 		t.Fatalf("a lagging cell with only the new key: %v", err)
