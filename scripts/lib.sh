@@ -374,6 +374,17 @@ load_local_settings() {
   done
 }
 
+# require_approver reads POC_APPROVER from .envrc.local when it is unset, and exports it. It has no default: the approver of a gate
+# or of a repair is a choice of the owner. It stops the script with status 3 while the variable stays unset.
+require_approver() {
+  load_local_settings POC_APPROVER
+  if [[ -z "${POC_APPROVER:-}" ]]; then
+    printf 'error: POC_APPROVER names no approver, and a cell publish needs one. Add export POC_APPROVER=<approver ID> to .envrc.local, as in .envrc.local.example\n' >&2
+    exit 3
+  fi
+  export POC_APPROVER
+}
+
 # cluster_lock <cluster> takes the lock of one cluster for this process tree: cell:up, cell:link and cell:down
 # change a cluster, and two runs on one cluster must not overlap. The lock is the directory
 # build/locks/<cluster>.lock with the files pid and step. It lives outside build/<cluster>, because cell:down
@@ -1214,7 +1225,8 @@ check_plane_pods() {
 # with the field manager foo and updates them as argocd-agent (v0.10.0
 # internal/backend/kubernetes/appproject/kubernetes.go lines 88 and 123). Each one keeps the labels
 # of the copy in the cell, so it carries the harness label argocd-agent.
-# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub with the field manager
+# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub and ConfigMap mgmt-system/approvers (the approver directory that the
+# render pins into the cells) with the field manager
 # mgmtd, the harness label mgmt-api and the marker label poc.internal/made-by=mgmtd. A listed
 # object counts as a runtime object only when it carries the marker, so a person cannot add an
 # object of that name without it.
@@ -1226,7 +1238,8 @@ check_plane_pods() {
 # the check skips them, and prints no delete hint for them. The ConfigMap bundle-state is a runtime object too:
 # cell:up creates it with kubectl create and the marker poc.internal/made-by=bundle-bootstrap, and celld
 # updates it and changes the marker to celld. In dev-cp, the ConfigMap envd-system/bundle-state of envd follows the same rule,
-# with the field manager and marker envd.
+# with the field manager and marker envd. celld also writes ConfigMap cell-ops-system/approval-state (the held approver directory and
+# the floor) with the field manager celld, no harness label and no marker.
 # The fifth case: namespace cell-controller-system holds two ConfigMaps with two writers. envd writes cell-steps with the field
 # manager envd and the marker label poc.internal/made-by=envd, and the cell controller writes step-status with the field manager
 # cell-controller and the marker label poc.internal/made-by=cell-controller. Neither carries the harness label.
@@ -1243,14 +1256,15 @@ runtime_objects() {
     return
   fi
   if [[ "$1" == mgmt-api && "$2" == mgmt-system && "$3" == ConfigMap ]]; then
-    jq -cn '[{names: "^mgmt-signing-pub$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
+    jq -cn '[{names: "^(mgmt-signing-pub|approvers)$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
       {names: "^operator-pub$", managers: ["operator"], labels: []}]'
     return
   fi
   if [[ "$1" == cell-identity && "$2" == cell-ops-system && "$3" == ConfigMap ]]; then
     jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["celld", "kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
-      {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}}]'
+      {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}},
+      {names: "^approval-state$", managers: ["celld"], labels: []}]'
     return
   fi
   if [[ "$1" == envd && "$2" == envd-system && "$3" == ConfigMap ]]; then

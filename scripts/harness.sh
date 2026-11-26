@@ -10,6 +10,9 @@
 # cell:up of dev-cp, which adds the dev-cp root that mgmtd needs to accept envd. The full link phase runs last, with cell:link,
 # after the cells are valid. The last step publishes a signed bundle set to dev-cp and to each cell (bundle -- publish --wait). When a step
 # fails, the script prints that step and every later one. harness:down stops the host service first.
+# A new mgmtd holds no approver directory, and a cell that the portal creates pins the directory of mgmtd. So the step before the portal request
+# reads the directory of mgmtd. While it holds none, the step runs approvers -- restore, which reads build/approvers/directory.json (public data)
+# and else the approval-state of a live cell. When nothing can restore it, the script stops before the portal step and names the owner action.
 source "$(dirname "$0")/lib.sh"
 
 cd "$ROOT"
@@ -60,7 +63,7 @@ case "${1:-}" in
     # The request skips a cell that mgmtd holds already, and the wait ends when each cell is valid, so a second run
     # of harness:up, or a rerun after a failed step, reaches the same end.
     if ((${#cellargs[@]} > 0)); then
-      steps+=("|portal -- request ${cellargs[*]}" "|portal -- wait ${cellargs[*]}")
+      steps+=("@directory" "|portal -- request ${cellargs[*]}" "|portal -- wait ${cellargs[*]}")
     fi
     for name in ${linked[@]+"${linked[@]}"}; do steps+=("CELL=$name|cell:link"); done
     # Every cluster with a bundle role applies its own signed set. The last step signs one set for each of them and waits until each is healthy.
@@ -73,12 +76,35 @@ case "${1:-}" in
       steps+=("|bundle -- publish ${publish_targets[*]} --wait")
     fi
     # show_step <entry> prints the command of a step as a person types it.
-    show_step() { local env="${1%%|*}"; printf '%smise run %s' "${env:+$env }" "${1#*|}"; }
+    show_step() {
+      if [[ "$1" == @directory ]]; then printf 'mise run approvers -- restore'; return; fi
+      local env="${1%%|*}"; printf '%smise run %s' "${env:+$env }" "${1#*|}"
+    }
+    # ensure_directory succeeds when mgmtd holds an approver directory. With none, it restores one from the cache or from a live cell.
+    ensure_directory() {
+      local out
+      if out="$(CELL=management mise run mgmt -- approvers get 2>&1)"; then return 0; fi
+      if [[ "$out" != *no_directory* ]]; then
+        printf '%s\n' "$out" >&2
+        log "mgmtd did not answer the read of its approver directory. Run: mise run harness:status"
+        return 1
+      fi
+      log "mgmtd holds no approver directory, so approvers -- restore puts it back"
+      if CELL=management mise run approvers -- restore >&2; then return 0; fi
+      printf 'error: mgmtd holds no approver directory, and build/approvers/directory.json and the live cells hold none to restore. The owner makes the directory once: mise run approver:create-key -- --id <id> --role <role> for each approver, then mise run approvers -- init. Then run the commands below\n' >&2
+      return 1
+    }
     for i in "${!steps[@]}"; do
       log "step $((i + 1)) of ${#steps[@]}: $(show_step "${steps[$i]}")"
-      # The arguments of mise run are words, so they split here on purpose.
-      # shellcheck disable=SC2086
-      if ! env ${steps[$i]%%|*} mise run ${steps[$i]#*|}; then
+      run_ok=0
+      if [[ "${steps[$i]}" == @directory ]]; then
+        ensure_directory || run_ok=1
+      else
+        # The arguments of mise run are words, so they split here on purpose.
+        # shellcheck disable=SC2086
+        env ${steps[$i]%%|*} mise run ${steps[$i]#*|} || run_ok=1
+      fi
+      if ((run_ok != 0)); then
         log "$(show_step "${steps[$i]}") failed. Fix the cause, then run these commands in this order:"
         for ((j = i; j < ${#steps[@]}; j++)); do
           printf '  %s\n' "$(show_step "${steps[$j]}")" >&2

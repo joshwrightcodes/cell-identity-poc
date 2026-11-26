@@ -936,6 +936,55 @@ check_operator_pins() {
   return 1
 }
 
+# approvers_version_of <envelope JSON> prints "<env> <epoch>.<counter>" of an approver directory envelope, or fails when it is no directory.
+approvers_version_of() {
+  jq -er 'select(.payloadType == "application/vnd.poc.approver-directory+json") | .payload | @base64d | fromjson
+    | select((.env | type) == "string" and (.version.epoch | type) == "number" and (.version.counter | type) == "number")
+    | "\(.env) \(.version.epoch).\(.version.counter)"' <<<"$1" 2>/dev/null
+}
+
+# check_approvers_pin succeeds when ConfigMap approvers-pin of cell-identity-system holds a directory envelope that parses, names the env of the harness
+# and has a version at or below the one that celld holds in ConfigMap cell-ops-system/approval-state. A cell with no pin and no held directory passes, because
+# the owner has not made the directory yet (harness:status reports a cell that lacks the directory of mgmtd).
+check_approvers_pin() {
+  local pin held pv hv env
+  pin="$(k -n cell-identity-system get configmap approvers-pin --ignore-not-found -o 'jsonpath={.data.directory\.json}')" \
+    || { echo "could not read ConfigMap approvers-pin in cell-identity-system. Run: mise run harness:status"; return 1; }
+  held="$(k -n cell-ops-system get configmap approval-state --ignore-not-found -o 'jsonpath={.data.directory\.json}')" \
+    || { echo "could not read ConfigMap approval-state in cell-ops-system. Run: mise run harness:status"; return 1; }
+  if [[ -z "$pin" ]]; then
+    [[ -z "$held" ]] && return 0
+    echo "ConfigMap approvers-pin of $CELL_NAME is absent, and celld holds a directory. Run: CELL=$CELL_NAME mise run cell:up"
+    return 1
+  fi
+  pv="$(approvers_version_of "$pin")" || { echo "ConfigMap approvers-pin of $CELL_NAME holds no approver directory envelope that parses. Run: mise run approvers -- show, then CELL=$CELL_NAME mise run cell:up"; return 1; }
+  env="${pv%% *}"
+  if [[ "$env" != "$POC_ENV" ]]; then
+    echo "ConfigMap approvers-pin of $CELL_NAME names the env $env, and the harness runs the env $POC_ENV. Run: CELL=$CELL_NAME mise run cell:up"
+    return 1
+  fi
+  [[ -n "$held" ]] || return 0
+  hv="$(approvers_version_of "$held")" || { echo "ConfigMap approval-state of $CELL_NAME holds no approver directory envelope that parses. Delete it with: mise x -- kubectl --context kind-$CELL_NAME -n cell-ops-system delete configmap approval-state. Then run: CELL=$CELL_NAME mise run cell:restart"; return 1; }
+  if ! jq -en --arg p "${pv#* }" --arg h "${hv#* }" '($p | split(".") | map(tonumber)) as $a | ($h | split(".") | map(tonumber)) as $b | $a <= $b' >/dev/null; then
+    echo "the pin of $CELL_NAME is version ${pv#* }, which is above version ${hv#* } that celld holds. A pin above the held directory cannot be a directory that celld adopted. Run: CELL=$CELL_NAME mise run cell:up"
+    return 1
+  fi
+}
+
+# check_root_guard succeeds when ConfigMap bundle-state of the cluster carries no annotation cell.poc.internal/root-guard. The break glass of
+# BUNDLE_PUBLISH_UNSIGNED=1 sets it, and the next write of the bundle engine drops it. While it stays, the root guard does not put a moved root tag back.
+check_root_guard() {
+  local role ns value
+  role="$(bundle_role)" || return 1
+  ns="$(bundle_state_ns "$role")" || return 1
+  value="$(k -n "$ns" get configmap bundle-state --ignore-not-found -o 'jsonpath={.metadata.annotations.cell\.poc\.internal/root-guard}')" \
+    || { echo "could not read ConfigMap bundle-state in $ns of $CELL_NAME. Run: mise run harness:status"; return 1; }
+  [[ -z "$value" ]] && return 0
+  echo "ConfigMap bundle-state of $CELL_NAME carries cell.poc.internal/root-guard=$value, so the root guard does not put a moved root tag back."
+  echo "Run: mise run bundle -- publish --target $CELL_NAME --wait, or remove the pause with: mise run gate:m10:repair"
+  return 1
+}
+
 # check_agent_ban fails unless the container agent-ban in pod spire-server-0 of dev-cp is Ready and has restart count 0. The
 # container has no probe of its own, so a stopped ban loop shows only here. With no live cell the render leaves the container out,
 # so an absent container passes then, and a present container must still be Ready.

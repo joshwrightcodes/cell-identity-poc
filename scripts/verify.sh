@@ -1242,8 +1242,12 @@ case "$(bundle_role)" in
     check "The guards that keep Argo CD away from the harness equal the render of the role" check_bundle_guard
     check "Each harness plane policy of the role exists with the harness label" check_plane_policies
     check "The allow-list digest that the applier reports equals the annotation of each AppProject" check_allow_list_version
+    check "ConfigMap bundle-state of $CELL_NAME carries no pause of the root guard" check_root_guard
     ;;
 esac
+if [[ "$(bundle_role)" == cell ]]; then
+  check "The approver directory pin of $CELL_NAME parses, names the env, and is at or below the directory that celld holds" check_approvers_pin
+fi
 
 # Link components: the objects of each namespace that the bundle holds, the cluster-scoped objects,
 # and the images of each workload. cell:link renders them again from the live facts.

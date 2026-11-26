@@ -1,0 +1,88 @@
+package scripts
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool"
+)
+
+// TestCheckHarnessObjectsAcceptsApprovalObjects: mgmtd writes ConfigMap mgmt-system/approvers and celld writes ConfigMap cell-ops-system/approval-state.
+// check_harness_objects takes each as a runtime object, with the shape that the writer gives it live, and it flags the object when another manager wrote it. The
+// directory of mgmtd also needs the marker poc.internal/made-by=mgmtd.
+func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
+	t.Parallel()
+	testtool.Need(t, "yq", "jq", "bash")
+	own := func(name, comp string) string {
+		return `{"metadata":{"name":"` + name + `","labels":{"cell.poc.internal/harness":"` + comp + `"},"managedFields":[{"manager":"kubectl","operation":"Apply"}]}}`
+	}
+	// approvers is the live shape that mgmtd writes: the harness label mgmt-api, the marker made-by=mgmtd and the field manager mgmtd.
+	approvers := func(marker bool, manager string) string {
+		labels := `"cell.poc.internal/harness":"mgmt-api"`
+		if marker {
+			labels += `,"poc.internal/made-by":"mgmtd"`
+		}
+		return `{"metadata":{"name":"approvers","labels":{` + labels + `},"managedFields":[{"manager":"` + manager + `","operation":"Update"}]}}`
+	}
+	// approvalState is the live shape that celld writes: no label, no marker and the field manager celld.
+	approvalState := func(manager string) string {
+		return `{"metadata":{"name":"approval-state","managedFields":[{"manager":"` + manager + `","operation":"Update"}]}}`
+	}
+	for _, tc := range []struct {
+		name, cluster, comp, ns, object, want string
+		bundled                               []string
+	}{
+		{"approvers", "management", "mgmt-api", "mgmt-system", approvers(true, "mgmtd"), "", []string{"mgmt-intent", "operator-key"}},
+		{"approvers of another manager", "management", "mgmt-api", "mgmt-system", approvers(true, "kubectl-edit"), "approvers", []string{"mgmt-intent", "operator-key"}},
+		{"approvers without the marker", "management", "mgmt-api", "mgmt-system", approvers(false, "mgmtd"), "approvers", []string{"mgmt-intent", "operator-key"}},
+		{"approval-state", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("celld"), "", []string{"celld-config"}},
+		{"approval-state of another manager", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("kubectl-edit"), "approval-state", []string{"celld-config"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(operatorObjectsKubectl), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			items := []string{tc.object}
+			bundle := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: " + tc.ns + "\n"
+			for _, b := range tc.bundled {
+				items = append(items, own(b, tc.comp))
+				bundle += "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: " + b + "\n  namespace: " + tc.ns + "\n"
+			}
+			if err := os.WriteFile(filepath.Join(dir, tc.ns+".json"), []byte(`{"items":[`+strings.Join(items, ",")+`]}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			bdir := filepath.Join(dir, "build", tc.cluster, "bundles", tc.comp)
+			if err := os.MkdirAll(bdir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bdir, "manifests.yaml"), []byte(bundle), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			lib, err := filepath.Abs("../../scripts/lib.sh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", "-c", `source "$1"; check_harness_objects "$2" "$3"`, "_", lib, tc.comp, tc.ns)
+			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
+				"CELL=" + tc.cluster, "POC_BUILD_ROOT=" + filepath.Join(dir, "build"), "STUB_DIR=" + dir, "STUB_NS=" + tc.ns, "STUB_COMP=" + tc.comp}
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			err = cmd.Run()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("check failed: %v\n%s", err, out.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(out.String(), tc.want) {
+				t.Fatalf("err %v, output %q; want a failure that names %s", err, out.String(), tc.want)
+			}
+		})
+	}
+}

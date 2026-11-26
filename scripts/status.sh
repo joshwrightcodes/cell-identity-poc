@@ -51,6 +51,10 @@
 #                 (gate:m8:repair closes it). hostsvc is the status of hostsvc:serve and check, which holds
 #                 the text of the first failed pin or root check and is empty when both pass. When mgmtd does not
 #                 answer, the object holds only error
+# The management field also holds approvers and approversAdoptedAt, the version of the approver directory of mgmtd as {epoch, counter} (null while it holds
+# none) and the time of its last adoption, and each cell of the field holds approvers, the version that the celld of the cell reported (null when it holds
+# none). A cell that is bound, with a status from the last 2 minutes, is a problem while mgmtd holds a directory and the cell holds none, and while the cell holds an
+# older version than mgmtd for more than 10 minutes after approversAdoptedAt.
 # The problems of the signed bundle sets name each cell and dev-cp with: a live cluster with no signed bundle state, the state rolled_back (with the
 # command bundle -- publish, or bundle -- repair when the rollback itself failed with rollback_unhealthy), a state applying or rolling_back with an
 # until more than 10 minutes in the past, an Application root at another digest than root.digest of a healthy state, an AppProject whose annotation
@@ -164,8 +168,8 @@ management_plane() {
   opsFailed=false
   jq -e 'type == "object" and has("ops")' >/dev/null 2>&1 <<<"$ops" || { ops='{"ops":[]}'; opsFailed=true; }
   jq -c --argjson hs "$hs" --arg check "$check" --argjson ops "$ops" --argjson opsFailed "$opsFailed" '{env, signed, applied, appliedAt, lagSince, lastReportAt, lastRefusal, storeError,
-    restoreActive, pendingDrops,
-    cells: [.cells[]? | {name, bound, lastCheck, lastStatusAt, unreported, oldestUnreportedAt, records, openOps, expiredOps, forgedSeen, lastRefusal, lastHintCheck}],
+    restoreActive, pendingDrops, approvers: (.approvers // null), approversAdoptedAt: (.approversAdoptedAt // null),
+    cells: [.cells[]? | {name, bound, lastCheck, lastStatusAt, unreported, oldestUnreportedAt, records, openOps, expiredOps, forgedSeen, lastRefusal, lastHintCheck, approvers: (.approvers // null)}],
     opsFailed: $opsFailed,
     expiredOps: [$ops.ops[]? | select(.state == "expired" and ((.kind == "bundle.apply" and .served == false) | not)) | {id, cell, expiredAt}],
     unservedExpiredOps: [$ops.ops[]? | select(.state == "expired" and .kind == "bundle.apply" and .served == false) | {id, cell, expiredAt}],
@@ -201,6 +205,13 @@ management_problems() {
         (.cells[] | select(.lastHintCheck == "error") | "the hint check of \(.name) is error. Run: mise run mgmt -- keycheck --cell \(.name)"),
         (.cells[] | select(.bound and ($now - ((.lastStatusAt // "") | ts)) > 120)
           | "no status from the celld of \(.name) in the last 2 minutes. Run: CELL=\(.name) mise run cell:verify"),
+        (. as $mm | (if $mm.approvers == null then empty else ($mm.approvers | rev) as $held
+          | .cells[] | select(.bound and ($now - ((.lastStatusAt // "") | ts)) <= 120)
+          | if .approvers == null then
+              "\(.name) reports no approver directory, and mgmtd holds version \($held). Run: CELL=\(.name) mise run cell:up, which pins the current directory"
+            elif ([.approvers.epoch, .approvers.counter] < [$mm.approvers.epoch, $mm.approvers.counter]) and ($now - (($mm.approversAdoptedAt // "") | ts)) > 600
+              then "\(.name) holds approver directory version \(.approvers | rev), and mgmtd has held version \($held) since \($mm.approversAdoptedAt), more than 10 minutes ago. A cell more than 8 changes behind recovers when you delete ConfigMap cell-ops-system/approval-state with: mise x -- kubectl --context kind-\(.name) -n cell-ops-system delete configmap approval-state. Then run: CELL=\(.name) mise run cell:restart"
+            else empty end end)),
         (.cells[] | select((.unreported // 0) > 0 and ((.oldestUnreportedAt // "") | ts) > 1000000000 and ($now - (.oldestUnreportedAt | ts)) > 300)
           | "\(.name) has \(.unreported) unreported items, the oldest from \(.oldestUnreportedAt), more than 5 minutes ago. Run: CELL=\(.name) mise run cell:verify"),
         (.cells[] | select((.records // 0) > 800) | "\(.name) holds \(.records) operation records, above 800. Run: CELL=\(.name) mise run cell:verify"),
