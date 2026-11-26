@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
@@ -109,6 +115,42 @@ func TestCelldApprovalFlags(t *testing.T) {
 		}
 		if _, err := client.CoreV1().ConfigMaps("cell-ops-system").Get(t.Context(), "approval-state", metav1.GetOptions{}); err == nil {
 			t.Fatal("celld wrote an approval state without the flags")
+		}
+	})
+	t.Run("failed state read ends the start", func(t *testing.T) {
+		old := pinWait
+		pinWait = time.Millisecond
+		t.Cleanup(func() { pinWait = old })
+		client := fake.NewClientset()
+		client.PrependReactor("get", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("api down")
+		})
+		d := testDeps(testTelemetry(discard()))
+		d.kubeClient = func() (kubernetes.Interface, error) { return client, nil }
+		var out bytes.Buffer
+		if code := execute(t.Context(), append(validArgs(t), flags...), &out, d); code != 1 {
+			t.Fatalf("exit code %d, want 1; output %s", code, out.String())
+		}
+		if !strings.Contains(out.String(), "take the approvers pin") {
+			t.Fatalf("celld did not end on the pin: %s", out.String())
+		}
+		for _, a := range client.Actions() {
+			if a.GetVerb() == "create" || a.GetVerb() == "update" {
+				t.Fatalf("celld wrote the state: %v", a)
+			}
+		}
+	})
+	t.Run("state that does not decode keeps celld running", func(t *testing.T) {
+		client := fake.NewClientset(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state"},
+			Data:       map[string]string{"directory.json": "{bad"},
+		})
+		st, out := statusWith(t, client, append(validArgs(t), flags...))
+		if st.Approvers != (bundle.Version{}) {
+			t.Fatalf("status approvers %+v, want none", st.Approvers)
+		}
+		if !bytes.Contains([]byte(out), []byte("approvers_refused")) {
+			t.Fatalf("no approvers_refused line: %s", out)
 		}
 	})
 	t.Run("bad flags", func(t *testing.T) {

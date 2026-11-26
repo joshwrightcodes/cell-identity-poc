@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -14,8 +15,8 @@ import (
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
@@ -378,11 +379,7 @@ func TestDirectoryBeforeWork(t *testing.T) {
 		if err := f.exec.TakePin(t.Context(), g); err != nil {
 			t.Fatal(err)
 		}
-		// A slow write gives a handler that runs beside the loop time to lose the race.
-		f.rig.client.PrependReactor("update", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
-			time.Sleep(time.Second)
-			return false, nil, nil
-		})
+		base := len(f.rig.client.Actions())
 		d2 := nextEnv(t, g, f.rig.priv)
 		rec := cellRecord(t, f.rig.priv, "cell-1", "dev", chainJSON(d2))
 		lease, opID := f.lease("l1", fence(1, 1))
@@ -401,6 +398,29 @@ func TestDirectoryBeforeWork(t *testing.T) {
 		if got := seen.Load(); got == nil || *got != v(2) {
 			t.Fatalf("the work saw directory %v, want 1.2: the record frame must come first", got)
 		}
+		// The write of the new directory comes before the first write of the record of the lease.
+		stateAt, workAt := -1, -1
+		for i, a := range f.rig.client.Actions()[base:] {
+			if a.GetResource().Resource != "configmaps" || (a.GetVerb() != "update" && a.GetVerb() != "create") {
+				continue
+			}
+			name := ""
+			switch a := a.(type) {
+			case clienttesting.UpdateAction:
+				name = a.GetObject().(metav1.Object).GetName()
+			case clienttesting.CreateAction:
+				name = a.GetObject().(metav1.Object).GetName()
+			}
+			switch {
+			case name == "approval-state" && stateAt < 0:
+				stateAt = i
+			case name != "approval-state" && workAt < 0:
+				workAt = i
+			}
+		}
+		if stateAt < 0 || workAt < 0 || stateAt > workAt {
+			t.Fatalf("the approval-state write is at action %d and the first record write at %d, want the state first", stateAt, workAt)
+		}
 	})
 }
 
@@ -409,7 +429,8 @@ func TestRecordFrameWithoutEnvelopeIgnored(t *testing.T) {
 		f := newFixture(t)
 		defer f.stop()
 		st := f.rig.approvals()
-		f.exec = f.rig.approvalExecutor(st)
+		reader, meter := testMeter()
+		f.exec = f.rig.approvalExecutor(st, func(c *Config) { c.Meter = meter })
 		f.cfg.Exec = f.exec
 		if err := f.exec.TakePin(t.Context(), genesisEnv(t, f.rig.priv)); err != nil {
 			t.Fatal(err)
@@ -426,6 +447,9 @@ func TestRecordFrameWithoutEnvelopeIgnored(t *testing.T) {
 		waitFor(t, 10*time.Second, "a second claim", func() bool { return len(f.g.frames(gwapi.TypeClaim)) > 1 })
 		if got := heldVersion(t, st); got != v(1) {
 			t.Fatalf("held %+v", got)
+		}
+		if n := refusals(t, reader); len(n) != 0 {
+			t.Fatalf("a frame with no envelope counted as a refusal: %v", n)
 		}
 	})
 }
@@ -445,4 +469,28 @@ func versionGauge(t *testing.T, reader *sdkmetric.ManualReader) int64 {
 	}
 	t.Fatal("no metric celld.approvers.version")
 	return 0
+}
+
+func TestStateDecodeErrorRefusesSets(t *testing.T) {
+	r := newRig(t)
+	st := r.approvals()
+	reader, meter := testMeter()
+	e := r.approvalExecutor(st, func(c *Config) { c.Meter = meter })
+	if _, err := r.client.CoreV1().ConfigMaps(DefaultNamespace).Create(t.Context(), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "approval-state", Namespace: DefaultNamespace},
+		Data:       map[string]string{"directory.json": "not an envelope"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	g := genesisEnv(t, r.priv)
+	if err := e.TakePin(t.Context(), g); err != nil {
+		t.Fatalf("a state that does not decode ends the pin step: %v", err)
+	}
+	e.TakeRecord(t.Context(), cellRecord(t, r.priv, "cell-1", "dev", chainJSON(nextEnv(t, g, r.priv))))
+	if _, err := st.Held(t.Context()); !errors.Is(err, approvestore.ErrState) {
+		t.Fatalf("Held error %v, want ErrState", err)
+	}
+	if got := refusals(t, reader)["state"]; got != 2 {
+		t.Fatalf("state refusals %d, want 2", got)
+	}
 }

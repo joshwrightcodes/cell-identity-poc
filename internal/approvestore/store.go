@@ -32,8 +32,12 @@ const (
 // call writes it again.
 var ErrWrite = errors.New("write the approval state")
 
-// ErrRead wraps the error of a failed ConfigMap read or decode. The store then holds no directory.
+// ErrRead wraps the error of a failed ConfigMap read. The store then holds no directory.
 var ErrRead = errors.New("read the approval state")
+
+// ErrState wraps the error of a stored state that does not decode. The store then holds no
+// directory, so each set is refused, and a repaired ConfigMap works at the next call.
+var ErrState = errors.New("decode the approval state")
 
 // Store keeps the held directory and the floor. The zero value of the unexported fields is ready.
 // A Store must not be copied after first use.
@@ -72,14 +76,14 @@ func (s *Store) read(ctx context.Context) error {
 	if raw := cm.Data[directoryKey]; raw != "" {
 		parsed, _, err := approve.ParseDirectory([]byte(raw))
 		if err != nil {
-			return fmt.Errorf("%w: held directory: %w", ErrRead, err)
+			return fmt.Errorf("%w: held directory: %w", ErrState, err)
 		}
 		h = &parsed
 	}
 	var ff floorFile
 	if raw := cm.Data[floorKey]; raw != "" {
 		if err := record.DecodeStrict([]byte(raw), &ff); err != nil {
-			return fmt.Errorf("%w: floor: %w", ErrRead, err)
+			return fmt.Errorf("%w: floor: %w", ErrState, err)
 		}
 	}
 	s.exists, s.rv, s.storedFlr = true, cm.ResourceVersion, ff.Floor
@@ -142,7 +146,7 @@ func (s *Store) flush(ctx context.Context) error {
 			return nil
 		case apierrors.IsConflict(err), apierrors.IsAlreadyExists(err), apierrors.IsNotFound(err) && s.exists:
 			if err := s.read(ctx); err != nil {
-				return fmt.Errorf("%w: %w", ErrWrite, err)
+				return fmt.Errorf("%w: %v", ErrWrite, err)
 			}
 		default:
 			return fmt.Errorf("%w: %w", ErrWrite, err)

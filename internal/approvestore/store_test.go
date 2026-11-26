@@ -252,3 +252,36 @@ func TestStoreAdoptRefusesWithNoDirectory(t *testing.T) {
 		t.Fatal("a field that is not an array was accepted")
 	}
 }
+
+func TestStoreHeldNeverFallsInProcess(t *testing.T) {
+	s, c := newStore()
+	g := genesis(t)
+	d2 := next(t, g)
+	if _, err := s.Pin(t.Context(), d2, "dev", mgmtKeys); err != nil {
+		t.Fatal(err)
+	}
+	// Another writer puts the lower directory back into the ConfigMap.
+	if err := c.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state"},
+		Data:       map[string]string{"directory.json": string(g)},
+	}, "cell-ops-system"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.Held(t.Context())
+	if err != nil || h == nil || h.Directory.Version.Counter != 2 {
+		t.Fatalf("held %+v, %v, want 1.2", h, err)
+	}
+	if got := stored(t, c)["directory.json"]; got != string(d2) {
+		t.Fatalf("the ConfigMap holds %q, want it written back to 1.2", got)
+	}
+}
+
+func TestStoreDecodeErrorIsErrState(t *testing.T) {
+	s, _ := newStore(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state"},
+		Data:       map[string]string{"floor.json": "{bad"},
+	})
+	if _, err := s.Floor(t.Context()); !errors.Is(err, ErrState) || errors.Is(err, ErrRead) {
+		t.Fatalf("Floor error %v, want ErrState only", err)
+	}
+}

@@ -20,10 +20,10 @@ const (
 	// refusedLogEvery is the shortest gap between two approvers_refused lines with the same detail.
 	refusedLogEvery = time.Minute
 
-	// detailRecord is the detail of a record frame that fails the record checks. detailAbsent is the
-	// detail of a record frame with no directory chain.
+	// detailRecord is the detail of a record frame that fails the record checks. detailState is the
+	// detail of a refusal while the stored state does not decode.
 	detailRecord = "record"
-	detailAbsent = "absent"
+	detailState  = "state"
 )
 
 // refusedLog limits a log line to one for each detail in refusedLogEvery.
@@ -121,6 +121,9 @@ func (e *Executor) reportAdopt(ctx context.Context, changed bool, source string,
 	switch {
 	case errors.Is(err, approvestore.ErrRead):
 		e.cfg.Log.LogAttrs(ctx, slog.LevelWarn, "approval state read failed", slog.String("error", err.Error()))
+		return
+	case errors.Is(err, approvestore.ErrState):
+		e.refuseDirectory(ctx, detailState, source, err)
 		return
 	case errors.Is(err, approvestore.ErrWrite):
 		e.cfg.Log.LogAttrs(ctx, slog.LevelWarn, "approval state write failed; the directory stays in memory",

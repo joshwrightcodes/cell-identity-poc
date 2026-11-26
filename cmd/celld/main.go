@@ -478,16 +478,17 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	return 0
 }
 
-const (
-	pinTries = 5
-	pinWait  = 2 * time.Second
-)
+const pinTries = 5
+
+// pinWait is the gap between two reads of the approval state at the start.
+var pinWait = 2 * time.Second
 
 // takePin gives the directory of the render pin to the executor. A pin file that is absent or empty
 // is no pin: the mount is optional, and the render writes it only when mgmtd holds a directory. A
-// pin that the cell refuses is counted and logged, and celld starts without it. A failed read of the
-// approval state is tried again, and then ends the start, because a cell that cannot read its state
-// would take a pin as its first directory.
+// pin that the cell refuses is counted and logged, and celld starts without it. A state that does
+// not decode is logged and refuses each set, and celld keeps running. A failed read of the approval
+// state is tried again, and then ends the start, because a cell that cannot read its state would
+// take a pin as its first directory.
 func takePin(ctx context.Context, path string, exec *executor.Executor, log *slog.Logger) error {
 	if path == "" {
 		return nil
