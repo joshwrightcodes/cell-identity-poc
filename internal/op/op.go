@@ -245,6 +245,7 @@ const (
 	ReasonPolicyBlocksPlanes  = "policy_blocks_planes"
 	ReasonDigestMismatch      = "digest_mismatch"
 	ReasonUnhealthy           = "unhealthy"
+	ReasonApprovalMissing     = "approval_missing"
 )
 
 // IsFinal reports whether outcome ends an operation: applied, already_applied, expired, refused or
@@ -297,6 +298,8 @@ type Status struct {
 	Version            string    `json:"version"`
 	// Bundle is the state of the bundle applier, and is absent when the pod runs none.
 	Bundle *BundleStatus `json:"bundle,omitempty"`
+	// Approvers is the version of the approver directory that the pod holds, and is absent when it holds none.
+	Approvers bundle.Version `json:"approvers,omitzero"`
 }
 
 // BundleStatus is the state of the bundle applier of a cluster: the version of the last set that
@@ -307,4 +310,6 @@ type BundleStatus struct {
 	RootDigest  string         `json:"rootDigest"`
 	State       string         `json:"state"`
 	AllowSHA256 string         `json:"allowSHA256"`
+	// Floor is the held version floor, and is absent while the floor is zero.
+	Floor bundle.Version `json:"floor,omitzero"`
 }

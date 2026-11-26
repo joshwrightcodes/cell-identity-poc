@@ -31,6 +31,9 @@ type Cell struct {
 	Revoked  bool            `json:"revoked"`
 	Epoch    uint64          `json:"epoch"`
 	Counter  uint64          `json:"counter"`
+	// Approvers is the approver directory envelope. It is the same in every record of an
+	// environment, and it is absent while the environment has no directory.
+	Approvers json.RawMessage `json:"approvers,omitempty"`
 }
 
 // Sign returns a DSSE envelope that holds the cell record signed with key.

@@ -328,3 +328,50 @@ func TestAttestationRefusesEd25519ph(t *testing.T) {
 		t.Fatalf("pure Ed25519: %v", err)
 	}
 }
+
+func TestPredicateAuthorFloor(t *testing.T) {
+	pub, priv := keypair(t)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*bundle.Statement)
+		want   error
+		floor  bool
+	}{
+		{"valid", func(st *bundle.Statement) {
+			st.Predicate.Author = "ada"
+			st.Predicate.Floor = bundle.Version{Epoch: 3, Counter: 7}
+		}, nil, false},
+		{"author_upper", func(st *bundle.Statement) { st.Predicate.Author = "Ada" }, record.ErrDecode, false},
+		{"author_long", func(st *bundle.Statement) { st.Predicate.Author = strings.Repeat("a", 60) }, record.ErrDecode, false},
+		{"floor_above_version", func(st *bundle.Statement) { st.Predicate.Floor = bundle.Version{Epoch: 3, Counter: 8} }, record.ErrDecode, true},
+		{"floor_other_epoch", func(st *bundle.Statement) { st.Predicate.Floor = bundle.Version{Epoch: 2, Counter: 1} }, record.ErrDecode, true},
+	} {
+		st := bundle.NewStatement("dev", "dev-cell-1", testSet(), rootDigest)
+		tc.mutate(&st)
+		env := signStatement(t, st, priv)
+		_, _, err := bundle.ParseAttestation(env, trust(pub))
+		if !errors.Is(err, tc.want) && (tc.want != nil || err != nil) {
+			t.Errorf("%s: got %v", tc.name, err)
+		}
+		if errors.Is(err, bundle.ErrFloor) != tc.floor {
+			t.Errorf("%s: ErrFloor = %v for %v", tc.name, !tc.floor, err)
+		}
+		if _, err := bundle.SignAttestation(st, priv); (err == nil) != (tc.want == nil) || errors.Is(err, bundle.ErrFloor) != tc.floor {
+			t.Errorf("%s: SignAttestation %v", tc.name, err)
+		}
+	}
+}
+
+func TestPredicateNoNewKeysWhenEmpty(t *testing.T) {
+	body, err := json.Marshal(bundle.NewStatement("dev", "dev-cell-1", testSet(), rootDigest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), `"author"`) || strings.Contains(string(body), `"floor"`) {
+		t.Errorf("an M8 statement gained a key: %s", body)
+	}
+	i := strings.Index(string(body), `"predicate":{`)
+	if !strings.HasPrefix(string(body)[i:], `"predicate":{"env":"dev","target":"dev-cell-1","version":{"epoch":3,"counter":7},"components":[`) {
+		t.Errorf("predicate encoding changed: %s", body)
+	}
+}

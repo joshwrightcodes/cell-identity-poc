@@ -24,6 +24,9 @@ const (
 // ErrSubjects marks a statement whose subjects are not the root and each component once.
 var ErrSubjects = errors.New("subjects do not match the set")
 
+// ErrFloor marks a statement whose floor is not at most the set version, in the same epoch.
+var ErrFloor = errors.New("floor is above the set version")
+
 // subjectsError is a subject fault. Its text names the fault, and errors.Is matches ErrSubjects.
 type subjectsError string
 
@@ -53,9 +56,14 @@ type PredicateComponent struct {
 
 // Predicate states that this content at this version is approved for Target in Env.
 type Predicate struct {
-	Env        string               `json:"env"`
-	Target     string               `json:"target"`
-	Version    Version              `json:"version"`
+	Env     string  `json:"env"`
+	Target  string  `json:"target"`
+	Version Version `json:"version"`
+	// Author is the label of the party that asked for the set. It is absent in a statement with no
+	// author.
+	Author string `json:"author,omitempty"`
+	// Floor is the lowest version that a cell accepts after this set is healthy. It is absent when zero.
+	Floor      Version              `json:"floor,omitzero"`
 	Components []PredicateComponent `json:"components"`
 }
 
@@ -108,7 +116,7 @@ func SignAttestation(st Statement, key crypto.Signer) ([]byte, error) {
 		return nil, errors.New("attestation key is not an Ed25519 private key")
 	}
 	if _, err := st.set(); err != nil {
-		return nil, fmt.Errorf("%w statement: %v", record.ErrDecode, err)
+		return nil, fmt.Errorf("%w statement: %w", record.ErrDecode, err)
 	}
 	body, err := json.Marshal(st)
 	if err != nil {
@@ -163,6 +171,10 @@ func (st Statement) set() (Set, error) {
 		return Set{}, errors.New("target is not a DNS label of at most 59 characters")
 	case p.Version.Epoch == 0:
 		return Set{}, errors.New("version epoch is 0")
+	case p.Author != "" && (len(p.Author) > maxTargetLabel || !labelRE.MatchString(p.Author)):
+		return Set{}, errors.New("author is not a DNS label of at most 59 characters")
+	case p.Floor != (Version{}) && (p.Floor.Epoch != p.Version.Epoch || p.Floor.Compare(p.Version) > 0):
+		return Set{}, ErrFloor
 	}
 	digests := make(map[string]string, len(st.Subject))
 	for _, s := range st.Subject {

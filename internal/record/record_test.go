@@ -465,3 +465,34 @@ func TestSignaturesCap(t *testing.T) {
 		t.Error("a fifth signature is accepted")
 	}
 }
+
+func TestRecordApproversOmitted(t *testing.T) {
+	raw, err := json.Marshal(testCell())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "approvers") {
+		t.Errorf("a record with no directory has an approvers key: %s", raw)
+	}
+}
+
+func TestRecordApproversRoundTrip(t *testing.T) {
+	pub, priv := testKey(t)
+	c := testCell()
+	c.Approvers = json.RawMessage(`{"payloadType":"x","payload":"e30=","signatures":[]}`)
+	env, err := Sign(c, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Verify(env, []ed25519.PublicKey{pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Approvers) != string(c.Approvers) {
+		t.Errorf("approvers = %s", got.Approvers)
+	}
+	old, _ := Sign(testCell(), priv)
+	if got, err := Verify(old, []ed25519.PublicKey{pub}); err != nil || got.Approvers != nil {
+		t.Errorf("a record without approvers: %v %s", err, got.Approvers)
+	}
+}
