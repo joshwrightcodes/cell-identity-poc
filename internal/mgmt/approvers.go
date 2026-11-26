@@ -176,18 +176,52 @@ func (t *txn) adoptDirectory(h approve.Held, forced bool) error {
 	return t.signAllCells()
 }
 
-// withMgmtSignature adds a signature of the plane key to a directory envelope that has none, so
-// that every directory that the plane holds or publishes carries one. An envelope that has a
-// signature of mgmtd already, or that holds the most signatures, stays as it is.
+// detailNoSlot is the detail of a refusal when a directory has no free signature slot for mgmtd.
+const detailNoSlot = "no_signature_slot"
+
+// withMgmtSignature makes sure that a directory envelope carries one signature of mgmtd that
+// verifies under the signing key or the staged key. It drops a signature of mgmtd that verifies
+// under neither, for example one of a key that a reset replaced, and signs again with the signing
+// key. It keeps every other signature. It refuses when the approver signatures leave no slot.
 func (t *txn) withMgmtSignature(envelope []byte) ([]byte, error) {
-	_, sigs, err := record.Signatures(envelope, approve.DirectoryPayloadType)
+	body, sigs, err := record.Signatures(envelope, approve.DirectoryPayloadType)
 	if err != nil {
 		return nil, invalidDirectory(err)
 	}
-	if len(sigs) >= record.MaxSignatures || slices.ContainsFunc(sigs, func(s record.Signature) bool { return s.KeyID == approve.KeyIDMgmt }) {
+	pubs := []ed25519.PublicKey{t.key.Public().(ed25519.PublicKey)}
+	if staged, ok := t.p.stagedKey(t.st); ok {
+		pubs = append(pubs, staged.Public().(ed25519.PublicKey))
+	}
+	var others []record.Signature
+	valid, dropped := false, false
+	for _, s := range sigs {
+		switch {
+		case s.KeyID != approve.KeyIDMgmt:
+			others = append(others, s)
+		case !valid && slices.ContainsFunc(pubs, func(k ed25519.PublicKey) bool {
+			return record.VerifySignature(approve.DirectoryPayloadType, body, s, k)
+		}):
+			valid = true
+		default:
+			dropped = true
+		}
+	}
+	if valid && !dropped {
 		return envelope, nil
 	}
-	return record.AddSignature(envelope, approve.DirectoryPayloadType, approve.KeyIDMgmt, t.key)
+	if len(others) >= record.MaxSignatures {
+		return nil, refuse(mgmtapi.ReasonApproversInvalid, detailNoSlot)
+	}
+	out, err := record.SignEnvelopeAs(approve.DirectoryPayloadType, approve.KeyIDMgmt, body, t.key)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range others {
+		if out, err = record.AppendSignature(out, approve.DirectoryPayloadType, s); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // undoForce puts the directory before the forced change back, with its chain.
@@ -459,7 +493,7 @@ func countApprovers(dir approve.Directory, body []byte, sigs []record.Signature)
 // RestoreApprovers adopts a well-formed directory at or above the held version, or any well-formed
 // directory while the plane holds none. It checks no signature, because the admin socket is the
 // authority here, and cells check the directory themselves. The same payload as the held one
-// changes nothing.
+// changes nothing, except that it drops a pending proposal.
 func (p *Plane) RestoreApprovers(ctx context.Context, envelope []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -493,6 +527,13 @@ func (p *Plane) RestoreApprovers(ctx context.Context, envelope []byte) error {
 			case c == 0 && h.PayloadSHA256 != cur.PayloadSHA256:
 				return refuse(mgmtapi.ReasonApproversInvalid, approve.DetailConflict)
 			case c == 0:
+				// The same directory again drops a pending proposal, which an interrupted change leaves behind.
+				if a.Pending != nil {
+					dropped := *a
+					dropped.Pending = nil
+					t.st.Approvers = &dropped
+					t.dirty = true
+				}
 				return nil
 			}
 		}

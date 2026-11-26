@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1148,5 +1149,81 @@ func TestRotationRepublishesTheDirectory(t *testing.T) {
 	}
 	if len(got) != n+2 || !mgmtSigned(t, got[len(got)-1], r.plane.PublicKey()) {
 		t.Fatal("an emergency rotation did not republish")
+	}
+}
+
+// TestRestoreDropsPending: the held directory again drops the pending proposal that an interrupted change leaves, and keeps the held directory.
+func TestRestoreDropsPending(t *testing.T) {
+	r := newRig(t)
+	keys := newApprKeys(t)
+	r.initApprovers(t, keys)
+	held, _ := r.plane.Approvers()
+	next := r.nextDirectory(t, keys[:2])
+	if _, err := r.plane.ProposeApprovers(t.Context(), next, false); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r.plane.Approvers(); len(v.Pending) == 0 {
+		t.Fatal("no pending proposal")
+	}
+	if err := r.plane.RestoreApprovers(t.Context(), held.Envelope); err != nil {
+		t.Fatal(err)
+	}
+	v, ok := r.plane.Approvers()
+	if !ok || len(v.Pending) != 0 || v.Version.Counter != 1 {
+		t.Fatalf("view %+v: want the held directory at counter 1 and no pending proposal", v)
+	}
+	if r.plane.Status().PendingApprovers.Counter != 0 {
+		t.Fatalf("status still shows the pending version %v", r.plane.Status().PendingApprovers)
+	}
+}
+
+func TestRestoreAfterResetReplacesStaleMgmtSignature(t *testing.T) {
+	// The first plane signs a directory change. A reset-state then gives the next plane a new key,
+	// and a restore from the cache brings the envelope with the old signature of mgmtd.
+	old := boundRigTwo(t)
+	keys := newApprKeys(t)
+	old.initApprovers(t, keys)
+	env := old.change(t, keys[:2])
+	oldPub := old.plane.PublicKey()
+	if !mgmtSigned(t, env, oldPub) {
+		t.Fatal("setup: the envelope is not signed by the first key")
+	}
+	fresh := newRig(t)
+	if err := fresh.plane.RestoreApprovers(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := fresh.plane.Approvers()
+	newPub := fresh.plane.PublicKey()
+	if !mgmtSigned(t, v.Envelope, newPub) || mgmtSigned(t, v.Envelope, oldPub) {
+		t.Fatal("the restored directory keeps a signature of the old key")
+	}
+	body, sigs, _ := record.Signatures(v.Envelope, approve.DirectoryPayloadType)
+	if !bytes.Equal(body, heldPayload(t, env)) || len(sigs) != 3 {
+		t.Fatalf("%d signatures after the restore", len(sigs))
+	}
+	for _, id := range []string{"approver-a", "approver-b"} {
+		if !slices.ContainsFunc(sigs, func(s record.Signature) bool { return s.KeyID == id }) {
+			t.Fatalf("the signature of %s is gone", id)
+		}
+	}
+	// A restore of the same envelope again changes nothing, and the pin source got the new signature.
+	seq := fresh.plane.Status().Seq
+	if err := fresh.plane.RestoreApprovers(t.Context(), env); err != nil || fresh.plane.Status().Seq != seq {
+		t.Fatalf("second restore: %v", err)
+	}
+}
+
+func TestRestoreRefusesWhenNoSignatureSlotIsFree(t *testing.T) {
+	r := newRig(t)
+	keys := newApprKeys(t)
+	env := genesis(t, keys)
+	// A fourth signature of an approver fills the envelope, and none is from mgmtd.
+	full, err := record.AddSignature(env, approve.DirectoryPayloadType, keys[0].id, keys[0].priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInvalid(t, r.plane.RestoreApprovers(t.Context(), full), detailNoSlot)
+	if _, ok := r.plane.Approvers(); ok {
+		t.Fatal("a directory with no slot was adopted")
 	}
 }
