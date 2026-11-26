@@ -1228,6 +1228,19 @@ func TestApproversPin(t *testing.T) {
 		})
 	}
 
+	t.Run("a pin signed by the staged key", func(t *testing.T) {
+		staged := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{6}, 32))
+		stagedPub := base64.StdEncoding.EncodeToString(staged.Public().(ed25519.PublicKey))
+		objs := cellObjects(t, pinEnv(signedPin(t, 2, staged), "STUB_NEXT_PUB="+stagedPub)...)
+		if objs["ConfigMap cell-identity-system/approvers-pin"] == nil {
+			t.Error("the render refused or dropped a pin that the staged key of mgmtd signed")
+		}
+		r := renderCellIdentity(t, pinEnv(signedPin(t, 2, staged))...)
+		if r.err == nil || !strings.Contains(r.stderr, "no valid signature of mgmtd under the given keys") {
+			t.Errorf("without a staged key the pin must fail: err %v, stderr %q", r.err, r.stderr)
+		}
+	})
+
 	t.Run("fails closed", func(t *testing.T) {
 		other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
 		for _, tc := range []struct {
@@ -1237,8 +1250,8 @@ func TestApproversPin(t *testing.T) {
 			{"read fails", "ConfigMap mgmt-system/approvers could not be read", []string{"STUB_APPROVERS_FAIL=1"}},
 			{"not an object", "is not one JSON object", pinEnv("not json")},
 			{"two documents", "is not one JSON object", pinEnv("{}{}")},
-			{"another signer", "carries no signature of mgmtd", pinEnv(signedPin(t, 2, other))},
-			{"another env", "carries no signature of mgmtd", pinEnv(signedPin(t, 2, pinKey, "prod"))},
+			{"another signer", "no valid signature of mgmtd under the given keys", pinEnv(signedPin(t, 2, other))},
+			{"another env", `env "prod", want "dev"`, pinEnv(signedPin(t, 2, pinKey, "prod"))},
 		} {
 			r := renderCellIdentity(t, tc.env...)
 			if r.err == nil || !strings.Contains(r.stderr, tc.want) || strings.Contains(r.stdout, "Deployment") {

@@ -106,10 +106,12 @@ mgmt_approvers_pin() {
     printf 'error: key directory.json of mgmt-system/approvers is not one JSON object\n' >&2
     return 1
   fi
-  local keys=() k
+  local keys=() k why
   for k in "$@"; do keys+=(--mgmt-key "$k"); done
-  if ! (cd "$MGMT_KEY_ROOT" && mise run approverctl -- directory verify --envelope /dev/stdin --env "$env" "${keys[@]}" >/dev/null 2>&1) <<<"$pin"; then
-    printf 'error: key directory.json of mgmt-system/approvers carries no signature of mgmtd under the signing key of mgmtd. Run: CELL=management LINK_ONLY=mgmt-api mise run cell:link\n' >&2
+  # approverctl prints one JSON error line on standard output, and the line holds no secret.
+  if ! why="$(cd "$MGMT_KEY_ROOT" && mise run approverctl -- directory verify --envelope /dev/stdin --env "$env" "${keys[@]}" 2>/dev/null <<<"$pin")"; then
+    why="$(jq -r '.error // "no answer"' <<<"$why" 2>/dev/null)" || why="no answer"
+    printf 'error: the pin in key directory.json of mgmt-system/approvers is refused for env %s with %s key(s) of mgmtd: %s. If the key changed, run: CELL=management LINK_ONLY=mgmt-api mise run cell:link\n' "$env" "$#" "$why" >&2
     return 1
   fi
   MGMT_APPROVERS_PIN="$pin"

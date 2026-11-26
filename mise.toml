@@ -384,7 +384,7 @@ description = "Run operatorctl, the operator key tool of this Mac, with the argu
 run = "go run ./cmd/operatorctl"
 
 [tasks.approverctl]
-description = "Run approverctl, the approver key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, show --envelope <file> [--base <file>], sign --id <id> --envelope <file>, directory init|change|sign|assemble. The seed moves only through standard input and standard output. See cmd/approverctl"
+description = "Run approverctl, the approver key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, show --envelope <file> [--base <file>], sign --id <id> --envelope <file>, directory init|change|sign|assemble|verify. The seed moves only through standard input and standard output. See cmd/approverctl"
 run = "go run ./cmd/approverctl"
 
 [tasks."approver:create-key"]
