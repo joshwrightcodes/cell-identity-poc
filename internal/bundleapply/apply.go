@@ -1146,12 +1146,13 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 	}
 	detail := failed
 	var floorErr error
+	var floor bundle.Version
 	switch {
 	case good == nil || sha256Digest(good.Root.Manifest) != good.Root.Digest:
 		detail = detailRollback
-	case a.belowFloor(rctx, good, &floorErr):
-		a.log.Warn("bundle rollback refused below the floor", "version", good.Version)
-		detail = detailRollback
+	case a.belowFloor(rctx, good, &floor, &floorErr):
+		a.log.Warn("bundle rollback refused below the floor", "version", good.Version, "floor", floor)
+		detail = approve.DetailFloor
 	default:
 		before, err := listApps(rctx, cfg.Dynamic)
 		if err != nil {
@@ -1192,6 +1193,10 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 	out := Outcome{Outcome: op.OutcomeRolledBack, Reason: op.ReasonUnhealthy, Detail: detail}
 	err = a.finish(rctx, r, out, func(s *State) {
 		s.State, s.Failed = stateRolledBack, ""
+		if detail == approve.DetailFloor {
+			// No later restore may put back a root that the floor refuses.
+			s.Good = slices.DeleteFunc(s.Good, func(g Good) bool { return g.Version.Compare(floor) < 0 })
+		}
 		if moved {
 			s.Root, s.Components = good.Root, maps.Clone(good.Components)
 		}

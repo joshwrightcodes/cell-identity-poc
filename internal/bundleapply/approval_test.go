@@ -600,8 +600,59 @@ func TestRollbackNeverCrossesTheFloor(t *testing.T) {
 	}
 	e.step()
 	out := e.apply("opB", b)
-	wantOutcome(t, out, op.OutcomeRolledBack, op.ReasonUnhealthy, detailRollback)
+	wantOutcome(t, out, op.OutcomeRolledBack, op.ReasonUnhealthy, approve.DetailFloor)
 	if st := e.state(); st.Root.Digest == a.root.Digest || e.currentRoot() == a.root.Digest {
 		t.Fatalf("the rollback ran a set below the floor %v", fa.floor)
+	}
+	if st := e.state(); len(st.Good) != 0 && st.Good[0].Version.Compare(fa.floor) < 0 {
+		t.Fatalf("good still holds a set below the floor: %+v", st.Good)
+	}
+	g, err := e.a.GuardRoot(t.Context())
+	if err != nil || g.Outcome == "restored" || e.currentRoot() == a.root.Digest {
+		t.Fatalf("guard = %+v, %v; the tag shows a set below the floor", g, err)
+	}
+	if r, err := e.a.Refill(t.Context()); err != nil || e.currentRoot() == a.root.Digest {
+		t.Fatalf("refill = %+v, %v; the tag shows a set below the floor", r, err)
+	}
+}
+
+type floorReadFails struct {
+	*fakeApprovals
+	fail *bool
+}
+
+func (f floorReadFails) Floor(ctx context.Context) (bundle.Version, error) {
+	if *f.fail {
+		return bundle.Version{}, errors.New("floor read failed")
+	}
+	return f.fakeApprovals.Floor(ctx)
+}
+
+func TestRollbackFloorReadFails(t *testing.T) {
+	e, fa, keys := approvalEnv(t)
+	a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+	wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+	fail := false
+	e.cfg.Approvals = floorReadFails{fa, &fail}
+	e.a = e.applier(e.cfg)
+	b := e.setSigned(2, std("b"), "alice", bundle.Version{}, keys, "approver-a")
+	e.health = func(root, app string) (string, string) {
+		if root == b.root.Digest && app == "apps-sample" {
+			return "Synced", "Degraded"
+		}
+		return "Synced", "Healthy"
+	}
+	// The gate reads the floor once; the rollback reads it again and fails.
+	reads := 0
+	e.hook = func(int) {
+		if reads++; e.currentRoot() == b.root.Digest && reads > 1 {
+			fail = true
+		}
+	}
+	if _, err := e.a.Apply(t.Context(), "opB", tTarget, b.att); err == nil {
+		t.Fatal("a failed floor read gave no error")
+	}
+	if st := e.state(); st.State != stateRollingBack || e.currentRoot() == a.root.Digest {
+		t.Fatalf("state = %s, tag shows a: %v", st.State, e.currentRoot() == a.root.Digest)
 	}
 }

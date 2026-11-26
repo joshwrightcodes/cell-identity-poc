@@ -46,9 +46,10 @@ func classBase(s *State) map[string]string {
 	return nil
 }
 
-// belowFloor reports whether good is a set below the held floor, which a rollback must not run. A
-// failed read of the floor goes to *readErr and counts as below, so that the caller returns it.
-func (a *Applier) belowFloor(ctx context.Context, good *Good, readErr *error) bool {
+// belowFloor reports whether good is a set below the held floor, which a rollback must not run, and
+// stores the floor in *held. A failed read of the floor goes to *readErr and counts as below, so
+// that the caller returns it.
+func (a *Applier) belowFloor(ctx context.Context, good *Good, held *bundle.Version, readErr *error) bool {
 	if a.cfg.Approvals == nil || good == nil {
 		return false
 	}
@@ -57,6 +58,7 @@ func (a *Applier) belowFloor(ctx context.Context, good *Good, readErr *error) bo
 		*readErr = fmt.Errorf("read the floor: %w", err)
 		return true
 	}
+	*held = floor
 	return good.Version.Compare(floor) < 0
 }
 
