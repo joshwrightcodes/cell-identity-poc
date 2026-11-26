@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,7 +191,7 @@ func TestApproverctlErrorsCarryNoInput(t *testing.T) {
 			t.Errorf("%s: want one JSON line, got %q", tc.name, out)
 		}
 		for _, bad := range []string{secret, "c2VjcmV0", strings.TrimPrefix(strings.TrimSpace(good), approve.SeedPrefix)} {
-			if strings.Contains(out, bad) && tc.name != "missing file" {
+			if strings.Contains(out, bad) {
 				t.Errorf("%s: the error line holds input %q: %s", tc.name, bad, out)
 			}
 		}
@@ -286,4 +287,102 @@ func mustRead(t *testing.T, p string) string {
 func bodyOf(t *testing.T, line string) []byte {
 	t.Helper()
 	return bytes.TrimSuffix([]byte(mustRead(t, line)), []byte("\n"))
+}
+
+// TestApproverctlRefusesWhatACellRefuses: show and sign refuse each payload that a cell refuses, with one fixed JSON line.
+func TestApproverctlRefusesWhatACellRefuses(t *testing.T) {
+	dir := t.TempDir()
+	a := newApprover(t, dir, "approver-a")
+	mgmt := mgmtKey(t)
+	good := func() bundle.Statement {
+		return bundle.NewStatement("dev", "cell-a", bundle.Set{Version: bundle.Version{Epoch: 2, Counter: 7}, Components: twoComponents()}, digestA)
+	}
+	write := func(name, payloadType string, st bundle.Statement) string {
+		body, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := record.SignEnvelopeAs(payloadType, approve.KeyIDMgmt, body, mgmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, name+".json")
+		if err := os.WriteFile(p, env, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	hidden := good()
+	hidden.Subject[2].Name = "bundles/cell-a/hidden"
+	dup := good()
+	dup.Subject[0].Name = "bundles/cell-a/namespaces"
+	noRoot := good()
+	noRoot.Subject[0].Name = "bundles/cell-a/other"
+	cases := map[string]string{
+		"a component with no subject": write("hidden", bundle.PayloadType, hidden),
+		"a duplicate subject":         write("dup", bundle.PayloadType, dup),
+		"no root subject":             write("noroot", bundle.PayloadType, noRoot),
+		"another payload type":        write("other", "application/vnd.poc.other+json", good()),
+	}
+	for name, path := range cases {
+		for _, args := range [][]string{{"show", "--envelope", path}, {"sign", "--id", "approver-a", "--envelope", path}} {
+			out, code := run(t, a.seed, args...)
+			if code != 1 || strings.Count(out, "\n") != 1 || !json.Valid([]byte(out)) {
+				t.Errorf("%s, %s: exit %d, output %q; want one JSON error line", name, args[0], code, out)
+			}
+		}
+	}
+	// A directory goes to directory sign, not to sign.
+	genesis := filepath.Join(dir, "genesis.json")
+	b := newApprover(t, dir, "approver-b")
+	line := must(t, "", "directory", "init", "--env", "dev", "--approver", "approver-a:platform:"+a.pubFile, "--approver", "approver-b:platform:"+b.pubFile)
+	if err := os.WriteFile(genesis, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sig := must(t, a.seed, "directory", "sign", "--id", "approver-a", "--envelope", genesis)
+	var r struct{ KeyID, Sig string }
+	if err := json.Unmarshal([]byte(sig), &r); err != nil {
+		t.Fatal(err)
+	}
+	env := filepath.Join(dir, "genesis.env")
+	if err := os.WriteFile(env, []byte(must(t, "", "directory", "assemble", "--envelope", genesis, "--sig", "approver-a="+r.Sig)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run(t, a.seed, "sign", "--id", "approver-a", "--envelope", env); code != 1 {
+		t.Errorf("sign took a directory envelope: %s", out)
+	}
+}
+
+// TestDirectorySignExpect: with --expect, directory sign signs only a payload that equals the expected canonical line.
+func TestDirectorySignExpect(t *testing.T) {
+	dir := t.TempDir()
+	a, b, c := newApprover(t, dir, "approver-a"), newApprover(t, dir, "approver-b"), newApprover(t, dir, "approver-c")
+	mgmt := mgmtKey(t)
+	line := must(t, "", "directory", "init", "--env", "dev", "--approver", "approver-a:platform:"+a.pubFile, "--approver", "approver-b:platform:"+b.pubFile)
+	other := must(t, "", "directory", "init", "--env", "dev", "--approver", "approver-a:platform:"+a.pubFile, "--approver", "approver-b:platform:"+b.pubFile,
+		"--approver", "approver-c:app:"+c.pubFile)
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	expect := write("expect.json", line)
+	pendingOf := func(l string) string {
+		env, err := record.SignEnvelopeAs(approve.DirectoryPayloadType, approve.KeyIDMgmt, bytes.TrimSuffix([]byte(l), []byte("\n")), mgmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return write("pending-"+strings.ReplaceAll(l[:12], `"`, "")+fmt.Sprint(len(l)), string(env))
+	}
+	if out := must(t, a.seed, "directory", "sign", "--id", "approver-a", "--envelope", pendingOf(line), "--expect", expect); !strings.Contains(out, `"keyid":"approver-a"`) {
+		t.Fatalf("sign of the expected payload printed %q", out)
+	}
+	if out, code := run(t, a.seed, "directory", "sign", "--id", "approver-a", "--envelope", pendingOf(other), "--expect", expect); code != 1 || strings.Contains(out, `"sig"`) {
+		t.Fatalf("sign of a foreign payload: exit %d, %q", code, out)
+	}
+	if out, code := run(t, a.seed, "directory", "sign", "--id", "approver-a", "--envelope", pendingOf(line), "--expect", filepath.Join(dir, "none.json")); code != 1 {
+		t.Fatalf("sign with an unreadable expect file: exit %d, %q", code, out)
+	}
 }

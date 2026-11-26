@@ -7,7 +7,7 @@
 //	approverctl sign --id <id> --envelope <file>
 //	approverctl directory init --env <env> --approver <id>:<role>[,<role>]:<pubfile> ...
 //	approverctl directory change --from <file> [--add <id>:<role>[,<role>]:<pubfile>] [--remove <id>] [--set-key <id>:<pubfile>] ...
-//	approverctl directory sign --id <id> --envelope <file>
+//	approverctl directory sign --id <id> --envelope <file> [--expect <file>]
 //	approverctl directory assemble --envelope <file> --sig <id>=<standard base64> ...
 //
 // keygen makes a new key. It writes the public key to the public file, one standard base64 line, and refuses a file that exists.
@@ -19,11 +19,14 @@
 // changes need, and each signature by its keyid. The base file holds the class base as one JSON object of component names and
 // digests. Without it, every component counts as changed. For a directory, the base file is the envelope of the held directory.
 // sign reads a seed line on standard input and prints {"keyid","sig"}: the standard base64 signature over the exact payload bytes
-// of the envelope. It signs only a payload that show decodes. It never encodes the payload again.
+// of the envelope. It signs only a payload that a cell decodes (bundle.DecodeStatement), the same decode that show uses. It never
+// encodes the payload again.
 //
 // directory init and change print an unsigned directory as one line of JSON, in the form that mgmtd ctl approvers propose reads.
 // directory sign reads that line, or a directory envelope, and signs the payload bytes as sign does. A line that is not in the
-// canonical form of its directory is refused, because mgmtd encodes the directory again before it signs. directory assemble
+// canonical form of its directory is refused, because mgmtd encodes the directory again before it signs. With --expect, directory
+// sign refuses unless the payload bytes equal the canonical line in the expect file, so a caller signs only the change that it made.
+// directory assemble
 // prints a directory envelope with the payload of the file and the given signatures.
 //
 // The seed moves only through standard input and standard output, so a caller pipes it from or into the secret manager. On failure
@@ -56,7 +59,7 @@ import (
 
 const usage = "usage: approverctl keygen --public-file <path> | pub | show --envelope <file> [--base <file>] | sign --id <id> --envelope <file> | " +
 	"directory init --env <env> --approver <id>:<role>:<pubfile>... | directory change --from <file> [--add <id>:<role>:<pubfile>] [--remove <id>] [--set-key <id>:<pubfile>] | " +
-	"directory sign --id <id> --envelope <file> | directory assemble --envelope <file> --sig <id>=<base64>..."
+	"directory sign --id <id> --envelope <file> [--expect <file>] | directory assemble --envelope <file> --sig <id>=<base64>..."
 
 // maxFile is the largest file that a command reads. An envelope holds at most a statement of 16 KiB or a directory of 8 KiB.
 const maxFile = 128 << 10
@@ -88,7 +91,7 @@ var commands = map[string]command{
 	"sign":               {single: []string{"id", "envelope"}},
 	"directory init":     {single: []string{"env"}, many: []string{"approver"}},
 	"directory change":   {single: []string{"from"}, many: []string{"add", "remove", "set-key"}},
-	"directory sign":     {single: []string{"id", "envelope"}},
+	"directory sign":     {single: []string{"id", "envelope", "expect"}},
 	"directory assemble": {single: []string{"envelope"}, many: []string{"sig"}},
 }
 
@@ -133,13 +136,13 @@ func dispatch(args []string, stdin io.Reader, out io.Writer) error {
 	case "show":
 		return show(out, one("envelope"), one("base"))
 	case "sign":
-		return sign(stdin, out, one("id"), one("envelope"), false)
+		return sign(stdin, out, one("id"), one("envelope"), "", false)
 	case "directory init":
 		return directoryInit(out, one("env"), *many["approver"])
 	case "directory change":
 		return directoryChange(out, one("from"), *many["add"], *many["remove"], *many["set-key"])
 	case "directory sign":
-		return sign(stdin, out, one("id"), one("envelope"), true)
+		return sign(stdin, out, one("id"), one("envelope"), one("expect"), true)
 	default:
 		return directoryAssemble(out, one("envelope"), *many["sig"])
 	}
@@ -168,7 +171,8 @@ func keygen(publicFile string, out io.Writer) error {
 	return writeSeed(out, key)
 }
 
-// writeSeed writes the seed line of k and one line break to w, from a buffer that it clears afterwards.
+// writeSeed writes the seed line of k and one line break to w, from a buffer that it clears afterwards. The caller's writer keeps its
+// own copy until the process exits.
 func writeSeed(w io.Writer, k ed25519.PrivateKey) error {
 	seed := k.Seed()
 	defer clear(seed)
@@ -225,6 +229,7 @@ type item struct {
 	body        []byte
 	sigs        []record.Signature
 	statement   *bundle.Statement
+	set         bundle.Set
 	held        *approve.Held
 }
 
@@ -242,11 +247,11 @@ func decodeEnvelope(data []byte) (item, error) {
 		if err != nil {
 			return item{}, errors.New("the envelope cannot be decoded")
 		}
-		st, err := decodeStatement(body)
+		st, set, err := bundle.DecodeStatement(body)
 		if err != nil {
-			return item{}, err
+			return item{}, errors.New("the statement is refused: a cell would not decode it")
 		}
-		return item{payloadType: bundle.PayloadType, body: body, sigs: sigs, statement: &st}, nil
+		return item{payloadType: bundle.PayloadType, body: body, sigs: sigs, statement: &st, set: set}, nil
 	case approve.DirectoryPayloadType:
 		_, sigs, err := record.Signatures(data, approve.DirectoryPayloadType)
 		if err != nil {
@@ -260,37 +265,6 @@ func decodeEnvelope(data []byte) (item, error) {
 		return item{payloadType: approve.DirectoryPayloadType, body: body, sigs: sigs, held: &h}, nil
 	}
 	return item{}, errors.New("the payload type of the envelope is not a bundle set or a directory")
-}
-
-// decodeStatement decodes the payload of a bundle attestation strictly and checks that the subjects match the components.
-func decodeStatement(body []byte) (bundle.Statement, error) {
-	var st bundle.Statement
-	if len(body) > bundle.MaxStatementBytes || record.DecodeStrict(body, &st) != nil {
-		return st, errors.New("the statement cannot be decoded")
-	}
-	p := st.Predicate
-	if st.Type != bundle.StatementType || st.PredicateType != bundle.PredicateType || !idRE.MatchString(p.Env) || !idRE.MatchString(p.Target) ||
-		p.Version.Epoch == 0 || len(st.Subject) != len(p.Components)+1 {
-		return st, errors.New("the statement is no bundle set")
-	}
-	return st, nil
-}
-
-// digests maps each component name of the statement to its digest, from the subjects.
-func digests(st bundle.Statement) (map[string]string, error) {
-	prefix := "bundles/" + st.Predicate.Target + "/"
-	out := map[string]string{}
-	for _, s := range st.Subject {
-		if name, ok := strings.CutPrefix(s.Name, prefix); ok && name != "root" {
-			out[name] = "sha256:" + s.Digest.SHA256
-		}
-	}
-	for _, c := range st.Predicate.Components {
-		if _, ok := out[c.Name]; !ok {
-			return nil, errors.New("the statement has no subject for a component")
-		}
-	}
-	return out, nil
 }
 
 func versionText(v bundle.Version) string { return fmt.Sprintf("%d.%d", v.Epoch, v.Counter) }
@@ -312,7 +286,7 @@ func show(out io.Writer, envelopePath, basePath string) error {
 	}
 	var b strings.Builder
 	if it.statement != nil {
-		err = showSet(&b, *it.statement, base)
+		err = showSet(&b, *it.statement, it.set, base)
 	} else {
 		err = showDirectory(&b, *it.held, base)
 	}
@@ -335,12 +309,8 @@ func show(out io.Writer, envelopePath, basePath string) error {
 	return err
 }
 
-func showSet(b *strings.Builder, st bundle.Statement, baseJSON []byte) error {
+func showSet(b *strings.Builder, st bundle.Statement, set bundle.Set, baseJSON []byte) error {
 	p := st.Predicate
-	subj, err := digests(st)
-	if err != nil {
-		return err
-	}
 	var base map[string]string
 	if baseJSON != nil {
 		if err := record.DecodeStrict(baseJSON, &base); err != nil {
@@ -349,9 +319,9 @@ func showSet(b *strings.Builder, st bundle.Statement, baseJSON []byte) error {
 	}
 	policy := bundle.DefaultPolicy()
 	classOf := func(name string) string { return policy.Roles["cell"].Components[name] }
-	set := bundle.Set{Version: p.Version}
-	for _, c := range p.Components {
-		set.Components = append(set.Components, bundle.Component{Name: c.Name, Digest: subj[c.Name]})
+	subj := map[string]bool{}
+	for _, c := range set.Components {
+		subj[c.Name] = true
 	}
 	fmt.Fprintf(b, "kind: bundle set\nenv: %s\ntarget: %s\nversion: %s\n", p.Env, p.Target, versionText(p.Version))
 	if p.Author != "" {
@@ -377,11 +347,15 @@ func showSet(b *strings.Builder, st bundle.Statement, baseJSON []byte) error {
 		} else {
 			changed++
 		}
-		fmt.Fprintf(b, "  %s class=%s %s digest=%s\n", c.Name, class, mark, c.Digest)
+		fmt.Fprintf(b, "  %s class=%s %s digest=%s namespace=%s wave=%d", c.Name, class, mark, c.Digest, c.Namespace, c.Wave)
+		if len(c.IgnoreDifferences) > 0 {
+			fmt.Fprintf(b, " ignoreDifferences=%s", c.IgnoreDifferences)
+		}
+		b.WriteString("\n")
 	}
 	var gone []string
 	for name := range base {
-		if _, ok := subj[name]; !ok {
+		if !subj[name] {
 			gone = append(gone, name)
 		}
 	}
@@ -404,16 +378,19 @@ func showSet(b *strings.Builder, st bundle.Statement, baseJSON []byte) error {
 func showDirectory(b *strings.Builder, h approve.Held, baseEnvelope []byte) error {
 	d := h.Directory
 	prev := map[string]approve.Approver{}
+	chain := ""
 	if baseEnvelope != nil {
 		bh, _, err := approve.ParseDirectory(baseEnvelope)
 		if err != nil {
 			return errors.New("--base: the file is no directory envelope")
 		}
+		chain = fmt.Sprintf("version follows base: %v\nprevious is the digest of base: %v\n",
+			d.Version.Epoch == bh.Directory.Version.Epoch && d.Version.Counter == bh.Directory.Version.Counter+1, d.PreviousSHA256 == bh.PayloadSHA256)
 		for _, a := range bh.Directory.Approvers {
 			prev[a.ID] = a
 		}
 	}
-	fmt.Fprintf(b, "kind: directory\nenv: %s\nversion: %s\nprevious: %s\napprovers:\n", d.Env, versionText(d.Version), d.PreviousSHA256)
+	fmt.Fprintf(b, "kind: directory\nenv: %s\nversion: %s\nprevious: %s\n%sapprovers:\n", d.Env, versionText(d.Version), d.PreviousSHA256, chain)
 	seen := map[string]bool{}
 	for _, a := range d.Approvers {
 		seen[a.ID] = true
@@ -428,10 +405,15 @@ func showDirectory(b *strings.Builder, h approve.Held, baseEnvelope []byte) erro
 		}
 		fmt.Fprintf(b, "  %s roles=%s %s key=%s\n", a.ID, strings.Join(a.Roles, ","), mark, keySHA(a.PublicKey))
 	}
+	var gone []string
 	for id := range prev {
 		if !seen[id] {
-			fmt.Fprintf(b, "  %s removed\n", id)
+			gone = append(gone, id)
 		}
+	}
+	slices.Sort(gone)
+	for _, id := range gone {
+		fmt.Fprintf(b, "  %s removed\n", id)
 	}
 	return nil
 }
@@ -443,7 +425,7 @@ func keySHA(k ed25519.PublicKey) string {
 
 // sign prints the signature of the approver over the payload bytes of the envelope. With directory set it also accepts an unsigned
 // directory in canonical form. It signs only what decodes.
-func sign(stdin io.Reader, out io.Writer, id, path string, directory bool) error {
+func sign(stdin io.Reader, out io.Writer, id, path, expect string, directory bool) error {
 	if !idRE.MatchString(id) || len(id) > 32 || id == approve.KeyIDMgmt {
 		return errors.New("sign needs --id, a DNS label of at most 32 characters")
 	}
@@ -456,6 +438,15 @@ func sign(stdin io.Reader, out io.Writer, id, path string, directory bool) error
 	if directory {
 		if payloadType, body, err = directoryPayload(data); err != nil {
 			return err
+		}
+		if expect != "" {
+			want, err := readFile("expect", expect)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(body, bytes.TrimSuffix(want, []byte("\n"))) {
+				return errors.New("the payload of the envelope is not the directory in the expect file, so nothing is signed")
+			}
 		}
 	} else {
 		it, err := decodeEnvelope(data)
@@ -622,7 +613,9 @@ func directoryChange(out io.Writer, from string, add, remove, setKey []string) e
 	d.Approvers = slices.Clone(d.Approvers)
 	d.PreviousSHA256 = base.PayloadSHA256
 	d.Version.Counter++
-	find := func(id string) int { return slices.IndexFunc(d.Approvers, func(a approve.Approver) bool { return a.ID == id }) }
+	find := func(id string) int {
+		return slices.IndexFunc(d.Approvers, func(a approve.Approver) bool { return a.ID == id })
+	}
 	for _, s := range add {
 		a, err := parseApprover(s)
 		if err != nil {

@@ -144,6 +144,12 @@ func ParseAttestation(envelope []byte, keys []crypto.PublicKey) (Statement, Set,
 	if err != nil {
 		return Statement{}, Set{}, err
 	}
+	return DecodeStatement(body)
+}
+
+// DecodeStatement decodes the payload of an attestation exactly as a cell does: the size limit, the strict decode and every check of
+// the statement and its subjects. It verifies no signature. The error wraps record.ErrDecode.
+func DecodeStatement(body []byte) (Statement, Set, error) {
 	if len(body) > MaxStatementBytes {
 		return Statement{}, Set{}, fmt.Errorf("%w statement: %d bytes are above %d", record.ErrDecode, len(body), MaxStatementBytes)
 	}

@@ -26,7 +26,7 @@ export POC_OPERATOR_KEY='<remote key prefix for the operator key>'
 # approver:create-key, approver:check-key, approver:rotate-key and the approve tasks only. The prefix of the
 # remote keys that hold the approver keys. Each key lives at <prefix>/<approver ID>/<UTC time>.
 export POC_APPROVER_KEY='<remote key prefix for the approver keys>'
-# The approver that harness publishes and the gates use, and the author that they put on a set.
+# The approver for harness publishes and gates, and the author that they put on a set.
 export POC_APPROVER='approver-a'
 export POC_AUTHOR='harness'
 # The remote key of the root CA bundle.

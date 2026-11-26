@@ -13,14 +13,16 @@
 #
 # create  --id <id> --role <role>[,<role>]. The roles are platform and app. It refuses an ID that keys.env holds. keygen pipes a
 #         new seed into the write command. The read command pipes it back into approverctl pub, and the two public keys must
-#         match. Only then does create write keys.env. A failed write or read-back writes no pin. It prints one JSON line.
+#         match. Only then does create write keys.env. A failed write or read-back writes no cache. It prints one JSON line.
 # check   The read command pipes the seed of each approver in keys.env into approverctl pub. check compares that public key with
-#         keys.env and with the directory of mgmtd. It prints one JSON line with match, one entry for each approver and the
+#         keys.env and with the directory of mgmtd. It also compares the whole directory with keys.env: an approver that keys.env
+#         lacks, and the roles of each approver. It prints one JSON line with match, one entry for each approver and the
 #         mismatches. It exits 1 on a mismatch. While mgmtd holds no directory, the field directory is not_applicable.
 # rotate  --id <id> [--emergency]. It refuses while mgmtd holds a pending directory, and it checks that before it reads the secret
 #         manager. A new seed goes to the secret manager. Then directory change --set-key makes the next directory, mgmtd holds it as
-#         pending, and two other approvers sign it through the pipe and post it with approvers approve. keys.env changes when mgmtd
-#         holds the new key. Without --emergency, rotate also checks the old seed against keys.env first. --emergency needs no old
+#         pending, and two other approvers sign it through the pipe and post it with approvers approve. Each signature covers the
+#         directory that rotate proposed, and nothing else: approverctl directory sign --expect refuses another payload. keys.env and
+#         directory.json change when mgmtd holds the new key. Without --emergency, rotate also checks the old seed against keys.env first. --emergency needs no old
 #         seed, for a lost or leaked key. The old seed stays in the secret manager. Delete it there by hand.
 #
 # A failure prints one JSON error line on standard output. No error line holds the output of the read command.
@@ -173,6 +175,16 @@ cmd_check() {
   [[ -n "$ids" ]] || fail "build/approvers/keys.env holds no approver. Create one with: mise run approver:create-key -- --id <id> --role <role>"
   read_directory || fail "mgmtd did not answer. Run: mise run harness:status"
   view="$VIEW"
+  if [[ "$NO_DIRECTORY" == false ]]; then
+    local dir_id dir_roles
+    while IFS=$'\t' read -r dir_id dir_roles; do
+      if [[ -z "$(env_value "$dir_id" NAME)" ]]; then
+        mismatch+=("$dir_id unknown")
+      elif [[ "$(env_value "$dir_id" ROLES)" != "$dir_roles" ]]; then
+        mismatch+=("$dir_id roles")
+      fi
+    done < <(printf '%s' "$view" | jq -r '.envelope.payload | @base64d | fromjson | .approvers[] | [.id, (.roles | join(","))] | @tsv')
+  fi
   for id in $ids; do
     name="$(env_value "$id" NAME)"
     want_pub="$(env_value "$id" PUB)"
@@ -182,7 +194,7 @@ cmd_check() {
     local env_ok=false dir_ok='"not_applicable"'
     [[ "$derived" == "$want_pub" && "$sha" == "$(env_value "$id" SHA256)" ]] && env_ok=true || mismatch+=("$id keys.env")
     if [[ "$NO_DIRECTORY" == false ]]; then
-      dir_pub="$(printf '%s' "$view" | jq -r --arg id "$id" '[.approvers[] | select(.id == $id) | .publicKey][0] // ""')"
+      dir_pub="$(printf '%s' "$view" | jq -r --arg id "$id" '[.envelope.payload | @base64d | fromjson | .approvers[] | select(.id == $id) | .publicKey][0] // ""')"
       if [[ "$dir_pub" == "$derived" ]]; then dir_ok=true; else dir_ok=false; mismatch+=("$id directory"); fi
     fi
     entries="$(printf '%s' "$entries" | jq -c --arg id "$id" --arg name "$name" --arg sha "$sha" --argjson env "$env_ok" --argjson dir "$dir_ok" \
@@ -250,24 +262,35 @@ cmd_rotate() {
   mkdir -p "$work" || fail "could not create $work"
   printf '%s\n' "$NEW_PUB" >"$work/new.pub"
   printf '%s' "$view" | jq -c '.envelope' >"$work/held.env"
-  step() { fail "$1. The secret manager holds an unused key at $new_name, and keys.env is unchanged. Delete the value at $new_name by hand${2:+. $2}"; }
+  local posted=false
+  # step fails the rotation. Before the first approval is posted, the new seed is unused. Afterwards mgmtd can hold the new key
+  # already, so the advice is to look, and never to delete the seed.
+  step() {
+    if [[ "$posted" == true ]]; then
+      fail "$1. mgmtd can already hold the new key of $id at the remote key $new_name, so do not delete that value. Look at: mise run approvers -- show, then mise run approver:check-key"
+    fi
+    fail "$1. The secret manager holds an unused key at $new_name, and keys.env is unchanged. Delete the value at $new_name by hand${2:+. $2}"
+  }
   mise run approverctl -- directory change --from "$work/held.env" --set-key "$id:$work/new.pub" >"$work/change.json" || step "directory change failed"
   local proposed pending_env="$work/pending.env" sig sigs=() signer
   proposed="$(mise run mgmt -- approvers propose <"$work/change.json")" || step "mgmtd refused the proposal" "Look at: mise run approvers -- show"
   printf '%s' "$proposed" | jq -e '.pending' >/dev/null 2>&1 || proposed="$(mise run mgmt -- approvers get)" || step "mgmtd did not show the pending directory"
   printf '%s' "$proposed" | jq -c '.pending' >"$pending_env" || step "the pending directory could not be read"
   for signer in "${signers[@]}"; do
-    sig="$(approver_seed_sign "$(env_value "$signer" NAME)" directory sign --id "$signer" --envelope "$pending_env")" \
+    sig="$(approver_seed_sign "$(env_value "$signer" NAME)" directory sign --id "$signer" --envelope "$pending_env" --expect "$work/change.json")" \
       || step "approver $signer could not sign" "A pending directory stays in mgmtd. Look at: mise run approvers -- show"
     printf '%s' "$sig" | jq -e '.keyid and .sig' >/dev/null || step "approver $signer made no signature"
     mise run approverctl -- directory assemble --envelope "$pending_env" --sig "$signer=$(printf '%s' "$sig" | jq -r .sig)" >"$work/approve-$signer.env" \
       || step "the approval of $signer could not be assembled"
     mise run mgmt -- approvers approve --id "$signer" <"$work/approve-$signer.env" >/dev/null || step "mgmtd refused the approval of $signer" "A pending directory stays in mgmtd. Look at: mise run approvers -- show"
+    posted=true
     sigs+=("$signer")
   done
   view="$(mise run mgmt -- approvers get)" || step "mgmtd did not answer after the approvals"
   [[ "$(printf '%s' "$view" | jq -r --arg id "$id" '[.approvers[] | select(.id == $id) | .publicKey][0] // ""')" == "$NEW_PUB" ]] \
     || step "mgmtd does not hold the new key of $id after the approvals" "A pending directory stays in mgmtd. Look at: mise run approvers -- show"
+  printf '%s\n' "$(printf '%s' "$view" | jq -c '.envelope')" >"$key_dir/directory.json.new" && mv "$key_dir/directory.json.new" "$key_dir/directory.json" \
+    || fail "mgmtd holds the new key of $id, but build/approvers/directory.json could not be written. Write it with: mise run approvers -- show"
   rm -rf "$work"
   env_put "$id" "$new_name" "$new_sha" "$NEW_PUB" "$old_roles" \
     || fail "mgmtd holds the new key of $id, but build/approvers/keys.env could not be written. Write it by hand from the remote key $new_name"

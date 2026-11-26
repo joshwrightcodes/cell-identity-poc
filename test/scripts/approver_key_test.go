@@ -58,11 +58,39 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		fmt.Fprintf(f, "mgmt %s\n", strings.Join(args, " "))
 		f.Close()
 	}
+	if len(args) >= 2 && args[0] == "bundle" {
+		return fakeBundle(dir, args, in, out)
+	}
 	key, err := fakeMgmtKey(dir)
 	if err != nil || len(args) < 2 || args[0] != "approvers" {
 		return fakeFail(out, "unexpected mgmt call")
 	}
 	held, err := os.ReadFile(filepath.Join(dir, "held.env"))
+	switch args[1] {
+	case "init":
+		if err == nil {
+			return fakeFail(out, "approvers_exist")
+		}
+		body, _ := io.ReadAll(in)
+		if _, verr := approve.VerifyGenesis(body, fakeEnv); verr != nil {
+			return fakeFail(out, "approvers_invalid "+approve.RefusalDetail(verr))
+		}
+		_ = os.WriteFile(filepath.Join(dir, "held.env"), body, 0o644)
+		held, err = body, nil
+		args = []string{"approvers", "get"}
+	case "restore":
+		body, _ := io.ReadAll(in)
+		next, _, nerr := approve.ParseDirectory(body)
+		if nerr != nil {
+			return fakeFail(out, "approvers_invalid decode")
+		}
+		if cur, _, cerr := approve.ParseDirectory(held); err == nil && (cerr != nil || next.Directory.Version.Counter < cur.Directory.Version.Counter) {
+			return fakeFail(out, "approvers_invalid version")
+		}
+		_ = os.WriteFile(filepath.Join(dir, "held.env"), body, 0o644)
+		held, err = body, nil
+		args = []string{"approvers", "get"}
+	}
 	if err != nil {
 		return fakeFail(out, "approvers: no_directory")
 	}
@@ -89,6 +117,9 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 	}
 	switch args[1] {
 	case "get":
+		if os.Getenv("STUB_MGMT_FAIL") != "" {
+			return fakeFail(out, "boom")
+		}
 		return view()
 	case "propose":
 		body, _ := io.ReadAll(in)
@@ -98,6 +129,14 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		}
 		if next.Version.Counter != cur.Directory.Version.Counter+1 || next.PreviousSHA256 != cur.PayloadSHA256 {
 			return fakeFail(out, "approvers_invalid version")
+		}
+		if os.Getenv("STUB_PROPOSE_OTHER") != "" && len(next.Approvers) > 0 {
+			// A mgmtd that holds another directory than the one it was given.
+			next.Approvers[len(next.Approvers)-1].Roles = []string{"platform"}
+		}
+		if os.Getenv("STUB_MGMT_EVIL") != "" {
+			_, evil := apGen2()
+			next.Approvers = append(next.Approvers, approve.Approver{ID: "zz-evil", Roles: []string{"platform"}, PublicKey: evil.Public().(ed25519.PublicKey)})
 		}
 		env, err := approve.SignDirectory(next, approve.KeyIDMgmt, key)
 		if err != nil {
@@ -190,7 +229,9 @@ type apKey struct {
 	name  string
 }
 
-func (k apKey) pub() string { return base64.StdEncoding.EncodeToString(k.key.Public().(ed25519.PublicKey)) }
+func (k apKey) pub() string {
+	return base64.StdEncoding.EncodeToString(k.key.Public().(ed25519.PublicKey))
+}
 func (k apKey) sha() string {
 	sum := sha256.Sum256(k.key.Public().(ed25519.PublicKey))
 	return hex.EncodeToString(sum[:])
@@ -228,6 +269,11 @@ func newApRig(t *testing.T) *apRig {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func apGen2() (ed25519.PublicKey, ed25519.PrivateKey) {
+	pub, k, _ := ed25519.GenerateKey(rand.Reader)
+	return pub, k
 }
 
 func apGen(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
@@ -448,7 +494,9 @@ func TestApproverKeyCreateThroughPipe(t *testing.T) {
 		t.Fatalf("build/approvers holds %d files, want keys.env only", len(entries))
 	}
 	calls := r.calls()
-	idx := func(prefix string) int { return slices.IndexFunc(calls, func(c string) bool { return strings.HasPrefix(c, prefix) }) }
+	idx := func(prefix string) int {
+		return slices.IndexFunc(calls, func(c string) bool { return strings.HasPrefix(c, prefix) })
+	}
 	keygen, write, read, derive := idx("mise run approverctl -- keygen --public-file "), idx("secret-write "+name), idx("secret-read "+name), idx("mise run approverctl -- pub")
 	if keygen < 0 || write < 0 || read < 0 || derive < 0 || read < write {
 		t.Fatalf("calls %q: want keygen into the write command, then the read into pub", calls)
@@ -589,6 +637,10 @@ func TestApproverKeyRotateUsesTwoOthers(t *testing.T) {
 					t.Errorf("keys.env lacks %q:\n%s", want, env)
 				}
 			}
+			cache, err := os.ReadFile(filepath.Join(r.build, "approvers", "directory.json"))
+			if err != nil || !bytes.Equal(bytes.TrimSpace(cache), bytes.TrimSpace(mustRead(t, filepath.Join(r.stub, "mgmt", "held.env")))) {
+				t.Errorf("directory.json is not the adopted envelope: %v", err)
+			}
 			if strings.Count(env, "APPROVER_APPROVER_A_NAME=") != 1 {
 				t.Errorf("keys.env holds more than one line for approver-a:\n%s", env)
 			}
@@ -647,7 +699,7 @@ func TestApproverKeyRotateRefusesBeforeSecretRead(t *testing.T) {
 	if r.keysEnv() != before {
 		t.Error("a refused rotation changed keys.env")
 	}
-	// An ID that the directory lacks, and a directory with one other approver, are refused too.
+	// An ID that the directory lacks is refused too.
 	if err := os.Remove(filepath.Join(r.stub, "mgmt", "pending.env")); err != nil {
 		t.Fatal(err)
 	}
@@ -710,6 +762,138 @@ func TestApproverScriptsKeepSeedInPipes(t *testing.T) {
 		out, errOut, code := r2.run([]string{trace}, args...)
 		if code != 0 || !strings.Contains(errOut, "+ ") {
 			t.Fatalf("%v under xtrace: exit %d, traced %v\nstdout %s\nstderr %s", args, code, strings.Contains(errOut, "+ "), out, errOut)
+		}
+	}
+}
+
+func mustRead(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestApproverKeyRotateRefusesForeignPending: mgmtd adds an approver to the proposal. rotate signs nothing and posts no approval.
+func TestApproverKeyRotateRefusesForeignPending(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"overlap", "emergency"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newApRig(t)
+			r.install()
+			before := r.keysEnv()
+			args := []string{"rotate", "--id", "approver-a"}
+			if mode == "emergency" {
+				args = append(args, "--emergency")
+			}
+			out, errOut, code := r.run([]string{"STUB_MGMT_EVIL=1"}, args...)
+			if code != 1 {
+				t.Fatalf("rotate: exit %d, want 1\nstdout %s\nstderr %s", code, out, errOut)
+			}
+			oneJSON(t, out)
+			calls := r.calls()
+			for _, c := range calls {
+				if strings.Contains(c, "approvers approve") {
+					t.Fatalf("an approval was posted: %q", c)
+				}
+			}
+			if got := len(r.held().Directory.Approvers); got != 3 {
+				t.Errorf("mgmtd holds %d approvers, want 3", got)
+			}
+			if r.keysEnv() != before {
+				t.Error("a refused rotation changed keys.env")
+			}
+			if _, err := os.Stat(filepath.Join(r.build, "approvers", "directory.json")); err == nil {
+				t.Error("a refused rotation wrote directory.json")
+			}
+		})
+	}
+}
+
+// TestApproverKeyCheckFindsForeignApprover: the directory holds an approver that keys.env lacks, or other roles than keys.env.
+func TestApproverKeyCheckFindsForeignApprover(t *testing.T) {
+	t.Parallel()
+	r := newApRig(t)
+	r.install()
+	held := r.held()
+	extra := held.Directory
+	_, k := apGen(t)
+	extra.Approvers = append(extra.Approvers, approve.Approver{ID: "zz-evil", Roles: []string{"platform"}, PublicKey: k.Public().(ed25519.PublicKey)})
+	extra.Approvers[0].Roles = []string{"platform", "app"}
+	env, err := approve.SignDirectory(extra, approve.KeyIDMgmt, r.mgmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.stub, "mgmt", "held.env"), env, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, code := r.run(nil, "check")
+	res := oneJSON(t, out)
+	mm, _ := res["mismatch"].([]any)
+	if code != 1 || res["match"] != false || fmt.Sprint(mm) != "[approver-a roles zz-evil unknown]" {
+		t.Fatalf("check: exit %d, %v; want approver-a roles and zz-evil unknown", code, res)
+	}
+}
+
+// TestApproverKeyCheckFailsOnMgmtError: an error of mgmtd other than no_directory is a failure, and no match.
+func TestApproverKeyCheckFailsOnMgmtError(t *testing.T) {
+	t.Parallel()
+	r := newApRig(t)
+	r.install()
+	out, _, code := r.run([]string{"STUB_MGMT_FAIL=1"}, "check")
+	if code != 1 || strings.Contains(out, `"match"`) {
+		t.Fatalf("check: exit %d, %q; want a failure line and no match", code, out)
+	}
+}
+
+// TestApproverKeyRotateRefusesOldSeedMismatch: in the overlap mode, an old seed that differs from keys.env stops the rotation before
+// any write. The emergency mode needs no old seed.
+func TestApproverKeyRotateRefusesOldSeedMismatch(t *testing.T) {
+	t.Parallel()
+	r := newApRig(t)
+	r.install()
+	_, other := apGen(t)
+	r.putSecret(r.keys[0].name, other)
+	before := r.keysEnv()
+	out, errOut, code := r.run(nil, "rotate", "--id", "approver-a")
+	if code != 1 {
+		t.Fatalf("rotate: exit %d, want 1\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	for _, c := range r.calls() {
+		if strings.HasPrefix(c, "secret-write") || strings.Contains(c, "propose") {
+			t.Fatalf("the refused rotation reached %q", c)
+		}
+	}
+	if r.keysEnv() != before {
+		t.Error("a refused rotation changed keys.env")
+	}
+	if _, _, code := r.run(nil, "rotate", "--id", "approver-a", "--emergency"); code != 0 {
+		t.Errorf("the emergency rotation exited %d, want 0", code)
+	}
+}
+
+// TestApproverKeyRotateNeedsTwoSigners: a directory with one other approver that keys.env knows is refused before any secret read.
+func TestApproverKeyRotateNeedsTwoSigners(t *testing.T) {
+	t.Parallel()
+	r := newApRig(t)
+	r.install()
+	b := r.keysEnv()
+	var keep []string
+	for _, l := range strings.Split(b, "\n") {
+		if !strings.HasPrefix(l, "APPROVER_APPROVER_C_") {
+			keep = append(keep, l)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(r.build, "approvers", "keys.env"), []byte(strings.Join(keep, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code := r.run(nil, "rotate", "--id", "approver-a"); code != 1 {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	for _, c := range r.calls() {
+		if strings.HasPrefix(c, "secret-") {
+			t.Fatalf("the refused rotation reached %q", c)
 		}
 	}
 }
