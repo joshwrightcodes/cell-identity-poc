@@ -31,6 +31,9 @@ type PendingBundle struct {
 	Envelope  json.RawMessage `json:"envelope"`
 	Approvals []string        `json:"approvals"`
 	Changed   []string        `json:"changed"`
+	// Served and OpID are set when the answer to an approval served the set.
+	Served bool   `json:"served,omitempty"`
+	OpID   string `json:"opId,omitempty"`
 }
 
 // ApprovalRequest adds one approval to a pending set. Signature is one DSSE signature over the

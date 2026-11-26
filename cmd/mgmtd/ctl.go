@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,7 +33,7 @@ const (
 	maxBundleInput = 256 << 10
 	// maxApproversInput matches the body limit of the admin socket for an approvers route.
 	maxApproversInput = 32 << 10
-	ctlUsage          = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input)"
+	ctlUsage          = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--author <a>] [--raise-floor] [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | bundle pending --target <t> | bundle approve --target <t> --id <id> [--no-check] (the signature as base64 on standard input) | bundle serve --target <t> [--force] [--envelope -] (an attestation on standard input with --envelope) | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input)"
 )
 
 // Hooks that tests replace.
@@ -159,10 +161,14 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	target := sub.String("target", "", "bundle sign, bundle get: the cell or the control plane")
 	force := sub.Bool("force", false, "approvers propose: adopt the directory at once, with no approval")
 	noServe := sub.Bool("no-serve", false, "bundle sign: sign the set and never offer it")
+	author := sub.String("author", "", "bundle sign: the label of the party that asked for the set")
+	raiseFloor := sub.Bool("raise-floor", false, "bundle sign: set the floor of the statement to the set version")
+	noCheck := sub.Bool("no-check", false, "bundle approve: attach the signature with no check, and never serve")
+	envelope := sub.String("envelope", "", "bundle serve: - reads an attestation from standard input and wraps it in a new operation")
 	digest := sub.String("bootstrap-sha256", "", "portal request, recreate, retry: the SHA-256 of the bootstrap bundle, as 64 lowercase hex characters")
 	subArgs := rest[1:]
 	opSub := ""
-	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get or cosign", "approvers": "get, init, propose, approve or restore"}[rest[0]]; ok {
+	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get, cosign, pending, approve or serve", "approvers": "get, init, propose, approve or restore"}[rest[0]]; ok {
 		if len(subArgs) == 0 {
 			cli.Fail(stdout, name, fmt.Errorf("%s needs %s; %s", rest[0], verbs, ctlUsage))
 			return exitConfig
@@ -279,7 +285,7 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 		}
 	case "bundle":
 		var err error
-		if method, path, body, err = bundleRequest(opSub, *target, *noServe, *ttl, stdin); err != nil {
+		if method, path, body, err = bundleRequest(opSub, bundleArgs{target: *target, noServe: *noServe, ttl: *ttl, author: *author, raiseFloor: *raiseFloor, id: *id, noCheck: *noCheck, force: *force, envelope: *envelope}, stdin); err != nil {
 			cli.Fail(stdout, name, err)
 			return exitConfig
 		}
@@ -376,9 +382,13 @@ func flagApplies(command, opSub, flagName string) bool {
 	case "bundle":
 		switch opSub {
 		case "sign":
-			return flagName == "target" || flagName == "no-serve" || flagName == "ttl"
-		case "get", "cosign":
+			return flagName == "target" || flagName == "no-serve" || flagName == "ttl" || flagName == "author" || flagName == "raise-floor"
+		case "get", "cosign", "pending":
 			return flagName == "target"
+		case "approve":
+			return flagName == "target" || flagName == "id" || flagName == "no-check"
+		case "serve":
+			return flagName == "target" || flagName == "force" || flagName == "envelope"
 		}
 	case "approvers":
 		switch opSub {
@@ -429,11 +439,20 @@ func portalRequest(sub string, cells []string, digest string) (method, path stri
 	return http.MethodPost, "/portal/" + sub, bytes.NewReader(req), nil
 }
 
+// bundleArgs holds the flags of `ctl bundle`.
+type bundleArgs struct {
+	target, ttl, author, id, envelope string
+	noServe, raiseFloor, noCheck      bool
+	force                             bool
+}
+
 // bundleRequest returns the admin request of `ctl bundle <sub>`. sign reads the component list from
-// in, and the plane checks it. get asks for the set that the plane shows for the target. cosign asks
-// for the attestation and the cosign bundle that the plane holds now for it.
-func bundleRequest(sub, target string, noServe bool, ttl string, in io.Reader) (method, path string, body io.Reader, err error) {
-	if target == "" {
+// in, and the plane checks it. get asks for the set that the plane shows for the target, cosign for
+// the attestation and the cosign bundle that the plane holds now for it, and pending for the set
+// that waits for approvals. approve reads one signature as standard base64 from in. serve reads an
+// attestation from in only with --envelope -.
+func bundleRequest(sub string, a bundleArgs, in io.Reader) (method, path string, body io.Reader, err error) {
+	if a.target == "" {
 		return "", "", nil, fmt.Errorf("bundle %s needs --target", sub)
 	}
 	switch sub {
@@ -442,18 +461,61 @@ func bundleRequest(sub, target string, noServe bool, ttl string, in io.Reader) (
 		if err != nil {
 			return "", "", nil, err
 		}
-		q := url.Values{"target": {target}}
-		if noServe {
+		q := url.Values{"target": {a.target}}
+		if a.noServe {
 			q.Set("serve", "0")
 		}
-		if ttl != "" {
-			q.Set("ttl", ttl)
+		if a.ttl != "" {
+			q.Set("ttl", a.ttl)
+		}
+		if a.author != "" {
+			q.Set("author", a.author)
+		}
+		if a.raiseFloor {
+			q.Set("raise_floor", "1")
 		}
 		return http.MethodPost, "/bundles?" + q.Encode(), bytes.NewReader(comps), nil
 	case "get":
-		return http.MethodGet, "/bundles?" + url.Values{"target": {target}}.Encode(), nil, nil
+		return http.MethodGet, "/bundles?" + url.Values{"target": {a.target}}.Encode(), nil, nil
 	case "cosign":
-		return http.MethodGet, "/bundles/cosign?" + url.Values{"target": {target}}.Encode(), nil, nil
+		return http.MethodGet, "/bundles/cosign?" + url.Values{"target": {a.target}}.Encode(), nil, nil
+	case "pending":
+		return http.MethodGet, "/bundles/pending?" + url.Values{"target": {a.target}}.Encode(), nil, nil
+	case "approve":
+		if a.id == "" {
+			return "", "", nil, errors.New("bundle approve needs --id")
+		}
+		raw, err := readBundleInput(in)
+		if err != nil {
+			return "", "", nil, err
+		}
+		sig, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(raw)))
+		if err != nil || len(sig) == 0 {
+			return "", "", nil, errors.New("bundle approve needs the signature as standard base64 on standard input")
+		}
+		req, err := json.Marshal(mgmtapi.ApprovalRequest{ID: a.id, Signature: sig, NoCheck: a.noCheck})
+		if err != nil {
+			return "", "", nil, err
+		}
+		return http.MethodPost, "/bundles/approve?" + url.Values{"target": {a.target}}.Encode(), bytes.NewReader(req), nil
+	case "serve":
+		req := mgmtapi.ServeRequest{Force: a.force}
+		switch a.envelope {
+		case "":
+		case "-":
+			raw, err := readBundleInput(in)
+			if err != nil {
+				return "", "", nil, err
+			}
+			req.Envelope = bytes.TrimSpace(raw)
+		default:
+			return "", "", nil, errors.New("bundle serve takes --envelope - only")
+		}
+		b, err := json.Marshal(req)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return http.MethodPost, "/bundles/serve?" + url.Values{"target": {a.target}}.Encode(), bytes.NewReader(b), nil
 	}
 	return "", "", nil, fmt.Errorf("unknown bundle command %q; %s", sub, ctlUsage)
 }

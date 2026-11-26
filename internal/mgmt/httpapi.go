@@ -1,6 +1,7 @@
 package mgmt
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -291,6 +292,9 @@ func NewAdminHandler(p *Plane, publish func(context.Context, ed25519.PublicKey) 
 	mux.HandleFunc("POST /bundles", h.bundleSign)
 	mux.HandleFunc("GET /bundles", h.bundleGet)
 	mux.HandleFunc("GET /bundles/cosign", h.bundleCosign)
+	mux.HandleFunc("GET /bundles/pending", h.bundlePending)
+	mux.HandleFunc("POST /bundles/approve", h.bundleApprove)
+	mux.HandleFunc("POST /bundles/serve", h.bundleServe)
 	mux.HandleFunc("POST /portal/request", h.portalRequest)
 	mux.HandleFunc("POST /portal/withdraw", h.portalWithdraw)
 	mux.HandleFunc("POST /portal/recreate", h.portalRecreate)
@@ -640,7 +644,7 @@ func (h *adminHandler) bundleSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, v := range q {
-		if !slices.Contains([]string{"target", "serve", "ttl"}, k) || len(v) != 1 {
+		if !slices.Contains([]string{"target", "serve", "ttl", "author", "raise_floor"}, k) || len(v) != 1 {
 			badRequest(w, "query_invalid")
 			return
 		}
@@ -652,6 +656,15 @@ func (h *adminHandler) bundleSign(w http.ResponseWriter, r *http.Request) {
 		serve = false
 	default:
 		badRequest(w, "serve must be 0 or 1")
+		return
+	}
+	raiseFloor := false
+	switch q.Get("raise_floor") {
+	case "", "0":
+	case "1":
+		raiseFloor = true
+	default:
+		badRequest(w, "raise_floor must be 0 or 1")
 		return
 	}
 	var ttl time.Duration
@@ -679,7 +692,69 @@ func (h *adminHandler) bundleSign(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, bad)
 		return
 	}
-	res, err := h.p.SignBundle(r.Context(), q.Get("target"), comps, ttl, serve)
+	res, err := h.p.SignBundle(r.Context(), q.Get("target"), comps, ttl, serve, q.Get("author"), raiseFloor)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// bundleApprove adds an approval to the pending set of the query target. The body is an
+// ApprovalRequest as strict JSON.
+func (h *adminHandler) bundleApprove(w http.ResponseWriter, r *http.Request) {
+	target, ok := bundleTarget(w, r)
+	if !ok {
+		return
+	}
+	body, bad := readBodyLimit(w, r, maxBundleBody)
+	var req mgmtapi.ApprovalRequest
+	if bad == "" && record.DecodeStrict(body, &req) != nil {
+		bad = "body_invalid"
+	}
+	if bad != "" {
+		badRequest(w, bad)
+		return
+	}
+	res, err := h.p.ApproveBundle(r.Context(), target, req.ID, req.Signature, req.NoCheck)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// bundleServe serves a set of the query target. The body is a ServeRequest as strict JSON, and an
+// empty body serves the pending set under the approval policy.
+func (h *adminHandler) bundleServe(w http.ResponseWriter, r *http.Request) {
+	target, ok := bundleTarget(w, r)
+	if !ok {
+		return
+	}
+	body, bad := readBodyLimit(w, r, maxBundleBody)
+	var req mgmtapi.ServeRequest
+	if bad == "" && len(bytes.TrimSpace(body)) > 0 && record.DecodeStrict(body, &req) != nil {
+		bad = "body_invalid"
+	}
+	if bad != "" {
+		badRequest(w, bad)
+		return
+	}
+	res, err := h.p.ServeBundle(r.Context(), target, req.Force, req.Envelope)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// bundlePending answers with the set of the query target that waits for approvals.
+func (h *adminHandler) bundlePending(w http.ResponseWriter, r *http.Request) {
+	target, ok := bundleTarget(w, r)
+	if !ok {
+		return
+	}
+	res, err := h.p.PendingBundle(target)
 	if err != nil {
 		adminError(w, err)
 		return

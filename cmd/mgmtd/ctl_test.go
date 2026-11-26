@@ -17,9 +17,11 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmt"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/step"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool/kubetoken"
@@ -949,5 +951,98 @@ func TestCtlUnrevoke(t *testing.T) {
 	}
 	if code, out := ctl("unrevoke"); code != 2 || len(jsonLines(t, out)) != 1 {
 		t.Fatalf("unrevoke without --cell: exit %d output %q", code, out)
+	}
+}
+
+// ctlApproval returns the base64 signature that k makes over the attestation in env.
+func ctlApproval(t *testing.T, env any, k ctlApprover) string {
+	t.Helper()
+	raw, err := json.Marshal(env)
+	must(t, err)
+	signed, err := record.AddSignature(raw, bundle.PayloadType, k.id, k.priv)
+	must(t, err)
+	_, sigs, err := record.Signatures(signed, bundle.PayloadType)
+	must(t, err)
+	return base64.StdEncoding.EncodeToString(sigs[len(sigs)-1].Sig)
+}
+
+func TestCtlBundleApproveServe(t *testing.T) {
+	ctl, plane := bundleCtl(t)
+	keys := ctlApprovers(t)
+	if code, out := ctl(ctlGenesis(t, keys), "approvers", "init"); code != 0 {
+		t.Fatalf("init: exit %d output %q", code, out)
+	}
+	code, out := ctl(bundleComponents, "bundle", "sign", "--target", "dev-cell-1", "--author", "gate-m10", "--raise-floor")
+	m := jsonLine(t, out)
+	if code != 0 || m["pending"] != true || m["opId"] != "" || len(plane.OpenOps().Ops) != 0 {
+		t.Fatalf("sign: exit %d output %q", code, out)
+	}
+	code, out = ctl(bundleComponents, "bundle", "sign", "--target", "dev-cell-1")
+	if lines := jsonLines(t, out); code != 1 || lines[0]["reason"] != "payload_invalid" || lines[0]["error"] != "payload_invalid: author" {
+		t.Fatalf("sign with no author: exit %d output %q", code, out)
+	}
+	code, out = ctl("", "bundle", "pending", "--target", "dev-cell-1")
+	pm := jsonLine(t, out)
+	if code != 0 || pm["target"] != "dev-cell-1" || pm["author"] != "gate-m10" || pm["floor"] == nil || len(pm["approvals"].([]any)) != 0 {
+		t.Fatalf("pending: exit %d output %q", code, out)
+	}
+	// A set that no approver signed does not serve, and the refusal names the fault.
+	code, out = ctl("", "bundle", "serve", "--target", "dev-cell-1")
+	if lines := jsonLines(t, out); code != 1 || lines[0]["reason"] != "approval_missing" || lines[0]["error"] != "approval_missing: none" {
+		t.Fatalf("serve: exit %d output %q", code, out)
+	}
+	// The app approver does not serve a platform set, and the platform approver does.
+	code, out = ctl(ctlApproval(t, m["envelope"], keys[2])+"\n", "bundle", "approve", "--target", "dev-cell-1", "--id", "approver-c")
+	am := jsonLine(t, out)
+	if code != 0 || am["served"] == true || len(plane.OpenOps().Ops) != 0 {
+		t.Fatalf("approve as app: exit %d output %q", code, out)
+	}
+	code, out = ctl(ctlApproval(t, m["envelope"], keys[0]), "bundle", "approve", "--target", "dev-cell-1", "--id", "approver-a")
+	am = jsonLine(t, out)
+	if code != 0 || am["served"] != true || len(am["opId"].(string)) != 32 || len(plane.OpenOps().Ops) != 1 {
+		t.Fatalf("approve as platform: exit %d output %q", code, out)
+	}
+	// A replay of the attestation with its approval is refused while the operation is open.
+	envJSON, err := json.Marshal(am["envelope"])
+	must(t, err)
+	code, out = ctl(string(envJSON), "bundle", "serve", "--target", "dev-cell-1", "--envelope", "-")
+	if lines := jsonLines(t, out); code != 1 || lines[0]["reason"] != "bundle_open" {
+		t.Fatalf("replay: exit %d output %q", code, out)
+	}
+	for name, tc := range map[string]struct {
+		stdin string
+		args  []string
+		code  int
+	}{
+		"approve no id":        {"AAAA", []string{"bundle", "approve", "--target", "dev-cell-1"}, 2},
+		"approve not base64":   {"not base64!", []string{"bundle", "approve", "--target", "dev-cell-1", "--id", "approver-a"}, 2},
+		"approve no input":     {"", []string{"bundle", "approve", "--target", "dev-cell-1", "--id", "approver-a"}, 2},
+		"serve flag on get":    {"", []string{"bundle", "get", "--target", "dev-cell-1", "--force"}, 2},
+		"no-check on serve":    {"", []string{"bundle", "serve", "--target", "dev-cell-1", "--no-check"}, 2},
+		"envelope not -":       {"", []string{"bundle", "serve", "--target", "dev-cell-1", "--envelope", "x"}, 2},
+		"serve nothing":        {"", []string{"bundle", "serve", "--target", "dev-cell-1"}, 1},
+		"pending of no target": {"", []string{"bundle", "pending"}, 2},
+	} {
+		if code, out := ctl(tc.stdin, tc.args...); code != tc.code {
+			t.Errorf("%s: exit %d output %q", name, code, out)
+		}
+	}
+}
+
+func TestCtlBundleApproveNoCheckForce(t *testing.T) {
+	ctl, plane := bundleCtl(t)
+	keys := ctlApprovers(t)
+	if code, out := ctl(ctlGenesis(t, keys), "approvers", "init"); code != 0 {
+		t.Fatalf("init: exit %d output %q", code, out)
+	}
+	_, out := ctl(bundleComponents, "bundle", "sign", "--target", "dev-cell-1", "--author", "approver-a")
+	m := jsonLine(t, out)
+	code, out := ctl(ctlApproval(t, m["envelope"], keys[0]), "bundle", "approve", "--target", "dev-cell-1", "--id", "approver-a", "--no-check")
+	if am := jsonLine(t, out); code != 0 || am["served"] == true || len(plane.OpenOps().Ops) != 0 {
+		t.Fatalf("no-check: exit %d output %q", code, out)
+	}
+	code, out = ctl("", "bundle", "serve", "--target", "dev-cell-1", "--force")
+	if sm := jsonLine(t, out); code != 0 || len(sm["opId"].(string)) != 32 || len(plane.OpenOps().Ops) != 1 {
+		t.Fatalf("force: exit %d output %q", code, out)
 	}
 }
