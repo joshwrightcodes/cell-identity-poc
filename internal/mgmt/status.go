@@ -10,6 +10,8 @@ import (
 
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
@@ -39,6 +41,10 @@ type Status struct {
 	Revocations        []mgmtapi.RevocationEvent `json:"revocations"`
 	StateBehindApplied bool                      `json:"stateBehindApplied"`
 	Cells              []CellStatus              `json:"cells"`
+	// Approvers is the version of the directory that the plane holds, and PendingApprovers the
+	// version of a proposal that waits for approvals. Both are absent when empty.
+	Approvers        bundle.Version `json:"approvers,omitzero"`
+	PendingApprovers bundle.Version `json:"pendingApprovers,omitzero"`
 
 	// Gateway is the last gateway status that envd reported. DroppedAt is the time that the dropped
 	// count last rose, and EpochChangedAt the time that the queue epoch last changed. StagedKey is
@@ -96,6 +102,8 @@ type CellStatus struct {
 	// Bundle is the last signed set of the cell, and BundleStatus the state that its applier reported.
 	Bundle       *mgmtapi.TargetBundle `json:"bundle,omitempty"`
 	BundleStatus *op.BundleStatus      `json:"bundleStatus,omitempty"`
+	// Approvers is the version of the directory that the cell reported, and is absent when it holds none.
+	Approvers bundle.Version `json:"approvers,omitzero"`
 
 	Requested    bool      `json:"requested"`
 	RequestedAt  time.Time `json:"requestedAt,omitzero"`
@@ -312,6 +320,12 @@ func (p *Plane) Status() Status {
 		Cells:              []CellStatus{},
 		Gateway:            rep.gateway, GatewayAt: rep.gatewayAt, DroppedAt: rep.droppedAt, EpochChangedAt: rep.epochChangedAt,
 		StagedKey: st.StagedKeySHA256,
+	}
+	if a := st.Approvers; a != nil {
+		s.Approvers = a.Version
+		if h, _, err := approve.ParseDirectory(a.Pending); err == nil {
+			s.PendingApprovers = h.Directory.Version
+		}
 	}
 	if tb, ok := st.Bundles[p.cfg.Intent.ControlPlaneName()].shown(); ok {
 		s.PlaneBundle = &tb

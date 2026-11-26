@@ -29,7 +29,9 @@ const (
 	maxCtlResponse = 16 << 20
 	maxStepInput   = 16 << 10
 	maxBundleInput = 256 << 10
-	ctlUsage       = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t>"
+	// maxApproversInput matches the body limit of the admin socket for an approvers route.
+	maxApproversInput = 32 << 10
+	ctlUsage          = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input)"
 )
 
 // Hooks that tests replace.
@@ -155,11 +157,12 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	kind := sub.String("kind", "demo.append", "op create, op sign: the kind of the operation")
 	id := sub.String("id", "", "op get, op close: the operation ID")
 	target := sub.String("target", "", "bundle sign, bundle get: the cell or the control plane")
+	force := sub.Bool("force", false, "approvers propose: adopt the directory at once, with no approval")
 	noServe := sub.Bool("no-serve", false, "bundle sign: sign the set and never offer it")
 	digest := sub.String("bootstrap-sha256", "", "portal request, recreate, retry: the SHA-256 of the bootstrap bundle, as 64 lowercase hex characters")
 	subArgs := rest[1:]
 	opSub := ""
-	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get or cosign"}[rest[0]]; ok {
+	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get or cosign", "approvers": "get, init, propose, approve or restore"}[rest[0]]; ok {
 		if len(subArgs) == 0 {
 			cli.Fail(stdout, name, fmt.Errorf("%s needs %s; %s", rest[0], verbs, ctlUsage))
 			return exitConfig
@@ -280,6 +283,12 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 			cli.Fail(stdout, name, err)
 			return exitConfig
 		}
+	case "approvers":
+		var err error
+		if method, path, body, err = approversRequest(opSub, *id, *force, stdin); err != nil {
+			cli.Fail(stdout, name, err)
+			return exitConfig
+		}
 	case "step":
 		if opSub != "sign" {
 			cli.Fail(stdout, name, fmt.Errorf("unknown step command %q; %s", opSub, ctlUsage))
@@ -371,6 +380,13 @@ func flagApplies(command, opSub, flagName string) bool {
 		case "get", "cosign":
 			return flagName == "target"
 		}
+	case "approvers":
+		switch opSub {
+		case "propose":
+			return flagName == "force"
+		case "approve":
+			return flagName == "id"
+		}
 	case "op":
 		switch opSub {
 		case "create", "sign":
@@ -440,6 +456,42 @@ func bundleRequest(sub, target string, noServe bool, ttl string, in io.Reader) (
 		return http.MethodGet, "/bundles/cosign?" + url.Values{"target": {target}}.Encode(), nil, nil
 	}
 	return "", "", nil, fmt.Errorf("unknown bundle command %q; %s", sub, ctlUsage)
+}
+
+// approversRequest returns the admin request of `ctl approvers <sub>`. init, approve and restore
+// read a directory envelope from in, and propose reads the unsigned directory as JSON. The plane
+// checks each body.
+func approversRequest(sub, id string, force bool, in io.Reader) (method, path string, body io.Reader, err error) {
+	if sub == "get" {
+		return http.MethodGet, "/approvers", nil, nil
+	}
+	switch sub {
+	case "init", "propose", "restore":
+	case "approve":
+		if id == "" {
+			return "", "", nil, errors.New("approvers approve needs --id")
+		}
+	default:
+		return "", "", nil, fmt.Errorf("unknown approvers command %q; %s", sub, ctlUsage)
+	}
+	if in == nil {
+		return "", "", nil, fmt.Errorf("approvers %s needs its input on standard input", sub)
+	}
+	b, err := io.ReadAll(io.LimitReader(in, maxApproversInput+1))
+	if err != nil {
+		return "", "", nil, fmt.Errorf("read standard input: %w", err)
+	}
+	if len(b) > maxApproversInput {
+		return "", "", nil, fmt.Errorf("the input on standard input is larger than %d bytes", maxApproversInput)
+	}
+	path = "/approvers/" + sub
+	switch {
+	case sub == "approve":
+		path += "/" + url.PathEscape(id)
+	case sub == "propose" && force:
+		path += "?force=1"
+	}
+	return http.MethodPost, path, bytes.NewReader(b), nil
 }
 
 // readBundleInput reads the component list of `ctl bundle sign` from in, at most maxBundleInput bytes.

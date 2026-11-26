@@ -165,12 +165,23 @@ func (t *txn) signCell(name string) error {
 	if ic, ok := t.p.cellIn(t.st, name); ok {
 		cs.Subjects = sortedSubjects(ic.Subjects)
 	}
-	env, err := record.Sign(record.Cell{
-		Name: name, Env: t.p.cfg.Intent.Env, Issuer: cs.Issuer, JWKS: cs.JWKS, Subjects: cs.Subjects,
-		Revoked: cs.Revoked, Epoch: t.rev.Epoch, Counter: t.rev.Counter,
-	}, t.key)
-	if err != nil {
-		return err
+	// A record carries the chain of directories. It drops the oldest envelope while the record is
+	// too large, and keeps the newest.
+	chain := t.chain()
+	var env []byte
+	var err error
+	for {
+		env, err = record.Sign(record.Cell{
+			Name: name, Env: t.p.cfg.Intent.Env, Issuer: cs.Issuer, JWKS: cs.JWKS, Subjects: cs.Subjects,
+			Revoked: cs.Revoked, Epoch: t.rev.Epoch, Counter: t.rev.Counter, Approvers: chainField(chain),
+		}, t.key)
+		if err != nil {
+			return err
+		}
+		if len(env) <= maxRecordBytes || len(chain) <= 1 {
+			break
+		}
+		chain = chain[1:]
 	}
 	if len(env) > maxRecordBytes {
 		return refuse(mgmtapi.ReasonKeysUntrusted, "record_too_large")
@@ -258,6 +269,10 @@ func (p *Plane) resignAll(fp string) func(*txn) error {
 	return func(t *txn) error {
 		t.reset = true
 		t.st.Served = 0
+		if a := t.st.Approvers; a != nil && len(a.Pending) > 0 {
+			// The pending directory carries a signature of the old key, so a new proposal replaces it.
+			t.st.Approvers = &ApproverState{Envelope: a.Envelope, Version: a.Version, Chain: a.Chain}
+		}
 		t.st.KeySHA256 = fp
 		if err := t.revise(); err != nil {
 			return err
