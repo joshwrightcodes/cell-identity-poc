@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -281,6 +282,35 @@ func (s *Store) Cell(ctx context.Context, name string) (record.Cell, bool, error
 		return record.Cell{}, false, fmt.Errorf("read record of %q: %w", name, err)
 	}
 	return c, found, nil
+}
+
+// RecordEnvelope returns the stored record envelope of the named cell and its revision. ok is
+// false for an unknown cell and for a record with no approver directory, where an absent
+// approvers field and a null one both count as no directory.
+func (s *Store) RecordEnvelope(ctx context.Context, cell string) (envelope []byte, rev spec.Revision, ok bool, err error) {
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		var body []byte
+		err := tx.QueryRow(`SELECT envelope, cell, epoch, counter FROM records WHERE name = ?`, cell).Scan(&envelope, &body, &rev.Epoch, &rev.Counter)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var c record.Cell
+		if err := json.Unmarshal(body, &c); err != nil {
+			return err
+		}
+		ok = len(c.Approvers) > 0 && string(bytes.TrimSpace(c.Approvers)) != "null"
+		return nil
+	})
+	if err != nil {
+		return nil, spec.Revision{}, false, fmt.Errorf("read record envelope of %q: %w", cell, err)
+	}
+	if !ok {
+		return nil, rev, false, nil
+	}
+	return envelope, rev, true, nil
 }
 
 // SetCells replaces the cell information with cells. A cell whose nonce changes keeps the old

@@ -301,3 +301,29 @@ func TestCellReadsReportStoreErrors(t *testing.T) {
 		t.Fatal("CellInfo on a closed store gave no error")
 	}
 }
+
+func TestRecordEnvelope(t *testing.T) {
+	e := newGwEnv(t)
+	ctx := context.Background()
+	if _, _, ok, err := e.st.RecordEnvelope(ctx, cell1); ok || err != nil {
+		t.Fatalf("record without approvers: %v, %v", ok, err)
+	}
+	if _, _, ok, err := e.st.RecordEnvelope(ctx, "dev-cell-9"); ok || err != nil {
+		t.Fatalf("unknown cell: %v, %v", ok, err)
+	}
+	e.syncAt(2, json.RawMessage("null"))
+	if _, _, ok, err := e.st.RecordEnvelope(ctx, cell1); ok || err != nil {
+		t.Fatalf("null approvers: %v, %v", ok, err)
+	}
+	recs := e.syncAt(3, directoryOf("d", 5))
+	env, r, ok, err := e.st.RecordEnvelope(ctx, cell1)
+	if err != nil || !ok || r != rev(1, 3) || string(env) != string(recs[cell1]) {
+		t.Fatalf("record envelope: %v, %v, %v", r, ok, err)
+	}
+	if err := e.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := e.st.RecordEnvelope(ctx, cell1); err == nil {
+		t.Fatal("a closed store gave no error")
+	}
+}
