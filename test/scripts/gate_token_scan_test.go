@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyseed"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/revoke"
 )
 
@@ -154,6 +156,50 @@ func TestTokenScanFindsSeed(t *testing.T) {
 		}
 	}
 	for _, d := range []string{revoke.SeedPrefix, body} {
+		if strings.Contains(out+errOut, d) {
+			t.Errorf("the output holds %q", d)
+		}
+	}
+}
+
+// TestTokenScanFindsApproverSeed: a line that holds the approver seed prefix fails the scan in a container log, a step log and a
+// gate file, with its place and line number, and the scan never prints the line. The fixture is no seed.
+func TestTokenScanFindsApproverSeed(t *testing.T) {
+	t.Parallel()
+	const body = "fixture-not-a-seed"
+	seed := approve.SeedPrefix + body
+	if _, err := keyseed.Parse(approve.SeedPrefix, strings.NewReader(seed+"\n")); err == nil {
+		t.Fatal("the fixture parses as a seed")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "log-cellgw-0"), []byte("ok\n"+seed+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	steps := t.TempDir()
+	if err := os.WriteFile(filepath.Join(steps, "ffff.log"), []byte("a\nb\nread "+seed+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	build := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(build, "gate"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(build, "gate", "m8-samples.jsonl"), []byte("{}\n{\"x\":\""+seed+"\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stubs := map[string]string{"kubectl": tokenScanKubectl}
+	for name, b := range liveStubs {
+		stubs[name] = b
+	}
+	out, errOut, code := runScript(t, "gate-token-scan.sh", stubs, []string{"STUB_DIR=" + dir, "HOSTSVC_STEPS_DIR=" + steps, "POC_BUILD_ROOT=" + build}, "2026-11-15T01:02:03Z")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	for _, w := range []string{"dev-cp ns/cellgw-0 cellgw line 2", "ffff.log line 3", "gate file: build/gate/m8-samples.jsonl line 2"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("stdout %q lacks %q", out, w)
+		}
+	}
+	for _, d := range []string{approve.SeedPrefix, body} {
 		if strings.Contains(out+errOut, d) {
 			t.Errorf("the output holds %q", d)
 		}

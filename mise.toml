@@ -375,6 +375,22 @@ run = "go run ./cmd/pkigen"
 description = "Run operatorctl, the operator key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, sign --env <e> --cell <c> --record <epoch>.<counter> or verify --keys <file>. The seed moves only through standard input and standard output. See cmd/operatorctl"
 run = "go run ./cmd/operatorctl"
 
+[tasks.approverctl]
+description = "Run approverctl, the approver key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, show --envelope <file> [--base <file>], sign --id <id> --envelope <file>, directory init|change|sign|assemble. The seed moves only through standard input and standard output. See cmd/approverctl"
+run = "go run ./cmd/approverctl"
+
+[tasks."approver:create-key"]
+description = "Owner action: write a new approver key to the secret manager through POC_SECRET_WRITE_CMD, read it back, then write build/approvers/keys.env. Arguments after --: --id <id> --role <role>. See scripts/approver-key.sh"
+run = "scripts/approver-key.sh create"
+
+[tasks."approver:check-key"]
+description = "Read each approver key through POC_SECRET_READ_CMD and compare its public key with build/approvers/keys.env and the directory of mgmtd. Prints one JSON line with match"
+run = "scripts/approver-key.sh check"
+
+[tasks."approver:rotate-key"]
+description = "Rotate the key of one approver, with --id <id> [--emergency]: a new seed, a directory change that two other approvers sign, and keys.env. Refuses while mgmtd holds a pending directory"
+run = "scripts/approver-key.sh rotate"
+
 [tasks.revoke]
 description = "Revoke a cell with the operator key, with the arguments after --: local --cell <cell> (sign an entry for the record that envd holds and write it to envd-system/local-revocations), list (each entry with its envd state), reapply (write build/operator/revocations.log back) or clean (delete the stale and settled entries). Prints JSON lines. See scripts/revoke.sh"
 run = "scripts/revoke.sh"
