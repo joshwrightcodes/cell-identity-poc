@@ -521,3 +521,29 @@ func TestRecordApproversRoundTrip(t *testing.T) {
 		t.Errorf("a record without approvers: %v %s", err, got.Approvers)
 	}
 }
+
+func TestAppendSignature(t *testing.T) {
+	env, _ := SignEnvelopeAs("t/x", "one", []byte("body"), sigKey(1))
+	other, _ := SignEnvelopeAs("t/x", "two", []byte("body"), sigKey(2))
+	_, os, _ := Signatures(other, "t/x")
+	out, err := AppendSignature(env, "t/x", os[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, sigs, err := Signatures(out, "t/x")
+	if err != nil || string(body) != "body" || len(sigs) != 2 || sigs[1].KeyID != "two" || !bytes.Equal(sigs[1].Sig, os[0].Sig) {
+		t.Fatalf("sigs %v err %v", sigs, err)
+	}
+	if _, err := AppendSignature(env, "t/y", os[0]); !errors.Is(err, ErrPayloadType) {
+		t.Errorf("payload type: %v", err)
+	}
+	for len(sigs) < MaxSignatures {
+		if out, err = AppendSignature(out, "t/x", os[0]); err != nil {
+			t.Fatal(err)
+		}
+		_, sigs, _ = Signatures(out, "t/x")
+	}
+	if _, err := AppendSignature(out, "t/x", os[0]); err == nil {
+		t.Error("a fifth signature is appended")
+	}
+}

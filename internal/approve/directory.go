@@ -90,8 +90,11 @@ func refuse(detail, format string, args ...any) error {
 }
 
 // RefusalDetail returns the detail of a directory refusal: decode, env, signers, version, previous
-// or conflict. An error of another kind gives decode.
+// or conflict. An error of another kind gives decode, and nil gives the empty string.
 func RefusalDetail(err error) string {
+	if err == nil {
+		return ""
+	}
 	var r *refusal
 	if errors.As(err, &r) {
 		return r.detail

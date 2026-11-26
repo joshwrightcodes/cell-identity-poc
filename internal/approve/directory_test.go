@@ -330,7 +330,7 @@ func TestDirectoryChainRules(t *testing.T) {
 		if _, err := TrustPin(later.Envelope, "prod"); RefusalDetail(err) != DetailEnv {
 			t.Errorf("other env: %v", err)
 		}
-		if _, err := TrustPin([]byte("{}"), "dev"); RefusalDetail(err) != DetailDecode {
+		if _, err := TrustPin([]byte("{}"), "dev"); err == nil || RefusalDetail(err) != DetailDecode {
 			t.Errorf("garbage: %v", err)
 		}
 	})
@@ -389,7 +389,7 @@ func TestAdoptChain(t *testing.T) {
 		}
 	})
 	t.Run("nine_links", func(t *testing.T) {
-		if _, _, err := AdoptChain(g, chain, "dev", mgmtKeys); RefusalDetail(err) != DetailDecode {
+		if _, _, err := AdoptChain(g, chain, "dev", mgmtKeys); err == nil || RefusalDetail(err) != DetailDecode {
 			t.Errorf("err %v", err)
 		}
 	})
@@ -405,8 +405,18 @@ func TestAdoptChain(t *testing.T) {
 			t.Errorf("changed %v err %v", changed, err)
 		}
 	})
+	t.Run("fork", func(t *testing.T) {
+		d := mustParse(t, chain[0]).Directory
+		d.Approvers = d.Approvers[:3]
+		fork := mustSign(t, d, KeyIDMgmt, keyM)
+		fork = add(t, fork, "approver-a", keyA)
+		fork = add(t, fork, "approver-b", keyB)
+		if _, changed, err := AdoptChain(g, [][]byte{chain[0], fork}, "dev", mgmtKeys); changed || err == nil || RefusalDetail(err) != DetailConflict {
+			t.Errorf("changed %v err %v", changed, err)
+		}
+	})
 	t.Run("nil_held", func(t *testing.T) {
-		if _, _, err := AdoptChain(nil, chain[:1], "dev", mgmtKeys); RefusalDetail(err) != DetailUnpinned {
+		if _, _, err := AdoptChain(nil, chain[:1], "dev", mgmtKeys); err == nil || RefusalDetail(err) != DetailUnpinned {
 			t.Errorf("err %v", err)
 		}
 	})
@@ -431,5 +441,11 @@ func TestDirectorySameEnvelopeNoop(t *testing.T) {
 	got, changed, err := Adopt(h, h.Envelope, "dev", mgmtKeys)
 	if err != nil || changed || got.PayloadSHA256 != h.PayloadSHA256 {
 		t.Errorf("changed %v err %v", changed, err)
+	}
+}
+
+func TestRefusalDetailNil(t *testing.T) {
+	if RefusalDetail(nil) != "" {
+		t.Error("nil error has a detail")
 	}
 }
