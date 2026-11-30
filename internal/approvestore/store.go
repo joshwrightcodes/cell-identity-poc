@@ -1,5 +1,6 @@
 // Package approvestore keeps the approver directory and the floor that celld holds in one ConfigMap.
-// Only celld writes the ConfigMap, and each write names the resource version that it read.
+// Celld and the harness floor rule write the ConfigMap, and each write of celld names the resource
+// version that it read.
 package approvestore
 
 import (
@@ -44,6 +45,11 @@ var ErrState = errors.New("decode the approval state")
 type Store struct {
 	Client          kubernetes.Interface
 	Namespace, Name string
+	// Env and Keys are the env of the cell and the public keys of mgmtd. A directory that a read
+	// finds above the held one replaces it only when it chains from the held directory under these
+	// checks, which are the checks of Adopt.
+	Env  string
+	Keys []ed25519.PublicKey
 
 	mu     sync.Mutex
 	loaded bool
@@ -60,8 +66,10 @@ type floorFile struct {
 	Floor bundle.Version `json:"floor"`
 }
 
-// read loads the ConfigMap and merges it into memory: the higher directory and the higher floor win.
-// A read that fails leaves memory as it is.
+// read loads the ConfigMap and merges it into memory. A directory above the held one wins only when
+// it is the next link of the held directory (approve.AdoptChain), and a cell that holds none takes
+// the one of the ConfigMap only in its env. Any other directory stays in the ConfigMap until a write
+// puts memory back. The higher floor wins. A read that fails leaves memory as it is.
 func (s *Store) read(ctx context.Context) error {
 	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -79,6 +87,9 @@ func (s *Store) read(ctx context.Context) error {
 			return fmt.Errorf("%w: held directory: %w", ErrState, err)
 		}
 		h = &parsed
+		if s.held == nil && s.Env != "" && parsed.Directory.Env != s.Env {
+			return fmt.Errorf("%w: held directory: env %q, want %q", ErrState, parsed.Directory.Env, s.Env)
+		}
 	}
 	var ff floorFile
 	if raw := cm.Data[floorKey]; raw != "" {
@@ -91,8 +102,14 @@ func (s *Store) read(ctx context.Context) error {
 	if h != nil {
 		s.storedHeld = h.PayloadSHA256
 	}
-	if h != nil && (s.held == nil || h.Directory.Version.Compare(s.held.Directory.Version) > 0) {
+	switch {
+	case h == nil:
+	case s.held == nil:
 		s.held = h
+	case h.Directory.Version.Compare(s.held.Directory.Version) > 0:
+		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, s.Keys); err == nil && changed {
+			s.held = &next
+		}
 	}
 	if ff.Floor.Compare(s.floor) > 0 {
 		s.floor = ff.Floor

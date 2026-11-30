@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -274,6 +275,110 @@ func TestStoreHeldNeverFallsInProcess(t *testing.T) {
 	if got := stored(t, c)["directory.json"]; got != string(d2) {
 		t.Fatalf("the ConfigMap holds %q, want it written back to 1.2", got)
 	}
+}
+
+// putDirectory replaces the ConfigMap with one that holds env.
+func putDirectory(t *testing.T, c *fake.Clientset, env []byte) {
+	t.Helper()
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state"},
+		Data:       map[string]string{"directory.json": string(env)},
+	}
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	if err := c.Tracker().Update(gvr, cm, "cell-ops-system"); err != nil {
+		if err := c.Tracker().Add(cm); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// signedDirectory returns the directory env at counter, with the given approvers and previous
+// digest, signed by mgmtd and by the approvers of signers.
+func signedDirectory(t *testing.T, dirEnv string, counter uint64, prev string, signers map[string]ed25519.PrivateKey) []byte {
+	t.Helper()
+	d := approve.Directory{Env: dirEnv, Version: bundle.Version{Epoch: 1, Counter: counter}, PreviousSHA256: prev, Approvers: []approve.Approver{
+		{ID: "approver-a", Roles: []string{approve.RolePlatform}, PublicKey: pub(keyA)},
+		{ID: "approver-b", Roles: []string{approve.RolePlatform}, PublicKey: pub(keyB)},
+		{ID: "approver-c", Roles: []string{approve.RoleApp}, PublicKey: pub(keyC)},
+	}}
+	env, err := approve.SignDirectory(d, approve.KeyIDMgmt, keyM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, k := range signers {
+		if env, err = record.AddSignature(env, approve.DirectoryPayloadType, id, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return env
+}
+
+// A ConfigMap directory above the held one replaces it only when it chains from the held directory
+// in the env of the cell, the checks that the record path makes.
+func TestStoreReadAdoptsOnlyAChainedDirectory(t *testing.T) {
+	both := map[string]ed25519.PrivateKey{"approver-a": keyA, "approver-b": keyB}
+	g := genesis(t)
+	gh, _, err := approve.ParseDirectory(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		cm   []byte
+		want uint64
+	}{
+		"chained":                {next(t, g), 2},
+		"two_ahead":              {next(t, next(t, g)), 1},
+		"another_previous":       {signedDirectory(t, "dev", 2, strings.Repeat("0", 64), both), 1},
+		"without_held_approvers": {signedDirectory(t, "dev", 2, gh.PayloadSHA256, map[string]ed25519.PrivateKey{"approver-a": keyA}), 1},
+		"another_env":            {signedDirectory(t, "prod", 2, gh.PayloadSHA256, both), 1},
+		"unsigned_by_mgmtd":      {unsignedByMgmt(t, gh.PayloadSHA256, both), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, c := newStore()
+			s.Env, s.Keys = "dev", mgmtKeys
+			if _, err := s.Pin(t.Context(), g, "dev", mgmtKeys); err != nil {
+				t.Fatal(err)
+			}
+			putDirectory(t, c, tc.cm)
+			h, err := s.Held(t.Context())
+			if err != nil || h == nil || h.Directory.Version.Counter != tc.want {
+				t.Fatalf("held %+v, %v, want counter %d", h, err, tc.want)
+			}
+			if tc.want == 1 && stored(t, c)["directory.json"] != string(g) {
+				t.Fatal("the ConfigMap was not written back to the held directory")
+			}
+		})
+	}
+	t.Run("cold start in another env", func(t *testing.T) {
+		s, c := newStore()
+		s.Env, s.Keys = "dev", mgmtKeys
+		putDirectory(t, c, signedDirectory(t, "prod", 1, "", both))
+		if _, err := s.Held(t.Context()); !errors.Is(err, ErrState) {
+			t.Fatalf("error %v, want ErrState", err)
+		}
+		if _, ok := s.Current(); ok {
+			t.Fatal("a directory of another env is held")
+		}
+	})
+}
+
+func unsignedByMgmt(t *testing.T, prev string, signers map[string]ed25519.PrivateKey) []byte {
+	t.Helper()
+	d := approve.Directory{Env: "dev", Version: bundle.Version{Epoch: 1, Counter: 2}, PreviousSHA256: prev, Approvers: []approve.Approver{
+		{ID: "approver-a", Roles: []string{approve.RolePlatform}, PublicKey: pub(keyA)},
+		{ID: "approver-b", Roles: []string{approve.RolePlatform}, PublicKey: pub(keyB)},
+		{ID: "approver-c", Roles: []string{approve.RoleApp}, PublicKey: pub(keyC)},
+	}}
+	env, err := approve.SignDirectory(d, approve.KeyIDMgmt, seedKey(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, k := range signers {
+		if env, err = record.AddSignature(env, approve.DirectoryPayloadType, id, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return env
 }
 
 func TestStoreDecodeErrorIsErrState(t *testing.T) {

@@ -398,7 +398,7 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	}
 	var store *approvestore.Store
 	if opts.approvalName != "" {
-		store = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName}
+		store = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName, Env: opts.env, Keys: keys}
 		execCfg.Approvals = store
 	}
 	var applier *bundleapply.Applier
