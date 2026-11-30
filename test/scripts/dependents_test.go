@@ -52,6 +52,7 @@ func TestDependentsManagementRebuild(t *testing.T) {
 			"CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up",
 			"CELL=management LINK_ONLY=mgmt-api mise run cell:link",
 			"CELL=dev-cp mise run cell:up",
+			"mise run approvers -- restore",
 			"mise run portal -- request --cell dev-cell-1 --cell dev-cell-2",
 			"mise run portal -- wait --cell dev-cell-1 --cell dev-cell-2",
 			"CELL=dev-cell-1 mise run cell:up",
@@ -63,6 +64,7 @@ func TestDependentsManagementRebuild(t *testing.T) {
 			"CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up",
 			"CELL=management LINK_ONLY=mgmt-api mise run cell:link",
 			"CELL=dev-cp mise run cell:up",
+			"mise run approvers -- restore",
 			"mise run portal -- request --cell dev-cell-2",
 			"mise run portal -- wait --cell dev-cell-2",
 			"CELL=dev-cell-2 mise run cell:up",
@@ -73,6 +75,7 @@ func TestDependentsManagementRebuild(t *testing.T) {
 			"CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up",
 			"CELL=management LINK_ONLY=mgmt-api mise run cell:link",
 			"CELL=dev-cp mise run cell:up",
+			"mise run approvers -- restore",
 			"CELL=management mise run cell:link",
 		}},
 	} {

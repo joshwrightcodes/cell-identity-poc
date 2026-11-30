@@ -1432,6 +1432,8 @@ dependents_of() {
       echo "CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up"
       echo "CELL=management LINK_ONLY=mgmt-api mise run cell:link"
       echo "CELL=dev-cp mise run cell:up"
+      # A new mgmtd holds no approver directory, and each cell publish needs it. Restore it before a cell takes the pin again.
+      echo "mise run approvers -- restore"
       # A new mgmtd has no request. A request for a cell whose cluster exists skips the creation, and its bind proves the cell to the new plane.
       for cell in $live; do args+=" --cell $cell"; done
       if [[ -n "$args" ]]; then
