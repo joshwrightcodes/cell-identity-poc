@@ -28,32 +28,49 @@ func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
 		}
 		return `{"metadata":{"name":"approvers","labels":{` + labels + `},"managedFields":[{"manager":"` + manager + `","operation":"Update"}]}}`
 	}
-	// approvalFields is an approval-state with one managed field entry: the manager, the operation and the fieldsV1 content, if any.
-	approvalFields := func(manager, operation, fields string) string {
+	// approvalEntry is one managed field entry: the manager, the operation, the fieldsV1 content, if any, and extra JSON members.
+	approvalEntry := func(manager, operation, fields, extra string) string {
 		f := ""
 		if fields != "" {
 			f = `,"fieldsV1":` + fields
 		}
-		return `{"metadata":{"name":"approval-state","managedFields":[{"manager":"` + manager + `","operation":"` + operation + `"` + f + `}]}}`
+		return `{"manager":"` + manager + `","operation":"` + operation + `"` + f + extra + `}`
 	}
+	// approvalEntries is an approval-state with the given managed field entries.
+	approvalEntries := func(entries ...string) string {
+		return `{"metadata":{"name":"approval-state","managedFields":[` + strings.Join(entries, ",") + `]}}`
+	}
+	approvalFields := func(manager, operation, fields string) string {
+		return approvalEntries(approvalEntry(manager, operation, fields, ""))
+	}
+	celldEntry := approvalEntry("celld", "Update", "", "")
+	floorFields := `{"f:data":{"f:floor.json":{}}}`
+	directoryFields := `{"f:data":{"f:directory.json":{}}}`
 	// approvalState is the live shape that celld writes: no label, no marker and the field manager celld.
 	approvalState := func(manager string) string { return approvalFields(manager, "Update", "") }
 	for _, tc := range []struct {
 		name, cluster, comp, ns, object, want string
 		bundled                               []string
+		noNamespace                           bool
 	}{
-		{"approvers", "management", "mgmt-api", "mgmt-system", approvers(true, "mgmtd"), "", []string{"mgmt-intent", "operator-key"}},
-		{"approvers of another manager", "management", "mgmt-api", "mgmt-system", approvers(true, "kubectl-edit"), "approvers", []string{"mgmt-intent", "operator-key"}},
-		{"approvers without the marker", "management", "mgmt-api", "mgmt-system", approvers(false, "mgmtd"), "approvers", []string{"mgmt-intent", "operator-key"}},
-		{"approval-state", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("celld"), "", []string{"celld-config"}},
+		{"approvers", "management", "mgmt-api", "mgmt-system", approvers(true, "mgmtd"), "", []string{"mgmt-intent", "operator-key"}, false},
+		{"approvers of another manager", "management", "mgmt-api", "mgmt-system", approvers(true, "kubectl-edit"), "approvers", []string{"mgmt-intent", "operator-key"}, false},
+		{"approvers without the marker", "management", "mgmt-api", "mgmt-system", approvers(false, "mgmtd"), "approvers", []string{"mgmt-intent", "operator-key"}, false},
+		{"approval-state", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("celld"), "", []string{"celld-config"}, false},
 		// The harness lowers a floor under its own manager. The entry must own floor.json and nothing else, and it must be an Update.
-		{"approval-state floor by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:floor.json":{}}}`), "", []string{"celld-config"}},
-		{"approval-state directory by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:directory.json":{}}}`), "approval-state", []string{"celld-config"}},
-		{"approval-state floor and directory by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:floor.json":{},"f:directory.json":{}}}`), "approval-state", []string{"celld-config"}},
-		{"approval-state by the harness as an apply", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Apply", `{"f:data":{"f:floor.json":{}}}`), "approval-state", []string{"celld-config"}},
+		{"approval-state floor by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:floor.json":{}}}`), "", []string{"celld-config"}, false},
+		{"approval-state directory by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:directory.json":{}}}`), "approval-state", []string{"celld-config"}, false},
+		{"approval-state floor and directory by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:floor.json":{},"f:directory.json":{}}}`), "approval-state", []string{"celld-config"}, false},
+		{"approval-state by the harness as an apply", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Apply", `{"f:data":{"f:floor.json":{}}}`), "approval-state", []string{"celld-config"}, false},
 		// A write by kubectl under the name celld has the same entry as a write by celld, and the check cannot tell them apart. The name is all that the entry holds.
-		{"approval-state written by kubectl as celld", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("celld", "Update", `{"f:data":{"f:floor.json":{}}}`), "", []string{"celld-config"}},
-		{"approval-state of another manager", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("kubectl-edit"), "approval-state", []string{"celld-config"}},
+		{"approval-state written by kubectl as celld", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("celld", "Update", `{"f:data":{"f:floor.json":{}}}`), "", []string{"celld-config"}, false},
+		{"approval-state floor by the harness next to celld", "dev-cell-1", "cell-identity", "cell-ops-system", approvalEntries(celldEntry, approvalEntry("harness-floor", "Update", floorFields, "")), "", []string{"celld-config"}, false},
+		{"approval-state directory by the harness next to celld", "dev-cell-1", "cell-identity", "cell-ops-system", approvalEntries(celldEntry, approvalEntry("harness-floor", "Update", directoryFields, "")), "approval-state", []string{"celld-config"}, false},
+		{"approval-state by kubectl-edit next to celld", "dev-cell-1", "cell-identity", "cell-ops-system", approvalEntries(celldEntry, approvalEntry("kubectl-edit", "Update", "", "")), "approval-state", []string{"celld-config"}, false},
+		{"approval-state floor by the harness on a subresource", "dev-cell-1", "cell-identity", "cell-ops-system", approvalEntries(approvalEntry("harness-floor", "Update", floorFields, `,"subresource":"status"`)), "approval-state", []string{"celld-config"}, false},
+		{"approval-state directory by the harness, namespace not in the bundle", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", directoryFields), "approval-state", []string{"celld-config"}, true},
+		{"approval-state floor by the harness, namespace not in the bundle", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", floorFields), "", []string{"celld-config"}, true},
+		{"approval-state of another manager", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("kubectl-edit"), "approval-state", []string{"celld-config"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -63,9 +80,15 @@ func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
 			}
 			items := []string{tc.object}
 			bundle := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: " + tc.ns + "\n"
+			if tc.noNamespace {
+				bundle = ""
+			}
 			for _, b := range tc.bundled {
 				items = append(items, own(b, tc.comp))
-				bundle += "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: " + b + "\n  namespace: " + tc.ns + "\n"
+				if bundle != "" {
+					bundle += "---\n"
+				}
+				bundle += "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: " + b + "\n  namespace: " + tc.ns + "\n"
 			}
 			if err := os.WriteFile(filepath.Join(dir, tc.ns+".json"), []byte(`{"items":[`+strings.Join(items, ",")+`]}`), 0o644); err != nil {
 				t.Fatal(err)

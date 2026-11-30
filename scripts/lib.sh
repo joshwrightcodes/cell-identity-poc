@@ -1305,6 +1305,12 @@ check_harness_objects() {
           and (["StatefulSet", "Deployment"] | index($o.kind) != null) and .fieldsV1 == {"f:spec": {"f:replicas": {}}}) | not)
       | "\($o.kind)/\($name) has the field manager \(.manager) (\(.operation) \(.subresource // "object"))"' <<<"$1"
   }
+  # fields_ok is the one jq definition of the rule for the managed fields of a runtime object: every entry names a manager
+  # of the case, and a manager with a fields rule must be an Update of the object that owns exactly those fields.
+  local fields_ok='def fields_ok($o; $c): (($o.metadata.managedFields // []) | length) > 0
+    and all($o.metadata.managedFields[]; . as $f | $f.manager as $m | ($c.managers | index($m) != null)
+      and ((($c.fields // {})[$m]) as $want | $want == null or ($f.operation == "Update" and ($f.subresource // null) == null and $f.fieldsV1 == $want)));
+    '
   # The kinds are those that the bundle holds in any namespace, so a bundle that spans two namespaces (envd:
   # its Deployment in envd-system, its Role in spire-system) also finds a stray object of such a kind here.
   for kind in $(yq -N -r 'select(.kind != null and (.metadata.namespace // "") != "") | .kind' "$bundle" | sort -u); do
@@ -1314,14 +1320,12 @@ check_harness_objects() {
     runtime="$(runtime_objects "$comp" "$ns" "$kind" | jq -c 'if . == null then [] elif type == "array" then . else [.] end')" \
       || { echo "could not read the runtime objects of $kind in $ns"; return 1; }
     if [[ -n "$owned" ]]; then
-      got="$(jq -r --arg label "$HARNESS_LABEL" --argjson runtime "$runtime" '[.items[]
+      got="$(jq -r --arg label "$HARNESS_LABEL" --argjson runtime "$runtime" "$fields_ok"'[.items[]
         | select(. as $o | any($runtime[]; . as $c
             | (($o.metadata.labels[$label] // "") as $l | $l == "" or ($c.labels | index($l)) != null)
             and ($o.metadata.name | test($c.names))
             and (($c.marker // null) == null or $o.metadata.labels[$c.marker.key] == $c.marker.value)
-            and (($o.metadata.managedFields // []) | length) > 0
-            and all($o.metadata.managedFields[]; . as $f | $f.manager as $m | ($c.managers | index($m) != null)
-              and ((($c.fields // {})[$m]) as $want | $want == null or ($f.operation == "Update" and ($f.subresource // null) == null and $f.fieldsV1 == $want)))) | not)
+            and fields_ok($o; $c)) | not)
         | select((.metadata.labels[$label] // "") != ""
           or any(.metadata.managedFields[]?; .manager != "kube-controller-manager" and .manager != "pilot-discovery"))
         | .metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects in $ns"; return 1; }
@@ -1334,12 +1338,10 @@ check_harness_objects() {
       # A runtime object has no harness label, so the label list above never shows it. It must still carry the marker and
       # only the field managers of its writer.
       if [[ "$runtime" != "[]" ]]; then
-        stray="$(jq -r --argjson runtime "$runtime" '[.items[] | . as $o | select(any($runtime[]; . as $c | $o.metadata.name | test($c.names)))
+        stray="$(jq -r --argjson runtime "$runtime" "$fields_ok"'[.items[] | . as $o | select(any($runtime[]; . as $c | $o.metadata.name | test($c.names)))
           | select(any($runtime[]; . as $c | ($o.metadata.name | test($c.names))
             and ((($c.marker // null) == null) or $o.metadata.labels[$c.marker.key] == $c.marker.value)
-            and (($o.metadata.managedFields // []) | length) > 0
-            and all($o.metadata.managedFields[]; . as $f | $f.manager as $m | ($c.managers | index($m) != null)
-              and ((($c.fields // {})[$m]) as $want | $want == null or ($f.operation == "Update" and ($f.subresource // null) == null and $f.fieldsV1 == $want)))) | not)
+            and fields_ok($o; $c)) | not)
           | .metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects in $ns"; return 1; }
         [[ -z "$stray" ]] || problems+=("$ns has the runtime $kind objects '$stray' that a person or another manager wrote")
       fi
