@@ -84,14 +84,16 @@ func TestM8BundleVersionOld(t *testing.T) {
 	m8RestoreTarget(t, cell)
 	digestA := m8PushBundle(t, cell, "apps-sample", []byte(m8Marker("m8-marker", "a-"+randomHex(t, 8))))
 	digestB := m8PushBundle(t, cell, "apps-sample", []byte(m8Marker("m8-marker", "b-"+randomHex(t, 8))))
-	a := m8Sign(t, cell, m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestA), false)
-	b := m8Sign(t, cell, m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestB), false)
+	compsB := m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestB)
+	a := m8SignHeld(t, cell, m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestA))
+	b := m8SignHeld(t, cell, compsB)
 	if b.Version.Compare(a.Version) <= 0 {
 		t.Fatalf("set B has the version %+v, want one above %+v of set A", b.Version, a.Version)
 	}
-	envA, envB := m8OperationEnvelope(t, a.OpID), m8OperationEnvelope(t, b.OpID)
 
-	enqueueSigned(t, cell, envB, false)
+	m10PushRoot(t, cell, compsB, b)
+	m8WaitNoOpen(t, cell)
+	b = m8ServeEnvelope(t, cell, b)
 	resB := m8WaitOp(t, b.OpID, m8SetWait)
 	m8WantResult(t, resB.Result, op.OutcomeApplied, "", "")
 	st := m8State(t, cell)
@@ -102,7 +104,7 @@ func TestM8BundleVersionOld(t *testing.T) {
 	before := m8Snapshot(t, cell)
 
 	since := time.Now().Add(-logMargin)
-	enqueueSigned(t, cell, envA, false)
+	a = m8ServeEnvelope(t, cell, a)
 	waitCelldSaw(t, cell, since, a.OpID, op.OutcomeRefused, op.ReasonVersionOld, m8RefusalWait)
 	resA := m8WaitOp(t, a.OpID, m8RefusalWait)
 	m8WantResult(t, resA.Result, op.OutcomeRefused, op.ReasonVersionOld, "")
@@ -348,7 +350,11 @@ func signRefused(t *testing.T, target string, comps []bundle.Component) (string,
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m8Command(t, 2*time.Minute, string(body), "run", "mgmt", "--", "bundle", "sign", "--target", target)
+	args := []string{"run", "mgmt", "--", "bundle", "sign", "--target", target}
+	if target != cpClusterName {
+		args = append(args, "--author", m8Author)
+	}
+	return m8Command(t, 2*time.Minute, string(body), args...)
 }
 
 // TestM8AppProjectRefusesKind, in dev-cell-1 (row 18, second layer): a NetworkPolicy bundle that a hand pushes into the store through the
