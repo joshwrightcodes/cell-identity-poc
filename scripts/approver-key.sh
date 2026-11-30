@@ -278,7 +278,7 @@ cmd_rotate() {
   printf '%s' "$proposed" | jq -c '.pending' >"$pending_env" || step "the pending directory could not be read"
   for signer in "${signers[@]}"; do
     sig="$(approver_seed_sign "$(env_value "$signer" NAME)" directory sign --id "$signer" --envelope "$pending_env" --expect "$work/change.json")" \
-      || step "approver $signer could not sign" "A pending directory stays in mgmtd. Look at: mise run approvers -- show"
+      || step "approver $signer could not sign ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true)). mgmtd can hold a pending directory that is not the proposed change, so do not approve it" "A pending directory stays in mgmtd. Look at: mise run approvers -- show"
     printf '%s' "$sig" | jq -e '.keyid and .sig' >/dev/null || step "approver $signer made no signature"
     mise run approverctl -- directory assemble --envelope "$pending_env" --sig "$signer=$(printf '%s' "$sig" | jq -r .sig)" >"$work/approve-$signer.env" \
       || step "the approval of $signer could not be assembled"

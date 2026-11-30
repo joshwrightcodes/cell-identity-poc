@@ -176,7 +176,11 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		if len(pending) == 0 {
 			return fakeFail(out, "payload_invalid no_pending")
 		}
-		pbody, _, _ := record.Signatures(pending, approve.DirectoryPayloadType)
+		pbody, psigs, _ := record.Signatures(pending, approve.DirectoryPayloadType)
+		if os.Getenv("STUB_APPROVE_FAIL_SECOND") != "" && len(psigs) >= 2 {
+			// mgmtd holds the first approval, and it refuses the second.
+			return fakeFail(out, "approvers_invalid boom")
+		}
 		abody, asigs, err := record.Signatures(body, approve.DirectoryPayloadType)
 		if err != nil || !bytes.Equal(pbody, abody) {
 			return fakeFail(out, "approvers_invalid payload")
@@ -800,6 +804,25 @@ func mustRead(t *testing.T, p string) []byte {
 	return b
 }
 
+// TestApproverKeyRotateFailureAfterAnApprovalKeepsTheSeed: mgmtd takes the first approval and refuses the second. The new key can be in the
+// directory by then, so the advice is to look, and never to delete the new seed.
+func TestApproverKeyRotateFailureAfterAnApprovalKeepsTheSeed(t *testing.T) {
+	t.Parallel()
+	r := newApRig(t)
+	r.install()
+	before := r.keysEnv()
+	out, errOut, code := r.run([]string{"STUB_APPROVE_FAIL_SECOND=1"}, "rotate", "--id", "approver-a")
+	if code != 1 {
+		t.Fatalf("rotate: exit %d, want 1\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if text := out + errOut; !strings.Contains(text, "do not delete") || strings.Contains(text, "Delete the value") {
+		t.Errorf("the advice after a posted approval is wrong:\n%s", text)
+	}
+	if r.keysEnv() != before {
+		t.Error("a failed rotation changed keys.env")
+	}
+}
+
 // TestApproverKeyRotateRefusesForeignPending: mgmtd adds an approver to the proposal. rotate signs nothing and posts no approval.
 func TestApproverKeyRotateRefusesForeignPending(t *testing.T) {
 	t.Parallel()
@@ -817,6 +840,9 @@ func TestApproverKeyRotateRefusesForeignPending(t *testing.T) {
 				t.Fatalf("rotate: exit %d, want 1\nstdout %s\nstderr %s", code, out, errOut)
 			}
 			oneJSON(t, out)
+			if text := out + errOut; !strings.Contains(text, "not the proposed change") || !strings.Contains(text, "mise run approvers -- show") {
+				t.Errorf("the error does not name a foreign pending directory:\n%s", text)
+			}
 			calls := r.calls()
 			for _, c := range calls {
 				if strings.Contains(c, "approvers approve") {
