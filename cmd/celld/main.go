@@ -9,7 +9,8 @@
 // With --bundle-mirror, celld also applies signed bundle sets (operation kind bundle.apply): it reads
 // them from the mirror at --bundle-mirror, writes them to the store at --bundle-store with the
 // token in --bundle-store-token, and waits up to --bundle-health-timeout for health. All three
-// address flags go together.
+// address flags go together. --bundle-mirror also needs --approval-state-configmap, because a cell
+// applies a set only under the approval rules.
 //
 // With --approval-state-configmap <namespace>/<name>, celld keeps the approver directory and the floor
 // in that ConfigMap. --approvers-pin names the file of the render pin, which seeds the first
@@ -167,6 +168,9 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 			return o, errors.New("--approval-state-configmap must be <namespace>/<name>")
 		}
 		o.approvalNS, o.approvalName = ns, name
+	}
+	if o.bundleMirror != "" && o.approvalName == "" {
+		return o, errors.New("--bundle-mirror needs --approval-state-configmap")
 	}
 	if o.approversPin != "" && o.approvalName == "" {
 		return o, errors.New("--approvers-pin needs --approval-state-configmap")

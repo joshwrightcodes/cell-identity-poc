@@ -957,6 +957,7 @@ func bundleArgs(t *testing.T, extra ...string) []string {
 var bundleFlags = []string{
 	"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "bundle-store.cell-system.svc.cluster.local:5000",
 	"--bundle-store-token", "/var/run/secrets/bundle-store/token", "--bundle-health-timeout", "4m",
+	"--approval-state-configmap", "cell-ops-system/approval-state",
 }
 
 // celldStatus runs celld with args until the stream starts, and returns its first status.
@@ -1093,7 +1094,7 @@ func TestBundleFlagsReachTheEngineConfig(t *testing.T) {
 		}
 		return cfg
 	}
-	def := parse("--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t")
+	def := parse("--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t", "--approval-state-configmap", "cell-ops-system/approval-state")
 	if def.bundleHealthTimeout != 5*time.Minute || build(def).HealthTimeout != 5*time.Minute {
 		t.Errorf("default health timeout = %s, engine %s", def.bundleHealthTimeout, build(def).HealthTimeout)
 	}
@@ -1110,7 +1111,7 @@ func TestBundleFlagsReachTheEngineConfig(t *testing.T) {
 }
 
 func TestCelldRefillFlag(t *testing.T) {
-	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t"}
+	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t", "--approval-state-configmap", "cell-ops-system/approval-state"}
 	parse := func(extra ...string) (options, error) {
 		return parseOptions(bundleArgs(t, append(slices.Clone(mirror), extra...)...), testEnv)
 	}
@@ -1138,7 +1139,7 @@ func TestCelldRefillFlag(t *testing.T) {
 }
 
 func TestCelldRootGuardFlag(t *testing.T) {
-	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t"}
+	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t", "--approval-state-configmap", "cell-ops-system/approval-state"}
 	parse := func(extra ...string) (options, error) {
 		return parseOptions(bundleArgs(t, append(slices.Clone(mirror), extra...)...), testEnv)
 	}
@@ -1259,8 +1260,7 @@ func TestApprovalStoreReachesTheEngine(t *testing.T) {
 		flags []string
 		want  bool
 	}{
-		"with the state flag":    {append(slices.Clone(bundleFlags), "--approval-state-configmap", "cell-ops-system/approval-state"), true},
-		"without the state flag": {bundleFlags, false},
+		"with the state flag": {bundleFlags, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -1288,6 +1288,23 @@ func TestApprovalStoreReachesTheEngine(t *testing.T) {
 				t.Fatalf("applier built %v with approvals %v, want approvals %v", seen, got, tc.want)
 			}
 		})
+	}
+}
+
+// A cell applies sets only with the approval state, because a cell with no directory must not
+// apply a set under the rules of M8.
+func TestCelldBundleNeedsTheApprovalState(t *testing.T) {
+	var flags []string
+	for i := 0; i < len(bundleFlags); i += 2 {
+		if bundleFlags[i] != "--approval-state-configmap" {
+			flags = append(flags, bundleFlags[i], bundleFlags[i+1])
+		}
+	}
+	if _, err := parseOptions(bundleArgs(t, flags...), testEnv); err == nil || !strings.Contains(err.Error(), "--approval-state-configmap") {
+		t.Fatalf("a bundle applier with no approval state: %v", err)
+	}
+	if _, err := parseOptions(validArgs(t), testEnv); err != nil {
+		t.Fatalf("a cell with no bundle applier needs no approval state: %v", err)
 	}
 }
 
