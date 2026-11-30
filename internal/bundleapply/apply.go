@@ -427,6 +427,9 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 			return nil
 		}
 		proceed = true
+		if !resume {
+			s.Floor = r.st.Predicate.Floor
+		}
 		s.Holder, s.Until = a.cfg.Holder, now.Add(a.lockTTL())
 		r.snap = *s
 		return nil
@@ -790,10 +793,12 @@ func (a *Applier) liveScopes() (cluster, namespaced []string) {
 func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 	cfg := a.cfg
 	var good map[string]string
+	var admitted bundle.Version
 	err := a.update(ctx, func(s *State) error {
 		if err := a.mine(s); err != nil {
 			return err
 		}
+		admitted = s.Floor
 		a.ensureGood(s)
 		good = nil
 		if len(s.Good) > 0 {
@@ -843,7 +848,7 @@ func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 	}
 	a.tel.recordSync(ctx, detail, cfg.Now().Sub(moved.since))
 	if detail == "" {
-		if err := a.raiseFloor(ctx, r); err != nil {
+		if err := a.raiseFloor(ctx, admitted); err != nil {
 			return Outcome{}, err
 		}
 		out := Outcome{Outcome: op.OutcomeApplied}

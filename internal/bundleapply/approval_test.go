@@ -566,6 +566,33 @@ func TestApplyResumeIsNotGated(t *testing.T) {
 			t.Fatalf("state = %s", st.State)
 		}
 	})
+	t.Run("applying with a statement that raises the floor", func(t *testing.T) {
+		// The statement of the resume has the same content, a floor and no approval. The floor that
+		// nobody approved must not rise.
+		e, fa, keys := approvalEnv(t)
+		b := e.setSigned(1, std("v1"), "alice", bundle.Version{}, keys, "approver-a")
+		second := e.crashedAfterTag(t, fa, b, nil)
+		again := b
+		again.att = e.signApproved(b, "alice", bundle.Version{Epoch: 1, Counter: 1}, keys)
+		out, err := second.Apply(t.Context(), "op1", tTarget, again.att)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOutcome(t, out, op.OutcomeApplied, "", "")
+		if len(fa.raised) != 0 || fa.floor != (bundle.Version{}) {
+			t.Fatalf("raised %v, floor %v", fa.raised, fa.floor)
+		}
+	})
+	t.Run("applying with the floor of the admitted statement", func(t *testing.T) {
+		e, fa, keys := approvalEnv(t)
+		floor := bundle.Version{Epoch: 1, Counter: 1}
+		b := e.setSigned(1, std("v1"), "alice", floor, keys, "approver-a")
+		second := e.crashedAfterTag(t, fa, b, nil)
+		wantOutcome(t, mustApply(t, second, "op1", b.att), op.OutcomeApplied, "", "")
+		if fa.floor != floor {
+			t.Fatalf("floor %v, want %v", fa.floor, floor)
+		}
+	})
 	t.Run("applying then unhealthy", func(t *testing.T) {
 		e, fa, keys := approvalEnv(t)
 		b := e.setSigned(1, std("v1"), "alice", bundle.Version{}, keys, "approver-a")
@@ -624,6 +651,15 @@ func TestApplyResumeIsNotGated(t *testing.T) {
 			t.Fatalf("state = %s, tag shows a: %v", st.State, e.currentRoot() == a.root.Digest)
 		}
 	})
+}
+
+func mustApply(t *testing.T, a *Applier, id string, att []byte) Outcome {
+	t.Helper()
+	out, err := a.Apply(t.Context(), id, tTarget, att)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // raiseThenFail raises the floor, then makes the state store refuse writes, as a pod that dies

@@ -49,7 +49,10 @@ type State struct {
 	OpID          string         `json:"opId"`
 	State         string         `json:"state"`
 	// Failed is the detail of the failed health wait while State is rolling_back.
-	Failed     string            `json:"failed,omitempty"`
+	Failed string `json:"failed,omitempty"`
+	// Floor is the floor of the statement that the gate admitted. A resume raises the held floor to
+	// this value, never to the floor of the statement that it receives.
+	Floor      bundle.Version    `json:"floor,omitzero"`
 	Holder     string            `json:"holder"`
 	Until      time.Time         `json:"until"`
 	Root       Root              `json:"root"`

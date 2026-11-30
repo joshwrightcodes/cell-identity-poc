@@ -95,9 +95,9 @@ func (a *Applier) gate(ctx context.Context, r *run, s *State) (Outcome, *approva
 	return Outcome{}, &approvalCheck{checkApproved, ""}, nil
 }
 
-// raiseFloor raises the held floor to the floor of the set of r, once the set is healthy.
-func (a *Applier) raiseFloor(ctx context.Context, r *run) error {
-	f := r.st.Predicate.Floor
+// raiseFloor raises the held floor to f, the floor of the admitted statement, once the set is
+// healthy.
+func (a *Applier) raiseFloor(ctx context.Context, f bundle.Version) error {
 	if a.cfg.Approvals == nil || f == (bundle.Version{}) {
 		return nil
 	}
