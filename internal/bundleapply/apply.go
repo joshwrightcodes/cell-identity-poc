@@ -197,7 +197,8 @@ func (a *Applier) Apply(ctx context.Context, opID, opTarget string, attestation 
 	return out, err
 }
 
-// Status reports the state of the applier.
+// Status reports the state of the applier. A failed read of the floor is an error, so the status never shows a zero floor for a floor that
+// it could not read.
 func (a *Applier) Status(ctx context.Context) (*op.BundleStatus, error) {
 	gen := a.tel.snap.generation()
 	st, _, err := a.cfg.State.Read(ctx)

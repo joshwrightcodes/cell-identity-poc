@@ -5,7 +5,8 @@
 # store, or asks for secrets:connect in a second shell. Then apply the harness components and wait
 # for their rollouts (scripts/attest-wait.sh for cell-identity). UP_WAIT sets the bound of the Application wait in seconds (default 900).
 # A cluster whose bundle state has source signed takes the signed path: no bootstrap apply and no root apply, and scripts/bundle.sh
-# publish in place of scripts/publish.sh. After the harness apply, a cluster with a bundle role and no state gets the bootstrap state.
+# publish in place of scripts/publish.sh. In the signed path, cell-identity, which carries the approver pin, is applied and waited for
+# before the publish. After the harness apply, a cluster with a bundle role and no state gets the bootstrap state.
 # Last, run the link phase (scripts/link.sh), unless CELL_UP_SKIP_LINK=1.
 # The run takes the lock of the cluster (cluster_lock in scripts/lib.sh), and a step of the host service waits for it.
 # A cell has no cluster until a signed step creates it, so cell:up of an absent cell stops with cell_needs_step and the
