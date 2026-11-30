@@ -6,10 +6,11 @@
 #       mirror (bundlectl push), ask mgmtd to sign the set (mgmt -- bundle sign), push the root of the set to the mirror
 #       (bundlectl push-root), and attach the Sigstore bundle to that root (bundlectl attach). The Sigstore bundle is public
 #       data, and the script keeps it in build/<target>/sigstore-<counter>.json. The script prints one JSON line for each target.
-#       For a cell, the signature carries the author POC_AUTHOR (default harness) and a floor equal to the version of the set. While mgmtd holds an approver directory, it holds
-#       the set as pending. The script then pushes the root and attaches the Sigstore bundle, and approves the set as POC_APPROVER
-#       (scripts/approve.sh sign --yes), bound to the root and the version that it signed. When the approval does not serve the set at once, because another operation is open, it
-#       asks mgmtd to serve the set every BUNDLE_WAIT_POLL seconds. Without POC_APPROVER the script prints the approve command and
+#       For a cell, the signature carries the author POC_AUTHOR (default harness) and a floor equal to the version of the set.
+#       While mgmtd holds an approver directory, it holds the set as pending. The script then pushes the root and attaches the
+#       Sigstore bundle. Then it approves the set as POC_APPROVER (scripts/approve.sh sign --yes), bound to the root and the
+#       version that it signed. The approval can fail to serve the set because another operation is open. Then the script asks
+#       mgmtd to serve the set every BUNDLE_WAIT_POLL seconds. Without POC_APPROVER the script prints the approve command and
 #       exits 3, and the set stays pending. A target of role cp has no approval, no author and no pending set.
 #       With --wait, it then polls mgmt -- bundle get every 10 s, for up to 15 min, until the operation of each target has a
 #       result. It exits 1 unless that result is applied or already_applied, and on both it writes build/<target>/published.env.

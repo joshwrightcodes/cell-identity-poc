@@ -309,6 +309,14 @@ func TestApproveBindsToExpectedSet(t *testing.T) {
 			}
 		})
 	}
+	t.Run("an unknown argument shows the usage with the expect flags", func(t *testing.T) {
+		t.Parallel()
+		r := newApproveRig(t, "harness")
+		out, errOut, code := r.runS("approve.sh", nil, "sign", "--target", "dev-cell-1", "--bogus")
+		if text := out + errOut; code == 0 || !strings.Contains(text, "--expect-root") || !strings.Contains(text, "--expect-version") {
+			t.Fatalf("exit %d, output %q, want a usage with --expect-root and --expect-version", code, text)
+		}
+	})
 	t.Run("the expected set is approved", func(t *testing.T) {
 		t.Parallel()
 		r := newApproveRig(t, "harness")

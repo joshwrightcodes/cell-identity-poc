@@ -82,7 +82,7 @@ cmd_sign() {
       --print-only) print_only=1; shift ;;
       --expect-root) expect_root="${2:-}"; shift 2 || fail "--expect-root needs a value" ;;
       --expect-version) expect_version="${2:-}"; shift 2 || fail "--expect-version needs a value" ;;
-      *) fail "usage: approve.sh sign --target <cell> [--as <id>] [--yes] [--print-only]" ;;
+      *) fail "usage: approve.sh sign --target <cell> [--as <id>] [--yes] [--print-only] [--expect-root <digest>] [--expect-version <epoch.counter>]" ;;
     esac
   done
   [[ -n "$target" ]] || fail "sign needs --target"
