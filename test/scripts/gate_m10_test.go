@@ -857,6 +857,32 @@ func TestGateM10RepairCells(t *testing.T) {
 			t.Fatalf("exit %d, stderr %q; want a failure that names the cell and its versions", code, errOut)
 		}
 	})
+	t.Run("a cell that is too far behind names the recovery", func(t *testing.T) {
+		t.Parallel()
+		for name, tc := range map[string]struct {
+			cell string
+			far  bool
+		}{
+			"nine changes":    {"dev-cell-2 1.3", true},
+			"eight changes":   {"dev-cell-2 1.4", false},
+			"another epoch":   {"dev-cell-2 0.12", true},
+			"no directory":    {"dev-cell-2 none", false},
+			"one change only": {"dev-cell-2 1.11", false},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				r := newRepairM10Rig(t)
+				r.write("build/gate/m10-forced", "x\n")
+				r.state("mgmt-version", "1.12\n")
+				r.state("cell-versions", "dev-cell-1 1.12\n"+tc.cell+"\n")
+				_, errOut, code := r.run("gate-m10-repair.sh", []string{"GATE_M10_DIRECTORY_WAIT=10", "GATE_M10_POLL=5"})
+				recovers := strings.Contains(errOut, "scripts/harness-replicas.sh dev-cell-2 cell-identity-system deployment/celld 0") && strings.Contains(errOut, "delete configmap approval-state")
+				if code == 0 || !strings.Contains(errOut, "after 10s") || recovers != tc.far {
+					t.Fatalf("exit %d, stderr %q; want the recovery named: %v", code, errOut, tc.far)
+				}
+			})
+		}
+	})
 	t.Run("no change, no wait", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM10Rig(t)

@@ -4,13 +4,13 @@
 #   1. heals every cut of the partition tool (scripts/partition.sh heal --all), because a M10 test cuts a link with the helpers of M9;
 #   2. when build/gate/m10-forced exists (a test writes it before it forces a directory into mgmtd), runs mise run approvers -- restore, which restores
 #      the newest adopted directory, and removes the marker. When mgmtd holds a pending directory, which an interrupted change leaves, it posts the
-#      held directory again through mgmt -- approvers restore, and that drops the pending one;
+#      held directory again through mgmt -- approvers restore, and that drops the pending one, also a proposal that a person has started;
 #   3. when build/gate/m10-removed names an approver (one ID on each line, written before a test removes it), proposes that approver again from its
 #      entry in build/approvers/keys.env, unless the directory holds it, and removes the marker. POC_APPROVER and one other approver sign the change.
 #      Then it waits until each bound cell with a recent status reports the version of mgmtd (GATE_M10_DIRECTORY_WAIT, default 180 s);
 #   4. closes each bundle.apply operation that expired with no final result (mise run mgmt -- op close), and waits until no operation is open;
-#   5. writes the floor back for each line of build/gate/m10-floors (<target> <epoch>.<counter>, the floor before a test raised it) into ConfigMap
-#      approval-state of the target. A running celld keeps the higher floor and writes it back, so the step scales celld to 0, waits until no pod
+#   5. restores the floor for each line of build/gate/m10-floors (<target> <epoch>.<counter>, the floor before a test raised it) in ConfigMap
+#      approval-state of the target. A running celld keeps the higher floor in memory and writes the ConfigMap again, so the step scales celld to 0, waits until no pod
 #      is left, patches the ConfigMap, scales celld to 1, waits for the rollout and reads the floor again. The engine never lowers a floor, so only
 #      this step does;
 #   6. publishes the hydrated set of each target in build/gate/m10-targets (one cluster on each line, written before a test lowers the mark of its bundle
@@ -260,9 +260,25 @@ fi
 
 # The cells adopt a change from their next record frame. A cell that stays behind needs the recovery that harness:status names.
 no_gaps() { local out; out="$(cell_gaps 2>/dev/null)" && [[ -z "$out" ]]; }
+# far_behind prints the cells of cell_gaps that hold a directory in another epoch than mgmtd, or more than 8 changes below it. A record frame
+# never brings such a cell up to date.
+far_behind() {
+  local cell cv mv
+  while read -r cell cv mv; do
+    [[ -n "$cell" && "$cv" != none ]] || continue
+    if [[ "${cv%%.*}" != "${mv%%.*}" ]] || ((${mv#*.} - ${cv#*.} > 8)); then echo "$cell"; fi
+  done < <(cell_gaps 2>/dev/null)
+}
 if ((changed)); then
   wait_until "$directory_wait" "each bound cell reports the directory version of mgmtd" no_gaps \
-    || die "after ${directory_wait}s these cells report another directory version than mgmtd ($(cell_gaps 2>&1 | paste -sd';' -)). Read their problems with: mise run harness:status"
+    || {
+      far="$(far_behind)"
+      hint="Read their problems with: mise run harness:status"
+      for cell in $far; do
+        hint+=". $cell is more than 8 changes behind or in another epoch, so it never catches up. Scale celld to 0 with: scripts/harness-replicas.sh $cell cell-identity-system deployment/celld 0. Wait until no celld pod is left. Delete the state with: kubectl --context kind-$cell -n cell-ops-system delete configmap approval-state. Scale celld to 1 with: scripts/harness-replicas.sh $cell cell-identity-system deployment/celld 1"
+      done
+      die "after ${directory_wait}s these cells report another directory version than mgmtd ($(cell_gaps 2>&1 | paste -sd';' -)). $hint"
+    }
 fi
 
 # Step 4: the operations. mgmtd refuses a new set while a served one is open.
@@ -285,8 +301,8 @@ ids="$(crumb_floors)" || exit 1
 if [[ -n "$ids" ]]; then
   while read -r target version; do
     [[ -n "$target" ]] || continue
-    log "writing the floor $version back into the approval state of $target"
-    # A running celld keeps the higher floor in memory and writes it back to the ConfigMap, so the write happens while no celld pod runs.
+    log "restoring the floor $version in the approval state of $target"
+    # A running celld keeps the higher floor in memory and writes it to the ConfigMap again, so the write happens while no celld pod runs.
     celld_scale "$target" 0 || die "could not scale celld of $target to 0. Run: scripts/harness-replicas.sh $target cell-identity-system deployment/celld 1"
     kubectl --context "kind-$target" -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s >/dev/null \
       || die "a celld pod of $target is still there after 120s, so the floor stays as it is"
