@@ -346,19 +346,21 @@ func TestPredicateAuthorFloor(t *testing.T) {
 		{"floor_above_version", func(st *bundle.Statement) { st.Predicate.Floor = bundle.Version{Epoch: 3, Counter: 8} }, record.ErrDecode, true},
 		{"floor_other_epoch", func(st *bundle.Statement) { st.Predicate.Floor = bundle.Version{Epoch: 2, Counter: 1} }, record.ErrDecode, true},
 	} {
-		st := bundle.NewStatement("dev", "dev-cell-1", testSet(), rootDigest)
-		tc.mutate(&st)
-		env := signStatement(t, st, priv)
-		_, _, err := bundle.ParseAttestation(env, trust(pub))
-		if !errors.Is(err, tc.want) && (tc.want != nil || err != nil) {
-			t.Errorf("%s: got %v", tc.name, err)
-		}
-		if errors.Is(err, bundle.ErrFloor) != tc.floor {
-			t.Errorf("%s: ErrFloor = %v for %v", tc.name, !tc.floor, err)
-		}
-		if _, err := bundle.SignAttestation(st, priv); (err == nil) != (tc.want == nil) || errors.Is(err, bundle.ErrFloor) != tc.floor {
-			t.Errorf("%s: SignAttestation %v", tc.name, err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			st := bundle.NewStatement("dev", "dev-cell-1", testSet(), rootDigest)
+			tc.mutate(&st)
+			env := signStatement(t, st, priv)
+			_, _, err := bundle.ParseAttestation(env, trust(pub))
+			if !errors.Is(err, tc.want) && (tc.want != nil || err != nil) {
+				t.Errorf("got %v", err)
+			}
+			if errors.Is(err, bundle.ErrFloor) != tc.floor {
+				t.Errorf("ErrFloor = %v for %v", !tc.floor, err)
+			}
+			if _, err := bundle.SignAttestation(st, priv); (err == nil) != (tc.want == nil) || errors.Is(err, bundle.ErrFloor) != tc.floor {
+				t.Errorf("SignAttestation %v", err)
+			}
+		})
 	}
 }
 

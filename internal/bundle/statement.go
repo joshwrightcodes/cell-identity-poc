@@ -25,7 +25,7 @@ const (
 var ErrSubjects = errors.New("subjects do not match the set")
 
 // ErrFloor marks a statement whose floor is not at most the set version, in the same epoch.
-var ErrFloor = errors.New("floor is above the set version")
+var ErrFloor = errors.New("floor is not at most the set version in the same epoch")
 
 // subjectsError is a subject fault. Its text names the fault, and errors.Is matches ErrSubjects.
 type subjectsError string

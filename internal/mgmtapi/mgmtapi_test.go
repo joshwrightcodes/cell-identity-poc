@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 )
@@ -292,6 +293,12 @@ func TestBundleWireNames(t *testing.T) {
 		{BundleSignResult{}, []string{"opId", "version", "contentSHA256", "rootDigest", "envelope", "sigstoreBundle"}},
 		{TargetBundle{IssuedAt: at, ExpiresAt: at}, []string{"opId", "version", "contentSHA256", "rootDigest", "components", "issuedAt", "expiresAt", "served"}},
 		{TargetBundle{IssuedAt: at, Result: &op.Result{}}, []string{"opId", "version", "contentSHA256", "rootDigest", "components", "issuedAt", "expiresAt", "served", "result"}},
+		{ApproverView{}, []string{"id", "roles", "publicKey"}},
+		{ApproversView{}, []string{"version", "envelope", "approvers"}},
+		{ApproversView{Pending: json.RawMessage(`{}`)}, []string{"version", "envelope", "approvers", "pending"}},
+		{PendingBundle{}, []string{"target", "version", "envelope", "approvals", "changed"}},
+		{PendingBundle{Author: "a", Floor: bundle.Version{Epoch: 1, Counter: 1}, Served: true, OpID: "x", Waiting: "w"},
+			[]string{"target", "version", "author", "floor", "envelope", "approvals", "changed", "served", "opId", "waiting"}},
 	} {
 		raw, _ := json.Marshal(tc.v)
 		var m map[string]json.RawMessage

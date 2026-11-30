@@ -501,10 +501,36 @@ func TestRecordApproversOmitted(t *testing.T) {
 	}
 }
 
+func TestRecordApproversNotArray(t *testing.T) {
+	pub, priv := testKey(t)
+	for name, raw := range map[string]string{"null": `null`, "number": `5`, "string": `"x"`, "object": `{}`, "true": `true`} {
+		t.Run(name, func(t *testing.T) {
+			c := testCell()
+			c.Approvers = json.RawMessage(raw)
+			env, err := Sign(c, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Verify(env, []ed25519.PublicKey{pub}); !errors.Is(err, ErrDecode) {
+				t.Errorf("approvers %s: %v", raw, err)
+			}
+		})
+	}
+	c := testCell()
+	c.Approvers = json.RawMessage(`[]`)
+	env, err := Sign(c, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(env, []ed25519.PublicKey{pub}); err != nil {
+		t.Errorf("an empty chain: %v", err)
+	}
+}
+
 func TestRecordApproversRoundTrip(t *testing.T) {
 	pub, priv := testKey(t)
 	c := testCell()
-	c.Approvers = json.RawMessage(`{"payloadType":"x","payload":"e30=","signatures":[]}`)
+	c.Approvers = json.RawMessage(`[{"payloadType":"x","payload":"e30=","signatures":[]}]`)
 	env, err := Sign(c, priv)
 	if err != nil {
 		t.Fatal(err)

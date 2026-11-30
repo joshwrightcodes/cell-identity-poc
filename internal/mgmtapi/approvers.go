@@ -13,7 +13,8 @@ type ApproverView struct {
 	PublicKey []byte   `json:"publicKey"`
 }
 
-// ApproversView is the directory that mgmtd holds, with the envelope and the pending set, if any.
+// ApproversView is the directory that mgmtd holds, with the envelope and the envelope of the proposed
+// directory, if one waits.
 type ApproversView struct {
 	Version   bundle.Version  `json:"version"`
 	Envelope  json.RawMessage `json:"envelope"`

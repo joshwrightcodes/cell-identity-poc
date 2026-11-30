@@ -31,8 +31,9 @@ type Cell struct {
 	Revoked  bool            `json:"revoked"`
 	Epoch    uint64          `json:"epoch"`
 	Counter  uint64          `json:"counter"`
-	// Approvers is the approver directory envelope. It is the same in every record of an
-	// environment, and it is absent while the environment has no directory.
+	// Approvers is a JSON array of the approver directory envelopes that follow the genesis, oldest
+	// first. It is the same in every record of an environment, and it is absent while the
+	// environment has no directory.
 	Approvers json.RawMessage `json:"approvers,omitempty"`
 }
 
@@ -77,6 +78,9 @@ func VerifyWithPayload(envelope []byte, keys []ed25519.PublicKey) (Cell, []byte,
 func (c Cell) validate() error {
 	if c.Name == "" || c.Env == "" || c.Issuer == "" {
 		return errors.New("record needs a name, env and issuer")
+	}
+	if c.Approvers != nil && !bytes.HasPrefix(bytes.TrimSpace(c.Approvers), []byte("[")) {
+		return errors.New("record approvers must be a JSON array")
 	}
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
