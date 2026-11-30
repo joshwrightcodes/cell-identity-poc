@@ -19,6 +19,9 @@ const m10Approver = "POC_APPROVER=approver-a"
 func newGateM10Rig(t *testing.T) *m9Rig {
 	t.Helper()
 	r := newGateM9Rig(t)
+	if err := os.Remove(filepath.Join(r.root, ".envrc.local")); err != nil {
+		t.Fatal(err)
+	}
 	r.write("scripts/gate-m10-repair.sh", "#!/usr/bin/env bash\necho \"m10 repair $* approver=${POC_APPROVER:-}\" >>\"$STUB_DIR/calls\"\n"+
 		"[[ ! -e \"$STUB_DIR/m10-check-fail\" ]] || { echo 'a trace of m10. Run: mise run gate:m10:repair'; exit 1; }\n")
 	return r
@@ -921,5 +924,33 @@ func TestGateM10RepairAddNeedsApprover(t *testing.T) {
 	r.state("propose-fail", "")
 	if _, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver}); code == 0 || !strings.Contains(errOut, "mgmtd holds a pending directory") {
 		t.Fatalf("exit %d, stderr %q; want the cause of the failed proposal", code, errOut)
+	}
+}
+
+// TestGateApproverForCellSets: the Go helpers of M8, M9 and M15 approve cell sets as POC_APPROVER, so gate.sh m8, m9 and m15 export it from the
+// environment or from .envrc.local, and stop with status 3 before any check and test without it.
+func TestGateApproverForCellSets(t *testing.T) {
+	t.Parallel()
+	for _, m := range []string{"m8", "m9", "m15"} {
+		t.Run(m, func(t *testing.T) {
+			t.Parallel()
+			newRig := func() *m9Rig {
+				r := newGateM15Rig(t)
+				if err := os.Remove(filepath.Join(r.root, ".envrc.local")); err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
+			r := newRig()
+			_, errOut, code := r.run("gate.sh", nil, m)
+			if code != 3 || !strings.Contains(errOut, "POC_APPROVER") || strings.Contains(r.calls(), "repair --check") || len(goRuns(r.calls())) != 0 {
+				t.Fatalf("exit %d, stderr %q, calls %s; want exit 3 that names POC_APPROVER, before every check", code, errOut, r.calls())
+			}
+			r = newRig()
+			r.write(".envrc.local", "export POC_APPROVER='approver-c'\n")
+			if _, errOut, code := r.run("gate.sh", nil, m); code != 0 || len(goRuns(r.calls())) == 0 {
+				t.Fatalf("exit %d, stderr %q, calls %s; want a run with the approver of .envrc.local", code, errOut, r.calls())
+			}
+		})
 	}
 }

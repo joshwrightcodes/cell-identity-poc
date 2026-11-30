@@ -76,8 +76,9 @@ func m8RunRefusals(t *testing.T, target, storeAddr string, live []bundle.Compone
 	}
 }
 
-// TestM8BundleVersionOld, in dev-cell-1 (row 14): two sets are signed and not served, set A and then set B with the next version.
-// The cell applies B, and then refuses A with version_old. The state and root stay at B. The test catches an applier that applies a
+// TestM8BundleVersionOld, in dev-cell-1 (row 14): two sets are signed and approved by POC_APPROVER, set A and then set B with the next
+// version. mgmtd serves B and then A through the replay path (bundle serve --envelope), which checks no approval, so the cell is the only
+// check of the approvals. The cell applies B, and then refuses A with version_old. The state and root stay at B. The test catches an applier that applies a
 // version below the state, and a root that moves back.
 func TestM8BundleVersionOld(t *testing.T) {
 	const cell = "dev-cell-1"
@@ -350,11 +351,7 @@ func signRefused(t *testing.T, target string, comps []bundle.Component) (string,
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"run", "mgmt", "--", "bundle", "sign", "--target", target}
-	if target != cpClusterName {
-		args = append(args, "--author", m8Author)
-	}
-	return m8Command(t, 2*time.Minute, string(body), args...)
+	return m8Command(t, 2*time.Minute, string(body), "run", "mgmt", "--", "bundle", "sign", "--target", target)
 }
 
 // TestM8AppProjectRefusesKind, in dev-cell-1 (row 18, second layer): a NetworkPolicy bundle that a hand pushes into the store through the

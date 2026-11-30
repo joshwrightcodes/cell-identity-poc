@@ -19,6 +19,7 @@
 # m10 runs the checks of m6 to m8, gate-m9-repair.sh --check and gate-m10-repair.sh --check, then the image check of m8. It needs POC_APPROVER (from the
 # environment or .envrc.local, with no default) and exits with status 3 without it. It then runs the tests that match ^TestM10 with the timeout of
 # harness/versions.env, and scans the logs of the M5 components for a token afterwards. Its budget and timeout are provisional until the live part of M10.
+# m8, m9, m10 and m15 export POC_APPROVER in the same way, because the Go helpers approve cell sets as that approver.
 # m9 runs the slow tier of "The slow tier" in the M9 plan. Phase 0: gate-m6-repair.sh, gate-m7-repair.sh,
 # gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in spire-server-0 of dev-cp, cell-proxy of the
 # mesh-view tunnel in each cell and the three cell-proxy servers of management added, svid-ttl.sh set at the slow-tier lifetime, and a token
@@ -65,6 +66,8 @@ if [[ "$milestone" == m10 ]]; then
   for _var in GATE_M10_BUDGET_MINUTES GATE_M10_TEST_TIMEOUT_MINUTES; do
     [[ -n "${!_var:-}" ]] || die "$_var is empty in harness/versions.env, and the M10 tests need it: a Go timeout skips every cleanup of a test that changes the approver directory. Set it, then run the gate again"
   done
+fi
+if [[ "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m15 ]]; then
   require_approver
 fi
 if [[ "$milestone" == m9 ]]; then

@@ -183,11 +183,12 @@ func m8Sign(t *testing.T, target string, comps []bundle.Component, serve bool) m
 	if !serve {
 		t.Fatalf("m8Sign signs a set of %s that mgmtd serves. Use m8SignHeld for a set that stays unserved", target)
 	}
+	id := m8Approver(t)
 	res := m8SignPending(t, target, comps)
 	if !res.Pending {
 		t.Fatalf("mgmtd signed the set of %s with no wait for approvals", target)
 	}
-	p := m10ApproveAs(t, target, m8Approver(t), res)
+	p := m10ApproveAs(t, target, id, res)
 	if !p.Served || p.OpID == "" {
 		t.Fatalf("the approval of the set of %s did not serve it: waiting %q", target, p.Waiting)
 	}
@@ -200,11 +201,11 @@ func m8Sign(t *testing.T, target string, comps []bundle.Component, serve bool) m
 // so the caller signs the sets one after the other.
 func m8SignHeld(t *testing.T, target string, comps []bundle.Component) mgmtapi.BundleSignResult {
 	t.Helper()
+	id := m8Approver(t)
 	res := m8SignPending(t, target, comps)
 	if !res.Pending {
 		t.Fatalf("mgmtd signed the set of %s with no wait for approvals", target)
 	}
-	id := m8Approver(t)
 	sig, err := base64.StdEncoding.DecodeString(m10Signature(t, target, id, res))
 	if err != nil {
 		t.Fatalf("the approval signature of %s does not decode: %v", id, err)
@@ -217,7 +218,8 @@ func m8SignHeld(t *testing.T, target string, comps []bundle.Component) mgmtapi.B
 	return res
 }
 
-// m8ServeEnvelope offers a held set to the cell through mgmtd, as a replay does, and returns the operation.
+// m8ServeEnvelope offers a held set to the cell through mgmtd, as a replay does, and returns the operation. The replay path checks no
+// approval at mgmtd, and it leaves the unapproved pending copy of the last signed set at mgmtd until the restore publish replaces it.
 func m8ServeEnvelope(t *testing.T, target string, held mgmtapi.BundleSignResult) mgmtapi.BundleSignResult {
 	t.Helper()
 	res := m10Serve(t, target, false, held.Envelope)

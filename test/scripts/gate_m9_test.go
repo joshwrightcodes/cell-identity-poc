@@ -44,6 +44,7 @@ func newGateM9Rig(t *testing.T) *m9Rig {
 	}
 	r.write("scripts/svid-ttl.sh", m9SvidStub)
 	r.write("scripts/gate-token-scan.sh", m9ScanStub)
+	r.write(".envrc.local", "export POC_APPROVER='approver-a'\n")
 	return r
 }
 
