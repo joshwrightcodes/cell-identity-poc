@@ -1079,10 +1079,12 @@ A bundle set for a cell needs an approval from a person.
 - An approver has an ID and a role, `platform` or `app`.
   A change to a platform component needs a platform approver. Any other change needs an approver of any role.
   The class comes from the components that differ from the set that the cell applied last.
+  A component differs when its content, namespace, wave or list of ignored differences changes.
 - The author of a set never approves it. `POC_AUTHOR` names the author, and its default is `harness`.
 - The approver directory lists the approvers. It is a signed document with a version and the digest of the previous directory.
   Each cell record carries it, and `celld` keeps the held directory in ConfigMap `cell-ops-system/approval-state`.
 - A directory change needs a signature of `mgmtd` and two approvers of the directory that the cell holds.
+  A change that adds, removes or re-keys a platform approver, or gives the platform role, needs a platform approver among the two.
 - Approvers also sign a floor for each target. The floor is a set version, and it rises when its set becomes healthy.
   A rollback never goes below the floor.
 - A root guard in `celld` and `envd` reads the sync revision of the Application `root` every 10 seconds.
@@ -1128,7 +1130,8 @@ mise run approve -- sign --target dev-cell-1 --as approver-b
 - `--expect-root` and `--expect-version` bind the approval to one set. The task then refuses any other pending set before it reads a seed.
 
 `mgmtd` holds a set until its approvals pass, and then it wraps the set in an operation.
-`bundle -- publish` signs no floor. The tests sign one with `mise run mgmt -- bundle sign --raise-floor`.
+`bundle -- publish` signs each set of a cell with a floor that equals the version of the set.
+After a reset of the version mark, the floor stops the replay of an older approved set.
 
 ### Change the directory
 
@@ -1176,7 +1179,7 @@ The source is `record` or `pin`.
 | `conflict` | A directory repeats the held version with other content | Run `mise run approvers -- restore` |
 | `unpinned` | The cell holds no directory and has no pin | Run `CELL=<cell> mise run cell:up` |
 | `record` | The cell record does not verify, or it names another cell or environment | Run `CELL=<cell> mise run cell:up` |
-| `state` | The stored approval state does not decode | Delete ConfigMap `cell-ops-system/approval-state`, and restart `celld`. The next record or the pin gives a directory |
+| `state` | The stored approval state does not decode | Recover the cell with the steps of the second case below. The next record or the pin gives a directory |
 
 A failed read or write of the approval state is not a refusal.
 The set fails with an error and retries. The log line names the read or the write.
@@ -1198,10 +1201,17 @@ Four more cases:
 
 #### What the approvals do not cover
 
-- A writer of ConfigMaps in `cell-ops-system` can replace the held directory and lower the floor.
+- A writer of ConfigMaps in `cell-ops-system` can lower the floor.
+  While `celld` runs, it takes a directory from that ConfigMap only as the next link of the held directory.
+  A writer can still replace the held directory while `celld` is down, because the cell then takes the ConfigMap on trust.
+- A floor that a writer lowers while `celld` is down leaves no signal. A write of the harness or of an administrator does the same.
+  The writer chooses the name of the field manager `harness-floor`, so the name is no control. The RBAC of the ConfigMap is the control.
   The same writer can move the tag to an older signed root through the guard, with no `mgmtd` and no approval.
   The guard restores only a root that the bundle mirror holds by digest, so the writer can choose among mirrored roots.
 - The guard cannot protect a bootstrap `good[0]`, because the mirror never holds it.
+- A compromised `mgmtd` can withhold the removal of an approver, because a removal needs `mgmtd`. A removal by two approvers alone waits for M11.
+- The recovery for a cell more than 8 changes behind takes the current pin on trust. It trusts `mgmtd`, as a first directory does.
+- After a reset of the version mark, only a signed floor stops the replay of an older approved set. `bundle -- publish` signs one for each set.
 - `approvers -- restore` with no cache reads the approval state of one cell. A writer of that ConfigMap can plant a directory there.
 - A `celld` image from before M10 cannot read the new fields of the state. Use it again only with a state that the old image wrote.
 - The author comes from the caller of `mgmtd`, with no proof. An approval has no expiry.

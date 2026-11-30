@@ -737,7 +737,7 @@ Rows 16 and 40d in the PoC form:
 
 - M10 gives row 16 a PoC form for bundle sets of a cell. `celld` refuses a set with no approval from the directory that it holds, with `approval_missing`.
 - The PoC checks no approval on `dev-cp` sets, on the steps of the host service or on `demo.append` operations.
-- M10 gives row 40d a signed floor for each target. A set below the floor gets `version_old` with the detail `floor`. A writer of ConfigMaps in `cell-ops-system` can lower the floor.
+- M10 gives row 40d a signed floor for each target. A set below the floor gets `version_old` with the detail `floor`. `bundle -- publish` signs a floor equal to the version of each set. A writer of ConfigMaps in `cell-ops-system` can lower the floor.
 - The attestation envelope carries the approver signatures, and `celld` checks them locally.
 
 Rows 28 and 37, and the two island rows of the survivability tests, in the PoC form:

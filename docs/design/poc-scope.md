@@ -293,7 +293,11 @@ macOS still sleeps when the lid closes on battery power.
 - The root guard acts after Argo CD syncs a moved tag. A foreign root runs for up to one Argo CD poll and 10 seconds.
 - The guard restores only a root that the bundle mirror holds by digest. A writer of the state ConfigMap can still move the tag to an older signed root through the guard, with no `mgmtd` and no approval.
 - The guard cannot protect a bootstrap `good[0]`, because the mirror never holds it.
-- A writer of ConfigMaps in `cell-ops-system` can replace the held directory and can lower the floor.
+- A writer of ConfigMaps in `cell-ops-system` can lower the floor. While `celld` runs, it takes a directory from that ConfigMap only as the next link of the held directory. A writer can still replace the held directory while `celld` is down.
+- A floor that a writer lowers while `celld` is down leaves no signal. A write of the harness or of an administrator does the same. The writer chooses the name of the field manager `harness-floor`, so the name is no control. The RBAC of the ConfigMap is the control.
+- A compromised `mgmtd` can withhold the removal of an approver, because a removal needs `mgmtd`. A removal by two approvers alone waits for M11.
+- The recovery for a cell more than 8 changes behind takes the current pin on trust. It trusts `mgmtd`, as a first directory does.
+- After a reset of the version mark, only a signed floor stops the replay of an older approved set. `bundle -- publish` signs a floor equal to the version of each set.
 - A restore of the approver directory with no cache reads the approval state of one cell. A writer of that ConfigMap can plant a directory there, so a person chooses that source.
 - The Sigstore bundle carries the signature of `mgmtd` only, so `cosign` checks no approval.
 - A cell more than 8 directory changes behind needs a manual recovery. The README describes it.
