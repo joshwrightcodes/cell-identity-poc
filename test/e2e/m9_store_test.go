@@ -515,17 +515,33 @@ func TestM9StoreLostDuringCellIsland(t *testing.T) {
 		addr, _ := m8ForwardStore(t, cell)
 		deadline := readyAt.Add(m9StoreRefillWait)
 		var seen string
+		var firstSeen, requestedAt time.Time
 		for {
 			refilledAt, line, found := m9StoreRefillLine(t, lostAt, st.Root.Digest)
+			if found && firstSeen.IsZero() {
+				firstSeen = time.Now()
+			}
 			missing := m9StoreMissing(t, addr, st.Root.Digest, st.Components)
 			sync, health, rev, reconciled, compErr := m9StoreAppView(t, "root")
 			seen = fmt.Sprintf("log found %v, the store lacks %v, root is %s/%s at %s (comparison error %v, compared %s)", found, missing, sync, health, rev, compErr, reconciled.Format(time.RFC3339))
 			t.Log(seen)
 			// Synced inside the first 180 seconds is the old status and proves nothing. The comparison must follow the refill. reconciledAt has
 			// whole seconds and the log line has nanoseconds, so the log time is cut up to the next second before the comparison.
-			if found && len(missing) == 0 && sync == "Synced" && health == "Healthy" && rev == st.Root.Digest && !compErr && m9StoreComparedAfter(reconciled, refilledAt) {
-				t.Logf("celld logged store_refilled at %s: %s. Argo CD compared root at %s", refilledAt.Format(time.RFC3339Nano), line, reconciled.Format(time.RFC3339))
-				return
+			if found {
+				// celld asks for its hard refresh before it logs the line, so Argo CD can have no comparison after the line until the next
+				// reconcile period. After m9StoreRefreshWait the test asks for one itself and requires a comparison after that request.
+				accept, request := m9StoreRefreshDecision(time.Now(), refilledAt, firstSeen, requestedAt, reconciled)
+				if request && len(missing) == 0 {
+					requestedAt = time.Now()
+					if out, err := kubectl(t, cell, "", "-n", "argocd", "annotate", "application", "root", "argocd.argoproj.io/refresh=hard", "--overwrite"); err != nil {
+						t.Fatalf("hard refresh of root: %v\n%s", err, out)
+					}
+					t.Logf("no comparison of root after the refill line within %s, so the test requested a hard refresh at %s", m9StoreRefreshWait, requestedAt.Format(time.RFC3339Nano))
+				}
+				if accept && len(missing) == 0 && sync == "Synced" && health == "Healthy" && rev == st.Root.Digest && !compErr {
+					t.Logf("celld logged store_refilled at %s: %s. Argo CD compared root at %s (refresh requested by the test: %v)", refilledAt.Format(time.RFC3339Nano), line, reconciled.Format(time.RFC3339), !requestedAt.IsZero())
+					return
+				}
 			}
 			if time.Now().After(deadline) {
 				t.Fatalf("waited %s after the new pod was Ready for the refill of %s: %s", m9StoreRefillWait, cell, seen)
