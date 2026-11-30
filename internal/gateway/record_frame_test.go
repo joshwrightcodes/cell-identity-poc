@@ -16,9 +16,9 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 )
 
-// directoryOf returns an approvers value of about pad bytes of payload.
+// directoryOf returns an approvers value, a chain of one envelope, of about pad bytes of payload.
 func directoryOf(tag string, pad int) json.RawMessage {
-	return json.RawMessage(fmt.Sprintf(`{"payloadType":"x","payload":"%s%s","signatures":[]}`, tag, strings.Repeat("a", pad)))
+	return json.RawMessage(fmt.Sprintf(`[{"payloadType":"x","payload":"%s%s","signatures":[]}]`, tag, strings.Repeat("a", pad)))
 }
 
 // syncAt applies a spec and a record for each cell at revision 1,n with the approvers value.

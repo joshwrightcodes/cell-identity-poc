@@ -503,7 +503,7 @@ func TestRecordApproversOmitted(t *testing.T) {
 
 func TestRecordApproversNotArray(t *testing.T) {
 	pub, priv := testKey(t)
-	for name, raw := range map[string]string{"null": `null`, "number": `5`, "string": `"x"`, "object": `{}`, "true": `true`} {
+	for name, raw := range map[string]string{"number": `5`, "string": `"x"`, "object": `{}`, "true": `true`} {
 		t.Run(name, func(t *testing.T) {
 			c := testCell()
 			c.Approvers = json.RawMessage(raw)
@@ -524,6 +524,14 @@ func TestRecordApproversNotArray(t *testing.T) {
 	}
 	if _, err := Verify(env, []ed25519.PublicKey{pub}); err != nil {
 		t.Errorf("an empty chain: %v", err)
+	}
+	// A null field is an absent field.
+	c.Approvers = json.RawMessage(`null`)
+	if env, err = Sign(c, priv); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Verify(env, []ed25519.PublicKey{pub}); err != nil || got.Approvers != nil {
+		t.Errorf("null: %v, approvers %q, want an absent field", err, got.Approvers)
 	}
 }
 

@@ -69,6 +69,10 @@ func VerifyWithPayload(envelope []byte, keys []ed25519.PublicKey) (Cell, []byte,
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return Cell{}, nil, fmt.Errorf("%w record: trailing data after object", ErrDecode)
 	}
+	// A null field is an absent field, so a reader that tests len(c.Approvers) sees no directory.
+	if string(bytes.TrimSpace(c.Approvers)) == "null" {
+		c.Approvers = nil
+	}
 	if err := c.validate(); err != nil {
 		return Cell{}, nil, fmt.Errorf("%w record: %v", ErrDecode, err)
 	}
