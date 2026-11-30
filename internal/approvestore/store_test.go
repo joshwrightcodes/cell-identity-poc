@@ -174,6 +174,31 @@ func TestStoreWritesByResourceVersion(t *testing.T) {
 	}
 }
 
+// A write that loses a race and then fails to read the ConfigMap again is a failed write, not a
+// failed read, because memory holds the new state.
+func TestStoreLostRaceThenFailedReadIsAWriteError(t *testing.T) {
+	g := genesis(t)
+	s, c := newStore(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state"},
+		Data:       map[string]string{"directory.json": string(g)},
+	})
+	gets := 0
+	c.PrependReactor("get", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		gets++
+		if gets > 1 {
+			return true, nil, errors.New("api down")
+		}
+		return false, nil, nil
+	})
+	c.PrependReactor("update", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "approval-state", errors.New("stale"))
+	})
+	err := s.RaiseFloor(t.Context(), bundle.Version{Epoch: 1, Counter: 4})
+	if !errors.Is(err, ErrWrite) || errors.Is(err, ErrRead) {
+		t.Fatalf("error %v, want ErrWrite and not ErrRead", err)
+	}
+}
+
 func TestStoreFailedWriteKeepsDirectoryAndRetries(t *testing.T) {
 	g := genesis(t)
 	existing := &corev1.ConfigMap{

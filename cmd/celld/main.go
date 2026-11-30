@@ -496,7 +496,7 @@ var pinWait = 2 * time.Second
 // takePin gives the directory of the render pin to the executor. A pin file that is absent or empty
 // is no pin: the mount is optional, and the render writes it only when mgmtd holds a directory. A
 // pin that the cell refuses is counted and logged, and celld starts without it. A state that does
-// not decode is logged and refuses each set, and celld keeps running. A failed read of the approval
+// not decode is logged, each set fails with an error and does not apply, and celld keeps running. A failed read of the approval
 // state is tried again, and then ends the start, because a cell that cannot read its state would
 // take a pin as its first directory.
 func takePin(ctx context.Context, path string, exec *executor.Executor, log *slog.Logger) error {

@@ -37,7 +37,8 @@ var ErrWrite = errors.New("write the approval state")
 var ErrRead = errors.New("read the approval state")
 
 // ErrState wraps the error of a stored state that does not decode. The store then holds no
-// directory, so each set is refused, and a repaired ConfigMap works at the next call.
+// directory, so each set fails with an error and does not apply until the ConfigMap is repaired. A
+// repaired ConfigMap works at the next call.
 var ErrState = errors.New("decode the approval state")
 
 // Store keeps the held directory and the floor. The zero value of the unexported fields is ready.
