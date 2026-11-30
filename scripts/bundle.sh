@@ -6,7 +6,7 @@
 #       mirror (bundlectl push), ask mgmtd to sign the set (mgmt -- bundle sign), push the root of the set to the mirror
 #       (bundlectl push-root), and attach the Sigstore bundle to that root (bundlectl attach). The Sigstore bundle is public
 #       data, and the script keeps it in build/<target>/sigstore-<counter>.json. The script prints one JSON line for each target.
-#       For a cell, the signature carries the author POC_AUTHOR (default harness). While mgmtd holds an approver directory, it holds
+#       For a cell, the signature carries the author POC_AUTHOR (default harness) and a floor equal to the version of the set. While mgmtd holds an approver directory, it holds
 #       the set as pending. The script then pushes the root and attaches the Sigstore bundle, and approves the set as POC_APPROVER
 #       (scripts/approve.sh sign --yes), bound to the root and the version that it signed. When the approval does not serve the set at once, because another operation is open, it
 #       asks mgmtd to serve the set every BUNDLE_WAIT_POLL seconds. Without POC_APPROVER the script prints the approve command and
@@ -150,11 +150,12 @@ _publish() {
   [[ -d "$BUNDLES" ]] || die "no hydrated bundles for $CELL_NAME. Run: CELL=$CELL_NAME mise run cell:hydrate"
   check_build_fresh
   mirror="$(mirror_host)" || exit 1
-  # Only a cell takes an author and approvals. dev-cp keeps the signature and the serve of M8.
+  # Only a cell takes an author, a floor and approvals. The floor of each cell set is the version of the set, which stops a replay of
+  # an older approved set after a reset of the version mark. dev-cp keeps the signature and the serve of M8.
   if [[ "$role" == cell ]]; then
     load_local_settings POC_AUTHOR POC_APPROVER
     author="${POC_AUTHOR:-harness}"
-    sign_args=(--author "$author")
+    sign_args=(--author "$author" --raise-floor)
   fi
   bundle_state_bootstrap
   set="$(mise run bundlectl -- push --target "$CELL_NAME" --registry "$mirror" --build "$BUILD_ROOT" --root "$ROOT" "${COMPONENTS[@]}")" \

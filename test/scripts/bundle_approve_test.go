@@ -37,7 +37,7 @@ func TestPublishCellApprovesAsConfigured(t *testing.T) {
 		t.Fatalf("publish failed: %v\n%s\n%s\n%s", err, out, errOut, log)
 	}
 	order := []int{
-		callIndex(log, "run mgmt -- bundle sign --target dev-cell-1 --author gate-x | CELL=management"),
+		callIndex(log, "run mgmt -- bundle sign --target dev-cell-1 --author gate-x --raise-floor | CELL=management"),
 		callIndex(log, "run bundlectl -- push-root --role cell --target dev-cell-1"),
 		callIndex(log, "run bundlectl -- attach --target dev-cell-1 --digest "+stubRootSHA),
 		callIndex(log, "approve sign --target dev-cell-1 --as approver-a --yes --expect-root "+stubRootSHA+" --expect-version 1.3"),
@@ -60,7 +60,7 @@ func TestPublishCellApprovesAsConfigured(t *testing.T) {
 	t.Run("the author defaults to harness", func(t *testing.T) {
 		r := approveRoot(t, "dev-cell-1")
 		_, errOut, log, err := r.run("bundle.sh", []string{"STUB_SIGN_PENDING=1", "POC_APPROVER=approver-a"}, "publish", "--target", "dev-cell-1")
-		if err != nil || callIndex(log, "bundle sign --target dev-cell-1 --author harness") < 0 {
+		if err != nil || callIndex(log, "bundle sign --target dev-cell-1 --author harness --raise-floor") < 0 {
 			t.Fatalf("err %v\n%s\n%s", err, errOut, log)
 		}
 	})

@@ -316,7 +316,7 @@ func TestBundleAttachesSigstore(t *testing.T) {
 	order := []int{
 		callIndex(log, "run hostsvc -- facts --registry"),
 		callIndex(log, "run bundlectl -- push --target dev-cell-1 --registry 127.0.0.1:5001"),
-		callIndex(log, "run mgmt -- bundle sign --target dev-cell-1 --author harness | CELL=management"),
+		callIndex(log, "run mgmt -- bundle sign --target dev-cell-1 --author harness --raise-floor | CELL=management"),
 		callIndex(log, "run bundlectl -- push-root --role cell --target dev-cell-1", "--registry 127.0.0.1:5001"),
 		callIndex(log, "run bundlectl -- attach --target dev-cell-1 --digest "+stubRootSHA, "--registry 127.0.0.1:5001"),
 	}
