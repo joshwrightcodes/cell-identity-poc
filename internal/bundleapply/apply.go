@@ -849,7 +849,7 @@ func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 		out := Outcome{Outcome: op.OutcomeApplied}
 		err = a.finish(ctx, r, out, func(s *State) {
 			s.State = stateHealthy
-			g := Good{Version: r.set.Version, ContentSHA256: r.content, Root: s.Root, Components: maps.Clone(s.Components), At: cfg.Now()}
+			g := Good{Version: r.set.Version, ContentSHA256: r.content, Root: s.Root, Components: maps.Clone(s.Components), Specs: maps.Clone(s.Specs), At: cfg.Now()}
 			s.Good = slices.DeleteFunc(s.Good, func(o Good) bool { return o.Root.Digest == g.Root.Digest })
 			s.Good = append([]Good{g}, s.Good...)
 			if len(s.Good) > maxGood {
@@ -866,7 +866,7 @@ func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 // that no signed set made, such as the bootstrap root.
 func (a *Applier) ensureGood(s *State) {
 	if s.State == stateHealthy && len(s.Good) == 0 && s.Root.Digest != "" {
-		s.Good = []Good{{Root: s.Root, Components: maps.Clone(s.Components), At: a.cfg.Now()}}
+		s.Good = []Good{{Root: s.Root, Components: maps.Clone(s.Components), Specs: maps.Clone(s.Specs), At: a.cfg.Now()}}
 	}
 }
 
@@ -934,7 +934,7 @@ func (a *Applier) tag(ctx context.Context, r *run, comps map[string]string) erro
 			return err
 		}
 		s.Root = Root{Digest: r.root.Digest, Manifest: r.root.Manifest}
-		s.Components = comps
+		s.Components, s.Specs = comps, approve.SpecDigests(r.set.Components)
 		s.Until = a.cfg.Now().Add(a.lockTTL())
 		return nil
 	})
@@ -1204,7 +1204,7 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 			s.Good = nil
 		}
 		if moved {
-			s.Root, s.Components = good.Root, maps.Clone(good.Components)
+			s.Root, s.Components, s.Specs = good.Root, maps.Clone(good.Components), maps.Clone(good.Specs)
 		}
 		by := r.checkedBy
 		if r.rollingBack {

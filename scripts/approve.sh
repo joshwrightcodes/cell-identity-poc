@@ -50,9 +50,9 @@ prepare_files() {
   # The base is the last set that the cell applied. A set with another outcome, or no set, gives an empty base.
   if got="$(mise run mgmt -- bundle get --target "$1")"; then
     printf '%s' "$got" | jq -c 'if (.result.outcome // "") == "applied" or (.result.outcome // "") == "already_applied"
-      then (.components | map({key: .name, value: .digest}) | from_entries) else {} end' >"$WORK/base.json" || printf '{}\n' >"$WORK/base.json"
+      then .components else [] end' >"$WORK/base.json" || printf '[]\n' >"$WORK/base.json"
   else
-    printf '{}\n' >"$WORK/base.json"
+    printf '[]\n' >"$WORK/base.json"
   fi
 }
 

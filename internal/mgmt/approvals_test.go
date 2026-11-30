@@ -270,6 +270,37 @@ func TestApproveAppOnlyAnyRole(t *testing.T) {
 	}
 }
 
+// A platform component whose wave or ignoreDifferences changes under the same digest needs a platform
+// approver, and the pending view lists it as changed.
+func TestApprovePlatformSpecChangeNeedsPlatform(t *testing.T) {
+	for name, f := range map[string]func(*bundle.Component){
+		"wave": func(c *bundle.Component) { c.Wave++ },
+		"ignore": func(c *bundle.Component) {
+			c.IgnoreDifferences = json.RawMessage(`[{"group":"","kind":"ConfigMap","name":"x","namespace":"argocd","jsonPointers":["/data"]}]`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, keys := approvalRig(t, true)
+			cs := cellComps()
+			for i := range cs {
+				if cs[i].Name == "argocd" {
+					f(&cs[i])
+				}
+			}
+			res := r.signPending(cs, "gate-m10", false)
+			if pv, _ := r.plane.PendingBundle(cell1); !slices.Equal(pv.Changed, []string{"argocd"}) {
+				t.Fatalf("changed %v", pv.Changed)
+			}
+			if v := r.wantApproved(keys[2], res.Envelope); v.Served {
+				t.Fatalf("an app approver served a platform spec change: %+v", v)
+			}
+			if v := r.wantApproved(keys[0], res.Envelope); !v.Served {
+				t.Fatalf("a platform approver does not serve: %+v", v)
+			}
+		})
+	}
+}
+
 func TestApproveRefusesFourth(t *testing.T) {
 	r, keys := approvalRig(t, true)
 	res := r.signPending(platformChange(), "gate-m10", false)

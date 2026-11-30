@@ -402,16 +402,13 @@ func approvalIDs(envelope []byte) []string {
 	return ids
 }
 
-// classBase maps the component names of the class base of bs to their digests. A target that no cell
-// applied has an empty base, which needs a platform approver.
+// classBase maps the component names of the class base of bs to their spec digests. A target that no
+// cell applied has an empty base, which needs a platform approver.
 func classBase(bs *BundleState) map[string]string {
-	base := map[string]string{}
-	if bs != nil {
-		for _, c := range bs.Base {
-			base[c.Name] = c.Digest
-		}
+	if bs == nil {
+		return map[string]string{}
 	}
-	return base
+	return approve.SpecDigests(bs.Base)
 }
 
 // classOf returns the class name of a component of a cell, or the empty string for an unknown one.
@@ -419,14 +416,14 @@ func (p *Plane) classOf(name string) string {
 	return p.policy().Roles[roleCell].Components[name]
 }
 
-// changedNames lists the components of set that differ from base, and the components of base that
-// left the set.
+// changedNames lists the components of set whose spec digest differs from base, and the components of
+// base that left the set.
 func changedNames(set []bundle.Component, base map[string]string) []string {
 	changed := []string{}
 	seen := map[string]bool{}
 	for _, c := range set {
 		seen[c.Name] = true
-		if d, ok := base[c.Name]; !ok || d != c.Digest {
+		if d, ok := base[c.Name]; !ok || d != approve.SpecDigest(c) {
 			changed = append(changed, c.Name)
 		}
 	}

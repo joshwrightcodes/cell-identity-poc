@@ -100,14 +100,25 @@ func twoComponents() []bundle.Component {
 	}
 }
 
+func writeBase(t *testing.T, path string, comps ...bundle.Component) {
+	t.Helper()
+	b, err := json.Marshal(comps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestApproverctlShowPrintsItem(t *testing.T) {
 	dir := t.TempDir()
 	path, _, _ := setEnvelope(t, dir, mgmtKey(t), twoComponents(), "harness", bundle.Version{Epoch: 2, Counter: 7})
-	appOnly := filepath.Join(dir, "base-app.json")
-	if err := os.WriteFile(appOnly, []byte(`{"apps-sample":"`+digestB+`","namespaces":"`+digestB+`","gone":"`+digestA+`"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	out := must(t, "", "show", "--envelope", path, "--base", appOnly)
+	base := filepath.Join(dir, "base-app.json")
+	writeBase(t, base, bundle.Component{Name: "apps-sample", Wave: 5, Namespace: "apps", Digest: digestB},
+		bundle.Component{Name: "namespaces", Wave: 1, Namespace: "argocd", Digest: digestB},
+		bundle.Component{Name: "gone", Wave: 1, Namespace: "argocd", Digest: digestA})
+	out := must(t, "", "show", "--envelope", path, "--base", base)
 	for _, want := range []string{"kind: bundle set", "env: dev", "target: cell-a", "version: 2.7", "author: harness", "floor: 2.7",
 		"apps-sample class=app changed digest=" + digestA, "namespaces class=platform same", "gone class=unknown removed",
 		"role needed: platform", "signature mgmtd"} {
@@ -116,11 +127,21 @@ func TestApproverctlShowPrintsItem(t *testing.T) {
 		}
 	}
 	// Only an app component changes: any role may approve.
-	if err := os.WriteFile(appOnly, []byte(`{"apps-sample":"`+digestB+`","namespaces":"`+digestB+`"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out = must(t, "", "show", "--envelope", path, "--base", appOnly); !strings.Contains(out, "role needed: any role") || !strings.Contains(out, "changed: 1\n") {
+	writeBase(t, base, bundle.Component{Name: "apps-sample", Wave: 5, Namespace: "apps", Digest: digestB},
+		bundle.Component{Name: "namespaces", Wave: 1, Namespace: "argocd", Digest: digestB})
+	if out = must(t, "", "show", "--envelope", path, "--base", base); !strings.Contains(out, "role needed: any role") || !strings.Contains(out, "changed: 1\n") {
 		t.Errorf("app-only change:\n%s", out)
+	}
+	// A platform component with the same digest and another wave, namespace or ignoreDifferences is changed.
+	for name, c := range map[string]bundle.Component{
+		"wave":      {Name: "namespaces", Wave: 2, Namespace: "argocd", Digest: digestB},
+		"namespace": {Name: "namespaces", Wave: 1, Namespace: "other", Digest: digestB},
+		"ignore":    {Name: "namespaces", Wave: 1, Namespace: "argocd", Digest: digestB, IgnoreDifferences: json.RawMessage(`[{"group":"","kind":"ConfigMap","name":"x","namespace":"argocd","jsonPointers":["/data"]}]`)},
+	} {
+		writeBase(t, base, bundle.Component{Name: "apps-sample", Wave: 5, Namespace: "apps", Digest: digestA}, c)
+		if out = must(t, "", "show", "--envelope", path, "--base", base); !strings.Contains(out, "namespaces class=platform changed") || !strings.Contains(out, "role needed: platform") {
+			t.Errorf("%s change shows as same:\n%s", name, out)
+		}
 	}
 	// No base: every component counts as changed.
 	if out = must(t, "", "show", "--envelope", path); strings.Count(out, " changed digest=") != 2 || !strings.Contains(out, "role needed: platform") {

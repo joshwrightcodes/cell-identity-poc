@@ -36,6 +36,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/yaml"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/ocistore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/ocistore/ocitest"
@@ -94,6 +95,9 @@ func (b built) digests() map[string]string {
 	}
 	return m
 }
+
+// specs returns the spec digests of the components of b.
+func (b built) specs() map[string]string { return approve.SpecDigests(b.set.Components) }
 
 type env struct {
 	t         *testing.T
@@ -1187,6 +1191,9 @@ func (e *env) assertRolledBackTo(t *testing.T, a built, mark bundle.Version) {
 	}
 	if st.Root.Digest != a.root.Digest || fmt.Sprint(st.Components) != fmt.Sprint(a.digests()) {
 		t.Fatalf("root %s components %v", st.Root.Digest, st.Components)
+	}
+	if fmt.Sprint(st.Specs) != fmt.Sprint(a.specs()) || fmt.Sprint(st.Good[0].Specs) != fmt.Sprint(a.specs()) {
+		t.Fatalf("specs %v, good[0] specs %v, want %v", st.Specs, st.Good[0].Specs, a.specs())
 	}
 	if len(st.Good) != 2 || st.Good[0].Root.Digest != a.root.Digest || st.Good[1].Root.Digest != e.boot.root.Digest {
 		t.Fatalf("good = %+v", st.Good)

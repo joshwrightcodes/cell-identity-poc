@@ -30,18 +30,19 @@ const (
 // approvalCheck is the result of one approval check, for bundle.approval.checks.
 type approvalCheck struct{ outcome, detail string }
 
-// classBase returns the components that the class rule compares a set with: those of a healthy
-// state, else those of good[0], else none. A state that no signed set made has no base, and neither
-// has a good[0] entry that records the bootstrap root (it has no content digest).
+// classBase returns the spec digests of the components that the class rule compares a set with: those
+// of a healthy state, else those of good[0], else none. A state that no signed set made has no base,
+// and neither has a good[0] entry that records the bootstrap root (it has no content digest). A state
+// written before spec digests has none either, so every component of the next set counts as changed.
 func classBase(s *State) map[string]string {
 	if s.Source != sourceSigned {
 		return nil
 	}
 	switch {
 	case s.State == stateHealthy:
-		return maps.Clone(s.Components)
+		return maps.Clone(s.Specs)
 	case len(s.Good) > 0 && s.Good[0].ContentSHA256 != "":
-		return maps.Clone(s.Good[0].Components)
+		return maps.Clone(s.Good[0].Specs)
 	}
 	return nil
 }

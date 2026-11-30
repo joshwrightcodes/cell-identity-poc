@@ -34,7 +34,10 @@ type Good struct {
 	ContentSHA256 string            `json:"contentSHA256"`
 	Root          Root              `json:"root"`
 	Components    map[string]string `json:"components"`
-	At            time.Time         `json:"at"`
+	// Specs maps each component name to its spec digest (approve.SpecDigest), which the class rule
+	// compares. A state written before spec digests has none, which counts as changed.
+	Specs map[string]string `json:"specs,omitempty"`
+	At    time.Time         `json:"at"`
 }
 
 // State is the durable state of an applier.
@@ -51,10 +54,12 @@ type State struct {
 	Until      time.Time         `json:"until"`
 	Root       Root              `json:"root"`
 	Components map[string]string `json:"components"`
-	Checked    []string          `json:"checked"`
-	CheckedBy  string            `json:"checkedBy"`
-	Good       []Good            `json:"good"`
-	Result     *op.Result        `json:"result,omitempty"`
+	// Specs is the spec digest of each component of Components, for the class rule.
+	Specs     map[string]string `json:"specs,omitempty"`
+	Checked   []string          `json:"checked"`
+	CheckedBy string            `json:"checkedBy"`
+	Good      []Good            `json:"good"`
+	Result    *op.Result        `json:"result,omitempty"`
 }
 
 // Store keeps the State.

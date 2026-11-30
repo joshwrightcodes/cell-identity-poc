@@ -17,8 +17,8 @@
 //
 // show decodes the payload of an attestation envelope of a bundle set, or of a directory envelope, and prints what a person
 // approves: the kind, env, target, version, author, floor, each component with its class and a changed mark, the role that the
-// changes need, and each signature by its keyid. The base file holds the class base as one JSON object of component names and
-// digests. Without it, every component counts as changed. For a directory, the base file is the envelope of the held directory.
+// changes need, and each signature by its keyid. The base file holds the class base as one JSON array of components, in the form of
+// mgmtd ctl bundle get. A component is changed when any of its fields differs. Without the file, every component counts as changed. For a directory, the base file is the envelope of the held directory.
 // sign reads a seed line on standard input and prints {"keyid","sig"}: the standard base64 signature over the exact payload bytes
 // of the envelope. It signs only a payload that a cell decodes (bundle.DecodeStatement), the same decode that show uses. It never
 // encodes the payload again.
@@ -318,11 +318,13 @@ func show(out io.Writer, envelopePath, basePath string) error {
 
 func showSet(b *strings.Builder, st bundle.Statement, set bundle.Set, baseJSON []byte) error {
 	p := st.Predicate
+	var baseComps []bundle.Component
 	var base map[string]string
 	if baseJSON != nil {
-		if err := record.DecodeStrict(baseJSON, &base); err != nil {
-			return errors.New("--base: the file is not one JSON object of component names and digests")
+		if err := record.DecodeStrict(baseJSON, &baseComps); err != nil {
+			return errors.New("--base: the file is not one JSON array of components")
 		}
+		base = approve.SpecDigests(baseComps)
 	}
 	policy := bundle.DefaultPolicy()
 	classOf := func(name string) string { return policy.Roles["cell"].Components[name] }
@@ -349,7 +351,7 @@ func showSet(b *strings.Builder, st bundle.Statement, set bundle.Set, baseJSON [
 			class = "unknown"
 		}
 		mark := "changed"
-		if d, ok := base[c.Name]; ok && base != nil && d == c.Digest {
+		if d, ok := base[c.Name]; ok && base != nil && d == approve.SpecDigest(c) {
 			mark = "same"
 		} else {
 			changed++

@@ -3,6 +3,7 @@ package bundleapply
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -202,6 +203,60 @@ func TestApplyPlatformNeedsPlatform(t *testing.T) {
 	wantOutcome(t, e.apply("op2", b), op.OutcomeApplied, "", "")
 }
 
+// setSpecChanged builds a set of std("a") at counter whose component name carries the change f and
+// keeps every content digest, then signs it with the approvals of ids.
+func (e *env) setSpecChanged(counter uint64, name string, f func(*bundle.Component), keys approvers, ids ...string) built {
+	e.t.Helper()
+	b := e.build(tTarget, bundle.Version{Epoch: 1, Counter: counter}, std("a"))
+	for i := range b.set.Components {
+		if b.set.Components[i].Name == name {
+			f(&b.set.Components[i])
+		}
+	}
+	root, err := bundle.ComposeRoot(e.cfg.Role, b.set, e.cfg.Policy)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	b.root = root
+	e.roots[root.Digest] = b.digests()
+	b.att = e.signApproved(b, "alice", bundle.Version{}, keys, ids...)
+	return b
+}
+
+func TestApplyClassNeedsWholeComponent(t *testing.T) {
+	changes := map[string]func(*bundle.Component){
+		"wave": func(c *bundle.Component) { c.Wave = 7 },
+		"ignore": func(c *bundle.Component) {
+			c.IgnoreDifferences = json.RawMessage(`[{"group":"networking.k8s.io","kind":"NetworkPolicy","name":"x","namespace":"cell-system","jsonPointers":["/spec"]}]`)
+		},
+	}
+	for name, f := range changes {
+		t.Run(name, func(t *testing.T) {
+			e, _, keys := approvalEnv(t)
+			a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+			wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+			b := e.setSpecChanged(2, "network-policy", f, keys, "approver-c")
+			if b.digests()["network-policy"] != a.digests()["network-policy"] {
+				t.Fatal("the content digest changed")
+			}
+			wantOutcome(t, e.apply("opB", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
+			c := e.setSpecChanged(2, "network-policy", f, keys, "approver-b")
+			wantOutcome(t, e.apply("opC", c), op.OutcomeApplied, "", "")
+		})
+	}
+	t.Run("state without spec digests", func(t *testing.T) {
+		e, _, keys := approvalEnv(t)
+		a := e.setSigned(1, std("a"), "alice", bundle.Version{}, keys, "approver-a")
+		wantOutcome(t, e.apply("opA", a), op.OutcomeApplied, "", "")
+		st := e.state()
+		st.Specs = nil
+		e.mustWriteState(st)
+		app := []spec{{"apps-sample", "apps-sample", cmap("apps-sample", "app", "z")}, std("a")[1]}
+		b := e.setSigned(2, app, "alice", bundle.Version{}, keys, "approver-c")
+		wantOutcome(t, e.apply("opB", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)
+	})
+}
+
 func TestApplyClassBaseStates(t *testing.T) {
 	t.Run("healthy", func(t *testing.T) {
 		e, _, keys := approvalEnv(t)
@@ -216,7 +271,7 @@ func TestApplyClassBaseStates(t *testing.T) {
 		e, _, keys := approvalEnv(t)
 		st := e.state()
 		st.Source, st.State, st.Version = sourceSigned, stateRolledBack, bundle.Version{Epoch: 1, Counter: 5}
-		st.Good = []Good{{ContentSHA256: "signed", Root: st.Root, Components: e.boot.digests()}}
+		st.Good = []Good{{ContentSHA256: "signed", Root: st.Root, Components: e.boot.digests(), Specs: e.boot.specs()}}
 		st.Components = map[string]string{"apps-sample": "sha256:other", "network-policy": "sha256:other"}
 		e.mustWriteState(st)
 		b := e.setSigned(6, appOnly("a"), "alice", bundle.Version{}, keys, "approver-c")
@@ -227,7 +282,7 @@ func TestApplyClassBaseStates(t *testing.T) {
 		e, _, keys := approvalEnv(t)
 		st := e.state()
 		st.Source, st.State, st.Version, st.ContentSHA256 = sourceSigned, stateApplying, bundle.Version{Epoch: 1, Counter: 2}, "other"
-		st.Good = []Good{{ContentSHA256: "signed", Root: st.Root, Components: e.boot.digests()}}
+		st.Good = []Good{{ContentSHA256: "signed", Root: st.Root, Components: e.boot.digests(), Specs: e.boot.specs()}}
 		b := e.setSigned(3, std("a"), "alice", bundle.Version{}, keys, "approver-c")
 		st.Components = b.digests()
 		e.mustWriteState(st)
@@ -257,8 +312,8 @@ func TestApplyClassBaseStates(t *testing.T) {
 		e, _, keys := approvalEnv(t)
 		st := e.state()
 		st.Source, st.State, st.Version, st.ContentSHA256 = sourceSigned, stateHealthy, bundle.Version{Epoch: 1, Counter: 1}, "signed"
-		st.Components = maps.Clone(e.boot.digests())
-		st.Components["not-in-policy"] = "sha256:gone"
+		st.Components, st.Specs = maps.Clone(e.boot.digests()), maps.Clone(e.boot.specs())
+		st.Components["not-in-policy"], st.Specs["not-in-policy"] = "sha256:gone", "gone"
 		e.mustWriteState(st)
 		b := e.setSigned(2, appOnly("boot"), "alice", bundle.Version{}, keys, "approver-c")
 		wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonApprovalMissing, approve.DetailRole)

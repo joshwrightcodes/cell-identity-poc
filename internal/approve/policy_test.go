@@ -1,6 +1,7 @@
 package approve
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
@@ -10,29 +11,45 @@ import (
 func TestClassNeed(t *testing.T) {
 	classes := map[string]string{"apps-sample": "app", "apps-two": "app", "cell-identity": "platform", "argocd": "platform"}
 	classOf := func(n string) string { return classes[n] }
-	set := func(kv ...string) bundle.Set {
-		s := bundle.Set{}
-		for i := 0; i < len(kv); i += 2 {
-			s.Components = append(s.Components, bundle.Component{Name: kv[i], Digest: kv[i+1]})
-		}
-		return s
+	comp := func(name, digest string) bundle.Component {
+		return bundle.Component{Name: name, Digest: digest, Namespace: "ns", Wave: 3}
 	}
-	base := map[string]string{"apps-sample": "d1", "cell-identity": "p1"}
+	set := func(cs ...bundle.Component) bundle.Set { return bundle.Set{Components: cs} }
+	with := func(c bundle.Component, f func(*bundle.Component)) bundle.Component {
+		f(&c)
+		return c
+	}
+	baseComps := []bundle.Component{
+		comp("apps-sample", "d1"),
+		with(comp("cell-identity", "p1"), func(c *bundle.Component) {
+			c.IgnoreDifferences = json.RawMessage(`[{"group":"","kind":"Service","name":"x","namespace":"ns","jsonPointers":["/spec/a"]}]`)
+		}),
+	}
+	base := SpecDigests(baseComps)
+	same := func(i int) bundle.Component { return baseComps[i] }
 	for _, r := range []struct {
 		name string
 		set  bundle.Set
 		base map[string]string
 		want string
 	}{
-		{"no_base", set("apps-sample", "d1"), nil, RolePlatform},
-		{"app_only", set("apps-sample", "d2", "cell-identity", "p1"), base, ""},
-		{"platform_changed", set("apps-sample", "d1", "cell-identity", "p2"), base, RolePlatform},
-		{"platform_removed", set("apps-sample", "d1"), base, RolePlatform},
-		{"app_added", set("apps-sample", "d1", "apps-two", "x", "cell-identity", "p1"), base, ""},
-		{"nothing_changed", set("apps-sample", "d1", "cell-identity", "p1"), base, ""},
-		{"app_removed", set("cell-identity", "p1"), base, ""},
-		{"unknown_component", set("apps-sample", "d1", "mystery", "m", "cell-identity", "p1"), base, RolePlatform},
-		{"platform_added", set("apps-sample", "d1", "argocd", "a", "cell-identity", "p1"), base, RolePlatform},
+		{"no_base", set(same(0)), nil, RolePlatform},
+		{"app_only", set(comp("apps-sample", "d2"), same(1)), base, ""},
+		{"platform_changed", set(same(0), with(same(1), func(c *bundle.Component) { c.Digest = "p2" })), base, RolePlatform},
+		{"namespace_changed", set(same(0), with(same(1), func(c *bundle.Component) { c.Namespace = "other" })), base, RolePlatform},
+		{"wave_changed", set(same(0), with(same(1), func(c *bundle.Component) { c.Wave = 9 })), base, RolePlatform},
+		{"ignore_changed", set(same(0), with(same(1), func(c *bundle.Component) {
+			c.IgnoreDifferences = json.RawMessage(`[{"group":"","kind":"Service","name":"x","namespace":"ns","jsonPointers":["/spec"]}]`)
+		})), base, RolePlatform},
+		{"ignore_removed", set(same(0), with(same(1), func(c *bundle.Component) { c.IgnoreDifferences = nil })), base, RolePlatform},
+		{"empty_base_entry", set(same(0), same(1)), map[string]string{"apps-sample": SpecDigest(same(0)), "cell-identity": ""}, RolePlatform},
+		{"platform_removed", set(same(0)), base, RolePlatform},
+		{"app_added", set(same(0), comp("apps-two", "x"), same(1)), base, ""},
+		{"app_namespace_changed", set(with(same(0), func(c *bundle.Component) { c.Namespace = "other" }), same(1)), base, ""},
+		{"nothing_changed", set(same(0), same(1)), base, ""},
+		{"app_removed", set(same(1)), base, ""},
+		{"unknown_component", set(same(0), comp("mystery", "m"), same(1)), base, RolePlatform},
+		{"platform_added", set(same(0), comp("argocd", "a"), same(1)), base, RolePlatform},
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			if got := ClassNeed(r.set, r.base, classOf); got != r.want {
