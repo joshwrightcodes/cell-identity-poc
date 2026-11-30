@@ -70,7 +70,8 @@ func TestVerifyApproversPin(t *testing.T) {
 		{name: "a pin in a later epoch", pin: directoryEnvelope("dev", 2, 1), held: directoryEnvelope("dev", 1, 9),
 			want: []string{"version 2.1", "above version 1.9"}},
 		{name: "a held directory that does not parse", pin: directoryEnvelope("dev", 1, 1), held: "{",
-			want: []string{"approval-state of dev-cell-1 holds no approver directory envelope that parses", "delete configmap approval-state", "cell:restart"}},
+			want: []string{"approval-state of dev-cell-1 holds no approver directory envelope that parses", "delete configmap approval-state",
+				"scripts/harness-replicas.sh dev-cell-1 cell-identity-system deployment/celld 0", "wait --for=delete pod", "scripts/harness-replicas.sh dev-cell-1 cell-identity-system deployment/celld 1"}},
 		{name: "a read that fails", pin: directoryEnvelope("dev", 1, 1), files: []string{"read-fail"},
 			want: []string{"could not read ConfigMap approvers-pin", "mise run harness:status"}},
 	} {

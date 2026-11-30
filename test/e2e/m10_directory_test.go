@@ -102,17 +102,15 @@ func m10WaitCells(t *testing.T, name string, cells []string, began time.Time, sk
 	})
 }
 
-// m10RecoverCell recovers a cell that is more than 8 directory changes behind: it deletes ConfigMap approval-state, and celld takes the current
-// pin when it starts again.
+// m10RecoverCell recovers a cell that is more than 8 directory changes behind: celld scales to 0, because a running celld writes the
+// ConfigMap back from memory, then the test deletes ConfigMap approval-state, and celld takes the current pin when it starts again.
 func m10RecoverCell(t *testing.T, cell string) {
 	t.Helper()
+	m10CelldScale(t, cell, 0)
 	if _, err := kubectl(t, cell, "", "-n", "cell-ops-system", "delete", "configmap", m10ApprovalState, "--ignore-not-found"); err != nil {
 		t.Errorf("delete approval-state of %s: %v", cell, err)
-		return
 	}
-	if out, err := miseRun(t, 5*time.Minute, []string{"CELL=" + cell}, "cell:restart"); err != nil {
-		t.Errorf("restart celld of %s: %v\n%s", cell, err, out)
-	}
+	m10CelldScale(t, cell, 1)
 }
 
 // m10EnsureApprover adds the approver again when the directory lacks it, after the breadcrumb m10-removed named it. A cell that does not

@@ -943,6 +943,13 @@ approvers_version_of() {
     | "\(.env) \(.version.epoch).\(.version.counter)"' <<<"$1" 2>/dev/null
 }
 
+# approval_state_recovery <cell> prints the steps that recover a cell with a bad or far behind ConfigMap approval-state. celld writes the
+# ConfigMap back from memory while it runs, so celld scales to 0 first, and the ConfigMap goes while no celld pod exists.
+approval_state_recovery() {
+  local c="$1"
+  printf 'Scale celld to 0 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 0. Wait until no celld pod is left with: mise x -- kubectl --context kind-%s -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s. Delete the state with: mise x -- kubectl --context kind-%s -n cell-ops-system delete configmap approval-state. Then scale celld to 1 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 1' "$c" "$c" "$c" "$c"
+}
+
 # check_approvers_pin succeeds when ConfigMap approvers-pin of cell-identity-system holds a directory envelope that parses, names the env of the harness
 # and has a version at or below the one that celld holds in ConfigMap cell-ops-system/approval-state. A cell with no pin and no held directory passes, because
 # the owner has not made the directory yet (harness:status reports a cell that lacks the directory of mgmtd).
@@ -964,9 +971,9 @@ check_approvers_pin() {
     return 1
   fi
   [[ -n "$held" ]] || return 0
-  hv="$(approvers_version_of "$held")" || { echo "ConfigMap approval-state of $CELL_NAME holds no approver directory envelope that parses. Delete it with: mise x -- kubectl --context kind-$CELL_NAME -n cell-ops-system delete configmap approval-state. Then run: CELL=$CELL_NAME mise run cell:restart"; return 1; }
+  hv="$(approvers_version_of "$held")" || { echo "ConfigMap approval-state of $CELL_NAME holds no approver directory envelope that parses. $(approval_state_recovery "$CELL_NAME")"; return 1; }
   if ! jq -en --arg p "${pv#* }" --arg h "${hv#* }" '($p | split(".") | map(tonumber)) as $a | ($h | split(".") | map(tonumber)) as $b | $a <= $b' >/dev/null; then
-    echo "the pin of $CELL_NAME is version ${pv#* }, which is above version ${hv#* } that celld holds, so celld has refused the directory or has not read it yet. Read the line approvers_refused in the log of celld: mise x -- kubectl --context kind-$CELL_NAME -n cell-identity-system logs deploy/celld. Then run: mise run harness:status. A cell more than 8 changes behind needs: mise x -- kubectl --context kind-$CELL_NAME -n cell-ops-system delete configmap approval-state, then CELL=$CELL_NAME mise run cell:restart"
+    echo "the pin of $CELL_NAME is version ${pv#* }, which is above version ${hv#* } that celld holds, so celld has refused the directory or has not read it yet. Read the line approvers_refused in the log of celld: mise x -- kubectl --context kind-$CELL_NAME -n cell-identity-system logs deploy/celld. Then run: mise run harness:status. A cell more than 8 changes behind needs this recovery. $(approval_state_recovery "$CELL_NAME")"
     return 1
   fi
 }

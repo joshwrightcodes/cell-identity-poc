@@ -120,7 +120,9 @@ func TestStatusApproversConditions(t *testing.T) {
 				m["approversAdoptedAt"] = timeAgo(11 * time.Minute)
 				m["cells"] = []any{planeCell("dev-cell-1", map[string]any{"approvers": dirVersion(1, 12)}), planeCell("dev-cell-2", map[string]any{"approvers": dirVersion(1, 3)})}
 			})
-		}, want: []string{"more than 8 changes behind", "drops the held floor", "delete configmap approval-state", "CELL=dev-cell-2 mise run cell:restart"}, deny: []string{"catches up"}},
+		}, want: []string{"more than 8 changes behind", "drops the held floor", "delete configmap approval-state",
+			"scripts/harness-replicas.sh dev-cell-2 cell-identity-system deployment/celld 0", "wait --for=delete pod", "scripts/harness-replicas.sh dev-cell-2 cell-identity-system deployment/celld 1"},
+			deny: []string{"catches up", "cell:restart"}},
 		{name: "a cell eight changes behind", plane: func() string {
 			return healthyPlane(func(m map[string]any) {
 				m["approvers"] = dirVersion(1, 11)

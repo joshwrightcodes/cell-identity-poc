@@ -1186,7 +1186,8 @@ Four more cases:
 - A cell that lags shows in `harness:status` after 10 minutes. The Cells table of Cell health overview shows it too.
   The cell applies the newer directory on its next record frame. Read the line `approvers_refused` in the log of `celld`.
 - A cell that is more than 8 directory changes behind cannot reach the current directory from a record frame.
-  Delete ConfigMap `cell-ops-system/approval-state`, which also drops the held floor, and restart `celld`.
+  Scale `celld` to 0 with `scripts/harness-replicas.sh <cell> cell-identity-system deployment/celld 0`, because a running `celld` writes the ConfigMap back.
+  Wait until no `celld` pod is left, delete ConfigMap `cell-ops-system/approval-state`, which also drops the held floor, and scale `celld` to 1.
   The cell then takes the current pin. A held cell refuses a pin that is two or more versions ahead.
 - A lost pin leaves a new cell with no directory. `CELL=<cell> mise run cell:up` writes the pin once more.
   `celld` reads the pin only at start, so the render restarts the pod when the pin changes.
