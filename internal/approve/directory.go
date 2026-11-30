@@ -231,6 +231,32 @@ func signedBy(dir Directory, body []byte, sigs []record.Signature) []string {
 	return ids
 }
 
+// platformSet is the set of "id key" entries of the approvers that hold the platform role.
+type platformSet map[string]bool
+
+func platformKeys(d Directory) platformSet {
+	set := platformSet{}
+	for _, a := range d.Approvers {
+		if slices.Contains(a.Roles, RolePlatform) {
+			set[a.ID+" "+string(a.PublicKey)] = true
+		}
+	}
+	return set
+}
+
+// differs reports whether the two sets hold different entries.
+func (p platformSet) differs(q platformSet) bool {
+	if len(p) != len(q) {
+		return true
+	}
+	for k := range p {
+		if !q[k] {
+			return true
+		}
+	}
+	return false
+}
+
 func isGenesis(d Directory) bool {
 	return d.Version == (Version{Epoch: 1, Counter: 1}) && d.PreviousSHA256 == ""
 }
@@ -325,8 +351,15 @@ func Adopt(held *Held, envelope []byte, env string, mgmtKeys []ed25519.PublicKey
 			return Held{}, false, refuse(DetailSigners, "directory: approver %q has a key of %s", a.ID, KeyIDMgmt)
 		}
 	}
-	if got := signedBy(cur, body, sigs); len(got) < needChangeApprovers {
+	got := signedBy(cur, body, sigs)
+	if len(got) < needChangeApprovers {
 		return Held{}, false, refuse(DetailSigners, "directory: %d approvers of the held directory signed, need %d", len(got), needChangeApprovers)
+	}
+	if platformKeys(cur).differs(platformKeys(d)) && !slices.ContainsFunc(got, func(id string) bool {
+		a, _ := cur.find(id)
+		return slices.Contains(a.Roles, RolePlatform)
+	}) {
+		return Held{}, false, refuse(DetailSigners, "directory: the change adds, removes or re-keys a platform approver, and no platform approver of the held directory signed")
 	}
 	return h, true, nil
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -334,6 +335,83 @@ func TestDirectoryChainRules(t *testing.T) {
 			t.Errorf("garbage: %v", err)
 		}
 	})
+}
+
+// A change that adds, removes or re-keys a platform approver, or that gives the platform role, needs
+// a platform approver among the signers of the held directory.
+func TestDirectoryPlatformChangeNeedsPlatformSigner(t *testing.T) {
+	keyD, keyE, keyF := key(4), key(5), key(6)
+	ks := map[string]ed25519.PrivateKey{"approver-a": keyA, "approver-b": keyB, "approver-c": keyC, "approver-d": keyD, "approver-e": keyE}
+	signed := func(dir Directory, ids ...string) []byte {
+		env := mustSign(t, dir, KeyIDMgmt, keyM)
+		for _, id := range ids {
+			env = add(t, env, id, ks[id])
+		}
+		return env
+	}
+	// The held directory has two platform approvers and three application approvers.
+	h := *heldGenesis(t)
+	for _, extra := range []Approver{
+		{ID: "approver-d", Roles: []string{RoleApp}, PublicKey: pub(keyD)},
+		{ID: "approver-e", Roles: []string{RoleApp}, PublicKey: pub(keyE)},
+	} {
+		d := h.Directory
+		d.Version.Counter++
+		d.PreviousSHA256 = h.PayloadSHA256
+		d.Approvers = append(slices.Clone(d.Approvers), extra)
+		next, _, err := Adopt(&h, signed(d, "approver-a", "approver-b"), "dev", mgmtKeys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h = next
+	}
+	withApprovers := func(as ...Approver) Directory {
+		d := h.Directory
+		d.Version.Counter++
+		d.PreviousSHA256 = h.PayloadSHA256
+		d.Approvers = as
+		return d
+	}
+	by := func(id string) Approver {
+		for _, a := range h.Directory.Approvers {
+			if a.ID == id {
+				return a
+			}
+		}
+		t.Fatalf("no approver %s", id)
+		return Approver{}
+	}
+	a, b, c, d, e := by("approver-a"), by("approver-b"), by("approver-c"), by("approver-d"), by("approver-e")
+	f := func(roles ...string) Approver { return Approver{ID: "approver-f", Roles: roles, PublicKey: pub(keyF)} }
+	cPlatform := Approver{ID: c.ID, Roles: []string{RolePlatform, RoleApp}, PublicKey: c.PublicKey}
+	bRekeyed := Approver{ID: b.ID, Roles: b.Roles, PublicKey: pub(keyF)}
+	for _, r := range []struct {
+		name string
+		dir  Directory
+		ids  []string
+		ok   bool
+	}{
+		{"add_platform_by_app_approvers", withApprovers(a, b, c, d, e, f(RolePlatform)), []string{"approver-c", "approver-d"}, false},
+		{"add_platform_with_platform_signer", withApprovers(a, b, c, d, e, f(RolePlatform)), []string{"approver-a", "approver-c"}, true},
+		{"grant_platform_by_app_approvers", withApprovers(a, b, cPlatform, d, e), []string{"approver-c", "approver-d"}, false},
+		{"remove_platform_by_app_approvers", withApprovers(a, c, d, e), []string{"approver-c", "approver-d"}, false},
+		{"remove_platform_with_platform_signer", withApprovers(a, c, d, e), []string{"approver-a", "approver-c"}, true},
+		{"rekey_platform_by_app_approvers", withApprovers(a, bRekeyed, c, d, e), []string{"approver-c", "approver-d"}, false},
+		{"add_app_by_app_approvers", withApprovers(a, b, c, d, e, f(RoleApp)), []string{"approver-c", "approver-d"}, true},
+	} {
+		t.Run(r.name, func(t *testing.T) {
+			got, changed, err := Adopt(&h, signed(r.dir, r.ids...), "dev", mgmtKeys)
+			if r.ok {
+				if err != nil || !changed || got.Directory.Version.Counter != h.Directory.Version.Counter+1 {
+					t.Fatalf("changed %v err %v", changed, err)
+				}
+				return
+			}
+			if err == nil || changed || RefusalDetail(err) != DetailSigners {
+				t.Errorf("changed %v err %v detail %q, want %q", changed, err, RefusalDetail(err), DetailSigners)
+			}
+		})
+	}
 }
 
 // chainOf returns n directory envelopes after the genesis. Change i renames the env label of
