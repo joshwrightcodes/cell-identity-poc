@@ -1239,7 +1239,7 @@ check_plane_pods() {
 # cell:up creates it with kubectl create and the marker poc.internal/made-by=bundle-bootstrap, and celld
 # updates it and changes the marker to celld. In dev-cp, the ConfigMap envd-system/bundle-state of envd follows the same rule,
 # with the field manager and marker envd. celld also writes ConfigMap cell-ops-system/approval-state (the held approver directory and
-# the floor) with the field manager celld, no harness label and no marker. Only the harness lowers a floor (the engine never does), and
+# the floor) with the field manager celld, no harness label and the marker label poc.internal/made-by=celld. Only the harness lowers a floor (the engine never does), and
 # it writes under the field manager harness-floor, which the check accepts on approval-state as an Update that owns exactly f:data.f:floor.json.
 # A harness-floor entry that owns another field, such as directory.json, is flagged.
 # The fifth case: namespace cell-controller-system holds two ConfigMaps with two writers. envd writes cell-steps with the field
@@ -1266,7 +1266,7 @@ runtime_objects() {
     jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["celld", "kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}},
-      {names: "^approval-state$", managers: ["celld", "harness-floor"], labels: [], fields: {"harness-floor": {"f:data": {"f:floor.json": {}}}}}]'
+      {names: "^approval-state$", managers: ["celld", "harness-floor"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}, fields: {"harness-floor": {"f:data": {"f:floor.json": {}}}}}]'
     return
   fi
   if [[ "$1" == envd && "$2" == envd-system && "$3" == ConfigMap ]]; then

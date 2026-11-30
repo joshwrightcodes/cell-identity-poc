@@ -23,6 +23,10 @@ import (
 )
 
 const (
+	// markerLabel and markerValue mark the ConfigMap as written by celld, which cell:verify checks.
+	markerLabel = "poc.internal/made-by"
+	markerValue = "celld"
+
 	directoryKey = "directory.json"
 	floorKey     = "floor.json"
 	// writeTries is how often one write reads the ConfigMap again after a lost race.
@@ -58,6 +62,7 @@ type Store struct {
 	floor  bundle.Version
 	// stored is what the last read or write left in the ConfigMap.
 	exists     bool
+	marked     bool
 	rv         string
 	storedHeld string
 	storedFlr  bundle.Version
@@ -74,7 +79,7 @@ type floorFile struct {
 func (s *Store) read(ctx context.Context) error {
 	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		s.exists, s.rv, s.storedHeld, s.storedFlr = false, "", "", bundle.Version{}
+		s.exists, s.marked, s.rv, s.storedHeld, s.storedFlr = false, false, "", "", bundle.Version{}
 		s.loaded = true
 		return nil
 	}
@@ -98,7 +103,7 @@ func (s *Store) read(ctx context.Context) error {
 			return fmt.Errorf("%w: floor: %w", ErrState, err)
 		}
 	}
-	s.exists, s.rv, s.storedFlr = true, cm.ResourceVersion, ff.Floor
+	s.exists, s.marked, s.rv, s.storedFlr = true, cm.Labels[markerLabel] == markerValue, cm.ResourceVersion, ff.Floor
 	s.storedHeld = ""
 	if h != nil {
 		s.storedHeld = h.PayloadSHA256
@@ -125,7 +130,7 @@ func (s *Store) dirty() bool {
 	if s.held != nil {
 		heldSHA = s.held.PayloadSHA256
 	}
-	return heldSHA != s.storedHeld || s.floor != s.storedFlr
+	return heldSHA != s.storedHeld || s.floor != s.storedFlr || (s.exists && !s.marked)
 }
 
 // flush writes memory to the ConfigMap when it is ahead. A lost race reads again and retries.
@@ -144,7 +149,7 @@ func (s *Store) flush(ctx context.Context) error {
 		}
 		data[floorKey] = string(fl)
 		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: s.Name, ResourceVersion: s.rv},
+			ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: s.Name, ResourceVersion: s.rv, Labels: map[string]string{markerLabel: markerValue}},
 			Data:       data,
 		}
 		cms := s.Client.CoreV1().ConfigMaps(s.Namespace)
@@ -156,7 +161,7 @@ func (s *Store) flush(ctx context.Context) error {
 		}
 		switch {
 		case err == nil:
-			s.exists, s.rv, s.storedFlr = true, out.ResourceVersion, s.floor
+			s.exists, s.marked, s.rv, s.storedFlr = true, true, out.ResourceVersion, s.floor
 			s.storedHeld = ""
 			if s.held != nil {
 				s.storedHeld = s.held.PayloadSHA256

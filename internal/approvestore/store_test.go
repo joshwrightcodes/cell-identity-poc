@@ -118,6 +118,39 @@ func TestStoreRoundTrip(t *testing.T) {
 	}
 }
 
+// The ConfigMap carries the marker label of celld, which cell:verify checks, and a ConfigMap that an
+// earlier celld wrote without it gets the label at the next call.
+func TestStoreMarksTheConfigMap(t *testing.T) {
+	labels := func(c *fake.Clientset) map[string]string {
+		obj, err := c.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "cell-ops-system", "approval-state")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return obj.(*corev1.ConfigMap).Labels
+	}
+	t.Run("created", func(t *testing.T) {
+		s, c := newStore()
+		if _, err := s.Pin(t.Context(), genesis(t), "dev", mgmtKeys); err != nil {
+			t.Fatal(err)
+		}
+		if got := labels(c)["poc.internal/made-by"]; got != "celld" {
+			t.Fatalf("marker %q", got)
+		}
+	})
+	t.Run("an old ConfigMap with no label", func(t *testing.T) {
+		s, c := newStore(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state"},
+			Data:       map[string]string{"directory.json": string(genesis(t)), "floor.json": `{"floor":{"epoch":0,"counter":0}}`},
+		})
+		if _, err := s.Floor(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := labels(c)["poc.internal/made-by"]; got != "celld" {
+			t.Fatalf("marker %q", got)
+		}
+	})
+}
+
 func TestStoreFailsClosedWhenReadFails(t *testing.T) {
 	s, c := newStore()
 	c.PrependReactor("get", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
@@ -137,7 +170,7 @@ func TestStoreFailsClosedWhenReadFails(t *testing.T) {
 func TestStoreWritesByResourceVersion(t *testing.T) {
 	g := genesis(t)
 	existing := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state", ResourceVersion: "7"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cell-ops-system", Name: "approval-state", ResourceVersion: "7", Labels: map[string]string{markerLabel: markerValue}},
 		Data:       map[string]string{"directory.json": string(g)},
 	}
 	s, c := newStore(existing)

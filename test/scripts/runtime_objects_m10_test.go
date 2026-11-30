@@ -38,7 +38,7 @@ func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
 	}
 	// approvalEntries is an approval-state with the given managed field entries.
 	approvalEntries := func(entries ...string) string {
-		return `{"metadata":{"name":"approval-state","managedFields":[` + strings.Join(entries, ",") + `]}}`
+		return `{"metadata":{"name":"approval-state","labels":{"poc.internal/made-by":"celld"},"managedFields":[` + strings.Join(entries, ",") + `]}}`
 	}
 	approvalFields := func(manager, operation, fields string) string {
 		return approvalEntries(approvalEntry(manager, operation, fields, ""))
@@ -46,7 +46,7 @@ func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
 	celldEntry := approvalEntry("celld", "Update", "", "")
 	floorFields := `{"f:data":{"f:floor.json":{}}}`
 	directoryFields := `{"f:data":{"f:directory.json":{}}}`
-	// approvalState is the live shape that celld writes: no label, no marker and the field manager celld.
+	// approvalState is the live shape that celld writes: no harness label, the marker made-by=celld and the field manager celld.
 	approvalState := func(manager string) string { return approvalFields(manager, "Update", "") }
 	for _, tc := range []struct {
 		name, cluster, comp, ns, object, want string
@@ -57,6 +57,10 @@ func TestCheckHarnessObjectsAcceptsApprovalObjects(t *testing.T) {
 		{"approvers of another manager", "management", "mgmt-api", "mgmt-system", approvers(true, "kubectl-edit"), "approvers", []string{"mgmt-intent", "operator-key"}, false},
 		{"approvers without the marker", "management", "mgmt-api", "mgmt-system", approvers(false, "mgmtd"), "approvers", []string{"mgmt-intent", "operator-key"}, false},
 		{"approval-state", "dev-cell-1", "cell-identity", "cell-ops-system", approvalState("celld"), "", []string{"celld-config"}, false},
+		{"approval-state without the marker", "dev-cell-1", "cell-identity", "cell-ops-system",
+			`{"metadata":{"name":"approval-state","managedFields":[{"manager":"celld","operation":"Update"}]}}`, "approval-state", []string{"celld-config"}, false},
+		{"approval-state with another marker", "dev-cell-1", "cell-identity", "cell-ops-system",
+			`{"metadata":{"name":"approval-state","labels":{"poc.internal/made-by":"mgmtd"},"managedFields":[{"manager":"celld","operation":"Update"}]}}`, "approval-state", []string{"celld-config"}, false},
 		// The harness lowers a floor under its own manager. The entry must own floor.json and nothing else, and it must be an Update.
 		{"approval-state floor by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:floor.json":{}}}`), "", []string{"celld-config"}, false},
 		{"approval-state directory by the harness", "dev-cell-1", "cell-identity", "cell-ops-system", approvalFields("harness-floor", "Update", `{"f:data":{"f:directory.json":{}}}`), "approval-state", []string{"celld-config"}, false},
