@@ -121,7 +121,7 @@ func TestApproverctlShowPrintsItem(t *testing.T) {
 	out := must(t, "", "show", "--envelope", path, "--base", base)
 	for _, want := range []string{"kind: bundle set", "env: dev", "target: cell-a", "version: 2.7", "author: harness", "floor: 2.7",
 		"apps-sample class=app changed digest=" + digestA, "namespaces class=platform same", "gone class=unknown removed",
-		"role needed: platform", "signature mgmtd"} {
+		"role needed: platform", "mgmtd (not an approval)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("show lacks %q:\n%s", want, out)
 		}
@@ -457,4 +457,59 @@ func TestDirectoryVerify(t *testing.T) {
 func mustPub(_ ed25519.PrivateKey, b64 string) ed25519.PublicKey {
 	raw, _ := base64.StdEncoding.DecodeString(b64)
 	return raw
+}
+
+// addSignatures appends signatures with the given keyids to an envelope file. The signature bytes are not valid: show reads keyids only.
+func addSignatures(t *testing.T, path string, keyIDs ...string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(data, &env); err != nil {
+		t.Fatal(err)
+	}
+	sigs, _ := env["signatures"].([]any)
+	for _, id := range keyIDs {
+		s := map[string]any{"sig": base64.StdEncoding.EncodeToString(make([]byte, 64))}
+		if id != "" {
+			s["keyid"] = id
+		}
+		sigs = append(sigs, s)
+	}
+	env["signatures"] = sigs
+	if data, err = json.Marshal(env); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestApproverctlShowListsOnlyCountedApprovals(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra []string
+		want  string
+	}{
+		{"mgmtd_only", nil, "approvals: none\nother signatures:\n  mgmtd (not an approval)\n"},
+		{"no_keyid_only", []string{""}, "approvals: none\nother signatures:\n  mgmtd (not an approval)\n  no keyid (not an approval)\n"},
+		{"approver_and_mgmtd", []string{"approver-a"}, "approvals:\n  approver-a\nother signatures:\n  mgmtd (not an approval)\n"},
+		{"duplicate_counts_once", []string{"approver-a", "approver-a"}, "approvals:\n  approver-a\nother signatures:\n  mgmtd (not an approval)\n  approver-a (duplicate, not an approval)\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, _, _ := setEnvelope(t, dir, mgmtKey(t), twoComponents(), "harness", bundle.Version{Epoch: 2, Counter: 7})
+			addSignatures(t, path, c.extra...)
+			out := must(t, "", "show", "--envelope", path)
+			if !strings.HasSuffix(out, c.want) {
+				t.Errorf("show ends with:\n%s\nwant suffix:\n%s", out, c.want)
+			}
+			if !strings.Contains(c.want, "approvals: none") && strings.Contains(out, "approvals: none") {
+				t.Errorf("show says none:\n%s", out)
+			}
+		})
+	}
 }

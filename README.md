@@ -1128,6 +1128,7 @@ mise run approve -- sign --target dev-cell-1 --as approver-b
 
 - `approve -- pending` prints one JSON line for each cell, with the pending set or `pending:false`.
 - `approve -- show` prints what the approver signs: the target, the kind, the version, the author, the floor and the changed components.
+  It then lists the signatures that count as approvals under `approvals:`. It lists every other signature under `other signatures:`, for example the signature of `mgmtd`.
 - `approve -- sign` shows the set again and asks for a yes on a terminal. `--yes` skips the question.
   It refuses the author. `--print-only` prints the signature and posts nothing.
 - `--expect-root` and `--expect-version` bind the approval to one set. The task then refuses any other pending set before it reads a seed.

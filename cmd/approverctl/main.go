@@ -17,7 +17,7 @@
 //
 // show decodes the payload of an attestation envelope of a bundle set, or of a directory envelope, and prints what a person
 // approves: the kind, env, target, version, author, floor, each component with its class and a changed mark, the role that the
-// changes need, and each signature by its keyid. The base file holds the class base as one JSON array of components, in the form of
+// changes need, the signatures that can count as approvals by keyid, and the other signatures. The base file holds the class base as one JSON array of components, in the form of
 // mgmtd ctl bundle get. A component is changed when any of its fields differs. Without the file, every component counts as changed. For a directory, the base file is the envelope of the held directory.
 // sign reads a seed line on standard input and prints {"keyid","sig"}: the standard base64 signature over the exact payload bytes
 // of the envelope. It signs only a payload that a cell decodes (bundle.DecodeStatement), the same decode that show uses. It never
@@ -300,17 +300,32 @@ func show(out io.Writer, envelopePath, basePath string) error {
 	if err != nil {
 		return err
 	}
+	var counted, other []string
+	for _, s := range it.sigs {
+		switch {
+		case s.KeyID == "":
+			other = append(other, "no keyid (not an approval)")
+		case !approve.IsApproverKeyID(s.KeyID):
+			other = append(other, s.KeyID+" (not an approval)")
+		case slices.Contains(counted, s.KeyID):
+			other = append(other, s.KeyID+" (duplicate, not an approval)")
+		default:
+			counted = append(counted, s.KeyID)
+		}
+	}
 	b.WriteString("approvals:")
-	if len(it.sigs) == 0 {
+	if len(counted) == 0 {
 		b.WriteString(" none")
 	}
 	b.WriteString("\n")
-	for _, s := range it.sigs {
-		id := s.KeyID
-		if id == "" {
-			id = "(no keyid)"
+	for _, id := range counted {
+		fmt.Fprintf(&b, "  %s\n", id)
+	}
+	if len(other) > 0 {
+		b.WriteString("other signatures:\n")
+		for _, o := range other {
+			fmt.Fprintf(&b, "  %s\n", o)
 		}
-		fmt.Fprintf(&b, "  signature %s\n", id)
 	}
 	_, err = io.WriteString(out, b.String())
 	return err

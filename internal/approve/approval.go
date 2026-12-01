@@ -21,6 +21,10 @@ const (
 // faultOrder ranks the faults of an approval that does not count. The earliest one wins.
 var faultOrder = []string{DetailSignature, DetailUnknown, DetailSelf, DetailRole}
 
+// IsApproverKeyID reports whether a signature with this keyid can be an approval. A signature with
+// the keyid of mgmtd or with no keyid never is one.
+func IsApproverKeyID(keyID string) bool { return keyID != "" && keyID != KeyIDMgmt }
+
 // Check applies the approval policy to an attestation envelope whose signature of mgmtd passed
 // elsewhere. An approval counts when its keyid names an approver of dir, its signature verifies
 // under that key, its ID differs from author, and its roles meet need. A signature with the keyid of
@@ -37,7 +41,7 @@ func Check(attestation []byte, author string, dir *Held, need string) (approvers
 	}
 	worst := len(faultOrder)
 	for _, s := range sigs {
-		if s.KeyID == "" || s.KeyID == KeyIDMgmt || slices.Contains(approvers, s.KeyID) {
+		if !IsApproverKeyID(s.KeyID) || slices.Contains(approvers, s.KeyID) {
 			continue
 		}
 		fault := ""
