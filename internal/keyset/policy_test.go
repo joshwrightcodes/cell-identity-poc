@@ -100,8 +100,8 @@ func TestKeysetSignerRules(t *testing.T) {
 		return recoverySet(ver(1, 2), f.recovery.PayloadSHA256, keys)
 	}
 	newFive := signer{recID(4), newRec}
-	rootsHeld := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", goodRoot(t, 51)), rec(0)))
-	rootsNext := rootsSet(ver(1, 2), rootsHeld.PayloadSHA256, goodRoot(t, 51), goodRoot(t, 52))
+	rootsHeld := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", goodRoot(t)), rec(0)))
+	rootsNext := rootsSet(ver(1, 2), rootsHeld.PayloadSHA256, goodRoot(t), goodRoot(t))
 	wrongKey := signer{recID(1), recKeys[2]}
 
 	rows := []struct {
@@ -153,8 +153,8 @@ func TestKeysetRootExpiry(t *testing.T) {
 	f := newFixture(t)
 	q := []signer{rec(0), rec(1), rec(2)}
 	now := time.Now()
-	old := rootKey(t, 61, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
-	fresh := goodRoot(t, 62)
+	old := rootKey(t, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
+	fresh := goodRoot(t)
 	v1 := heldOf(t, rawBy(t, rootsSet(ver(1, 1), "", old), rec(0)))
 	t.Run("chain_through_expired_root", func(t *testing.T) {
 		v2env := rawBy(t, rootsSet(ver(1, 2), v1.PayloadSHA256, old, fresh), q...)
@@ -209,7 +209,7 @@ func TestKeysetShapeRules(t *testing.T) {
 		wantDetail(t, err, DetailShape)
 	})
 	t.Run("narrow_through_parse_and_adopt", func(t *testing.T) {
-		held := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", goodRoot(t, 53)), rec(0)))
+		held := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", goodRoot(t)), rec(0)))
 		empty := rawBy(t, rootsSet(ver(1, 2), held.PayloadSHA256), quorum3...)
 		_, _, err := Parse(empty)
 		wantDetail(t, err, DetailShape)

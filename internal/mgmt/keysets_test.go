@@ -1004,19 +1004,17 @@ func TestRestoreKeysetsAtOrAbove(t *testing.T) {
 	})
 	t.Run("unchained_jump", func(t *testing.T) {
 		r := boundKsRig(t)
-		k := r.initKeysets(t)
+		r.initKeysets(t)
 		r.ackAll(held)
+		seq := r.plane.Status().Seq
 		jump, _ := keyset.Sign(mgmtSet(ver(1, 5), strings.Repeat("b", 64), r.pubOfPlane()), approve.KeyIDMgmt, r.plane.key)
-		if err := r.plane.RestoreKeysets(t.Context(), [][]byte{jump}); err != nil {
-			t.Fatal(err)
+		wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{jump}), mgmtapi.ReasonKeysetInvalid, keyset.DetailPrevious)
+		if r.plane.Status().Seq != seq || r.plane.Keysets().Classes[keyset.ClassMgmtKeys].Version != ver(1, 1) {
+			t.Fatal("a refused jump changed the state")
 		}
-		if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(5)) {
-			t.Fatalf("chain after a gap %v", got)
-		}
-		if n := r.logs.count("keyset_restored_unchained"); n != 1 {
+		if n := r.logs.count("keyset_restored_unchained"); n != 0 {
 			t.Fatalf("keyset_restored_unchained logged %d times", n)
 		}
-		_ = k
 	})
 	t.Run("same_below_conflict_env_decode", func(t *testing.T) {
 		r := boundKsRig(t)
@@ -1379,4 +1377,35 @@ func dropLastSignature(t *testing.T, env []byte) ([]byte, []byte, error) {
 	}
 	out, err := record.Assemble(keyset.EpochPayloadType, body, sigs[:len(sigs)-1])
 	return out, body, err
+}
+
+func TestQuorumModeIsQuorumOnly(t *testing.T) {
+	r := boundKsRig(t)
+	k := r.initKeysets(t)
+	appr := k.approvers(t)
+	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1)})
+	_, n, _ := ed25519.GenerateKey(rand.Reader)
+	set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, r.pubOfPlane(), n.Public().(ed25519.PublicKey))
+	view, err := r.plane.ProposeKeyset(t.Context(), set, keyset.Quorum, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pend := view.Pending[keyset.ClassMgmtKeys]
+	_, err = r.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, appr[0].id, sigOf(t, pend, appr[0].id, appr[0].priv))
+	wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+	for _, s := range k.rec[:3] {
+		if view, err = r.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, s.id, sigOf(t, pend, s.id, s.priv)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held, _ := r.plane.snap.Load().st.heldKeyset(keyset.ClassMgmtKeys)
+	_, sigs, _ := record.Signatures(held.Envelope, keyset.PayloadType)
+	for _, g := range sigs {
+		if g.KeyID == approve.KeyIDMgmt {
+			t.Fatal("the adopted envelope keeps the proposal signature of mgmtd")
+		}
+	}
+	if view.Classes[keyset.ClassMgmtKeys].Version != ver(1, 2) {
+		t.Fatalf("version %v", view.Classes[keyset.ClassMgmtKeys].Version)
+	}
 }

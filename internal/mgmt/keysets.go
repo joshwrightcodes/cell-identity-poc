@@ -429,10 +429,10 @@ func modesFor(class string, ks *KeysetState) []keyset.Mode {
 }
 
 // quorumOnly reports whether the pending set of a class adopts only through the quorum rule: an
-// emergency proposal, and every env-roots change. No signature of mgmtd or of an approver counts
+// emergency proposal, a mgmt-keys proposal in mode Quorum, and every env-roots change. No signature of mgmtd or of an approver counts
 // for such a set.
 func quorumOnly(class string, ks *KeysetState) bool {
-	return ks.Emergency || class == keyset.ClassEnvRoots
+	return ks.Emergency || class == keyset.ClassEnvRoots || class == keyset.ClassMgmtKeys && ks.Mode == keyset.Quorum
 }
 
 // replacedSlot returns the ID of the one recovery key that pending replaces in held, and false when
@@ -617,8 +617,9 @@ func mergeSignature(dropMgmt bool, body []byte, sigs []record.Signature, s recor
 
 // RestoreKeysets adopts each well-formed envelope at or above the held version of its class. A
 // class that the plane holds goes through the change gate, and an envelope that chains to the held
-// set also goes through keyset.Adopt: the quorum rule, then the planned rule for mgmt-keys. An
-// envelope that does not chain, and any envelope of a class that the plane does not hold, is taken
+// set must chain to it and goes through keyset.Adopt: the quorum rule, then the planned rule for
+// mgmt-keys. An envelope that jumps the held set is refused with detail previous, so a resume
+// restores the chain link by link. Any envelope of a class that the plane does not hold is taken
 // on the authority of the admin socket, and the plane logs keyset_restored_unchained. Each cell
 // checks every set itself. The same payload as the held one changes nothing, except that it ends a
 // pending proposal and a forced envelope.
@@ -676,12 +677,11 @@ func (p *Plane) RestoreKeysets(ctx context.Context, envelopes [][]byte) error {
 					return refuse(mgmtapi.ReasonNotAcknowledged, strings.Join(names, ","))
 				}
 			}
-			if h.Set.PreviousSHA256 == cur.PayloadSHA256 {
-				if err := p.adoptRestored(t, &cur, h); err != nil {
-					return err
-				}
-			} else {
-				unchained = append(unchained, h)
+			if h.Set.PreviousSHA256 != cur.PayloadSHA256 {
+				return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailPrevious)
+			}
+			if err := p.adoptRestored(t, &cur, h); err != nil {
+				return err
 			}
 			t.putKeyset(h)
 			adopted, resign = append(adopted, h), true
