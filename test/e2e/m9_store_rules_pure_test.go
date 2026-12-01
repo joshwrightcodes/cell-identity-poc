@@ -28,11 +28,13 @@ const m9StoreRefreshWait = 30 * time.Second
 
 // m9StoreRefreshDecision decides what the refilled check does about the comparison of Argo CD. line is the time of store_refilled and seen the
 // time when the test first saw the line. requestedAt is the time of the hard refresh that the test made, or the zero time while it made none.
+// pending reports whether the refresh annotation is still on the Application.
 // Before a request, a comparison after the line is accepted, and without one the test requests a refresh once m9StoreRefreshWait has passed
-// since seen. After a request, only a comparison after the request time is accepted, whatever the line says.
-func m9StoreRefreshDecision(now, line, seen, requestedAt, reconciled time.Time) (accept, request bool) {
+// since seen. After a request, the test accepts only when Argo CD has removed the annotation and the comparison is not before the request
+// time cut down to the whole second. The comparison time has whole seconds, so a comparison in the second of the request can follow it.
+func m9StoreRefreshDecision(now, line, seen, requestedAt, reconciled time.Time, pending bool) (accept, request bool) {
 	if !requestedAt.IsZero() {
-		return m9StoreComparedAfter(reconciled, requestedAt), false
+		return !pending && !reconciled.Before(requestedAt.Truncate(time.Second)), false
 	}
 	if m9StoreComparedAfter(reconciled, line) {
 		return true, false
@@ -47,18 +49,22 @@ func TestStoreRefreshDecision(t *testing.T) {
 	for _, r := range []struct {
 		name                         string
 		now, requestedAt, reconciled time.Time
+		pending                      bool
 		accept, request              bool
 	}{
-		{"comparison after the line", sec(5), time.Time{}, sec(2), true, false},
-		{"same second as the line", sec(5), time.Time{}, sec(0), false, false},
-		{"no comparison 29 s after the line", line.Add(29 * time.Second), time.Time{}, sec(0), false, false},
-		{"31 s after the line, request made", line.Add(31 * time.Second), time.Time{}, sec(0), false, true},
-		{"comparison after the request", sec(50), req, sec(42), true, false},
-		{"same second as the request", sec(50), req, sec(40), false, false},
-		{"comparison after the line but before the request", sec(50), req, sec(10), false, false},
+		{"comparison after the line", sec(5), time.Time{}, sec(2), false, true, false},
+		{"same second as the line", sec(5), time.Time{}, sec(0), false, false, false},
+		{"no comparison 29 s after the line", line.Add(29 * time.Second), time.Time{}, sec(0), false, false, false},
+		{"31 s after the line, request made", line.Add(31 * time.Second), time.Time{}, sec(0), false, false, true},
+		{"comparison after the request, annotation gone", sec(50), req, sec(42), false, true, false},
+		{"same second as the request, annotation gone", sec(50), req, sec(40), false, true, false},
+		{"same second as the request, annotation pending", sec(50), req, sec(40), true, false, false},
+		{"comparison after the request, annotation pending", sec(50), req, sec(42), true, false, false},
+		{"comparison after the line but before the request, annotation gone", sec(50), req, sec(10), false, false, false},
+		{"second before the request, annotation gone", sec(50), req, sec(39), false, false, false},
 	} {
 		t.Run(r.name, func(t *testing.T) {
-			accept, request := m9StoreRefreshDecision(r.now, line, line, r.requestedAt, r.reconciled)
+			accept, request := m9StoreRefreshDecision(r.now, line, line, r.requestedAt, r.reconciled, r.pending)
 			if accept != r.accept || request != r.request {
 				t.Errorf("accept %v request %v, want %v %v", accept, request, r.accept, r.request)
 			}
