@@ -275,7 +275,7 @@ if ((changed)); then
       far="$(far_behind)"
       hint="Read their problems with: mise run harness:status"
       for cell in $far; do
-        hint+=". $cell is more than 8 changes behind or in another epoch, so it never catches up. Scale celld to 0 with: scripts/harness-replicas.sh $cell cell-identity-system deployment/celld 0. Wait until no celld pod is left. Delete the state with: kubectl --context kind-$cell -n cell-ops-system delete configmap approval-state. Scale celld to 1 with: scripts/harness-replicas.sh $cell cell-identity-system deployment/celld 1"
+        hint+=". $cell is more than 8 changes behind or in another epoch, so it never catches up. $(approval_state_recovery "$cell")"
       done
       die "after ${directory_wait}s these cells report another directory version than mgmtd ($(cell_gaps 2>&1 | paste -sd';' -)). $hint"
     }

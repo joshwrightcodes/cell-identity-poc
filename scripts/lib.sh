@@ -1401,6 +1401,13 @@ pem_der_sha256() {
     | sha256
 }
 
+# approval_state_recovery <cell> prints the steps that recover a cell with a bad or far behind ConfigMap approval-state. celld writes the
+# ConfigMap back from memory while it runs, so celld scales to 0 first, and the ConfigMap goes while no celld pod exists.
+approval_state_recovery() {
+  local c="$1"
+  printf 'Scale celld to 0 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 0. Wait until no celld pod is left with: mise x -- kubectl --context kind-%s -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s. Delete the state with: mise x -- kubectl --context kind-%s -n cell-ops-system delete configmap approval-state. The recovery drops the held floor. Then scale celld to 1 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 1' "$c" "$c" "$c" "$c"
+}
+
 # dependents_of <name> prints the commands that bring the copies of a change up to date, one command on each
 # line, in the order to run them. The name is a cluster that was rebuilt (management, dev-cp or a cell),
 # hostsvc for a restart of the host service, gateway-nodes for a gateway that holds old cell node addresses,

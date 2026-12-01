@@ -297,6 +297,7 @@ macOS still sleeps when the lid closes on battery power.
 - A floor that a writer lowers while `celld` is down leaves no signal. A write of the harness or of an administrator does the same. The writer chooses the name of the field manager `harness-floor`, so the name is no control. The RBAC of the ConfigMap is the control.
 - A compromised `mgmtd` can withhold the removal of an approver, because a removal needs `mgmtd`. A removal by two approvers alone waits for M11.
 - The recovery for a cell more than 8 changes behind takes the current pin on trust. It trusts `mgmtd`, as a first directory does.
+- After the update of `celld`, the first set on each cell needs a platform approver, because the earlier state has no spec digests. `mgmtd` still serves an app-only approval, and the cell refuses it.
 - After a reset of the version mark, only a signed floor stops the replay of an older approved set. `bundle -- publish` signs a floor equal to the version of each set.
 - A restore of the approver directory with no cache reads the approval state of one cell. A writer of that ConfigMap can plant a directory there, so a person chooses that source.
 - The Sigstore bundle carries the signature of `mgmtd` only, so `cosign` checks no approval.

@@ -532,10 +532,11 @@ func TestM9StoreLostDuringCellIsland(t *testing.T) {
 				// reconcile period. After m9StoreRefreshWait the test asks for one itself and requires a comparison after that request.
 				accept, request := m9StoreRefreshDecision(time.Now(), refilledAt, firstSeen, requestedAt, reconciled)
 				if request && len(missing) == 0 {
-					requestedAt = time.Now()
 					if out, err := kubectl(t, cell, "", "-n", "argocd", "annotate", "application", "root", "argocd.argoproj.io/refresh=hard", "--overwrite"); err != nil {
 						t.Fatalf("hard refresh of root: %v\n%s", err, out)
 					}
+					// The time is taken after the annotation lands, on the clock of the node, the scale of the comparison time of Argo CD.
+					requestedAt = m9Now(t)
 					t.Logf("no comparison of root after the refill line within %s, so the test requested a hard refresh at %s", m9StoreRefreshWait, requestedAt.Format(time.RFC3339Nano))
 				}
 				if accept && len(missing) == 0 && sync == "Synced" && health == "Healthy" && rev == st.Root.Digest && !compErr {

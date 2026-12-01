@@ -1189,8 +1189,10 @@ Four more cases:
 - A cell that lags shows in `harness:status` after 10 minutes. The Cells table of Cell health overview shows it too.
   The cell applies the newer directory on its next record frame. Read the line `approvers_refused` in the log of `celld`.
 - A cell that is more than 8 directory changes behind cannot reach the current directory from a record frame.
-  Scale `celld` to 0 with `scripts/harness-replicas.sh <cell> cell-identity-system deployment/celld 0`, because a running `celld` writes the ConfigMap back.
-  Wait until no `celld` pod is left, delete ConfigMap `cell-ops-system/approval-state`, which also drops the held floor, and scale `celld` to 1.
+  Scale `celld` to 0 with `scripts/harness-replicas.sh <cell> cell-identity-system deployment/celld 0`, because a running `celld` writes the ConfigMap again from memory.
+  Wait until no `celld` pod is left.
+  Delete ConfigMap `cell-ops-system/approval-state`, which also drops the held floor.
+  Then scale `celld` to 1.
   The cell then takes the current pin. A held cell refuses a pin that is two or more versions ahead.
 - A lost pin leaves a new cell with no directory. `CELL=<cell> mise run cell:up` writes the pin once more.
   `celld` reads the pin only at start, so the render restarts the pod when the pin changes.
@@ -1206,7 +1208,7 @@ Four more cases:
   A writer can still replace the held directory while `celld` is down, because the cell then takes the ConfigMap on trust.
 - A floor that a writer lowers while `celld` is down leaves no signal. A write of the harness or of an administrator does the same.
   The writer chooses the name of the field manager `harness-floor`, so the name is no control. The RBAC of the ConfigMap is the control.
-  The same writer can move the tag to an older signed root through the guard, with no `mgmtd` and no approval.
+  A writer of ConfigMaps in `cell-ops-system` can also move the tag to an older signed root through the guard, with no `mgmtd` and no approval.
   The guard restores only a root that the bundle mirror holds by digest, so the writer can choose among mirrored roots.
 - The guard cannot protect a bootstrap `good[0]`, because the mirror never holds it.
 - A compromised `mgmtd` can withhold the removal of an approver, because a removal needs `mgmtd`. A removal by two approvers alone waits for M11.
@@ -1214,6 +1216,9 @@ Four more cases:
 - After a reset of the version mark, only a signed floor stops the replay of an older approved set. `bundle -- publish` signs one for each set.
 - `approvers -- restore` with no cache reads the approval state of one cell. A writer of that ConfigMap can plant a directory there.
 - A `celld` image from before M10 cannot read the new fields of the state. Use it again only with a state that the old image wrote.
+- An earlier M10 image of `celld` cannot read the state either, once the new image writes `specs` or `floor`. It is no rollback target.
+- A state that an earlier image wrote has no spec digests. After the update of `celld`, the first set on each cell needs a platform approver.
+  `mgmtd` still serves an app-only set that an app approver signed, and the cell refuses it with the detail `role`.
 - The author comes from the caller of `mgmtd`, with no proof. An approval has no expiry.
 - The Sigstore bundle carries the signature of `mgmtd` only, so `cosign` checks no approval.
 

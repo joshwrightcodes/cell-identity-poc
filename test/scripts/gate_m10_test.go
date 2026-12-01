@@ -876,7 +876,7 @@ func TestGateM10RepairCells(t *testing.T) {
 				r.state("mgmt-version", "1.12\n")
 				r.state("cell-versions", "dev-cell-1 1.12\n"+tc.cell+"\n")
 				_, errOut, code := r.run("gate-m10-repair.sh", []string{"GATE_M10_DIRECTORY_WAIT=10", "GATE_M10_POLL=5"})
-				recovers := strings.Contains(errOut, "scripts/harness-replicas.sh dev-cell-2 cell-identity-system deployment/celld 0") && strings.Contains(errOut, "delete configmap approval-state")
+				recovers := strings.Contains(errOut, "scripts/harness-replicas.sh dev-cell-2 cell-identity-system deployment/celld 0") && strings.Contains(errOut, "delete configmap approval-state") && strings.Contains(errOut, "mise x -- kubectl") && strings.Contains(errOut, "wait --for=delete pod") && strings.Contains(errOut, "drops the held floor")
 				if code == 0 || !strings.Contains(errOut, "after 10s") || recovers != tc.far {
 					t.Fatalf("exit %d, stderr %q; want the recovery named: %v", code, errOut, tc.far)
 				}

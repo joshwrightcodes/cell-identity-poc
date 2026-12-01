@@ -103,7 +103,7 @@ func m10WaitCells(t *testing.T, name string, cells []string, began time.Time, sk
 }
 
 // m10RecoverCell recovers a cell that is more than 8 directory changes behind: celld scales to 0, because a running celld writes the
-// ConfigMap back from memory, then the test deletes ConfigMap approval-state, and celld takes the current pin when it starts again.
+// ConfigMap again from memory, then the test deletes ConfigMap approval-state, and celld takes the current pin when it starts again.
 func m10RecoverCell(t *testing.T, cell string) {
 	t.Helper()
 	m10CelldScale(t, cell, 0)
