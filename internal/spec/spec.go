@@ -3,6 +3,7 @@
 package spec
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -125,6 +126,9 @@ func Verify(envelope []byte, keys []ed25519.PublicKey) (Spec, []byte, error) {
 	}
 	if s.Cells == nil || s.Retired == nil {
 		return Spec{}, nil, fmt.Errorf("%w spec: cells and retired must be lists", record.ErrDecode)
+	}
+	if string(bytes.TrimSpace(s.EpochProof)) == "null" {
+		s.EpochProof = nil
 	}
 	if err := s.Validate(); err != nil {
 		return Spec{}, nil, fmt.Errorf("%w spec: %v", record.ErrDecode, err)

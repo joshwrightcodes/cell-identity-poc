@@ -456,8 +456,12 @@ func TestBundleStatusNoFloorKey(t *testing.T) {
 
 func TestStatusNoKeySetsKey(t *testing.T) {
 	raw, _ := json.Marshal(Status{Cell: "c", Pod: "p", At: t0})
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
 	for _, key := range []string{"keySets", "epoch"} {
-		if strings.Contains(string(raw), key) {
+		if _, ok := m[key]; ok {
 			t.Errorf("a status with no key sets has %s: %s", key, raw)
 		}
 	}

@@ -64,13 +64,30 @@ func refusedCount(t *testing.T, rd *metric.ManualReader, cell string) int64 {
 }
 
 func TestRecordFrameTooLargeRefused(t *testing.T) {
-	for _, row := range []string{"refused", "cleared"} {
-		t.Run(row, func(t *testing.T) {
+	big := map[string]func(*gwEnv, *testing.T){
+		"approvers": func(e *gwEnv, t *testing.T) { e.syncAt(3, sizedDirectory(t, e, MaxRecordBytes-5)) },
+		"keysets": func(e *gwEnv, t *testing.T) {
+			probe := e.syncWith(2, nil, keySetsOf(0))
+			e.syncWith(3, nil, keySetsOf((MaxRecordBytes-5-len(probe[cell1]))*3/4))
+		},
+	}
+	rows := []struct {
+		name, first string
+		next        func(*gwEnv) // nil keeps the refusal
+		frame       bool         // the next record sends a frame
+	}{
+		{"refused", "approvers", nil, false},
+		{"refused_keysets", "keysets", nil, false},
+		{"cleared", "approvers", func(e *gwEnv) { e.syncAt(4, directoryOf("d", 10)) }, true},
+		{"cleared_by_neither", "approvers", func(e *gwEnv) { e.syncWith(4, nil, nil) }, false},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
 			e := newGwEnv(t)
 			rd := metric.NewManualReader()
 			mp := metric.NewMeterProvider(metric.WithReader(rd))
 			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
-			e.syncAt(3, sizedDirectory(t, e, MaxRecordBytes-5))
+			big[row.first](e, t)
 			_, addr := e.serveStream(StreamConfig{Meter: mp.Meter("test")})
 			c := e.open(addr, cell1, openOpts{pod: "uid-a"})
 			c.hello(opFence())
@@ -89,13 +106,16 @@ func TestRecordFrameTooLargeRefused(t *testing.T) {
 			if !ok || r.Bytes <= MaxRecordBytes-30 || r.Revision.Counter != 3 || r.At.IsZero() {
 				t.Fatalf("stats refusal %+v in %+v", r, st.RecordFramesRefused)
 			}
-			if row == "refused" {
+			if row.next == nil {
 				return
 			}
-			e.syncAt(4, directoryOf("d", 10))
-			f := c.expect(gwapi.TypeRecord)
-			if len(f.Envelope) == 0 {
-				t.Fatal("empty record frame")
+			row.next(e)
+			if row.frame {
+				if f := c.expect(gwapi.TypeRecord); len(f.Envelope) == 0 {
+					t.Fatal("empty record frame")
+				}
+			} else {
+				c.quiet(pollEvery + 500*time.Millisecond)
 			}
 			st, err = e.st.Stats(context.Background())
 			if err != nil {

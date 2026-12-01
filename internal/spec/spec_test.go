@@ -565,3 +565,20 @@ func TestSpecEpochProofRoundTrip(t *testing.T) {
 		t.Fatalf("epochProof is %s", got.EpochProof)
 	}
 }
+
+func TestSpecEpochProofNullIsAbsent(t *testing.T) {
+	pub, priv := keyPair(t)
+	s := goodSpec()
+	s.EpochProof = json.RawMessage(`null`)
+	env, err := Sign(s, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := Verify(env, []ed25519.PublicKey{pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.EpochProof != nil {
+		t.Fatalf("epochProof is %s", got.EpochProof)
+	}
+}

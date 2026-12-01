@@ -86,7 +86,11 @@ func TestAdminTypesStrict(t *testing.T) {
 
 func TestGatewayStatusNoRefusalKey(t *testing.T) {
 	raw, _ := json.Marshal(GatewayStatus{Epoch: 1})
-	if strings.Contains(string(raw), "recordFramesRefused") {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["recordFramesRefused"]; ok {
 		t.Errorf("an M10 gateway status has a refusal key: %s", raw)
 	}
 	raw, _ = json.Marshal(GatewayStatus{RecordFramesRefused: map[string]FrameRefusal{"c": {Bytes: 1}}})

@@ -1,6 +1,7 @@
 package record
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"strings"
@@ -17,13 +18,14 @@ func TestRecordNoNewKeysWhenEmpty(t *testing.T) {
 			t.Errorf("a record with no key sets has %s: %s", key, raw)
 		}
 	}
-	// The M10 encoding lists the fields in this order and no other.
-	want := `{"name":"dev-cell-1","env":"dev","issuer":`
-	if !strings.HasPrefix(string(raw), want) {
-		t.Errorf("record encoding starts %s", raw)
+	var jwks bytes.Buffer
+	if err := json.Compact(&jwks, testJWKS); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.HasSuffix(string(raw), `"revoked":false,"epoch":1,"counter":7}`) {
-		t.Errorf("record encoding ends %s", raw)
+	want := `{"name":"dev-cell-1","env":"dev","issuer":"https://10.0.0.1:6443","jwks":` + jwks.String() +
+		`,"subjects":[{"namespace":"celld","serviceAccount":"celld"}],"revoked":false,"epoch":1,"counter":7}`
+	if string(raw) != want {
+		t.Errorf("record encoding\n got %s\nwant %s", raw, want)
 	}
 }
 
