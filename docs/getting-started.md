@@ -38,7 +38,7 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 | `POC_SECRET_STORE_PROVIDER` | The provider block of SecretStore `poc-secrets`, as JSON |
 | `POC_SECRET_READ_CMD`, `POC_SECRET_WRITE_CMD` | Read and write one remote key on the Mac. Give them a write identity, not the cluster access token |
 | `POC_OPERATOR_KEY` | The prefix of the remote keys that hold the operator key |
-| `POC_ROOT_CA_BUNDLE` | The remote key of the root CA bundle |
+| `POC_ROOT_CA` | The `<item>/<section>` of the root CA, with the fields `key` and `cert`. Only the owner reads the key, through `pki:rotate-intermediate` |
 | `POC_APPROVER_KEY` | The prefix of the remote keys that hold the approver keys |
 | `POC_APPROVER` | The ID of the approver that signs each publish and each gate run. It has no default |
 | `POC_AUTHOR` | The author name in each set. The default is `harness`. The author never approves its own set |

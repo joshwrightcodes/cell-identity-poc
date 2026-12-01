@@ -226,27 +226,6 @@ func TestGateM15RepairCallsM9(t *testing.T) {
 			t.Fatalf("exit %d, stderr %q; want a stop before the deletes that names the repair", code, errOut)
 		}
 	})
-	t.Run("a marker of the rotation", func(t *testing.T) {
-		t.Parallel()
-		r := newRepairM15Rig(t)
-		r.write("build/gate/m15-intermediate-rotated", "2026-12-01T10:00:00Z\n")
-		_, errOut, code := r.run("gate-m15-repair.sh", nil)
-		calls := r.calls()
-		m9, rot := callAt(calls, "m9 repair"), callAt(calls, "mise run pki:rotate-intermediate CELL=dev-cp")
-		if code != 0 || m9 < 0 || rot < m9 || r.exists("build/gate/m15-intermediate-rotated") {
-			t.Fatalf("exit %d, stderr %q, calls %s; want the rotation after gate-m9-repair.sh and no marker", code, errOut, calls)
-		}
-	})
-	t.Run("a failed rotation keeps the marker", func(t *testing.T) {
-		t.Parallel()
-		r := newRepairM15Rig(t)
-		r.write("build/gate/m15-intermediate-rotated", "x\n")
-		r.state("rotate-fail", "")
-		_, errOut, code := r.run("gate-m15-repair.sh", nil)
-		if code == 0 || !r.exists("build/gate/m15-intermediate-rotated") || !strings.Contains(errOut, "pki:rotate-intermediate") {
-			t.Fatalf("exit %d, stderr %q; want a failure that keeps the marker", code, errOut)
-		}
-	})
 	t.Run("a namespace stays", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM15Rig(t)
@@ -278,6 +257,7 @@ func TestGateM15RepairCheck(t *testing.T) {
 	}{
 		{"a namespace", "m15-ab12cd", func(r *m9Rig) { r.state("ns-dev-cell-2", "namespace/m15-ab12cd\n") }},
 		{"a marker of the rotation", "m15-intermediate-rotated", func(r *m9Rig) { r.write("build/gate/m15-intermediate-rotated", "x\n") }},
+		{"a marker of the owner rotation", "intermediate-rotating", func(r *m9Rig) { r.write("build/pki/intermediate-rotating", "x\n") }},
 		{"a trace of M9", "a trace of m9", func(r *m9Rig) { r.state("m9-fail", "") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -302,48 +282,82 @@ func TestGateM15RepairCheck(t *testing.T) {
 	})
 }
 
-// TestGateM15Intermediate: gate-m15-intermediate.sh reads the time left on the intermediate CA from Prometheus, rotates it with
-// CELL=dev-cp mise run pki:rotate-intermediate when under 7 days are left, writes the marker before the rotation, and removes it after.
+// TestGateM15RepairReportsRotation: a marker of an unfinished rotation stops gate-m15-repair.sh after gate-m9-repair.sh. The script exits 1, names
+// the command that the owner runs, runs no rotation and keeps the marker.
+func TestGateM15RepairReportsRotation(t *testing.T) {
+	t.Parallel()
+	for _, marker := range []string{"build/pki/intermediate-rotating", "build/gate/m15-intermediate-rotated"} {
+		t.Run(marker, func(t *testing.T) {
+			t.Parallel()
+			r := newRepairM15Rig(t)
+			r.write(marker, "2026-12-01T10:00:00Z\n")
+			r.state("ns-dev-cell-1", "namespace/m15-ab12cd\n")
+			_, errOut, code := r.run("gate-m15-repair.sh", nil)
+			if code != 1 || !strings.Contains(errOut, "The owner runs: CELL=dev-cp mise run pki:rotate-intermediate") || !strings.Contains(errOut, marker[strings.LastIndex(marker, "/")+1:]) {
+				t.Fatalf("exit %d, stderr %q; want exit 1 with the owner command and the marker", code, errOut)
+			}
+			if strings.Contains(r.calls(), "pki:rotate-intermediate") || !r.exists(marker) {
+				t.Fatalf("calls %s, marker kept %v; want no rotation and a kept marker", r.calls(), r.exists(marker))
+			}
+		})
+	}
+}
+
+// TestGateM15Intermediate: gate-m15-intermediate.sh reads the time left on the intermediate CA from Prometheus. With under 7 days left it exits 1,
+// names the days left and the command that the owner runs, runs no rotation and writes no marker.
 func TestGateM15Intermediate(t *testing.T) {
 	t.Parallel()
-	left := func(seconds string) string {
-		return `{"status":"success","data":{"result":[{"metric":{},"value":[1795656585,"` + seconds + `"]}]}}`
+	for _, tc := range []struct {
+		name, seconds string
+		fail          bool
+	}{
+		{"enough time", "864000", false},
+		{"no series", "", false},
+		{"under 7 days", "300000", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRepairM15Rig(t)
+			if tc.seconds != "" {
+				r.state("ca-left", m15Left(tc.seconds))
+			}
+			_, errOut, code := r.run("gate-m15-intermediate.sh", nil)
+			if tc.fail != (code == 1) || (code != 0 && code != 1) {
+				t.Fatalf("exit %d, stderr %q; want failure %v", code, errOut, tc.fail)
+			}
+			if tc.fail && (!strings.Contains(errOut, "has 3 days left") || !strings.Contains(errOut, "The owner runs: CELL=dev-cp mise run pki:rotate-intermediate")) {
+				t.Fatalf("stderr %q; want the days left and the owner command", errOut)
+			}
+			if strings.Contains(r.calls(), "pki:rotate-intermediate") || r.exists("build/gate/m15-intermediate-rotated") || r.exists("build/pki/intermediate-rotating") {
+				t.Fatalf("calls %s; want no rotation and no marker", r.calls())
+			}
+		})
 	}
-	const marker = "build/gate/m15-intermediate-rotated"
-	t.Run("enough time", func(t *testing.T) {
-		t.Parallel()
-		r := newRepairM15Rig(t)
-		r.state("ca-left", left("864000"))
-		_, errOut, code := r.run("gate-m15-intermediate.sh", nil)
-		if code != 0 || strings.Contains(r.calls(), "pki:rotate-intermediate") || r.exists(marker) {
-			t.Fatalf("exit %d, stderr %q, calls %s; want no rotation", code, errOut, r.calls())
-		}
-	})
-	t.Run("no series", func(t *testing.T) {
-		t.Parallel()
-		r := newRepairM15Rig(t)
-		_, errOut, code := r.run("gate-m15-intermediate.sh", nil)
-		if code != 0 || strings.Contains(r.calls(), "pki:rotate-intermediate") {
-			t.Fatalf("exit %d, stderr %q; want no rotation and exit 0", code, errOut)
-		}
-	})
-	t.Run("under 7 days", func(t *testing.T) {
-		t.Parallel()
-		r := newRepairM15Rig(t)
-		r.state("ca-left", left("300000"))
-		_, errOut, code := r.run("gate-m15-intermediate.sh", nil)
-		if code != 0 || !strings.Contains(r.calls(), "mise run pki:rotate-intermediate CELL=dev-cp") || r.exists(marker) {
-			t.Fatalf("exit %d, stderr %q, calls %s; want one rotation of dev-cp and no marker", code, errOut, r.calls())
-		}
-	})
-	t.Run("a failed rotation keeps the marker", func(t *testing.T) {
-		t.Parallel()
-		r := newRepairM15Rig(t)
-		r.state("ca-left", left("300000"))
-		r.state("rotate-fail", "")
-		_, errOut, code := r.run("gate-m15-intermediate.sh", nil)
-		if code == 0 || !r.exists(marker) || !strings.Contains(errOut, "mise run gate:m15:repair") {
-			t.Fatalf("exit %d, stderr %q; want a failure that keeps the marker and names the repair", code, errOut)
-		}
-	})
+}
+
+// TestGateM15IntermediateReadsNoRoot: gate-m15-intermediate.sh reads no secret. The read command of the rig logs each name, and the log stays empty in every row.
+// The stub of mise reads the root key, as the real rotation does, so a script that starts the rotation fills the log.
+func TestGateM15IntermediateReadsNoRoot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, seconds string }{{"enough time", "864000"}, {"no series", ""}, {"under 7 days", "300000"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRepairM15Rig(t)
+			if tc.seconds != "" {
+				r.state("ca-left", m15Left(tc.seconds))
+			}
+			r.write("bin/mise.orig", m9Mise)
+			r.write("bin/mise", "#!/usr/bin/env bash\n[[ \"$1 $2\" != \"run pki:rotate-intermediate\" ]] || bash -c \"$POC_SECRET_READ_CMD\" _ \"$POC_ROOT_CA/key\" >/dev/null\nexec \"$(dirname \"$0\")/mise.orig\" \"$@\"\n")
+			env := []string{`POC_SECRET_READ_CMD=echo "$1" >>"$STUB_DIR/reads.log"`, "POC_ROOT_CA=vault/root-ca"}
+			r.run("gate-m15-intermediate.sh", env)
+			if got := r.read("stub/reads.log"); got != "" {
+				t.Fatalf("the script read %q", got)
+			}
+		})
+	}
+}
+
+// m15Left is a Prometheus answer with the seconds that the intermediate CA has left.
+func m15Left(seconds string) string {
+	return `{"status":"success","data":{"result":[{"metric":{},"value":[1795656585,"` + seconds + `"]}]}}`
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -54,7 +55,7 @@ exec "$STUB_PKIGEN" "$@"
 // rotateKubectl plays the cluster for secrets:connect, cell:restart and the authority check. The
 // active authority names the subject key ID of the intermediate certificate that the write command
 // stored, unless STUB_OLD_AUTHORITY is set. Secret spire-upstream holds that certificate, unless
-// STUB_SECRET_STALE keeps the root certificate there.
+// STUB_SECRET_STALE keeps the root certificate there. STUB_RESTART_FAIL makes the restart of the server fail.
 const rotateKubectl = `#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >>"$STUB_DIR/kubectl.log"
@@ -79,7 +80,7 @@ case " $* " in
   *" get externalsecret spire-upstream -o json "*)
     echo "{\"status\":{\"refreshTime\":\"$(date -u -v+5S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+5 seconds' +%Y-%m-%dT%H:%M:%SZ)\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}" ;;
   *" get pods -l app.kubernetes.io/name=spire-server -o jsonpath="*) echo old-uid ;;
-  *" delete pods "*) echo deleted ;;
+  *" delete pods "*) [[ -z "${STUB_RESTART_FAIL:-}" ]] || exit 1; echo deleted ;;
   *" get pods -l app.kubernetes.io/name=spire-server -o json "*)
     echo '{"items":[{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
   *" get deployments,statefulsets -l cell.poc.internal/harness=cell-controller -o name "*) echo deployment.apps/cell-controller ;;
@@ -117,6 +118,15 @@ type rotateResult struct {
 
 func runRotate(t *testing.T, env ...string) rotateResult {
 	t.Helper()
+	return runRotateWith(t, nil, env...)
+}
+
+// runRotateWith runs the script in a rig. setup, when set, gets the rig directory before the run. The read command serves fields by
+// name and logs each name in reads.log: STUB_SERVE/key and STUB_SERVE/cert hold the root CA (default vault/root-ca), and
+// dev-cp/spire-server/root-cert holds the file STUB_TRUSTED (default trusted). Any other name fails. The write command logs each name
+// and whether the marker existed in writes.log.
+func runRotateWith(t *testing.T, setup func(dir string), env ...string) rotateResult {
+	t.Helper()
 	testtool.Need(t, "yq", "jq", "bash", "go")
 	dir := t.TempDir()
 	for name, content := range map[string]string{"mise": rotateMise, "kubectl": rotateKubectl} {
@@ -131,6 +141,40 @@ func runRotate(t *testing.T, env ...string) rotateResult {
 	rootFile := filepath.Join(dir, "root-bundle")
 	if err := os.WriteFile(rootFile, root, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	for name, args := range map[string][]string{"root-key": {"key"}, "root-cert": {"cert"}} {
+		part := exec.Command(pkigen(t), args...)
+		part.Stdin = bytes.NewReader(root)
+		out, err := part.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), out, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other, err := exec.Command(pkigen(t), "root").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCert := exec.Command(pkigen(t), "cert")
+	otherCert.Stdin = bytes.NewReader(other)
+	otherPEM, err := otherCert.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPEM, err := os.ReadFile(filepath.Join(dir, "root-cert"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The trust list holds the root, and a second list holds another root only.
+	for name, content := range map[string][]byte{"trusted": append(append([]byte{}, otherPEM...), rootPEM...), "trusted-other": otherPEM} {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if setup != nil {
+		setup(dir)
 	}
 	script, err := filepath.Abs("../../scripts/pki-rotate-intermediate.sh")
 	if err != nil {
@@ -159,10 +203,16 @@ func runRotate(t *testing.T, env ...string) rotateResult {
 		"CELL=dev-cp",
 		"POC_BUILD_ROOT=" + filepath.Join(dir, "build"),
 		"POC_ENVRC_LOCAL=" + filepath.Join(dir, "no-envrc-local"),
-		// The read command prints the root bundle for the one remote key that the test expects.
-		`POC_SECRET_READ_CMD=[[ "$1" == vault/root-ca ]] && cat "` + rootFile + `"`,
-		`POC_SECRET_WRITE_CMD=cat >"$STUB_DIR/written-$(printf %s "$1" | tr / _)"`,
-		"POC_ROOT_CA_BUNDLE=vault/root-ca",
+		`POC_SECRET_READ_CMD=echo "$1" >>"$STUB_DIR/reads.log"
+case "$1" in
+  "${STUB_SERVE:-vault/root-ca}/key") cat "$STUB_DIR/root-key" ;;
+  "${STUB_SERVE:-vault/root-ca}/cert") cat "$STUB_DIR/root-cert" ;;
+  dev-cp/spire-server/root-cert) cat "$STUB_DIR/${STUB_TRUSTED:-trusted}" ;;
+  *) exit 1 ;;
+esac`,
+		`POC_SECRET_WRITE_CMD=echo "$1 marker=$([[ -e "$STUB_DIR/build/pki/intermediate-rotating" ]] && echo yes || echo no)" >>"$STUB_DIR/writes.log"
+cat >"$STUB_DIR/written-$(printf %s "$1" | tr / _)"`,
+		"POC_ROOT_CA=vault/root-ca",
 		"POC_SECRET_TOKEN_CMD=printf %s " + token,
 		"POC_SECRET_STORE_PROVIDER=" + provider,
 		"PKI_ROTATE_CHECK_WAIT=1",
@@ -217,6 +267,20 @@ func TestRotateIntermediate(t *testing.T) {
 	if err := cert.CheckSignatureFrom(root); err != nil {
 		t.Fatalf("the new intermediate is not signed by the root from the read command: %v", err)
 	}
+	writes, err := os.ReadFile(filepath.Join(r.dir, "writes.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "dev-cp/spire-server/intermediate-key marker=yes\ndev-cp/spire-server/intermediate-cert marker=yes\n"; string(writes) != want {
+		t.Fatalf("writes %q, want %q", writes, want)
+	}
+	reads, err := os.ReadFile(filepath.Join(r.dir, "reads.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "dev-cp/spire-server/root-cert\nvault/root-ca/cert\nvault/root-ca/key\nvault/root-ca/cert\n"; string(reads) != want {
+		t.Fatalf("reads %q, want %q", reads, want)
+	}
 	log, err := os.ReadFile(filepath.Join(r.dir, "kubectl.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -234,26 +298,124 @@ func TestRotateIntermediate(t *testing.T) {
 func TestRotateIntermediateFailsClosed(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		env  []string
-		want string
+		name  string
+		env   []string
+		setup func(dir string)
+		want  string // an output that a failure must hold, or one that a success must hold
+		ok    bool
+		early bool // the failure comes before the marker and the first write
 	}{
-		{"server still on the old intermediate", []string{"STUB_OLD_AUTHORITY=1"}, "has the upstream authority 'old'"},
-		{"Secret not refreshed", []string{"STUB_SECRET_STALE=1"}, "Secret spire-system/spire-upstream does not hold the new intermediate"},
-		{"no write command", []string{"POC_SECRET_WRITE_CMD="}, "POC_SECRET_WRITE_CMD is not set"},
-		{"no SPIRE server in the cluster", []string{"CELL=dev-cell-1"}, "CELL=dev-cp mise run pki:rotate-intermediate"},
-		{"root read fails", []string{"POC_ROOT_CA_BUNDLE=vault/other"}, "POC_SECRET_READ_CMD failed"},
+		{name: "server still on the old intermediate", env: []string{"STUB_OLD_AUTHORITY=1"}, want: "has the upstream authority 'old'"},
+		{name: "Secret not refreshed", env: []string{"STUB_SECRET_STALE=1"}, want: "Secret spire-system/spire-upstream does not hold the new intermediate"},
+		{name: "no write command", env: []string{"POC_SECRET_WRITE_CMD="}, want: "POC_SECRET_WRITE_CMD is not set"},
+		{name: "no SPIRE server in the cluster", env: []string{"CELL=dev-cell-1"}, want: "CELL=dev-cp mise run pki:rotate-intermediate"},
+		{name: "root read fails", early: true, env: []string{"POC_ROOT_CA=other/root"}, want: "POC_SECRET_READ_CMD failed for the root CA certificate other/root/cert"},
+		{name: "root not in root-cert", early: true, env: []string{"STUB_TRUSTED=trusted-other"}, want: "is not one of the certificates in dev-cp/spire-server/root-cert"},
+		{name: "POC_ROOT_CA with three parts", early: true, env: []string{"POC_ROOT_CA=vault/root-ca/key"}, want: "does not have two parts"},
+		{name: "root.env wins", env: []string{"STUB_SERVE=vault/active"}, ok: true, want: "the active root CA is vault/active",
+			setup: func(dir string) {
+				if err := os.MkdirAll(filepath.Join(dir, "build", "pki"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "build", "pki", "root.env"), []byte("ROOT_SHA256=abc\nROOT_CA=vault/active\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := runRotate(t, tc.env...)
-			if r.err == nil {
-				t.Fatalf("rotation succeeded:\n%s", r.out)
+			t.Parallel()
+			r := runRotateWith(t, tc.setup, tc.env...)
+			if tc.ok != (r.err == nil) {
+				t.Fatalf("rotation error %v, want success %v:\n%s", r.err, tc.ok, r.out)
 			}
 			if !strings.Contains(r.out, tc.want) {
 				t.Fatalf("output does not contain %q:\n%s", tc.want, r.out)
 			}
 			if strings.Contains(r.out, "PRIVATE KEY") {
 				t.Fatalf("the output holds key material:\n%s", r.out)
+			}
+			if tc.early {
+				if _, err := os.Stat(filepath.Join(r.dir, "writes.log")); err == nil {
+					t.Fatal("a failed root check still wrote a remote key")
+				}
+				if _, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating")); err == nil {
+					t.Fatal("a failed root check left the marker")
+				}
+			}
+		})
+	}
+}
+
+// TestRotateIntermediateKeepsRootInPipes: the script reads the root key only through pki_root_bundle, in one pipe into pki intermediate. No
+// line assigns a read of the root, writes a here-string of a root value, makes a file, or turns on xtrace, and no line reads the secret manager outside the
+// two reads of public certificates.
+func TestRotateIntermediateKeepsRootInPipes(t *testing.T) {
+	t.Parallel()
+	b, err := os.ReadFile("../../scripts/pki-rotate-intermediate.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeLine := regexp.MustCompile(`^inter="\$\(pki_root_bundle "\$root" \| pki intermediate --days "\$days"\)" \|\| die `)
+	certRead := regexp.MustCompile(`^(trusted|have)="\$\(bash -c "\$POC_SECRET_READ_CMD" _ "\$(trusted_name|root_cert_name)" \| pem_bodies\)" \|\| die `)
+	hereString := regexp.MustCompile(`<<<\s*"?\$\{?(\w+)`)
+	for i, line := range strings.Split(string(b), "\n") {
+		code := strings.TrimSpace(line)
+		if strings.HasPrefix(code, "#") {
+			continue
+		}
+		if strings.Contains(code, "pki_root_bundle") && !pipeLine.MatchString(code) {
+			t.Errorf("line %d uses pki_root_bundle outside the one pipe into pki intermediate: %s", i+1, line)
+		}
+		if strings.Contains(code, "POC_SECRET_READ_CMD") && !certRead.MatchString(code) && !strings.Contains(code, "load_local_settings") &&
+			!strings.HasPrefix(code, "for name in") && !strings.Contains(code, "${!name") && !strings.Contains(code, "is not set") {
+			t.Errorf("line %d reads the secret manager outside the two certificate reads: %s", i+1, line)
+		}
+		for _, m := range hereString.FindAllStringSubmatch(code, -1) {
+			if m[1] != "trusted" && m[1] != "info" {
+				t.Errorf("line %d has a here-string of $%s: %s", i+1, m[1], line)
+			}
+		}
+		for _, bad := range []*regexp.Regexp{regexp.MustCompile(`\bmktemp\b`), regexp.MustCompile(`\bset\s+-[a-wyz]*x`), regexp.MustCompile(`xtrace`),
+			regexp.MustCompile(`<<-?\s*['"]?[A-Za-z_]`), regexp.MustCompile(`=\s*["']?\$?\{?POC_SECRET_READ_CMD`)} {
+			if bad.MatchString(code) {
+				t.Errorf("line %d has %q: %s", i+1, bad, line)
+			}
+		}
+	}
+	if !strings.Contains(string(b), "pki_root_bundle") {
+		t.Error("the script does not read the root through pki_root_bundle")
+	}
+}
+
+// TestRotateIntermediateMarker: the marker build/pki/intermediate-rotating exists at the first write, goes after a rotation that ends, and
+// stays after a failure that follows the first write.
+func TestRotateIntermediateMarker(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		env        []string
+		ok, marker bool
+	}{
+		{"written_before_first_write", nil, true, false},
+		{"removed_after_check", nil, true, false},
+		{"kept_after_failed_restart", []string{"STUB_RESTART_FAIL=1"}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := runRotate(t, tc.env...)
+			if tc.ok != (r.err == nil) {
+				t.Fatalf("rotation error %v, want success %v:\n%s", r.err, tc.ok, r.out)
+			}
+			_, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating"))
+			if (err == nil) != tc.marker {
+				t.Fatalf("marker exists %v, want %v:\n%s", err == nil, tc.marker, r.out)
+			}
+			writes, err := os.ReadFile(filepath.Join(r.dir, "writes.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "written_before_first_write" && strings.Contains(string(writes), "marker=no") {
+				t.Fatalf("a write ran before the marker existed:\n%s", writes)
 			}
 		})
 	}

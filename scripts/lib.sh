@@ -374,6 +374,58 @@ load_local_settings() {
   done
 }
 
+# secret_name <item> <section> <field> prints the remote key <item>/<section>/<field>. Each part must be non-empty, and must hold
+# no "/" and no white space. Callers build every remote key through this function, and set a variable from it before they use it,
+# because a die inside a command substitution ends only the substitution.
+secret_name() {
+  (($# == 3)) || die "secret_name takes three parts: an item, a section and a field"
+  local part
+  for part in "$@"; do
+    [[ -n "$part" && "$part" != */* && "$part" != *[[:space:]]* ]] \
+      || die "the secret name part '$part' is empty, or holds a slash or white space"
+  done
+  printf '%s/%s/%s\n' "$1" "$2" "$3"
+}
+
+# root_ca_parts <item>/<section> prints the item and the section on two lines. It dies when the value does not have two parts.
+root_ca_parts() {
+  [[ "$1" =~ ^([^/[:space:]]+)/([^/[:space:]]+)$ ]] || die "the root CA '$1' does not have two parts: <item>/<section>"
+  printf '%s\n%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+# pki_root_bundle <item>/<section> prints the key of the root CA, then its certificate, to standard output. It reads the fields
+# <item>/<section>/key and <item>/<section>/cert through POC_SECRET_READ_CMD, and fails when a read fails. The output holds a root
+# key, so a caller pipes it under pipefail into one command, and no variable holds it.
+pki_root_bundle() {
+  local parts item section key_name cert_name
+  parts="$(root_ca_parts "$1")" || return 1
+  item="${parts%%$'\n'*}"
+  section="${parts#*$'\n'}"
+  key_name="$(secret_name "$item" "$section" key)" || return 1
+  cert_name="$(secret_name "$item" "$section" cert)" || return 1
+  bash -c "$POC_SECRET_READ_CMD" _ "$key_name" || return 1
+  printf '\n'
+  bash -c "$POC_SECRET_READ_CMD" _ "$cert_name" || return 1
+  printf '\n'
+}
+
+# pki_active_root prints the <item>/<section> of the active root CA: ROOT_CA of build/pki/root.env when that file exists, and else
+# POC_ROOT_CA. It reads the file with grep and never sources it. It dies when the value does not have two parts.
+pki_active_root() {
+  local file="$BUILD_ROOT/pki/root.env" value
+  if [[ -f "$file" ]]; then
+    value="$(grep -m1 '^ROOT_CA=' "$file" | cut -d= -f2-)" || value=""
+    value="${value#[\"\']}"
+    value="${value%[\"\']}"
+    [[ -n "$value" ]] || die "$file has no ROOT_CA line"
+  else
+    value="${POC_ROOT_CA:-}"
+    [[ -n "$value" ]] || die "POC_ROOT_CA is not set, and $file does not exist"
+  fi
+  root_ca_parts "$value" >/dev/null || return 1
+  printf '%s\n' "$value"
+}
+
 # require_approver reads POC_APPROVER from .envrc.local when it is unset, and exports it. It has no default: the approver of a gate
 # or of a repair is a choice of the owner. It stops the script with status 3 while the variable stays unset.
 require_approver() {

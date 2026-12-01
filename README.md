@@ -2424,7 +2424,9 @@ The keys live in your secret manager. The External Secrets Operator in `dev-cp` 
 `spire-upstream` in the namespace `spire-system`.
 No script in this repository writes a key to a file. etcd in `dev-cp` still stores each Secret on the disk of the VM, with no encryption.
 
-A cluster reads each key from the remote key `<cluster>/<service>/<key>`.
+A remote key has three parts, `<item>/<section>/<field>`, and no part holds a `/` or white space.
+A cluster reads each key from the remote key `<cluster>/<service>/<key>`, so the cluster is the item, the service is the section, and the key is the field.
+Every script builds a remote key with `secret_name` in `scripts/lib.sh`.
 The ExternalSecret `spire-upstream` reads these three keys:
 
 | Remote key | Secret key | Contents |
@@ -2445,27 +2447,33 @@ The SPIRE agents read the root certificate from ConfigMap `spire-trust-bundle`.
 The steps below use placeholders in angle brackets.
 Replace `<read>` and `<write>` with the read and write commands of your secret manager.
 `<write> <dev-cp/spire-server/root-cert>` stores standard input at the place that this remote key names.
-`<root-ca-bundle>` is a placeholder for the name of the root CA bundle in your secret manager.
+`<root-item>/<root-section>` is a placeholder for the place of the root CA in your secret manager.
+The root CA has two fields there: `key` holds the private key, and `cert` holds the certificate.
+`POC_ROOT_CA` in `.envrc.local` names `<root-item>/<root-section>`.
+After a root rotation, `ROOT_CA` in `build/pki/root.env` names the active root, and it takes the place of `POC_ROOT_CA`.
 
-The root CA bundle holds the root private key.
+The field `key` of the root CA holds the root private key.
 Keep it in a vault that the cluster access token cannot read.
 Then no cluster can read the root key.
+Only the owner reads this key, and no unattended script or gate reads it.
 
 A failed `mise run pki` prints one JSON error line and exits with a non-zero status.
 Each step keeps the output in a shell variable, and `&&` runs a write only after success.
 Because of this, an error line never reaches your secret manager.
 
-1. Create the root CA, and store its bundle:
+1. Create the root CA, and store its key and certificate as two fields:
 
    ```sh
-   root="$(mise run pki -- root)" && printf '%s\n' "$root" | <write> <root-ca-bundle>
+   root="$(mise run pki -- root)" &&
+     printf '%s\n' "$root" | mise run pki -- key | <write> <root-item>/<root-section>/key &&
+     printf '%s\n' "$root" | mise run pki -- cert | <write> <root-item>/<root-section>/cert
    unset root
    ```
 
-2. Create the intermediate CA from the root bundle, and store its key and certificate as separate items:
+2. Create the intermediate CA from the root key and certificate, and store its key and certificate as separate fields:
 
    ```sh
-   inter="$(<read> <root-ca-bundle> | mise run pki -- intermediate --days 30)" &&
+   inter="$({ <read> <root-item>/<root-section>/key; echo; <read> <root-item>/<root-section>/cert; } | mise run pki -- intermediate --days 30)" &&
      key="$(printf '%s\n' "$inter" | mise run pki -- key)" &&
      cert="$(printf '%s\n' "$inter" | mise run pki -- cert)" &&
      printf '%s\n' "$key" | <write> <dev-cp/spire-server/intermediate-key> &&
@@ -2476,16 +2484,14 @@ Because of this, an error line never reaches your secret manager.
 3. Store the root certificate on its own:
 
    ```sh
-   cert="$(<read> <root-ca-bundle> | mise run pki -- cert)" &&
-     printf '%s\n' "$cert" | <write> <dev-cp/spire-server/root-cert>
-   unset cert
+   <read> <root-item>/<root-section>/cert | <write> <dev-cp/spire-server/root-cert>
    ```
 
 4. Copy `.envrc.local.example` to `.envrc.local`, and replace each placeholder.
    Git ignores `.envrc.local`. direnv loads it through `.envrc` after `direnv allow`.
    `POC_SECRET_TOKEN_CMD` prints the read-only access token.
    `POC_SECRET_STORE_PROVIDER` holds the provider block of the store, as JSON.
-   The three other settings serve `pki:rotate-intermediate` only.
+   The three other settings serve `pki:rotate-intermediate` only. Set `POC_ROOT_CA` to `<root-item>/<root-section>`.
 
 5. Connect the operator in `dev-cp` to your secret manager:
 
@@ -2513,20 +2519,25 @@ Run `secrets:connect` again after a change of the access token.
 The intermediate is valid for 30 days, and the root for one year.
 The operator reads the keys again every hour.
 `cell:verify` in `dev-cp` fails when the intermediate expires in 7 days or less.
-To replace the intermediate in one step, run:
+The owner replaces the intermediate in one step. The task reads the root CA key, so no gate and no unattended script runs it.
+`cell:verify` and `gate:m15` name this command 7 days before the intermediate expires. Run:
 
 ```sh
-mise run pki:rotate-intermediate
+CELL=dev-cp mise run pki:rotate-intermediate
 ```
 
-The task reads the root CA bundle at the remote key `POC_ROOT_CA_BUNDLE` through `POC_SECRET_READ_CMD`, and pkigen signs a new intermediate.
+The task reads the root CA at `POC_ROOT_CA`, or at `ROOT_CA` in `build/pki/root.env`, through `POC_SECRET_READ_CMD`.
+It stops when the root certificate is not one of the certificates in `dev-cp/spire-server/root-cert`.
+Then pkigen signs a new intermediate, and the root key passes through pipes only.
+The task writes `build/pki/intermediate-rotating` before its first write, and it removes the file after the last check.
+A failure after the first write keeps the file, and the owner runs the task again.
 `POC_SECRET_WRITE_CMD` stores the new key and certificate at the two remote keys of the table above.
 The task then runs `secrets:connect`, and waits until Secret `spire-upstream` holds the new certificate.
 Next, it runs `cell:restart` in `dev-cp`.
 Last, it checks that the active X.509 authority of the server has the new intermediate as its upstream authority.
 `PKI_ROTATE_CHECK_WAIT` bounds each of the two waits in seconds. The default is 120.
 `cell:verify` in `dev-cp` also fails when the active authority does not chain to the intermediate in the Secret.
-The keys stay in shell variables and pipes, and the task prints no key.
+The root key stays in pipes, the new intermediate key stays in a shell variable and a pipe, and the task prints no key.
 `PKI_INTERMEDIATE_DAYS` sets the validity of the new intermediate. The default is 30.
 Use a write identity for this task, and not the read-only cluster token.
 

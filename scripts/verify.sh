@@ -366,7 +366,7 @@ check_intermediate_expiry() {
   left="$(jq -r '((.not_after | fromdateiso8601) - now) / 86400 | floor' <<<"$info")"
   if ((left <= 7)); then
     echo "the intermediate CA expires at $(jq -r .not_after <<<"$info"), in $left days."
-    echo "Run: CELL=$CELL_NAME mise run pki:rotate-intermediate"
+    echo "The owner runs: CELL=$CELL_NAME mise run pki:rotate-intermediate. It reads the root CA key, so no unattended step runs it."
     return 1
   fi
   # The server reads the files only when it signs a CA, so its active CA can still chain to an
