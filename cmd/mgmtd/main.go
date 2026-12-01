@@ -5,13 +5,15 @@
 //
 //	mgmtd serve --intent <file> --peer-bundle <file> --peer-trust-domain <td> --allow-id <id> --hostsvc-addr <host:port> --hostsvc-server-name <name> --hostsvc-pin <file> --public-configmap <ns>/<name> [--data-dir /var/lib/mgmtd] [--api-listen :8446] [--health-listen :8080] [--admin-socket /run/mgmtd/ctl/admin.sock] [--hostsvc-timeout 10s] [--check-every 15m] [--registry-namespaces <ns>,<ns>] [--operator-key-file <file>] [--approvers-configmap <ns>/<name>] [--keysets-configmap <ns>/<name>]
 //	mgmtd reset-state [--data-dir /var/lib/mgmtd]
+//	mgmtd restore-state --from <backup name> --dir <data directory>
 //	mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key --stage|--commit|--emergency | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign
 //
 // serve takes its SVID from the Workload API at SPIFFE_ENDPOINT_SOCKET. Every log line is compact
 // JSON on stdout. Logs, traces and metrics also go out as OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is
 // set. reset-state renames the state file, the key file and the staged key file in the data
 // directory, so the next serve starts fresh under a new key. The signing key stays in the data
-// directory and never reaches logs, arguments or the environment.
+// directory and never reaches logs, arguments or the environment. restore-state moves the live
+// state aside and copies a backup of the state in its place. It never touches a key file.
 package main
 
 import (
@@ -74,6 +76,8 @@ type deps struct {
 	beforePlane func()
 	// stdin is where ctl step sign reads the step. A nil reader is an empty input.
 	stdin io.Reader
+	// assumeReport lets the plane sign before envd reports. Only a test sets it.
+	assumeReport bool
 }
 
 func realDeps() deps {
@@ -119,7 +123,7 @@ func main() {
 
 func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	if len(args) == 0 {
-		cli.Fail(stdout, name, errors.New("usage: mgmtd serve|ctl|reset-state [flags]"))
+		cli.Fail(stdout, name, errors.New("usage: mgmtd serve|ctl|reset-state|restore-state [flags]"))
 		return exitConfig
 	}
 	switch args[0] {
@@ -145,8 +149,10 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		return ctlCommand(ctx, args[1:], d.stdin, stdout)
 	case "reset-state":
 		return resetCommand(args[1:], stdout, time.Now)
+	case "restore-state":
+		return restoreCommand(args[1:], stdout, time.Now)
 	}
-	cli.Fail(stdout, name, fmt.Errorf("unknown command %q; usage: mgmtd serve|ctl|reset-state [flags]", args[0]))
+	cli.Fail(stdout, name, fmt.Errorf("unknown command %q; usage: mgmtd serve|ctl|reset-state|restore-state [flags]", args[0]))
 	return exitConfig
 }
 
@@ -406,13 +412,16 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		d.beforePlane()
 	}
 	pcfg := mgmt.Config{
-		Intent:     intent,
-		KeyPath:    filepath.Join(cfg.dataDir, keyFileName),
-		Store:      &mgmt.FileStore{Path: filepath.Join(cfg.dataDir, stateFileName), Log: logger},
-		Keys:       keyClient,
-		Log:        logger,
-		Meter:      meter,
-		CheckEvery: cfg.checkEvery,
+		Intent:    intent,
+		KeyPath:   filepath.Join(cfg.dataDir, keyFileName),
+		Store:     &mgmt.FileStore{Path: filepath.Join(cfg.dataDir, stateFileName), Log: logger},
+		StatePath: filepath.Join(cfg.dataDir, stateFileName),
+
+		AssumeReport: d.assumeReport,
+		Keys:         keyClient,
+		Log:          logger,
+		Meter:        meter,
+		CheckEvery:   cfg.checkEvery,
 
 		OperatorKeys: operatorKeys,
 	}

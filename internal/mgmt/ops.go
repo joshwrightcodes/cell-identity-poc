@@ -89,6 +89,9 @@ func (p *Plane) CreateOp(ctx context.Context, cell, kind string, args json.RawMe
 // addOp signs an operation for target, records it and marks the state dirty. It refuses at
 // MaxOpenOps open operations.
 func (t *txn) addOp(target, kind string, args json.RawMessage, ttl time.Duration, serve bool) (op.Operation, []byte, error) {
+	if err := t.guard(); err != nil {
+		return op.Operation{}, nil, err
+	}
 	open := 0
 	for _, s := range t.st.Ops {
 		if s.open(t.now) {

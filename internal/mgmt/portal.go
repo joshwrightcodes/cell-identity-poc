@@ -352,6 +352,9 @@ func (p *Plane) SignStep(ctx context.Context, body step.Step) ([]byte, error) {
 	}
 	var env []byte
 	err := p.commit(func(t *txn) error {
+		if err := t.guard(); err != nil {
+			return err
+		}
 		if t.st.Served != 0 {
 			return refuse(mgmtapi.ReasonRestoreActive, "")
 		}

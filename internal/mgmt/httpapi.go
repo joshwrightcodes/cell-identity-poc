@@ -313,6 +313,12 @@ func NewAdminHandler(p *Plane, publish func(context.Context, ed25519.PublicKey) 
 	mux.HandleFunc("POST /keysets/{class}/propose", h.keysetsPropose)
 	mux.HandleFunc("POST /keysets/{class}/sign/{id}", h.keysetsSign)
 	mux.HandleFunc("POST /keysets/{class}/serve", h.keysetsServe)
+	mux.HandleFunc("GET /epoch", h.epochGet)
+	mux.HandleFunc("POST /epoch/propose", h.epochPropose)
+	mux.HandleFunc("POST /epoch/sign/{id}", h.epochSign)
+	mux.HandleFunc("POST /epoch/serve", h.epochServe)
+	mux.HandleFunc("POST /backup", h.backup)
+	mux.HandleFunc("GET /backups", h.backups)
 	return cleanPathOnly(mux)
 }
 
@@ -355,7 +361,7 @@ func refusalStatus(status int, out map[string]any, err error) (int, map[string]a
 	if reason := ReasonOf(err); reason != "" {
 		out["reason"] = reason
 		switch reason {
-		case mgmtapi.ReasonConflict, mgmtapi.ReasonNotAcknowledged, mgmtapi.ReasonApproversExist, mgmtapi.ReasonBundleOpen, mgmtapi.ReasonNotConnected, mgmtapi.ReasonNotRevoked,
+		case mgmtapi.ReasonConflict, mgmtapi.ReasonStateBehind, mgmtapi.ReasonQuorum, mgmtapi.ReasonNotAcknowledged, mgmtapi.ReasonApproversExist, mgmtapi.ReasonBundleOpen, mgmtapi.ReasonNotConnected, mgmtapi.ReasonNotRevoked,
 			mgmtapi.ReasonOverlayHeld, mgmtapi.ReasonRestorePastRevocation:
 			status = http.StatusConflict
 		case mgmtapi.ReasonCellUnknown:
@@ -1265,4 +1271,95 @@ func (h *adminHandler) keysetsServe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.p.Keysets())
+}
+
+func (h *adminHandler) epochGet(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.p.Epoch())
+}
+
+// epochPropose reads the epoch of the statement from the query epoch=<n>.
+func (h *adminHandler) epochPropose(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	vals := q["epoch"]
+	if len(q) != 1 || len(vals) != 1 {
+		badRequest(w, "query_invalid")
+		return
+	}
+	n, err := strconv.ParseUint(vals[0], 10, 64)
+	if err != nil {
+		badRequest(w, "query_invalid")
+		return
+	}
+	if _, bad := readBodyLimit(w, r, 1); bad != "" {
+		badRequest(w, bad)
+		return
+	}
+	view, err := h.p.ProposeEpoch(r.Context(), n)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// epochSign answers 409 quorum with the view while the pending statement holds fewer than three
+// valid recovery signatures. The plane kept the signature.
+func (h *adminHandler) epochSign(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r)
+	if !ok {
+		return
+	}
+	var req mgmtapi.KeysetSign
+	if record.DecodeStrict(body, &req) != nil {
+		badRequest(w, "body_invalid")
+		return
+	}
+	view, err := h.p.SignEpoch(r.Context(), r.PathValue("id"), req.Signature)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, view)
+	case ReasonOf(err) == mgmtapi.ReasonQuorum:
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "reason": mgmtapi.ReasonQuorum, "epoch": view})
+	default:
+		adminError(w, err)
+	}
+}
+
+// epochServe needs the query force=1, because the call signs a spec at an epoch with no check.
+func (h *adminHandler) epochServe(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r, "force")
+	if !ok {
+		return
+	}
+	if !r.URL.Query().Has("force") {
+		badRequest(w, "query_invalid")
+		return
+	}
+	if err := h.p.ServeEpoch(r.Context(), body); err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.p.Epoch())
+}
+
+func (h *adminHandler) backup(w http.ResponseWriter, r *http.Request) {
+	if _, bad := readBodyLimit(w, r, 1); bad != "" {
+		badRequest(w, bad)
+		return
+	}
+	res, err := h.p.Backup(r.Context())
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *adminHandler) backups(w http.ResponseWriter, _ *http.Request) {
+	list, err := h.p.Backups()
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }

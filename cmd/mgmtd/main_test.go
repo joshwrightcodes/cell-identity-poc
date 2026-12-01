@@ -149,7 +149,8 @@ func (f *fixture) deps() deps {
 		svids: func(context.Context) (x509svid.Source, func(), error) {
 			return f.mgmtCA.Source(nil2t(), mgmtID), func() {}, nil
 		},
-		nofile: func() (uint64, error) { return 1 << 20, nil },
+		nofile:       func() (uint64, error) { return 1 << 20, nil },
+		assumeReport: true,
 	}
 }
 

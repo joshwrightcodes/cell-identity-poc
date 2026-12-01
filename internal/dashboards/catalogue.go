@@ -142,6 +142,7 @@ var Catalogue = []Metric{
 	own("mgmtd.bind.results", KindCounter, "", ClusterManagement),
 	own("mgmtd.cell.state", KindGauge, "{cell}", ClusterManagement),
 	own("mgmtd.cells.valid", KindGauge, "", ClusterManagement),
+	own("mgmtd.epoch", KindGauge, "", ClusterManagement),
 	own("mgmtd.hostsvc.spec_push_age", KindGauge, "s", ClusterManagement),
 	own("mgmtd.keycheck.results", KindCounter, "", ClusterManagement),
 	own("mgmtd.keysets.unacked", KindGauge, "", ClusterManagement),
@@ -149,6 +150,7 @@ var Catalogue = []Metric{
 	own("mgmtd.report.items", KindCounter, "", ClusterManagement),
 	own("mgmtd.report.retry_unknown_kid", KindCounter, "", ClusterManagement),
 	own("mgmtd.spec.revision.lag", KindGauge, "", ClusterManagement),
+	own("mgmtd.state.behind", KindGauge, "", ClusterManagement),
 
 	own("relay.connections", KindCounter, "", ClusterControlPlane),
 	own("relay.connections.open", KindUpDownCounter, "", ClusterControlPlane),

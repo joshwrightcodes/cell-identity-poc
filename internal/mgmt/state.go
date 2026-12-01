@@ -124,6 +124,9 @@ type State struct {
 	KeySets map[string]*KeysetState `json:"keySets,omitempty"`
 	// Epoch is the envelope of the held epoch statement, and is absent while none is held.
 	Epoch json.RawMessage `json:"epoch,omitempty"`
+	// EpochPending is a proposed epoch statement that waits for recovery signatures, with the
+	// signature of the plane. The plane replaces the value on a change and never mutates it in place.
+	EpochPending json.RawMessage `json:"epochPending,omitempty"`
 }
 
 // KeysetState is the key set chain of one class. Envelopes holds the adopted envelopes, oldest

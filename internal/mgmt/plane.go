@@ -66,6 +66,9 @@ type Config struct {
 	// OnKeysets is called with the newest adopted envelope of each class after each adoption and once
 	// after NewPlane while the plane holds a key set. It must not block.
 	OnKeysets func(envelopes map[string][]byte)
+	// StatePath is the file of the state, and its directory holds the backups. Without it Backup
+	// and Backups refuse.
+	StatePath string
 	// SpecPushState returns the time and the error of the last spec push to the host service. A nil
 	// func leaves both empty in the status.
 	SpecPushState func() (time.Time, string)
@@ -77,6 +80,9 @@ type Config struct {
 	// zero value takes bundle.DefaultPolicy. No flag sets it: mgmtd must sign against the list that
 	// the appliers embed.
 	bundlePolicy bundle.Policy
+	// AssumeReport counts the plane as having had its first report from envd. Only a test sets it:
+	// no flag of mgmtd does, because the plane signs nothing before that report.
+	AssumeReport bool
 
 	NonceTTL, CheckEvery, KeyUpdateGap, KeyCacheTTL, NonceKeyEvery time.Duration
 	HistoryLen                                                     int
@@ -143,6 +149,7 @@ type Plane struct {
 	bindResults, checkResults, reportItems, retryUnknownKID metric.Int64Counter
 	cellsValid, cellState                                   metric.Int64ObservableGauge
 	keysetsVersion, keysetsUnacked                          metric.Int64ObservableGauge
+	stateBehind, epochGauge                                 metric.Int64ObservableGauge
 }
 
 // NewPlane loads the key and the state, signs the first spec of a fresh store, re-signs after a key
@@ -200,6 +207,15 @@ func NewPlane(cfg Config) (*Plane, error) {
 		return nil, gerr
 	}
 	if _, gerr = cfg.Meter.RegisterCallback(p.observeKeysets, p.keysetsVersion, p.keysetsUnacked); gerr != nil {
+		return nil, gerr
+	}
+	if p.stateBehind, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.state.behind"); gerr != nil {
+		return nil, gerr
+	}
+	if p.epochGauge, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.epoch"); gerr != nil {
+		return nil, gerr
+	}
+	if _, gerr = cfg.Meter.RegisterCallback(p.observeBehind, p.stateBehind, p.epochGauge); gerr != nil {
 		return nil, gerr
 	}
 	if p.cellsValid, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.cells.valid"); gerr != nil {

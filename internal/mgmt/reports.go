@@ -495,6 +495,8 @@ func (p *Plane) reportBind(ctx context.Context, it mgmtapi.ReportItem, b *bindBa
 	case e.Reason == mgmtapi.ReasonIssuerUnavailable || ictx.Err() != nil:
 		b.failed[it.Cell] = true
 		return retry(e.Detail)
+	case e.Reason == mgmtapi.ReasonStateBehind:
+		return retry(e.Detail)
 	case e.Reason == mgmtapi.ReasonNonceInvalid && e.Detail == "consumed":
 		if resp, ok := p.storedBind(key); ok {
 			return mgmtapi.ItemOutcome{ID: it.ID, OpID: it.OpID, Outcome: mgmtapi.OutcomeAccepted, Bind: &resp}

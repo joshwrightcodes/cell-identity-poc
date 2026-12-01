@@ -196,7 +196,7 @@ func (t *txn) keysetFields() ([]json.RawMessage, json.RawMessage) {
 		t.ksField = append(t.ksField, t.p.recordChain(t.st, class, t.st.KeySets[class])...)
 	}
 	if len(t.ksField) > 0 {
-		t.ksProof = t.st.trust().Statement
+		t.ksProof = t.epochProof()
 	}
 	return t.ksField, t.ksProof
 }
@@ -373,6 +373,9 @@ func (p *Plane) ProposeKeyset(ctx context.Context, next keyset.Set, mode keyset.
 		return mgmtapi.KeysetsView{}, err
 	}
 	err := p.commit(func(t *txn) error {
+		if err := t.guard(); err != nil {
+			return err
+		}
 		cur, ok := t.st.heldKeyset(next.Class)
 		if !ok {
 			return refuse(mgmtapi.ReasonKeysetInvalid, detailNoSet)
@@ -646,6 +649,7 @@ func (p *Plane) RestoreKeysets(ctx context.Context, envelopes [][]byte) error {
 	})
 	var adopted, unchained []keyset.Held
 	err := p.commit(func(t *txn) error {
+		t.exempt = true
 		resign := false
 		adopted, unchained = adopted[:0], unchained[:0]
 		gated := map[string]bool{}

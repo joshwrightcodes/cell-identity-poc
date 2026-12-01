@@ -357,6 +357,9 @@ func (p *Plane) ProposeApprovers(ctx context.Context, next approve.Directory, fo
 	var adopted *approve.Held
 	via := viaApproval
 	err := p.commit(func(t *txn) error {
+		if err := t.guard(); err != nil {
+			return err
+		}
 		cur, err := t.held()
 		if err != nil {
 			return err
@@ -546,6 +549,7 @@ func (p *Plane) RestoreApprovers(ctx context.Context, envelope []byte) error {
 	}
 	changed := false
 	err = p.commit(func(t *txn) error {
+		t.exempt = true
 		if err := t.operationKey(h.Directory); err != nil {
 			return err
 		}

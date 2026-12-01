@@ -151,6 +151,9 @@ func (p *Plane) SignBundle(ctx context.Context, target string, comps []bundle.Co
 	}
 	var res mgmtapi.BundleSignResult
 	err = p.commit(func(t *txn) error {
+		if err := t.guard(); err != nil {
+			return err
+		}
 		role, err := p.bundleRole(t.st, target)
 		if err != nil {
 			return err

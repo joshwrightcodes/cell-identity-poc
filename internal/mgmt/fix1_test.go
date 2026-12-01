@@ -351,7 +351,7 @@ func TestRestartDuringRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.restart(nil)
-	if r.status().RestoreActive || r.status().Signed != rev(2, 1) {
+	if r.status().RestoreActive || r.status().Signed != rev(1, 4) {
 		t.Fatalf("a key change leaves the restore active: %+v", r.status())
 	}
 }

@@ -243,6 +243,10 @@ func (r *rig) config() Config {
 		Now:     r.clk.Now,
 		Ticks:   func(time.Duration) <-chan time.Time { return r.ticks },
 		Log:     slog.New(slog.NewJSONHandler(r.logs, nil)),
+		// The rig counts envd as reported, so that a test signs without a report. A test of the
+		// first-report rule clears it through mod.
+		AssumeReport: true,
+		StatePath:    filepath.Join(r.dir, "state.json"),
 	}
 	if r.mod != nil {
 		r.mod(&cfg)
@@ -1584,12 +1588,13 @@ func TestIntentReAddAfterDrop(t *testing.T) {
 		}
 	}
 	check()
+	before := r.verifySpec().Revision
 	if _, err := r.plane.RotateKey(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	check()
-	if got := r.verifySpec().Revision; got != rev(2, 1) {
-		t.Fatalf("after rotation %v", got)
+	if got := r.verifySpec().Revision; got != next(before) {
+		t.Fatalf("after rotation %v, want %v", got, next(before))
 	}
 }
 
@@ -1653,7 +1658,7 @@ func TestKeySetGrowthStopsAtTheCap(t *testing.T) {
 	r.verifyRecord(cell1)
 }
 
-func TestRotateKeyNewEpoch(t *testing.T) {
+func TestRotateKeyNextCounter(t *testing.T) {
 	r := newRig(t)
 	r.mustBind(cell1, r.signers[cell1], mgmtapi.StatusBound)
 	r.mustBind(cell2, r.signers[cell2], mgmtapi.StatusBound)
@@ -1666,7 +1671,7 @@ func TestRotateKeyNewEpoch(t *testing.T) {
 		t.Fatal("public key")
 	}
 	s := r.verifySpec()
-	if s.Revision != rev(2, 1) || len(s.Cells) != 2 {
+	if s.Revision != rev(1, 4) || len(s.Cells) != 2 {
 		t.Fatalf("spec %+v", s)
 	}
 	if _, _, err := spec.Verify(r.plane.Spec().Spec, []ed25519.PublicKey{oldPub}); err == nil {
@@ -1674,12 +1679,12 @@ func TestRotateKeyNewEpoch(t *testing.T) {
 	}
 	for _, c := range []string{cell1, cell2} {
 		rc := r.verifyRecord(c)
-		if rc.Epoch != 2 || rc.Counter != 1 {
+		if rc.Epoch != 1 || rc.Counter != 4 {
 			t.Fatalf("record %s at %d/%d", c, rc.Epoch, rc.Counter)
 		}
 	}
 	st, _ := r.store.Load()
-	if len(st.History) != 1 || st.History[0].Revision != rev(2, 1) {
+	if len(st.History) != 1 || st.History[0].Revision != rev(1, 4) {
 		t.Fatalf("history %d entries", len(st.History))
 	}
 	onDisk, created, err := LoadOrCreateKey(filepath.Join(r.dir, "ed25519.key"))
@@ -1687,14 +1692,14 @@ func TestRotateKeyNewEpoch(t *testing.T) {
 		t.Fatalf("key on disk: %v %v", created, err)
 	}
 	r.restart(nil)
-	if r.verifySpec().Revision != rev(2, 1) {
+	if r.verifySpec().Revision != rev(1, 4) {
 		t.Fatal("restart after rotation")
 	}
-	// A later change continues in the new epoch.
+	// A later change continues at the next counter.
 	n := newSigner(t, "kid-n")
 	r.keys.set(cell1, "https://dev-cell-1.test", r.signers[cell1], n)
 	r.clk.Advance(61 * time.Second)
-	if resp := r.mustBind(cell1, n, mgmtapi.StatusKeysUpdated); resp.Record != rev(2, 2) {
+	if resp := r.mustBind(cell1, n, mgmtapi.StatusKeysUpdated); resp.Record != rev(1, 5) {
 		t.Fatalf("record %v", resp.Record)
 	}
 }
@@ -1711,10 +1716,10 @@ func TestKeyChangeOnDiskResigns(t *testing.T) {
 	if r.plane.PublicKey().Equal(oldPub) {
 		t.Fatal("the plane kept the old key")
 	}
-	if got := r.verifySpec().Revision; got != rev(2, 1) {
-		t.Fatalf("revision %v, want (2,1)", got)
+	if got := r.verifySpec().Revision; got != rev(1, 3) {
+		t.Fatalf("revision %v, want (1,3)", got)
 	}
-	if rc := r.verifyRecord(cell1); rc.Epoch != 2 || rc.Counter != 1 {
+	if rc := r.verifyRecord(cell1); rc.Epoch != 1 || rc.Counter != 3 {
 		t.Fatalf("record %+v", rc)
 	}
 	st, _ := r.store.Load()

@@ -91,7 +91,7 @@ func TestSignBundleVersionRises(t *testing.T) {
 	if _, err := r.plane.SignBundle(t.Context(), cell1, nil, 0, false, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Fatalf("empty set: %v", err)
 	}
-	// The counter survives a restart and the epoch of a rotation comes first.
+	// The counter survives a restart, and a rotation keeps the epoch.
 	r.restart(nil)
 	if res := r.signBundle(cell1, cellComps(), false); res.Version.Compare(last) <= 0 || res.Version.Counter != 4 {
 		t.Fatalf("after a restart %+v, last %+v", res.Version, last)
@@ -99,10 +99,10 @@ func TestSignBundleVersionRises(t *testing.T) {
 	if _, err := r.plane.RotateKey(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if res := r.signBundle(cell1, cellComps(), false); res.Version != (bundle.Version{Epoch: 2, Counter: 5}) {
+	if res := r.signBundle(cell1, cellComps(), false); res.Version != (bundle.Version{Epoch: 1, Counter: 5}) {
 		t.Fatalf("after a rotation %+v", res.Version)
 	}
-	if tb, _ := r.bundleOf(cell1).shown(); tb.Version != (bundle.Version{Epoch: 2, Counter: 5}) {
+	if tb, _ := r.bundleOf(cell1).shown(); tb.Version != (bundle.Version{Epoch: 1, Counter: 5}) {
 		t.Fatalf("state holds %+v", tb.Version)
 	}
 }

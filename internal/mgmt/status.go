@@ -40,7 +40,11 @@ type Status struct {
 	PendingRevokes     []PendingRevoke           `json:"pendingRevokes"`
 	Revocations        []mgmtapi.RevocationEvent `json:"revocations"`
 	StateBehindApplied bool                      `json:"stateBehindApplied"`
-	Cells              []CellStatus              `json:"cells"`
+	// Behind is true while the plane signs nothing: a reported version is above what it holds, or
+	// envd sent no report since the start. Marks names each compared pair.
+	Behind bool           `json:"behind"`
+	Marks  []mgmtapi.Mark `json:"marks"`
+	Cells  []CellStatus   `json:"cells"`
 	// Approvers is the version of the directory that the plane holds, and PendingApprovers the
 	// version of a proposal that waits for approvals. Both are absent when empty.
 	Approvers        bundle.Version `json:"approvers,omitzero"`
@@ -345,6 +349,8 @@ func (p *Plane) Status() Status {
 		}
 	}
 	s.KeySets, s.EnvdKeySets, s.EnvdEpoch = heldVersions(st), rep.keySets, rep.epoch
+	marks, _ := viewOf(p.marks(st))
+	s.Behind, s.Marks = marks.Behind, marks.Marks
 	if tb, ok := st.Bundles[p.cfg.Intent.ControlPlaneName()].shown(); ok {
 		s.PlaneBundle = &tb
 	}
