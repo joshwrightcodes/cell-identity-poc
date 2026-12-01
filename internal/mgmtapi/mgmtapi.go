@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 )
@@ -65,6 +66,12 @@ type StatusReport struct {
 	// LocalRevocations holds the envelope of each local revocation entry that envd holds, sorted by
 	// cell.
 	LocalRevocations []json.RawMessage `json:"localRevocations,omitempty"`
+	// KeySets is the version of the recovery key set that envd holds, and is absent while it holds none.
+	KeySets bundle.Version `json:"keySets,omitzero"`
+	// Epoch is the epoch of the statement that envd holds, and is absent while it is zero.
+	Epoch uint64 `json:"epoch,omitzero"`
+	// Revoked lists the cells that the held records of envd mark revoked.
+	Revoked []string `json:"revoked,omitempty"`
 }
 
 // The values of RevocationEvent.Kind.
@@ -174,3 +181,60 @@ func ReportsPath(env string) string { return "/v1/envs/" + url.PathEscape(env) +
 
 // StepPath is the path of one step on the host service.
 func StepPath(id string) string { return "/v1/steps/" + url.PathEscape(id) }
+
+// KeysetView is the held set of one key set class. Keys lists the member keys, Acked the names that
+// acknowledged the version, and Unacked the names of the ack set that did not.
+type KeysetView struct {
+	Version  bundle.Version  `json:"version"`
+	Envelope json.RawMessage `json:"envelope"`
+	Keys     []string        `json:"keys"`
+	Acked    []string        `json:"acked"`
+	Unacked  []string        `json:"unacked"`
+}
+
+// KeysetsView is the answer of the key set admin calls. Pending holds, for each class, the envelope
+// that waits for signatures, and Statement is the envelope of the current epoch statement.
+type KeysetsView struct {
+	Classes   map[string]KeysetView      `json:"classes"`
+	Epoch     uint64                     `json:"epoch"`
+	Statement json.RawMessage            `json:"statement,omitempty"`
+	Pending   map[string]json.RawMessage `json:"pending,omitempty"`
+}
+
+// EpochView is the answer of the epoch admin calls. Pending holds the proposed statement while it
+// waits for signatures, and Signed counts the valid signatures that it holds.
+type EpochView struct {
+	Epoch     uint64          `json:"epoch"`
+	Statement json.RawMessage `json:"statement,omitempty"`
+	Pending   json.RawMessage `json:"pending,omitempty"`
+	Signed    int             `json:"signed,omitempty"`
+}
+
+// Mark is one revision mark that the management plane keeps from a component. Held is the value
+// that the plane holds and Reported the value that the component reported.
+type Mark struct {
+	Name     string `json:"name"`
+	Held     string `json:"held"`
+	Reported string `json:"reported"`
+}
+
+// MarksView is the answer of the behind check. Behind is true while any mark is above the state of
+// the plane.
+type MarksView struct {
+	Behind bool   `json:"behind"`
+	Marks  []Mark `json:"marks"`
+}
+
+// HeldKeysView is the cluster keys that the management plane holds for one cell.
+type HeldKeysView struct {
+	Cell       string    `json:"cell"`
+	JWKSSHA256 string    `json:"jwksSHA256"`
+	Added      time.Time `json:"added"`
+	FetchedAt  time.Time `json:"fetchedAt"`
+}
+
+// BackupResult names the state backup that the management plane wrote and gives its size.
+type BackupResult struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}

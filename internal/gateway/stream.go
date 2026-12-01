@@ -88,6 +88,7 @@ type StreamConfig struct {
 type instruments struct {
 	refusals metric.Int64Counter
 	claims   metric.Int64Counter
+	frames   metric.Int64Counter
 }
 
 func newInstruments(m metric.Meter) *instruments {
@@ -96,7 +97,8 @@ func newInstruments(m metric.Meter) *instruments {
 	}
 	refusals, _ := m.Int64Counter("cellgw.refusals", metric.WithDescription("Refusals by reason"))
 	claims, _ := m.Int64Counter("cellgw.claims", metric.WithDescription("Claims that gave a lease, by cell"))
-	return &instruments{refusals: refusals, claims: claims}
+	frames, _ := m.Int64Counter("cellgw.record.frames.refused", metric.WithDescription("Record frames above the frame limit, by cell"))
+	return &instruments{refusals: refusals, claims: claims, frames: frames}
 }
 
 // cellAttr is the cell attribute of the gauges and counters.
@@ -607,10 +609,11 @@ type recordState struct {
 	digest string
 }
 
-// syncRecord sends the record frame of cell when the record carries an approver directory and its
-// digest differs from the one that the stream checked last. A digest that changes with a revision
+// syncRecord sends the record frame of cell when the record carries key sets or an approver
+// directory and its digest differs from the one that the stream checked last. A digest that changes with a revision
 // that falls or repeats, as after a key reset, sends too. A frame that would pass the frame limit
-// is skipped and logged, and the digest counts as checked. The record is read in full only when
+// is skipped, logged, counted and kept in the gateway status until a later frame of the cell fits.
+// The digest counts as checked. The record is read in full only when
 // its digest changes.
 func (h *StreamHandler) syncRecord(ctx context.Context, cell string, o out, rs *recordState) error {
 	d, found, err := h.st.recordDigest(ctx, cell)
@@ -623,12 +626,18 @@ func (h *StreamHandler) syncRecord(ctx context.Context, cell string, o out, rs *
 	}
 	rs.digest = d
 	if !ok {
+		h.st.clearFrameRefusal(cell)
 		return nil
 	}
 	err = o.send(gwapi.Frame{Type: gwapi.TypeRecord, Envelope: json.RawMessage(env)})
 	if errors.Is(err, gwapi.ErrFrameTooLarge) {
 		h.log.WarnContext(ctx, "record_frame_skipped", "cell", cell, "epoch", rev.Epoch, "counter", rev.Counter, "bytes", len(env), "limit", gwapi.MaxFrame)
+		h.ins.frames.Add(ctx, 1, metric.WithAttributes(cellAttr(cell)))
+		h.st.noteFrameRefusal(cell, mgmtapi.FrameRefusal{At: h.st.now(), Revision: rev, Bytes: len(env)})
 		return nil
+	}
+	if err == nil {
+		h.st.clearFrameRefusal(cell)
 	}
 	return err
 }

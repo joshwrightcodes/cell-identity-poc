@@ -117,6 +117,7 @@ var Catalogue = []Metric{
 	own("cellgw.claims", KindCounter, "", ClusterControlPlane),
 	own("cellgw.outbox.items", KindGauge, "", ClusterControlPlane),
 	own("cellgw.queue.depth", KindGauge, "", ClusterControlPlane),
+	own("cellgw.record.frames.refused", KindCounter, "", ClusterControlPlane),
 	own("cellgw.refusals", KindCounter, "", ClusterControlPlane),
 	own("cellgw.revocations.overlay", KindGauge, "", ClusterControlPlane),
 	own("cellgw.streams", KindGauge, "", ClusterControlPlane),

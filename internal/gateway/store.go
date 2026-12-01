@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,10 @@ type Store struct {
 	// failure is the last store failure that a handler noted. Stats reports it once and clears it.
 	failMu  sync.Mutex
 	failure string
+
+	// frameRefused holds the record frames that passed the frame limit, by cell.
+	frameMu      sync.Mutex
+	frameRefused map[string]mgmtapi.FrameRefusal
 
 	maxItems, maxBytes, perCell, perCellBytes, maxBinds int
 }
@@ -268,6 +273,23 @@ func (s *Store) NoteFailure(what string, err error) {
 	s.failMu.Unlock()
 }
 
+// noteFrameRefusal keeps the record frame of cell that the gateway did not send.
+func (s *Store) noteFrameRefusal(cell string, r mgmtapi.FrameRefusal) {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	if s.frameRefused == nil {
+		s.frameRefused = map[string]mgmtapi.FrameRefusal{}
+	}
+	s.frameRefused[cell] = r
+}
+
+// clearFrameRefusal drops the refusal of cell after a frame of the cell fits.
+func (s *Store) clearFrameRefusal(cell string) {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	delete(s.frameRefused, cell)
+}
+
 func (s *Store) takeFailure() string {
 	s.failMu.Lock()
 	defer s.failMu.Unlock()
@@ -342,6 +364,11 @@ func (s *Store) Stats(ctx context.Context) (mgmtapi.GatewayStatus, error) {
 	})
 	if err == nil {
 		st.StoreError = s.takeFailure()
+		s.frameMu.Lock()
+		if len(s.frameRefused) > 0 {
+			st.RecordFramesRefused = maps.Clone(s.frameRefused)
+		}
+		s.frameMu.Unlock()
 	}
 	return st, err
 }

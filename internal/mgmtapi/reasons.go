@@ -47,6 +47,14 @@ const (
 	ReasonApproversExist   = "approvers_exist"
 	ReasonApproversInvalid = "approvers_invalid"
 	ReasonTooManyApprovals = "too_many_approvals"
+
+	// The reasons of the key sets and the epoch statements.
+	ReasonKeysetInvalid   = "keyset_invalid"
+	ReasonEpochUnproven   = "epoch_unproven"
+	ReasonNotAcknowledged = "not_acknowledged"
+	ReasonStateBehind     = "state_behind"
+	ReasonQuorum          = "quorum"
+	ReasonKeysHeld        = "keys_held"
 )
 
 // The values of ItemOutcome.Outcome. The reason of an item outcome reuses the detail reasons above.

@@ -85,6 +85,9 @@ type Spec struct {
 	Retired  []Retired   `json:"retired"`
 	Steps    []StepEntry `json:"steps,omitempty"`
 	Closed   []string    `json:"closed,omitempty"`
+	// EpochProof is the envelope of the statement of the current epoch, and is absent while no
+	// statement exists.
+	EpochProof json.RawMessage `json:"epochProof,omitempty"`
 }
 
 // Sign returns a DSSE envelope that holds the spec signed with key. It runs Validate first, so it
