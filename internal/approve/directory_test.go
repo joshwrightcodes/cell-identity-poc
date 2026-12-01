@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -595,6 +596,24 @@ func TestDirectoryQuorumChange(t *testing.T) {
 			}
 		})
 	}
+	t.Run("recovery_ids_without_prefix", func(t *testing.T) {
+		keys := map[string]ed25519.PublicKey{"other-1": recPub["recovery-1"], "other-2": recPub["recovery-2"], "other-3": recPub["recovery-3"]}
+		env := mustSign(t, next(h), "other-1", rec["recovery-1"])
+		env = add(t, env, "other-2", rec["recovery-2"])
+		env = add(t, env, "other-3", rec["recovery-3"])
+		if _, _, err := Adopt(h, env, "dev", Signers{Recovery: keys}); RefusalDetail(err) != DetailSigners {
+			t.Errorf("err %v", err)
+		}
+	})
+	t.Run("recovery_ids_share_a_key", func(t *testing.T) {
+		keys := maps.Clone(recPub)
+		keys["recovery-3"] = keys["recovery-2"]
+		env := signAll(t, next(h), "recovery-1", "recovery-2")
+		env = add(t, env, "recovery-3", rec["recovery-2"])
+		if _, _, err := Adopt(h, env, "dev", Signers{Recovery: keys}); RefusalDetail(err) != DetailSigners {
+			t.Errorf("err %v", err)
+		}
+	})
 	t.Run("recovery_keys_not_held", func(t *testing.T) {
 		env := signAll(t, next(h), "recovery-1", "recovery-2", "recovery-3")
 		if _, _, err := Adopt(h, env, "dev", Signers{MgmtKeys: mgmtKeys}); RefusalDetail(err) != DetailSigners {
@@ -635,6 +654,14 @@ func TestDirectoryRemovalByTwo(t *testing.T) {
 		{"add_by_two_refused", next(h), false},
 		{"role_change_by_two_refused", withDir(roleChange), false},
 		{"no_change_by_two_refused", withDir(nil), false},
+		{"remove_and_rekey_refused", withDir(func(d *Directory) {
+			d.Approvers[1].PublicKey = pub(key(77))
+			d.Approvers = d.Approvers[:2]
+		}), false},
+		{"remove_and_rerole_refused", withDir(func(d *Directory) {
+			d.Approvers[1].Roles = []string{RolePlatform, RoleApp}
+			d.Approvers = d.Approvers[:2]
+		}), false},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
@@ -650,6 +677,29 @@ func TestDirectoryRemovalByTwo(t *testing.T) {
 			}
 		})
 	}
+	t.Run("two_app_approvers_refused", func(t *testing.T) {
+		keyD := key(4)
+		d := h.Directory
+		d.Version.Counter++
+		d.PreviousSHA256 = h.PayloadSHA256
+		d.Approvers = append(slices.Clone(d.Approvers), Approver{ID: "approver-d", Roles: []string{RoleApp}, PublicKey: pub(keyD)})
+		with, _, err := Adopt(h, signAll(t, d, KeyIDMgmt, "approver-a", "approver-b"), "dev", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rm := with.Directory
+		rm.Version.Counter++
+		rm.PreviousSHA256 = with.PayloadSHA256
+		rm.Approvers = []Approver{rm.Approvers[0], rm.Approvers[2], rm.Approvers[3]}
+		env := add(t, mustSign(t, rm, "approver-c", keyC), "approver-d", keyD)
+		if _, changed, err := Adopt(&with, env, "dev", s); changed || RefusalDetail(err) != DetailSigners {
+			t.Errorf("changed %v err %v", changed, err)
+		}
+		okEnv := add(t, mustSign(t, rm, "approver-a", keyA), "approver-c", keyC)
+		if _, changed, err := Adopt(&with, okEnv, "dev", s); !changed || err != nil {
+			t.Errorf("platform signer: changed %v err %v", changed, err)
+		}
+	})
 	t.Run("one_approver_refused", func(t *testing.T) {
 		if _, _, err := Adopt(h, signAll(t, withDir(remove), "approver-a"), "dev", s); RefusalDetail(err) != DetailSigners {
 			t.Errorf("err %v", err)

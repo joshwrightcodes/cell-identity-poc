@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
@@ -59,7 +60,6 @@ const (
 	recoveryKeys      = 5
 	maxSetKeys        = 2
 	quorum            = 3
-	recoveryPrefix    = "recovery-"
 	idHexLen          = 16
 )
 
@@ -222,7 +222,7 @@ func (s Set) checkKey(i int, k Key) error {
 	if err != nil {
 		return refuse(DetailShape, "%s set: key %q: %v", s.Class, k.ID, err)
 	}
-	want := recoveryPrefix + strconv.Itoa(i+1)
+	want := approve.KeyIDRecoveryPrefix + strconv.Itoa(i+1)
 	if s.Class == ClassMgmtKeys {
 		want = MgmtKeyID(pub)
 	}

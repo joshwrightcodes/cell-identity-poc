@@ -311,14 +311,20 @@ type Signers struct {
 	Epoch    uint64
 }
 
-// recoverySigners returns how many distinct recovery keys signed body.
+// recoverySigners returns how many distinct recovery keys signed body. A keyid counts once, only
+// with the prefix of a recovery keyid, and a key counts once under any keyid.
 func (s Signers) recoverySigners(body []byte, sigs []record.Signature) int {
 	var ids []string
+	var keys []ed25519.PublicKey
 	for _, g := range sigs {
 		k, ok := s.Recovery[g.KeyID]
-		if ok && !slices.Contains(ids, g.KeyID) && record.VerifySignature(DirectoryPayloadType, body, g, k) {
-			ids = append(ids, g.KeyID)
+		if !ok || !strings.HasPrefix(g.KeyID, KeyIDRecoveryPrefix) || slices.Contains(ids, g.KeyID) {
+			continue
 		}
+		if slices.ContainsFunc(keys, func(o ed25519.PublicKey) bool { return o.Equal(k) }) || !record.VerifySignature(DirectoryPayloadType, body, g, k) {
+			continue
+		}
+		ids, keys = append(ids, g.KeyID), append(keys, k)
 	}
 	return len(ids)
 }
@@ -358,7 +364,8 @@ func onlyRemoves(cur, next Directory) bool {
 // of three signer groups passes the change. The first is a signature of mgmtd under s.MgmtKeys and
 // two distinct approvers of the held directory. The second is three distinct recovery keys of
 // s.Recovery. The third is two approvers alone, for a change that only removes approvers. No
-// approver key may be a key of mgmtd. It returns the new directory and true when it changed. The
+// approver key may be a key of mgmtd. The rule that a platform approver of the held directory must
+// sign a change of platform approvers binds the first and third groups, and not the second. It returns the new directory and true when it changed. The
 // same payload as the held one returns held and false with no error. A nil held refuses with detail
 // unpinned. The error carries a RefusalDetail.
 func Adopt(held *Held, envelope []byte, env string, s Signers) (Held, bool, error) {

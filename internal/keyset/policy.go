@@ -3,7 +3,6 @@ package keyset
 import (
 	"bytes"
 	"crypto/ed25519"
-	"strings"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -195,7 +194,7 @@ func checkPlanned(held *Held, body []byte, sigs []record.Signature, t Trust) err
 	}
 	seen := map[string]bool{}
 	for _, s := range sigs {
-		if !approve.IsApproverKeyID(s.KeyID) || strings.HasPrefix(s.KeyID, recoveryPrefix) || seen[s.KeyID] {
+		if !approve.IsApproverKeyID(s.KeyID) || seen[s.KeyID] {
 			continue
 		}
 		for _, a := range t.Directory.Directory.Approvers {
