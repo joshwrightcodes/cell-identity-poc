@@ -392,7 +392,13 @@ func PublishApprovers(ctx context.Context, c kubernetes.Interface, namespace, na
 	if len(envelope) == 0 {
 		return errors.New("directory envelope is empty")
 	}
-	want := map[string]string{approversKey: string(envelope)}
+	return publishConfigMap(ctx, c, namespace, name, map[string]string{approversKey: string(envelope)})
+}
+
+// publishConfigMap creates or repairs ConfigMap name in namespace so that its data holds exactly
+// want. The ConfigMap carries the two shared labels, and each write sets the field manager mgmtd.
+// A ConfigMap that is already right is not written.
+func publishConfigMap(ctx context.Context, c kubernetes.Interface, namespace, name string, want map[string]string) error {
 	cms := c.CoreV1().ConfigMaps(namespace)
 	cm, err := cms.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -423,6 +429,23 @@ func PublishApprovers(ctx context.Context, c kubernetes.Interface, namespace, na
 		return fmt.Errorf("update ConfigMap %s/%s: %w", namespace, name, err)
 	}
 	return nil
+}
+
+// PublishKeysets creates or repairs ConfigMap name in namespace so that its data holds one key
+// <class>.json for each envelope and no other key. The cells pin these envelopes when they start
+// from a render.
+func PublishKeysets(ctx context.Context, c kubernetes.Interface, namespace, name string, envelopes map[string][]byte) error {
+	if len(envelopes) == 0 {
+		return errors.New("no key set envelope")
+	}
+	want := make(map[string]string, len(envelopes))
+	for class, env := range envelopes {
+		if len(env) == 0 {
+			return fmt.Errorf("envelope of class %q is empty", class)
+		}
+		want[class+".json"] = string(env)
+	}
+	return publishConfigMap(ctx, c, namespace, name, want)
 }
 
 // approversPublisher keeps the newest directory envelope that the plane adopted. set never blocks,
@@ -481,6 +504,87 @@ func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, na
 				}
 				if msg != lastErr {
 					log.Warn("approvers_publish_failed", "error", msg, "retry_in", wait.String())
+				}
+				lastErr = msg
+				next = wait + time.Duration(rand.Int64N(int64(wait)/4+1))
+				if wait *= 2; wait > maxPublishBackoff {
+					wait = maxPublishBackoff
+				}
+			}
+		}
+		timer := time.NewTimer(next)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-p.wake:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}
+
+// keysetsPublisher keeps the newest envelope of each key set class that the plane adopted. set never
+// blocks, so it can run in the callback of the plane. It writes nothing while the plane holds no
+// key set.
+type keysetsPublisher struct {
+	mu        sync.Mutex
+	envelopes map[string][]byte
+	wake      chan struct{}
+}
+
+func newKeysetsPublisher() *keysetsPublisher {
+	return &keysetsPublisher{wake: make(chan struct{}, 1)}
+}
+
+// set stores a copy of the envelopes and wakes the publisher.
+func (p *keysetsPublisher) set(envelopes map[string][]byte) {
+	cp := make(map[string][]byte, len(envelopes))
+	for class, env := range envelopes {
+		cp[class] = slices.Clone(env)
+	}
+	p.mu.Lock()
+	p.envelopes = cp
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *keysetsPublisher) latest() map[string][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.envelopes
+}
+
+// run writes the newest envelopes until ctx ends, and writes them again after each resync interval,
+// so that a ConfigMap that someone changed is repaired. A failed write waits backoff, doubling up to
+// 30 s, with jitter. The log gets one line when the error changes and one when the write recovers.
+func (p *keysetsPublisher) run(ctx context.Context, c kubernetes.Interface, namespace, name string, log *slog.Logger, backoff, resync time.Duration) {
+	wait, lastErr, published := backoff, "", false
+	for {
+		next := resync
+		if envs := p.latest(); len(envs) > 0 {
+			actx, cancel := context.WithTimeout(ctx, registryAttempt)
+			err := PublishKeysets(actx, c, namespace, name, envs)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			switch {
+			case err == nil:
+				if lastErr != "" || !published {
+					log.Info("keysets_published", "namespace", namespace, "name", name)
+				}
+				lastErr, published, wait = "", true, backoff
+			default:
+				msg := err.Error()
+				if len(msg) > registryMaxError {
+					msg = msg[:registryMaxError]
+				}
+				if msg != lastErr {
+					log.Warn("keysets_publish_failed", "error", msg, "retry_in", wait.String())
 				}
 				lastErr = msg
 				next = wait + time.Duration(rand.Int64N(int64(wait)/4+1))

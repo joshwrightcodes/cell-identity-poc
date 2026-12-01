@@ -63,6 +63,9 @@ type Config struct {
 	// OnApprovers is called with the envelope of the held approver directory after each adoption and
 	// once after NewPlane while the plane holds a directory. It must not block.
 	OnApprovers func(envelope []byte)
+	// OnKeysets is called with the newest adopted envelope of each class after each adoption and once
+	// after NewPlane while the plane holds a key set. It must not block.
+	OnKeysets func(envelopes map[string][]byte)
 	// SpecPushState returns the time and the error of the last spec push to the host service. A nil
 	// func leaves both empty in the status.
 	SpecPushState func() (time.Time, string)
@@ -139,6 +142,7 @@ type Plane struct {
 
 	bindResults, checkResults, reportItems, retryUnknownKID metric.Int64Counter
 	cellsValid, cellState                                   metric.Int64ObservableGauge
+	keysetsVersion, keysetsUnacked                          metric.Int64ObservableGauge
 }
 
 // NewPlane loads the key and the state, signs the first spec of a fresh store, re-signs after a key
@@ -189,6 +193,15 @@ func NewPlane(cfg Config) (*Plane, error) {
 		return nil, err
 	}
 	var gerr error
+	if p.keysetsVersion, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.keysets.version"); gerr != nil {
+		return nil, gerr
+	}
+	if p.keysetsUnacked, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.keysets.unacked"); gerr != nil {
+		return nil, gerr
+	}
+	if _, gerr = cfg.Meter.RegisterCallback(p.observeKeysets, p.keysetsVersion, p.keysetsUnacked); gerr != nil {
+		return nil, gerr
+	}
 	if p.cellsValid, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.cells.valid"); gerr != nil {
 		return nil, gerr
 	}
@@ -248,6 +261,7 @@ func NewPlane(cfg Config) (*Plane, error) {
 	p.notifyRecords()
 	p.notifySpec()
 	p.notifyApprovers()
+	p.notifyKeysets()
 	return p, nil
 }
 

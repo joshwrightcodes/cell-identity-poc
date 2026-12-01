@@ -47,6 +47,11 @@ type Status struct {
 	PendingApprovers bundle.Version `json:"pendingApprovers,omitzero"`
 	// ApproversAdoptedAt is the time of the last adoption, and is absent with no directory.
 	ApproversAdoptedAt time.Time `json:"approversAdoptedAt,omitzero"`
+	// KeySets is the held version of each key set class, and is absent while the plane holds none.
+	// EnvdKeySets and EnvdEpoch are the recovery set version and the epoch that envd reported.
+	KeySets     map[string]bundle.Version `json:"keySets,omitempty"`
+	EnvdKeySets bundle.Version            `json:"envdKeySets,omitzero"`
+	EnvdEpoch   uint64                    `json:"envdEpoch,omitzero"`
 
 	// Gateway is the last gateway status that envd reported. DroppedAt is the time that the dropped
 	// count last rose, and EpochChangedAt the time that the queue epoch last changed. StagedKey is
@@ -106,6 +111,9 @@ type CellStatus struct {
 	BundleStatus *op.BundleStatus      `json:"bundleStatus,omitempty"`
 	// Approvers is the version of the directory that the cell reported, and is absent when it holds none.
 	Approvers bundle.Version `json:"approvers,omitzero"`
+	// KeySets is the version of each key set class that the cell reported, and Epoch its epoch.
+	KeySets map[string]bundle.Version `json:"keySets,omitempty"`
+	Epoch   uint64                    `json:"epoch,omitzero"`
 
 	Requested    bool      `json:"requested"`
 	RequestedAt  time.Time `json:"requestedAt,omitzero"`
@@ -134,6 +142,12 @@ type reports struct {
 	behindLogged bool
 
 	planeBundle *op.BundleStatus
+
+	// keySets, epoch and revoked are the recovery set version, the epoch and the revoked cells
+	// that the last report of envd named.
+	keySets bundle.Version
+	epoch   uint64
+	revoked []string
 
 	gateway        *mgmtapi.GatewayStatus
 	gatewayAt      time.Time
@@ -191,6 +205,7 @@ func (p *Plane) Report(r mgmtapi.StatusReport) {
 		p.rep.appliedAt = now
 	}
 	p.rep.applied, p.rep.lastReportAt, p.rep.storeError = r.Applied, now, r.StoreError
+	p.rep.keySets, p.rep.epoch, p.rep.revoked = r.KeySets, r.Epoch, slices.Clone(r.Revoked)
 	p.rep.refusal = nil
 	if r.LastRefusal != nil {
 		cp := *r.LastRefusal
@@ -329,6 +344,7 @@ func (p *Plane) Status() Status {
 			s.PendingApprovers = h.Directory.Version
 		}
 	}
+	s.KeySets, s.EnvdKeySets, s.EnvdEpoch = heldVersions(st), rep.keySets, rep.epoch
 	if tb, ok := st.Bundles[p.cfg.Intent.ControlPlaneName()].shown(); ok {
 		s.PlaneBundle = &tb
 	}

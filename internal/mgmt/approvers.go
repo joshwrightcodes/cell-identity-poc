@@ -6,16 +6,22 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
 // needApprovals is the count of distinct approvers of the held directory that adopt a proposal.
-const needApprovals = 2
+// needRecovery is the count of distinct held recovery keys that adopt it alone.
+const (
+	needApprovals = 2
+	needRecovery  = 3
+)
 
 // Details of an approvers_invalid refusal that no directory rule produces.
 const (
@@ -417,8 +423,9 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 		if err != nil {
 			return err
 		}
-		idx := slices.IndexFunc(cur.Directory.Approvers, func(a approve.Approver) bool { return a.ID == id })
-		if idx < 0 {
+		tr := t.st.trust()
+		pub, ok := directorySigner(cur.Directory, tr, id)
+		if !ok {
 			return refuse(mgmtapi.ReasonApproversInvalid, detailUnknown)
 		}
 		pending := t.st.Approvers.Pending
@@ -433,7 +440,7 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 			return refuse(mgmtapi.ReasonApproversInvalid, detailPayload)
 		}
 		i := slices.IndexFunc(sigs, func(s record.Signature) bool { return s.KeyID == id })
-		if i < 0 || !record.VerifySignature(approve.DirectoryPayloadType, body, sigs[i], cur.Directory.Approvers[idx].PublicKey) {
+		if i < 0 || !record.VerifySignature(approve.DirectoryPayloadType, body, sigs[i], pub) {
 			return refuse(mgmtapi.ReasonApproversInvalid, detailSignature)
 		}
 		merged := pending
@@ -446,7 +453,7 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 		if err != nil {
 			return invalidDirectory(err)
 		}
-		if countApprovers(cur.Directory, body, msigs) < needApprovals {
+		if countApprovers(cur.Directory, body, msigs) < needApprovals && countRecovery(tr, body, msigs) < needRecovery {
 			if !bytes.Equal(merged, pending) {
 				a := *t.st.Approvers
 				a.Pending = merged
@@ -455,7 +462,7 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 			}
 			return nil
 		}
-		h, changed, err := approve.Adopt(&cur, merged, p.cfg.Intent.Env, approve.Signers{MgmtKeys: []ed25519.PublicKey{t.key.Public().(ed25519.PublicKey)}})
+		h, changed, err := approve.Adopt(&cur, merged, p.cfg.Intent.Env, t.st.signers(t.key))
 		if err != nil {
 			return invalidDirectory(err)
 		}
@@ -473,6 +480,38 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 	}
 	view, _ := p.Approvers()
 	return view, nil
+}
+
+// directorySigner returns the key that may sign a directory change under id: an approver of the
+// held directory, or a key of the held recovery set under its recovery-<n> ID.
+func directorySigner(dir approve.Directory, tr keyset.Trust, id string) (ed25519.PublicKey, bool) {
+	if !approve.IsApproverKeyID(id) {
+		if tr.Recovery == nil || !strings.HasPrefix(id, approve.KeyIDRecoveryPrefix) {
+			return nil, false
+		}
+		k, ok := keyset.RecoveryKeys(*tr.Recovery)[id]
+		return k, ok
+	}
+	i := slices.IndexFunc(dir.Approvers, func(a approve.Approver) bool { return a.ID == id })
+	if i < 0 {
+		return nil, false
+	}
+	return dir.Approvers[i].PublicKey, true
+}
+
+// countRecovery counts the distinct held recovery keys with a valid signature over body.
+func countRecovery(tr keyset.Trust, body []byte, sigs []record.Signature) int {
+	if tr.Recovery == nil {
+		return 0
+	}
+	keys := keyset.RecoveryKeys(*tr.Recovery)
+	seen := map[string]bool{}
+	for _, s := range sigs {
+		if k, ok := keys[s.KeyID]; ok && record.VerifySignature(approve.DirectoryPayloadType, body, s, k) {
+			seen[s.KeyID] = true
+		}
+	}
+	return len(seen)
 }
 
 // countApprovers counts the distinct approvers of dir with a valid signature over body.

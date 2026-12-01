@@ -31,6 +31,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/connlimit"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/lograte"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -306,6 +307,12 @@ func NewAdminHandler(p *Plane, publish func(context.Context, ed25519.PublicKey) 
 	mux.HandleFunc("POST /approvers/propose", h.approversPropose)
 	mux.HandleFunc("POST /approvers/approve/{id}", h.approversApprove)
 	mux.HandleFunc("POST /approvers/restore", h.approversRestore)
+	mux.HandleFunc("GET /keysets", h.keysetsGet)
+	mux.HandleFunc("POST /keysets/init", h.keysetsInit)
+	mux.HandleFunc("POST /keysets/restore", h.keysetsRestore)
+	mux.HandleFunc("POST /keysets/{class}/propose", h.keysetsPropose)
+	mux.HandleFunc("POST /keysets/{class}/sign/{id}", h.keysetsSign)
+	mux.HandleFunc("POST /keysets/{class}/serve", h.keysetsServe)
 	return cleanPathOnly(mux)
 }
 
@@ -348,7 +355,7 @@ func refusalStatus(status int, out map[string]any, err error) (int, map[string]a
 	if reason := ReasonOf(err); reason != "" {
 		out["reason"] = reason
 		switch reason {
-		case mgmtapi.ReasonConflict, mgmtapi.ReasonApproversExist, mgmtapi.ReasonBundleOpen, mgmtapi.ReasonNotConnected, mgmtapi.ReasonNotRevoked,
+		case mgmtapi.ReasonConflict, mgmtapi.ReasonNotAcknowledged, mgmtapi.ReasonApproversExist, mgmtapi.ReasonBundleOpen, mgmtapi.ReasonNotConnected, mgmtapi.ReasonNotRevoked,
 			mgmtapi.ReasonOverlayHeld, mgmtapi.ReasonRestorePastRevocation:
 			status = http.StatusConflict
 		case mgmtapi.ReasonCellUnknown:
@@ -1118,4 +1125,144 @@ func NewServers(api http.Handler, apiTLS *tls.Config) *http.Server {
 		ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
 		MaxHeaderBytes: maxHeaderBytes, ConnContext: connContext,
 	}
+}
+
+// maxKeysetsBody bounds the body of a key set route: up to twelve envelopes of at most
+// keyset.MaxEnvelopeBytes each, with the framing of the request.
+const maxKeysetsBody = 256 << 10
+
+func (h *adminHandler) keysetsGet(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.p.Keysets())
+}
+
+// keysetsBody reads the body of a key set route. It writes the refusal and returns false when the
+// query holds a key outside allowed or the body is unreadable.
+func keysetsBody(w http.ResponseWriter, r *http.Request, allowed ...string) ([]byte, bool) {
+	for k, v := range r.URL.Query() {
+		if !slices.Contains(allowed, k) || len(v) != 1 || v[0] != "1" {
+			badRequest(w, "query_invalid")
+			return nil, false
+		}
+	}
+	body, bad := readBodyLimit(w, r, maxKeysetsBody)
+	if bad != "" {
+		badRequest(w, bad)
+		return nil, false
+	}
+	return body, true
+}
+
+func (h *adminHandler) keysetsInit(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r)
+	if !ok {
+		return
+	}
+	var req mgmtapi.KeysetsInit
+	if record.DecodeStrict(body, &req) != nil {
+		badRequest(w, "body_invalid")
+		return
+	}
+	genesis := make(map[string][]byte, len(req.Genesis))
+	for class, env := range req.Genesis {
+		genesis[class] = env
+	}
+	pop := make([][]byte, len(req.Pop))
+	for i, p := range req.Pop {
+		pop[i] = p
+	}
+	if err := h.p.InitKeysets(r.Context(), genesis, pop); err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.p.Keysets())
+}
+
+func (h *adminHandler) keysetsRestore(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r)
+	if !ok {
+		return
+	}
+	var req []json.RawMessage
+	if record.DecodeStrict(body, &req) != nil || len(req) == 0 || len(req) > 3*keyset.MaxChain {
+		badRequest(w, "body_invalid")
+		return
+	}
+	envelopes := make([][]byte, len(req))
+	for i, e := range req {
+		envelopes[i] = e
+	}
+	if err := h.p.RestoreKeysets(r.Context(), envelopes); err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.p.Keysets())
+}
+
+// keysetsPropose reads the set as JSON. The query planned=1 picks the planned rule of a mgmt-keys
+// change, and emergency=1 skips the change gate for a change that the quorum signs.
+func (h *adminHandler) keysetsPropose(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r, "planned", "emergency")
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	if q.Has("planned") && q.Has("emergency") {
+		badRequest(w, "query_invalid")
+		return
+	}
+	var next keyset.Set
+	if record.DecodeStrict(body, &next) != nil {
+		badRequest(w, "body_invalid")
+		return
+	}
+	if next.Class != r.PathValue("class") {
+		adminError(w, refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailClass))
+		return
+	}
+	mode := keyset.Quorum
+	if q.Has("planned") {
+		mode = keyset.Planned
+	}
+	view, err := h.p.ProposeKeyset(r.Context(), next, mode, q.Has("emergency"))
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (h *adminHandler) keysetsSign(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r)
+	if !ok {
+		return
+	}
+	var req mgmtapi.KeysetSign
+	if record.DecodeStrict(body, &req) != nil {
+		badRequest(w, "body_invalid")
+		return
+	}
+	view, err := h.p.SignKeyset(r.Context(), r.PathValue("class"), r.PathValue("id"), req.Signature)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// keysetsServe needs the query force=1, because the call puts an envelope into every record with
+// no check.
+func (h *adminHandler) keysetsServe(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r, "force")
+	if !ok {
+		return
+	}
+	if !r.URL.Query().Has("force") {
+		badRequest(w, "query_invalid")
+		return
+	}
+	if err := h.p.ServeKeyset(r.Context(), r.PathValue("class"), body); err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.p.Keysets())
 }

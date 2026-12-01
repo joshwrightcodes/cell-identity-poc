@@ -29,6 +29,11 @@ type txn struct {
 	dirty   bool
 	after   []func()
 	onFail  []func()
+	// ksField and ksProof are the key set chains and the epoch proof that signCell puts into a
+	// record. ksReady is false until the first record of the change computes them.
+	ksReady bool
+	ksField []json.RawMessage
+	ksProof json.RawMessage
 }
 
 func (p *Plane) commit(fn func(*txn) error) error {
@@ -165,15 +170,18 @@ func (t *txn) signCell(name string) error {
 	if ic, ok := t.p.cellIn(t.st, name); ok {
 		cs.Subjects = sortedSubjects(ic.Subjects)
 	}
-	// A record carries the chain of directories. It drops the oldest envelope while the record is
-	// too large, and keeps the newest.
+	// A record carries the chain of directories and the chains of key sets. It drops the oldest
+	// directory envelope while the record is too large, and keeps the newest. The key set chains
+	// stay whole, because a cell needs each envelope that it has not acknowledged.
 	chain := t.chain()
+	keySets, epochProof := t.keysetFields()
 	var env []byte
 	var err error
 	for {
 		env, err = record.Sign(record.Cell{
 			Name: name, Env: t.p.cfg.Intent.Env, Issuer: cs.Issuer, JWKS: cs.JWKS, Subjects: cs.Subjects,
 			Revoked: cs.Revoked, Epoch: t.rev.Epoch, Counter: t.rev.Counter, Approvers: chainField(chain),
+			KeySets: keySets, EpochProof: epochProof,
 		}, t.key)
 		if err != nil {
 			return err

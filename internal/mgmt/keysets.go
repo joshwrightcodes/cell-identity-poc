@@ -1,0 +1,640 @@
+package mgmt
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"slices"
+	"strings"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
+)
+
+// Details of a refusal that no key set rule produces.
+const (
+	detailKeysetsExist = "keysets_exist"
+	detailNoSet        = "no_set"
+	detailNoPendingSet = "no_pending"
+)
+
+// ackEnvd is the name that the acknowledgement of envd carries. Only the recovery class has it.
+const ackEnvd = "envd"
+
+// The ways that the plane adopts a key set, for the log.
+const (
+	keysetViaInit    = "init"
+	keysetViaSigned  = "signed"
+	keysetViaRestore = "restored"
+)
+
+func invalidKeyset(err error) error {
+	return refuse(mgmtapi.ReasonKeysetInvalid, keyset.Detail(err))
+}
+
+func knownClass(class string) bool {
+	return class == keyset.ClassRecovery || class == keyset.ClassMgmtKeys || class == keyset.ClassEnvRoots
+}
+
+// heldKeyset returns the held set of a class, and false while the plane holds none.
+func (s *State) heldKeyset(class string) (keyset.Held, bool) {
+	ks := s.KeySets[class]
+	if ks == nil || len(ks.Envelopes) == 0 {
+		return keyset.Held{}, false
+	}
+	h, _, err := keyset.Parse(ks.Envelopes[len(ks.Envelopes)-1])
+	return h, err == nil
+}
+
+// heldVersions returns the version of each held class, and nil while the plane holds none.
+func heldVersions(s *State) map[string]bundle.Version {
+	var out map[string]bundle.Version
+	for class := range s.KeySets {
+		if h, ok := s.heldKeyset(class); ok {
+			if out == nil {
+				out = map[string]bundle.Version{}
+			}
+			out[class] = h.Set.Version
+		}
+	}
+	return out
+}
+
+// trust returns what the plane knows when it checks the signers of a change: the held recovery set,
+// the held directory, and the held epoch statement with its epoch.
+func (s *State) trust() keyset.Trust {
+	var tr keyset.Trust
+	if h, ok := s.heldKeyset(keyset.ClassRecovery); ok {
+		tr.Recovery = &h
+	}
+	if s.Approvers != nil {
+		if d, _, err := approve.ParseDirectory(s.Approvers.Envelope); err == nil {
+			tr.Directory = &d
+		}
+	}
+	if tr.Recovery != nil && len(s.Epoch) > 0 {
+		if st, err := keyset.ParseStatement(s.Epoch, tr.Recovery.Set.Env, *tr.Recovery); err == nil {
+			tr.Epoch, tr.Statement = st.Epoch, s.Epoch
+		}
+	}
+	return tr
+}
+
+// signers returns the keys that sign a directory change: the key of the plane, the held recovery
+// keys and the epoch of the held statement.
+func (s *State) signers(key ed25519.PrivateKey) approve.Signers {
+	tr := s.trust()
+	sg := approve.Signers{MgmtKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, Epoch: tr.Epoch}
+	if tr.Recovery != nil {
+		sg.Recovery = keyset.RecoveryKeys(*tr.Recovery)
+	}
+	return sg
+}
+
+// ackMember is one member of an ack set and the version of the class that it reported.
+type ackMember struct {
+	name string
+	at   bundle.Version
+}
+
+// ackSet returns the members that must acknowledge a version of class: each bound cell of the
+// intent that is not retired and not revoked, and envd for the recovery class. A member
+// acknowledges a version when its last status reports it.
+func (p *Plane) ackSet(st *State, class string) []ackMember {
+	p.rmu.Lock()
+	defer p.rmu.Unlock()
+	var out []ackMember
+	for _, name := range sortedKeys(st.Cells) {
+		if _, retired := st.Retired[name]; retired || st.Cells[name].Revoked {
+			continue
+		}
+		if _, in := p.cellIn(st, name); !in {
+			continue
+		}
+		m := ackMember{name: name}
+		if c := p.rt.cells[name]; c != nil {
+			m.at = c.keysets[class]
+		}
+		out = append(out, m)
+	}
+	if class == keyset.ClassRecovery {
+		out = append(out, ackMember{name: ackEnvd, at: p.rep.keySets})
+	}
+	return out
+}
+
+// unackedNames returns the names of the members that report a version below v.
+func unackedNames(members []ackMember, v bundle.Version) []string {
+	var out []string
+	for _, m := range members {
+		if m.at.Compare(v) < 0 {
+			out = append(out, m.name)
+		}
+	}
+	return out
+}
+
+// recordChain returns the envelopes of a class that a record carries: the held envelopes above the
+// lowest version that every member of the ack set acknowledged, and always the latest. It keeps at
+// most keyset.MaxChain envelopes and leaves out the oldest. A forced envelope goes last.
+func (p *Plane) recordChain(st *State, class string, ks *KeysetState) []json.RawMessage {
+	var out []json.RawMessage
+	if n := len(ks.Envelopes); n > 0 {
+		members := p.ackSet(st, class)
+		start := n - 1
+		if len(members) > 0 {
+			low := members[0].at
+			for _, m := range members[1:] {
+				if m.at.Compare(low) < 0 {
+					low = m.at
+				}
+			}
+			for i, env := range ks.Envelopes[:n-1] {
+				if h, _, err := keyset.Parse(env); err != nil || h.Set.Version.Compare(low) > 0 {
+					start = i
+					break
+				}
+			}
+		}
+		out = slices.Clone(ks.Envelopes[start:])
+	}
+	limit := keyset.MaxChain
+	if len(ks.Forced) > 0 {
+		limit--
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	if len(ks.Forced) > 0 {
+		out = append(out, ks.Forced)
+	}
+	return out
+}
+
+// keysetFields returns the key set chains and the epoch proof of a record, as they stand now. A
+// transaction computes them once, because the reports do not change inside it.
+func (t *txn) keysetFields() ([]json.RawMessage, json.RawMessage) {
+	if t.ksReady {
+		return t.ksField, t.ksProof
+	}
+	t.ksReady, t.ksField, t.ksProof = true, nil, nil
+	for _, class := range sortedKeys(t.st.KeySets) {
+		t.ksField = append(t.ksField, t.p.recordChain(t.st, class, t.st.KeySets[class])...)
+	}
+	if len(t.ksField) > 0 && len(t.st.Epoch) > 0 {
+		t.ksProof = t.st.Epoch
+	}
+	return t.ksField, t.ksProof
+}
+
+// putKeyset makes h the held set of its class. The envelope extends the chain of the held set only
+// when its previous digest is the held digest. Any other set starts a chain of its own. The chain
+// keeps the newest keyset.MaxChain envelopes. A pending proposal and a forced envelope end.
+func (t *txn) putKeyset(h keyset.Held) {
+	class := h.Set.Class
+	var chain []json.RawMessage
+	if prev, ok := t.st.heldKeyset(class); ok && h.Set.PreviousSHA256 == prev.PayloadSHA256 {
+		chain = slices.Clone(t.st.KeySets[class].Envelopes)
+	}
+	chain = append(chain, slices.Clone(json.RawMessage(h.Envelope)))
+	if n := len(chain); n > keyset.MaxChain {
+		chain = chain[n-keyset.MaxChain:]
+	}
+	if t.st.KeySets == nil {
+		t.st.KeySets = map[string]*KeysetState{}
+	}
+	t.st.KeySets[class] = &KeysetState{Envelopes: chain}
+	t.ksReady = false
+}
+
+// signAllKeysets signs every record again in a new revision.
+func (t *txn) signAllKeysets() error {
+	if err := t.revise(); err != nil {
+		return err
+	}
+	t.ksReady = false
+	return t.signAllCells()
+}
+
+func (p *Plane) keysetAdopted(h keyset.Held, via string) {
+	v := h.Set.Version
+	p.cfg.Log.Info("keyset_adopted", "class", h.Set.Class, "epoch", v.Epoch, "counter", v.Counter, "via", via)
+}
+
+// notifyKeysets hands the newest adopted envelope of each class to Config.OnKeysets. It reads the
+// current snapshot, so a callback that runs late still publishes the newest sets. It runs outside
+// the commit mutex, and never for a plane that holds no key set.
+func (p *Plane) notifyKeysets() {
+	if p.cfg.OnKeysets == nil || !p.ready.Load() {
+		return
+	}
+	p.cbmu.Lock()
+	defer p.cbmu.Unlock()
+	out := map[string][]byte{}
+	st := p.snap.Load().st
+	for class := range st.KeySets {
+		if h, ok := st.heldKeyset(class); ok {
+			out[class] = slices.Clone(h.Envelope)
+		}
+	}
+	if len(out) > 0 {
+		p.cfg.OnKeysets(out)
+	}
+}
+
+// Keysets returns the held sets, their acknowledgements, the pending proposals and the epoch.
+func (p *Plane) Keysets() mgmtapi.KeysetsView {
+	st := p.snap.Load().st
+	view := mgmtapi.KeysetsView{Classes: map[string]mgmtapi.KeysetView{}}
+	for _, class := range sortedKeys(st.KeySets) {
+		h, ok := st.heldKeyset(class)
+		if !ok {
+			continue
+		}
+		kv := mgmtapi.KeysetView{Version: h.Set.Version, Envelope: slices.Clone(json.RawMessage(h.Envelope)), Keys: []string{}, Acked: []string{}, Unacked: []string{}}
+		for _, k := range h.Set.Keys {
+			kv.Keys = append(kv.Keys, k.ID)
+		}
+		for _, m := range p.ackSet(st, class) {
+			if m.at.Compare(h.Set.Version) >= 0 {
+				kv.Acked = append(kv.Acked, m.name)
+			} else {
+				kv.Unacked = append(kv.Unacked, m.name)
+			}
+		}
+		view.Classes[class] = kv
+		if pend := st.KeySets[class].Pending; len(pend) > 0 {
+			if view.Pending == nil {
+				view.Pending = map[string]json.RawMessage{}
+			}
+			view.Pending[class] = slices.Clone(pend)
+		}
+	}
+	tr := st.trust()
+	view.Epoch = tr.Epoch
+	if len(tr.Statement) > 0 {
+		view.Statement = slices.Clone(json.RawMessage(tr.Statement))
+	}
+	return view
+}
+
+// InitKeysets adopts the genesis sets and signs every record. The recovery genesis comes with one
+// proof of possession from each recovery key. The sets of the other classes need the quorum of the
+// recovery genesis. It refuses with a conflict while the plane holds a key set.
+func (p *Plane) InitKeysets(ctx context.Context, genesis map[string][]byte, pop [][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var adopted []keyset.Held
+	err := p.commit(func(t *txn) error {
+		for class := range t.st.KeySets {
+			if _, ok := t.st.heldKeyset(class); ok {
+				return refuse(mgmtapi.ReasonConflict, detailKeysetsExist)
+			}
+		}
+		held, err := p.genesisSets(genesis, pop)
+		if err != nil {
+			return err
+		}
+		t.st.KeySets = map[string]*KeysetState{}
+		adopted = adopted[:0]
+		for _, class := range sortedKeys(held) {
+			t.putKeyset(held[class])
+			adopted = append(adopted, held[class])
+		}
+		return t.signAllKeysets()
+	})
+	if err != nil {
+		return err
+	}
+	for _, h := range adopted {
+		p.keysetAdopted(h, keysetViaInit)
+	}
+	p.notifyKeysets()
+	return nil
+}
+
+// genesisSets checks the genesis envelopes of each class.
+func (p *Plane) genesisSets(genesis map[string][]byte, pop [][]byte) (map[string]keyset.Held, error) {
+	env := p.cfg.Intent.Env
+	rec, ok := genesis[keyset.ClassRecovery]
+	if !ok {
+		return nil, refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailClass)
+	}
+	rh, err := keyset.Genesis(rec, env, pop)
+	if err != nil {
+		return nil, invalidKeyset(err)
+	}
+	out := map[string]keyset.Held{keyset.ClassRecovery: rh}
+	for _, class := range sortedKeys(genesis) {
+		if class == keyset.ClassRecovery {
+			continue
+		}
+		if !knownClass(class) {
+			return nil, refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailClass)
+		}
+		h, err := keyset.GenesisSigned(genesis[class], env, keyset.Trust{Recovery: &rh})
+		if err != nil {
+			return nil, invalidKeyset(err)
+		}
+		if h.Set.Class != class {
+			return nil, refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailClass)
+		}
+		out[class] = h
+	}
+	return out, nil
+}
+
+// ProposeKeyset signs next as mgmtd and holds it as the pending set of its class, in place of an
+// earlier proposal. The change gate comes first: the plane refuses with not_acknowledged while a
+// member of the ack set reports a version below the held one, unless emergency is set. Signatures
+// then arrive through SignKeyset. The signature of mgmtd counts only for a planned mgmt-keys
+// change. mode is the signer rule that the proposal must be able to meet, and a mgmt-keys change
+// in mode Planned needs a held key of the plane.
+func (p *Plane) ProposeKeyset(ctx context.Context, next keyset.Set, mode keyset.Mode, emergency bool) (mgmtapi.KeysetsView, error) {
+	if err := ctx.Err(); err != nil {
+		return mgmtapi.KeysetsView{}, err
+	}
+	err := p.commit(func(t *txn) error {
+		cur, ok := t.st.heldKeyset(next.Class)
+		if !ok {
+			return refuse(mgmtapi.ReasonKeysetInvalid, detailNoSet)
+		}
+		if emergency && next.Class == keyset.ClassMgmtKeys && mode != keyset.Quorum {
+			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+		}
+		if !emergency {
+			if names := unackedNames(p.ackSet(t.st, next.Class), cur.Set.Version); len(names) > 0 {
+				return refuse(mgmtapi.ReasonNotAcknowledged, strings.Join(names, ","))
+			}
+		}
+		env, err := keyset.Sign(next, approve.KeyIDMgmt, t.key)
+		if err != nil {
+			return invalidKeyset(err)
+		}
+		_, changed, err := keyset.Adopt(&cur, env, p.cfg.Intent.Env, t.st.trust(), mode)
+		switch {
+		case err != nil && keyset.Detail(err) != keyset.DetailSigners:
+			return invalidKeyset(err)
+		case err == nil && !changed:
+			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
+		}
+		ks := *t.st.KeySets[next.Class]
+		ks.Pending = env
+		t.st.KeySets[next.Class] = &ks
+		t.dirty = true
+		return nil
+	})
+	if err != nil {
+		return mgmtapi.KeysetsView{}, err
+	}
+	return p.Keysets(), nil
+}
+
+// modesFor returns the signer modes that SignKeyset tries for a class, in order.
+func modesFor(class string) []keyset.Mode {
+	switch class {
+	case keyset.ClassMgmtKeys:
+		return []keyset.Mode{keyset.Planned, keyset.Quorum}
+	case keyset.ClassEnvRoots:
+		return []keyset.Mode{keyset.Quorum}
+	}
+	return []keyset.Mode{keyset.Planned}
+}
+
+// signerKeys returns the keys that may have made a signature under id over the pending set: a
+// held recovery key, the new key of a recovery change, or an approver of the held directory for a
+// mgmt-keys change. mgmtd never signs through SignKeyset.
+func signerKeys(tr keyset.Trust, pending keyset.Held, id string) []ed25519.PublicKey {
+	var out []ed25519.PublicKey
+	switch {
+	case strings.HasPrefix(id, approve.KeyIDRecoveryPrefix):
+		if tr.Recovery != nil {
+			if k, ok := keyset.RecoveryKeys(*tr.Recovery)[id]; ok {
+				out = append(out, k)
+			}
+		}
+		if k, ok := keyset.RecoveryKeys(pending)[id]; ok {
+			out = append(out, k)
+		}
+	case approve.IsApproverKeyID(id) && pending.Set.Class == keyset.ClassMgmtKeys && tr.Directory != nil:
+		for _, a := range tr.Directory.Directory.Approvers {
+			if a.ID == id {
+				out = append(out, a.PublicKey)
+			}
+		}
+	}
+	return out
+}
+
+// SignKeyset merges the signature sig of the key id over the pending set of class. The plane
+// adopts the set once keyset.Adopt passes against the held sets, and signs every record. A
+// signature that no held key verifies is refused. A repeated signature changes nothing.
+func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (mgmtapi.KeysetsView, error) {
+	if err := ctx.Err(); err != nil {
+		return mgmtapi.KeysetsView{}, err
+	}
+	if !knownClass(class) {
+		return mgmtapi.KeysetsView{}, refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailClass)
+	}
+	if len(sig) != ed25519.SignatureSize {
+		return mgmtapi.KeysetsView{}, refuse(mgmtapi.ReasonPayloadInvalid, "signature")
+	}
+	var adopted *keyset.Held
+	err := p.commit(func(t *txn) error {
+		cur, ok := t.st.heldKeyset(class)
+		if !ok {
+			return refuse(mgmtapi.ReasonKeysetInvalid, detailNoSet)
+		}
+		ks := t.st.KeySets[class]
+		if len(ks.Pending) == 0 {
+			return refuse(mgmtapi.ReasonKeysetInvalid, detailNoPendingSet)
+		}
+		pend, _, err := keyset.Parse(ks.Pending)
+		if err != nil {
+			return invalidKeyset(err)
+		}
+		body, sigs, err := record.Signatures(ks.Pending, keyset.PayloadType)
+		if err != nil {
+			return invalidKeyset(err)
+		}
+		tr := t.st.trust()
+		s := record.Signature{KeyID: id, Sig: sig}
+		if !slices.ContainsFunc(signerKeys(tr, pend, id), func(k ed25519.PublicKey) bool {
+			return record.VerifySignature(keyset.PayloadType, body, s, k)
+		}) {
+			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+		}
+		merged, err := mergeSignature(class, body, sigs, s)
+		if err != nil {
+			return refuse(mgmtapi.ReasonTooManyApprovals, "")
+		}
+		for _, mode := range modesFor(class) {
+			h, changed, err := keyset.Adopt(&cur, merged, p.cfg.Intent.Env, tr, mode)
+			switch {
+			case err == nil && changed:
+				adopted = &h
+				t.putKeyset(h)
+				return t.signAllKeysets()
+			case err == nil:
+				return nil
+			case keyset.Detail(err) != keyset.DetailSigners:
+				return invalidKeyset(err)
+			}
+		}
+		if !slices.Equal(merged, ks.Pending) {
+			next := *ks
+			next.Pending = merged
+			t.st.KeySets[class] = &next
+			t.dirty = true
+		}
+		return nil
+	})
+	if err != nil {
+		return mgmtapi.KeysetsView{}, err
+	}
+	if adopted != nil {
+		p.keysetAdopted(*adopted, keysetViaSigned)
+		p.notifyKeysets()
+	}
+	return p.Keysets(), nil
+}
+
+// mergeSignature adds s to the signatures of a pending envelope. A repeated key ID changes nothing.
+// A recovery change needs all four slots for the quorum and the new key, so the proposal signature
+// of mgmtd leaves with the first signature that arrives.
+func mergeSignature(class string, body []byte, sigs []record.Signature, s record.Signature) ([]byte, error) {
+	var out []record.Signature
+	for _, g := range sigs {
+		if class == keyset.ClassRecovery && g.KeyID == approve.KeyIDMgmt {
+			continue
+		}
+		out = append(out, g)
+	}
+	if !slices.ContainsFunc(out, func(g record.Signature) bool { return g.KeyID == s.KeyID }) {
+		out = append(out, s)
+	}
+	return record.Assemble(keyset.PayloadType, body, out)
+}
+
+// RestoreKeysets adopts each well-formed envelope at or above the held version of its class, or
+// any well-formed envelope for a class that the plane does not hold. It checks no signature,
+// because the admin socket is the authority here and each cell checks the set itself. The same
+// payload as the held one changes nothing, except that it ends a pending proposal and a forced
+// envelope.
+func (p *Plane) RestoreKeysets(ctx context.Context, envelopes [][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	parsed := make([]keyset.Held, 0, len(envelopes))
+	for _, e := range envelopes {
+		h, _, err := keyset.Parse(e)
+		if err != nil {
+			return invalidKeyset(err)
+		}
+		if h.Set.Env != p.cfg.Intent.Env {
+			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailEnv)
+		}
+		parsed = append(parsed, h)
+	}
+	slices.SortStableFunc(parsed, func(a, b keyset.Held) int {
+		if c := strings.Compare(a.Set.Class, b.Set.Class); c != 0 {
+			return c
+		}
+		return a.Set.Version.Compare(b.Set.Version)
+	})
+	var adopted []keyset.Held
+	err := p.commit(func(t *txn) error {
+		resign := false
+		adopted = adopted[:0]
+		for _, h := range parsed {
+			class := h.Set.Class
+			cur, ok := t.st.heldKeyset(class)
+			if ok {
+				switch c := h.Set.Version.Compare(cur.Set.Version); {
+				case c < 0:
+					return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
+				case c == 0 && h.PayloadSHA256 != cur.PayloadSHA256:
+					return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailConflict)
+				case c == 0:
+					if ks := t.st.KeySets[class]; len(ks.Pending) > 0 || len(ks.Forced) > 0 {
+						resign = resign || len(ks.Forced) > 0
+						t.st.KeySets[class] = &KeysetState{Envelopes: ks.Envelopes}
+						t.dirty = true
+					}
+					continue
+				}
+			}
+			t.putKeyset(h)
+			adopted, resign = append(adopted, h), true
+		}
+		if !resign {
+			return nil
+		}
+		return t.signAllKeysets()
+	})
+	if err != nil {
+		return err
+	}
+	for _, h := range adopted {
+		p.keysetAdopted(h, keysetViaRestore)
+	}
+	if len(adopted) > 0 {
+		p.notifyKeysets()
+	}
+	return nil
+}
+
+// ServeKeyset puts an envelope into the chain of class in every record, with no check of the
+// envelope, the version or the signers. It models a compromised plane: a cell refuses the
+// envelope. The held set stays as it is, and a restore of the held set ends the served envelope.
+func (p *Plane) ServeKeyset(ctx context.Context, class string, envelope []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !knownClass(class) {
+		return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailClass)
+	}
+	if !json.Valid(envelope) || len(envelope) > keyset.MaxEnvelopeBytes {
+		return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailDecode)
+	}
+	err := p.commit(func(t *txn) error {
+		ks := KeysetState{}
+		if cur := t.st.KeySets[class]; cur != nil {
+			ks = *cur
+		}
+		ks.Forced = slices.Clone(json.RawMessage(envelope))
+		if t.st.KeySets == nil {
+			t.st.KeySets = map[string]*KeysetState{}
+		}
+		t.st.KeySets[class] = &ks
+		return t.signAllKeysets()
+	})
+	if err != nil {
+		return err
+	}
+	p.cfg.Log.Warn("keyset_served", "class", class)
+	return nil
+}
+
+// observeKeysets reports the counter of each held class and the count of members that did not
+// acknowledge it.
+func (p *Plane) observeKeysets(_ context.Context, o metric.Observer) error {
+	st := p.snap.Load().st
+	for _, class := range sortedKeys(st.KeySets) {
+		h, ok := st.heldKeyset(class)
+		if !ok {
+			continue
+		}
+		attrs := metric.WithAttributes(attribute.String("class", class))
+		o.ObserveInt64(p.keysetsVersion, int64(h.Set.Version.Counter), attrs)
+		o.ObserveInt64(p.keysetsUnacked, int64(len(unackedNames(p.ackSet(st, class), h.Set.Version))), attrs)
+	}
+	return nil
+}
