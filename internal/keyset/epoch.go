@@ -22,6 +22,9 @@ func ParseStatement(envelope []byte, env string, recovery Held) (Statement, erro
 	if len(envelope) == 0 {
 		return Statement{}, refuse(DetailMissing, "epoch statement: none")
 	}
+	if len(envelope) > MaxStatementEnvelopeBytes {
+		return Statement{}, refuse(DetailDecode, "epoch statement: envelope of %d bytes is above %d", len(envelope), MaxStatementEnvelopeBytes)
+	}
 	body, sigs, err := record.Signatures(envelope, EpochPayloadType)
 	if err != nil {
 		return Statement{}, &refusal{detail: DetailDecode, err: fmt.Errorf("epoch statement: %w", err)}

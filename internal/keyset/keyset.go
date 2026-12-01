@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -41,6 +42,15 @@ const (
 
 	// MaxBytes is the most payload bytes of one key set.
 	MaxBytes = 8 << 10
+	// MaxEnvelopeBytes is the most bytes of one key set envelope, checked before any decode. It
+	// holds a payload of MaxBytes as base64 and the overhead of MaxSignatures signatures.
+	MaxEnvelopeBytes = 12 << 10
+	// MaxStatementEnvelopeBytes is the most bytes of one epoch statement envelope, checked before
+	// any decode.
+	MaxStatementEnvelopeBytes = 4 << 10
+
+	// rootSkew is the clock skew that intake allows on the NotBefore of a new root.
+	rootSkew = 5 * time.Minute
 	// MaxChain is the most envelopes of one class in a record.
 	MaxChain = 4
 
@@ -127,7 +137,6 @@ func Detail(err error) string {
 var (
 	hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	envRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
-	idRE  = regexp.MustCompile(`^sha256:[0-9a-f]{16}$`)
 )
 
 // trustDomain is the SPIFFE trust domain of an environment.
@@ -244,7 +253,8 @@ func rootID(cert *x509.Certificate) string {
 	return hex.EncodeToString(sum[:])[:idHexLen]
 }
 
-// parseRoot decodes a root and checks that it is a CA of the trust domain of env and valid now.
+// parseRoot decodes a root and checks that it is a CA of the trust domain of env. It checks no
+// validity time, because a root that has expired since its intake stays in a held set.
 func parseRoot(env, data string) (*x509.Certificate, error) {
 	der, err := base64.StdEncoding.Strict().DecodeString(data)
 	if err != nil {
@@ -265,15 +275,37 @@ func parseRoot(env, data string) (*x509.Certificate, error) {
 	if !found {
 		return nil, fmt.Errorf("certificate has no URI SAN %s", want)
 	}
-	if now := time.Now(); now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
-		return nil, errors.New("certificate is not valid now")
-	}
 	return cert, nil
+}
+
+// checkNewRoots checks that each root of s that held does not hold is valid now. It allows rootSkew
+// of clock skew on NotBefore. A nil held means that every root is new.
+func checkNewRoots(held *Held, s Set) error {
+	if s.Class != ClassEnvRoots {
+		return nil
+	}
+	now := time.Now()
+	for _, k := range s.Keys {
+		if held != nil && slices.ContainsFunc(held.Set.Keys, func(o Key) bool { return o.ID == k.ID }) {
+			continue
+		}
+		cert, err := parseRoot(s.Env, k.Data)
+		if err != nil {
+			return refuse(DetailShape, "env-roots set: root %q: %v", k.ID, err)
+		}
+		if now.Add(rootSkew).Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+			return refuse(DetailShape, "env-roots set: root %q is not valid now", k.ID)
+		}
+	}
+	return nil
 }
 
 // Parse decodes and checks the shape of a key set envelope. It checks no signature. It returns the
 // signatures with their keyids.
 func Parse(envelope []byte) (Held, []record.Signature, error) {
+	if len(envelope) > MaxEnvelopeBytes {
+		return Held{}, nil, refuse(DetailDecode, "key set: envelope of %d bytes is above %d", len(envelope), MaxEnvelopeBytes)
+	}
 	body, sigs, err := record.Signatures(envelope, PayloadType)
 	if err != nil {
 		return Held{}, nil, &refusal{detail: DetailDecode, err: fmt.Errorf("key set: %w", err)}
@@ -296,6 +328,9 @@ func Parse(envelope []byte) (Held, []record.Signature, error) {
 // would refuse.
 func Sign(s Set, keyID string, key ed25519.PrivateKey) ([]byte, error) {
 	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	if err := checkNewRoots(nil, s); err != nil {
 		return nil, err
 	}
 	body, err := json.Marshal(s)

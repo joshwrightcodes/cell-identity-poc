@@ -131,6 +131,22 @@ func heldOf(t *testing.T, env []byte) *Held {
 	return &h
 }
 
+// rawBy signs s with no check of its shape, to build a set that Sign refuses.
+func rawBy(t *testing.T, s Set, by ...signer) []byte {
+	t.Helper()
+	body := mustMarshal(t, s)
+	env, err := record.SignEnvelopeAs(PayloadType, by[0].id, body, by[0].key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range by[1:] {
+		if env, err = record.AddSignature(env, PayloadType, g.id, g.key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return env
+}
+
 // rawEnvelope signs JSON text as a key set payload, to test the decoder on exact text.
 func rawEnvelope(t *testing.T, body []byte) []byte {
 	t.Helper()
@@ -168,7 +184,6 @@ func TestKeysetFormatRules(t *testing.T) {
 	}
 	now := time.Now()
 	otherDomain := rootKey(t, 41, "spiffe://prod.env.poc.internal", now.Add(-time.Hour), now.Add(time.Hour))
-	expired := rootKey(t, 42, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
 	mut := func(f func(s *Set)) Set {
 		s := recoverySet(ver(1, 1), "", recKeys)
 		f(&s)
@@ -189,7 +204,6 @@ func TestKeysetFormatRules(t *testing.T) {
 		{"mgmt_three", mgmtSet(ver(1, 1), "", mgmtA, mgmtB, key(23)), DetailShape},
 		{"roots_zero", rootsSet(ver(1, 1), ""), DetailShape},
 		{"root_other_domain", rootsSet(ver(1, 1), "", otherDomain), DetailShape},
-		{"root_expired", rootsSet(ver(1, 1), "", expired), DetailShape},
 		{"epoch_zero", mut(func(s *Set) { s.Version.Epoch = 0 }), DetailDecode},
 		{"counter_zero", mut(func(s *Set) { s.Version.Counter = 0 }), DetailDecode},
 		{"bad_previous", mut(func(s *Set) { s.PreviousSHA256 = "xyz" }), DetailDecode},
@@ -206,6 +220,42 @@ func TestKeysetFormatRules(t *testing.T) {
 			}
 		})
 	}
+	t.Run("envelope_too_large", func(t *testing.T) {
+		_, _, err := Parse(bytes.Repeat([]byte("x"), MaxEnvelopeBytes+1))
+		wantDetail(t, err, DetailDecode)
+		if err == nil || !strings.Contains(err.Error(), "envelope of") {
+			t.Errorf("the size check did not run first: %v", err)
+		}
+	})
+	t.Run("held_set_with_expired_root_parses", func(t *testing.T) {
+		now := time.Now()
+		old := rootKey(t, 42, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
+		set := rootsSet(ver(1, 1), "", old, goodRoot(t, 43))
+		h, _, err := Parse(rawBy(t, set, rec(0)))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		certs, err := Roots(h)
+		if err != nil || len(certs) != 2 {
+			t.Fatalf("Roots: %d certificates, %v", len(certs), err)
+		}
+	})
+	t.Run("sign_expired_root_refused", func(t *testing.T) {
+		now := time.Now()
+		old := rootKey(t, 42, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
+		_, err := Sign(rootsSet(ver(1, 1), "", old), "recovery-1", recKeys[0])
+		wantDetail(t, err, DetailShape)
+	})
+	t.Run("not_before_skew_within_5m", func(t *testing.T) {
+		now := time.Now()
+		near := rootKey(t, 44, "spiffe://dev.env.poc.internal", now.Add(4*time.Minute), now.Add(time.Hour))
+		if _, err := Sign(rootsSet(ver(1, 1), "", near), "recovery-1", recKeys[0]); err != nil {
+			t.Errorf("4 minutes ahead: %v", err)
+		}
+		far := rootKey(t, 45, "spiffe://dev.env.poc.internal", now.Add(10*time.Minute), now.Add(time.Hour))
+		_, err := Sign(rootsSet(ver(1, 1), "", far), "recovery-1", recKeys[0])
+		wantDetail(t, err, DetailShape)
+	})
 	t.Run("too_large", func(t *testing.T) {
 		body := append(mustMarshal(t, base), bytes.Repeat([]byte(" "), MaxBytes)...)
 		_, _, err := Parse(rawEnvelope(t, body))
@@ -267,22 +317,21 @@ func TestKeysetGenesis(t *testing.T) {
 		name   string
 		env    []byte
 		pop    [][]byte
+		genEnv string
 		detail string
 	}{
-		{"recovery_pop_missing_one", genesis, all[:4], DetailSigners},
-		{"proof_of_other_payload", genesis, append(all[:4:4], other), DetailSigners},
-		{"proof_twice", genesis, append(all[:4:4], all[3]), DetailSigners},
-		{"not_a_genesis", envelope(t, recoverySet(ver(1, 2), strings.Repeat("a", 64), recKeys), rec(0)), all, DetailVersion},
-		{"other_env", genesis, all, DetailEnv},
-		{"valid", genesis, all, ""},
+		{"recovery_pop_missing_one", genesis, all[:4], testEnv, DetailSigners},
+		{"proof_of_other_payload", genesis, append(all[:4:4], other), testEnv, DetailSigners},
+		{"proof_twice", genesis, append(all[:4:4], all[3]), testEnv, DetailSigners},
+		{"not_a_genesis", envelope(t, recoverySet(ver(1, 2), strings.Repeat("a", 64), recKeys), rec(0)), all, testEnv, DetailVersion},
+		{"other_env", genesis, all, "prod", DetailEnv},
+		{"too_many_proofs", genesis, append(all[:5:5], all[0]), testEnv, DetailSigners},
+		{"non_recovery_class", envelope(t, mgmtSet(ver(1, 1), "", mgmtA), rec(0)), all, testEnv, DetailClass},
+		{"valid", genesis, all, testEnv, ""},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
-			env := testEnv
-			if r.name == "other_env" {
-				env = "prod"
-			}
-			h, err := Genesis(r.env, env, r.pop)
+			h, err := Genesis(r.env, r.genEnv, r.pop)
 			if r.detail == "" {
 				if err != nil || h.Set.Version != (ver(1, 1)) || h.PayloadSHA256 == "" {
 					t.Fatalf("Genesis: %+v, %v", h.Set.Version, err)
@@ -292,6 +341,21 @@ func TestKeysetGenesis(t *testing.T) {
 			wantDetail(t, err, r.detail)
 		})
 	}
+	t.Run("signed_genesis_refuses_recovery_class", func(t *testing.T) {
+		_, err := GenesisSigned(genesis, testEnv, Trust{Recovery: heldOf(t, genesis)})
+		wantDetail(t, err, DetailClass)
+	})
+	t.Run("signed_genesis_of_roots", func(t *testing.T) {
+		recovery := heldOf(t, genesis)
+		g := rootsSet(ver(1, 1), "", goodRoot(t, 46))
+		if _, err := GenesisSigned(envelope(t, g, rec(0), rec(1), rec(2)), testEnv, Trust{Recovery: recovery}); err != nil {
+			t.Fatalf("GenesisSigned: %v", err)
+		}
+		now := time.Now()
+		old := rootKey(t, 47, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
+		_, err := GenesisSigned(rawBy(t, rootsSet(ver(1, 1), "", old), rec(0), rec(1), rec(2)), testEnv, Trust{Recovery: recovery})
+		wantDetail(t, err, DetailShape)
+	})
 	t.Run("signed_genesis_needs_quorum", func(t *testing.T) {
 		recovery := heldOf(t, genesis)
 		g := mgmtSet(ver(1, 1), "", mgmtA)

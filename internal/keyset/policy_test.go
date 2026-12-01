@@ -18,7 +18,7 @@ func newFixture(t *testing.T) chainFixture {
 	t.Helper()
 	recovery := heldOf(t, envelope(t, recoverySet(ver(1, 1), "", recKeys), rec(0)))
 	mgmt := heldOf(t, envelope(t, mgmtSet(ver(1, 1), "", mgmtA), rec(0)))
-	return chainFixture{recovery: recovery, mgmt: mgmt, trust: Trust{Recovery: recovery, MgmtKeys: mgmt, Directory: approverDir()}}
+	return chainFixture{recovery: recovery, mgmt: mgmt, trust: Trust{Recovery: recovery, Directory: approverDir()}}
 }
 
 func (f chainFixture) nextMgmt(counter uint64) Set {
@@ -120,10 +120,10 @@ func TestKeysetSignerRules(t *testing.T) {
 		{"recovery_twice", f.mgmt, mgmtSets, []signer{rec(0), rec(0), rec(1)}, Quorum, f.trust, DetailSigners},
 		{"recovery_keyid_on_other_key", f.mgmt, mgmtSets, []signer{rec(0), wrongKey, rec(3)}, Quorum, f.trust, DetailSigners},
 		{"quorum_of_new_set", f.recovery, newRecovery(4), []signer{rec(0), rec(1), newFive}, Quorum, f.trust, DetailSigners},
-		{"replaced_key_counts", f.recovery, newRecovery(4), []signer{rec(0), rec(1), rec(4), newFive}, Quorum, f.trust, ""},
+		{"replaced_key_counts", f.recovery, newRecovery(4), []signer{rec(0), rec(1), rec(4), newFive}, Quorum, f.trust, DetailSigners},
 		{"new_recovery_key_unsigned", f.recovery, newRecovery(4), []signer{rec(0), rec(1), rec(2)}, Quorum, f.trust, DetailSigners},
 		{"new_recovery_key_other_id", f.recovery, newRecovery(4), []signer{rec(0), rec(1), rec(2), {recID(3), newRec}}, Quorum, f.trust, DetailSigners},
-		{"recovery_three_held_and_new", f.recovery, newRecovery(4), []signer{rec(0), rec(1), rec(2), newFive}, Planned, f.trust, ""},
+		{"recovery_three_others_and_new", f.recovery, newRecovery(4), []signer{rec(0), rec(1), rec(2), newFive}, Planned, f.trust, ""},
 		{"planned_one_approver", f.mgmt, mgmtSets, []signer{mgmtd, appA}, Planned, f.trust, DetailSigners},
 		{"planned_same_approver_twice", f.mgmt, mgmtSets, []signer{mgmtd, appA, appA}, Planned, f.trust, DetailSigners},
 		{"planned_app_role", f.mgmt, mgmtSets, []signer{mgmtd, appA, appC}, Planned, f.trust, DetailSigners},
@@ -149,11 +149,76 @@ func TestKeysetSignerRules(t *testing.T) {
 	}
 }
 
+func TestKeysetRootExpiry(t *testing.T) {
+	f := newFixture(t)
+	q := []signer{rec(0), rec(1), rec(2)}
+	now := time.Now()
+	old := rootKey(t, 61, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
+	fresh := goodRoot(t, 62)
+	v1 := heldOf(t, rawBy(t, rootsSet(ver(1, 1), "", old), rec(0)))
+	t.Run("chain_through_expired_root", func(t *testing.T) {
+		v2env := rawBy(t, rootsSet(ver(1, 2), v1.PayloadSHA256, old, fresh), q...)
+		v2, changed, err := Adopt(v1, v2env, testEnv, f.trust, Quorum)
+		if err != nil || !changed {
+			t.Fatalf("v2: %v", err)
+		}
+		v3, changed, err := Adopt(&v2, envelope(t, rootsSet(ver(1, 3), v2.PayloadSHA256, fresh), q...), testEnv, f.trust, Quorum)
+		if err != nil || !changed || v3.Set.Version != ver(1, 3) {
+			t.Fatalf("v3: %v", err)
+		}
+	})
+	t.Run("adopt_adds_expired_root_refused", func(t *testing.T) {
+		held := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", fresh), rec(0)))
+		env := rawBy(t, rootsSet(ver(1, 2), held.PayloadSHA256, fresh, old), q...)
+		_, _, err := Adopt(held, env, testEnv, f.trust, Quorum)
+		wantDetail(t, err, DetailShape)
+	})
+}
+
+func TestKeysetShortHeldSet(t *testing.T) {
+	f := newFixture(t)
+	short := *f.recovery
+	short.Set.Keys = short.Set.Keys[:2]
+	next := recoverySet(ver(1, 2), short.PayloadSHA256, append([]ed25519.PrivateKey{newRec}, recKeys[1:]...))
+	_, _, err := Adopt(&short, envelope(t, next, rec(1), rec(2), rec(3), signer{recID(0), newRec}), testEnv, f.trust, Quorum)
+	wantDetail(t, err, DetailShape)
+}
+
+func TestKeysetRecoveryEpochRise(t *testing.T) {
+	f := newFixture(t)
+	statement := statementEnv(t, Statement{Env: testEnv, Epoch: 2, IssuedAt: time.Now().UTC()}, rec(0), rec(1), rec(2))
+	keys := append([]ed25519.PrivateKey(nil), recKeys...)
+	keys[4] = newRec
+	next := recoverySet(ver(2, 1), f.recovery.PayloadSHA256, keys)
+	env := envelope(t, next, rec(0), rec(1), rec(2), signer{recID(4), newRec})
+	_, _, err := Adopt(f.recovery, env, testEnv, f.trust, Quorum)
+	wantDetail(t, err, DetailEpoch)
+	tr := f.trust
+	tr.Epoch, tr.Statement = 2, statement
+	got, changed, err := Adopt(f.recovery, env, testEnv, tr, Quorum)
+	if err != nil || !changed || got.Set.Version != ver(2, 1) {
+		t.Fatalf("Adopt: %v", err)
+	}
+}
+
 func TestKeysetShapeRules(t *testing.T) {
 	f := newFixture(t)
 	quorum3 := []signer{rec(0), rec(1), rec(2)}
 	t.Run("narrow_to_no_root", func(t *testing.T) {
 		_, err := Sign(rootsSet(ver(1, 2), strings64()), "recovery-1", recKeys[0])
+		wantDetail(t, err, DetailShape)
+	})
+	t.Run("narrow_through_parse_and_adopt", func(t *testing.T) {
+		held := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", goodRoot(t, 53)), rec(0)))
+		empty := rawBy(t, rootsSet(ver(1, 2), held.PayloadSHA256), quorum3...)
+		_, _, err := Parse(empty)
+		wantDetail(t, err, DetailShape)
+		_, _, err = Adopt(held, empty, testEnv, f.trust, Quorum)
+		wantDetail(t, err, DetailShape)
+		noMgmt := rawBy(t, mgmtSet(ver(1, 2), f.mgmt.PayloadSHA256), quorum3...)
+		_, _, err = Parse(noMgmt)
+		wantDetail(t, err, DetailShape)
+		_, _, err = Adopt(f.mgmt, noMgmt, testEnv, f.trust, Quorum)
 		wantDetail(t, err, DetailShape)
 	})
 	t.Run("narrow_to_no_mgmtd_key", func(t *testing.T) {

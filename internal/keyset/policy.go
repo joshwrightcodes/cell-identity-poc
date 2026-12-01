@@ -33,8 +33,8 @@ const (
 
 // Trust is what a holder knows when it checks the signers of a change.
 type Trust struct {
-	// Recovery and MgmtKeys are the held sets of those classes.
-	Recovery, MgmtKeys *Held
+	// Recovery is the held recovery set.
+	Recovery *Held
 	// Directory is the held approver directory.
 	Directory *approve.Held
 	// Epoch is the highest epoch with a held statement, and Statement is that envelope.
@@ -82,6 +82,9 @@ func Adopt(held *Held, envelope []byte, env string, t Trust, mode Mode) (Held, b
 			return Held{}, false, refuse(DetailVersion, "key set: version %d.%d after %d.%d", d.Version.Epoch, d.Version.Counter, cur.Version.Epoch, cur.Version.Counter)
 		}
 	} else if err := checkEpochUp(d, held, t); err != nil {
+		return Held{}, false, err
+	}
+	if err := checkNewRoots(held, d); err != nil {
 		return Held{}, false, err
 	}
 	if err := checkSigners(held, h, sigs, t, mode); err != nil {
@@ -137,9 +140,12 @@ func checkQuorum(body []byte, sigs []record.Signature, recovery *Held) error {
 	return nil
 }
 
-// checkRecoverySigners needs three distinct keys of the held set, and the new key itself. A change
-// replaces exactly one key.
+// checkRecoverySigners needs three distinct held keys other than the replaced one, and the new key
+// itself. A change replaces exactly one key.
 func checkRecoverySigners(held *Held, next Held, body []byte, sigs []record.Signature) error {
+	if len(held.Set.Keys) != len(next.Set.Keys) {
+		return refuse(DetailShape, "recovery set: %d keys, held set has %d", len(next.Set.Keys), len(held.Set.Keys))
+	}
 	slot := -1
 	for i, k := range next.Set.Keys {
 		if k.Data == held.Set.Keys[i].Data {
@@ -153,8 +159,10 @@ func checkRecoverySigners(held *Held, next Held, body []byte, sigs []record.Sign
 	if slot < 0 {
 		return refuse(DetailShape, "recovery set: a change replaces exactly one key")
 	}
-	if n := verifiedIDs(PayloadType, body, sigs, RecoveryKeys(*held)); n < quorum {
-		return refuse(DetailSigners, "recovery set: %d held keys signed, need %d", n, quorum)
+	others := RecoveryKeys(*held)
+	delete(others, next.Set.Keys[slot].ID)
+	if n := verifiedIDs(PayloadType, body, sigs, others); n < quorum {
+		return refuse(DetailSigners, "recovery set: %d other held keys signed, need %d", n, quorum)
 	}
 	newKey, err := decodeKey(next.Set.Keys[slot].Data)
 	if err != nil {
@@ -226,6 +234,9 @@ func Genesis(envelope []byte, env string, pop [][]byte) (Held, error) {
 	if err := checkGenesis(h, env); err != nil {
 		return Held{}, err
 	}
+	if len(pop) > recoveryKeys {
+		return Held{}, refuse(DetailSigners, "genesis: %d proofs, at most %d", len(pop), recoveryKeys)
+	}
 	if h.Set.Class != ClassRecovery {
 		return Held{}, refuse(DetailClass, "genesis: class %q takes its signers through GenesisSigned", h.Set.Class)
 	}
@@ -259,6 +270,9 @@ func GenesisSigned(envelope []byte, env string, t Trust) (Held, error) {
 	}
 	if h.Set.Class == ClassRecovery {
 		return Held{}, refuse(DetailClass, "genesis: the recovery class takes proofs of possession")
+	}
+	if err := checkNewRoots(nil, h.Set); err != nil {
+		return Held{}, err
 	}
 	if err := checkQuorum(payload(envelope), sigs, t.Recovery); err != nil {
 		return Held{}, err

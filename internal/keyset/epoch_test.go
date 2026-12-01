@@ -2,6 +2,7 @@ package keyset
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,6 +40,13 @@ func TestStatementRules(t *testing.T) {
 			}
 		})
 	}
+	t.Run("envelope_too_large", func(t *testing.T) {
+		_, err := ParseStatement(make([]byte, MaxStatementEnvelopeBytes+1), testEnv, *f.recovery)
+		wantDetail(t, err, DetailDecode)
+		if err == nil || !strings.Contains(err.Error(), "envelope of") {
+			t.Errorf("the size check did not run first: %v", err)
+		}
+	})
 	t.Run("unknown_field", func(t *testing.T) {
 		env := rawStatement(t, `{"env":"dev","epoch":2,"issuedAt":"2026-12-01T09:00:00Z","x":1}`)
 		_, err := ParseStatement(env, testEnv, *f.recovery)
