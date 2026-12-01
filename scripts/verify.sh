@@ -291,19 +291,6 @@ expect_dial_blocked() {
   return "$result"
 }
 
-# The harness applies its components without Argo CD, so cell:verify compares them with the bundle.
-check_harness_drift() {
-  local bundle="$BUNDLES/$1/manifests.yaml" out rc
-  [[ -f "$bundle" ]] || { echo "no $bundle. Run: $(fix_command "$1")"; return 1; }
-  out="$(k diff --server-side --force-conflicts -f "$bundle" 2>&1)"
-  rc=$?
-  case "$rc" in
-    0) return 0 ;;
-    1) printf '%s\n' "$out" | head -n 40; echo "Run: $(fix_command "$1")"; return 1 ;;
-    *) echo "kubectl diff failed: $out"; return 1 ;;
-  esac
-}
-
 # check_live_images <namespace> <kind/name> <command>: every local image of the workload must be the
 # one that build/images.env records for it.
 check_live_images() {

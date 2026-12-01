@@ -154,3 +154,104 @@ func TestVerifyRootGuardPause(t *testing.T) {
 		}
 	})
 }
+
+// driftKubectl plays a cluster whose live objects are the documents of stub/live.yaml. A get returns the live object as JSON, and kubectl diff
+// compares the file of -f with stub/live.yaml after yq sorts the keys of both, and prints the difference with exit status 1.
+const driftKubectl = `#!/usr/bin/env bash
+echo "kubectl $*" >>"$STUB_DIR/calls"
+d="$STUB_DIR"
+sorted() { yq -P 'sort_keys(..)' "$1"; }
+case " $* " in
+  *" get configmap approvers-pin "*) yq -o=json 'select(.kind == "ConfigMap" and .metadata.name == "approvers-pin")' "$d/live.yaml" | jq -c . ;;
+  *" get deployment celld "*) yq -o=json 'select(.kind == "Deployment" and .metadata.name == "celld")' "$d/live.yaml" | jq -c . ;;
+  *" diff --server-side "*)
+    file="${*: -1}"
+    diff <(sorted "$file") <(sorted "$d/live.yaml") && exit 0
+    exit 1 ;;
+  *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
+esac
+`
+
+// identityBundle is a render of cell-identity with the pin of the directory at the counter and the digest in both annotations.
+func identityBundle(counter int, sum string) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: approvers-pin
+  namespace: cell-identity-system
+  annotations:
+    poc.internal/approvers-pin-sha256: %[2]s
+data:
+  directory.json: 'directory counter %[1]d'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celld
+  namespace: cell-identity-system
+spec:
+  template:
+    metadata:
+      annotations:
+        poc.internal/approvers-pin-sha256: %[2]s
+    spec:
+      containers:
+        - name: celld
+          image: celld:1
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: celld-config
+  namespace: cell-identity-system
+data:
+  key: value
+`, counter, sum)
+}
+
+// TestVerifyObjectsFollowTheLivePin: the objects check of cell-identity leaves out the data of ConfigMap approvers-pin and the digest annotation of
+// the pin, which may lag behind the directory of mgmtd, and keeps every other field of those two objects and every other object strict.
+// check_approvers_pin still fails a pin above the held directory.
+func TestVerifyObjectsFollowTheLivePin(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		live string // the live objects
+		want []string
+	}{
+		{name: "the live objects equal the render", live: identityBundle(13, "sum13")},
+		{name: "a lagging pin and a lagging annotation", live: identityBundle(5, "sum5")},
+		{name: "another key in approvers-pin", live: strings.Replace(identityBundle(5, "sum5"), "data:\n  directory.json: 'directory counter 5'", "data:\n  directory.json: 'directory counter 5'\n  extra: x", 1),
+			want: []string{"extra"}},
+		{name: "a label on approvers-pin", live: strings.Replace(identityBundle(5, "sum5"), "  name: approvers-pin\n", "  name: approvers-pin\n  labels:\n    stray: yes\n", 1),
+			want: []string{"stray"}},
+		{name: "another image in celld", live: strings.Replace(identityBundle(5, "sum5"), "celld:1", "celld:2", 1), want: []string{"celld:2"}},
+		{name: "another annotation in the pod template", live: strings.Replace(identityBundle(5, "sum5"), "      annotations:\n        poc.internal/approvers-pin-sha256: sum5\n", "      annotations:\n        poc.internal/approvers-pin-sha256: sum5\n        stray: yes\n", 1),
+			want: []string{"stray"}},
+		{name: "another ConfigMap", live: strings.Replace(identityBundle(5, "sum5"), "key: value", "key: other", 1), want: []string{"other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newM9Rig(t)
+			r.write("bin/kubectl", driftKubectl)
+			r.write("build/dev-cell-1/bundles/cell-identity/manifests.yaml", identityBundle(13, "sum13"))
+			r.state("live.yaml", tc.live)
+			out, errOut, code := r.lib("dev-cell-1", nil, `source "$ROOT/scripts/verify-lib.sh"; set +e; check_harness_drift cell-identity`)
+			text := out + errOut
+			if len(tc.want) == 0 {
+				if code != 0 {
+					t.Fatalf("exit %d, output %q; want a pass", code, text)
+				}
+				return
+			}
+			if code == 0 {
+				t.Fatalf("the check passed, want a failure that shows %v", tc.want)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("output lacks %q:\n%s", w, text)
+				}
+			}
+		})
+	}
+}

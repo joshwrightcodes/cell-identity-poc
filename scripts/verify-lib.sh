@@ -943,6 +943,54 @@ approvers_version_of() {
     | "\(.env) \(.version.epoch).\(.version.counter)"' <<<"$1" 2>/dev/null
 }
 
+# The harness applies its components without Argo CD, so cell:verify compares them with the bundle. The pin of the approver directory only
+# anchors a first directory and may lag behind the directory of mgmtd, so the comparison of cell-identity leaves out the data of ConfigMap
+# approvers-pin, its digest annotation and the same annotation in the pod template of celld. check_approvers_pin checks the pin instead.
+# Every other field of those two objects, and every other object, stays in the comparison.
+check_harness_drift() {
+  local bundle="$BUNDLES/$1/manifests.yaml" file out rc
+  [[ -f "$bundle" ]] || { echo "no $bundle. Run: $(fix_command "$1")"; return 1; }
+  file="$bundle"
+  if [[ "$1" == cell-identity ]]; then
+    file="$(mktemp)" || { echo "could not make a temporary file"; return 1; }
+    follow_live_pin "$bundle" "$file" || { rm -f "$file"; return 1; }
+  fi
+  out="$(k diff --server-side --force-conflicts -f "$file" 2>&1)"
+  rc=$?
+  [[ "$file" == "$bundle" ]] || rm -f "$file"
+  case "$rc" in
+    0) return 0 ;;
+    1) printf '%s\n' "$out" | head -n 40; echo "Run: $(fix_command "$1")"; return 1 ;;
+    *) echo "kubectl diff failed: $out"; return 1 ;;
+  esac
+}
+
+# follow_live_pin <bundle> <out> writes the bundle with the pin of the live objects in place of the pin of the render: the data and the
+# digest annotation of ConfigMap approvers-pin, and the digest annotation of the pod template of Deployment celld. An object that is absent
+# in the cluster keeps the render, so the diff shows it as missing.
+follow_live_pin() {
+  local cm dep pin sum tsum key="poc.internal/approvers-pin-sha256"
+  cm="$(k -n cell-identity-system get configmap approvers-pin --ignore-not-found -o json)" || { echo "could not read ConfigMap approvers-pin in cell-identity-system"; return 1; }
+  dep="$(k -n cell-identity-system get deployment celld --ignore-not-found -o json)" || { echo "could not read Deployment celld in cell-identity-system"; return 1; }
+  cp "$1" "$2" || return 1
+  if [[ -n "$cm" ]]; then
+    pin="$(jq -r '.data["directory.json"] // empty' <<<"$cm")"
+    sum="$(jq -r --arg k "$key" '.metadata.annotations[$k] // empty' <<<"$cm")"
+    if [[ -n "$pin" ]]; then
+      PIN="$pin" yq -i '(select(.kind == "ConfigMap" and .metadata.name == "approvers-pin") | .data["directory.json"]) = strenv(PIN)' "$2" || return 1
+    fi
+    if [[ -n "$sum" ]]; then
+      SUM="$sum" KEY="$key" yq -i '(select(.kind == "ConfigMap" and .metadata.name == "approvers-pin") | .metadata.annotations[strenv(KEY)]) = strenv(SUM)' "$2" || return 1
+    fi
+  fi
+  if [[ -n "$dep" ]]; then
+    tsum="$(jq -r --arg k "$key" '.spec.template.metadata.annotations[$k] // empty' <<<"$dep")"
+    if [[ -n "$tsum" ]]; then
+      SUM="$tsum" KEY="$key" yq -i '(select(.kind == "Deployment" and .metadata.name == "celld") | .spec.template.metadata.annotations[strenv(KEY)]) = strenv(SUM)' "$2" || return 1
+    fi
+  fi
+}
+
 # check_approvers_pin succeeds when ConfigMap approvers-pin of cell-identity-system holds a directory envelope that parses, names the env of the harness
 # and has a version at or below the one that celld holds in ConfigMap cell-ops-system/approval-state. A cell with no pin and no held directory passes, because
 # the owner has not made the directory yet (harness:status reports a cell that lacks the directory of mgmtd).

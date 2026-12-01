@@ -258,6 +258,8 @@ The table also covers a new root that no one planned. For a planned change of th
 After a rebuild of `management`, `mgmtd` holds no approver directory, and `harness:up` runs `mise run approvers -- restore` from `build/approvers/directory.json`.
 After a rebuild of a cell, `CELL=<cell> mise run cell:up` writes the pin of the current directory for the new cell.
 `cell:verify` fails when the pin does not parse, or when it is above the directory that `celld` holds.
+The pin may lag behind the directory of `mgmtd`, so the check of the `cell-identity` objects leaves out the data of ConfigMap `approvers-pin` and its digest annotation.
+It also leaves out the same annotation in the pod template of `celld`. It compares every other field of those objects, and every other object.
 
 A cluster that ran the M7 bundle store needs `mise run images`, then `CELL=<cluster> mise run cell:up`. The command replaces the old store probe and the old store policy, and deletes a store pod that never became Ready.
 
