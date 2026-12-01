@@ -39,8 +39,8 @@ func TestGateM10Pattern(t *testing.T) {
 		if code != 0 || len(runs) != 1 {
 			t.Fatalf("exit %d, %d runs, stderr %s\ncalls %s", code, len(runs), errOut, r.calls())
 		}
-		if !strings.Contains(runs[0], " -run ^TestM10") || !strings.Contains(runs[0], " -timeout 140m ") || !strings.Contains(runs[0], "-tags e2e") {
-			t.Errorf("run %q, want -run ^TestM10 and -timeout 140m", runs[0])
+		if !strings.Contains(runs[0], " -run ^TestM10") || !strings.Contains(runs[0], " -timeout 130m ") || !strings.Contains(runs[0], "-tags e2e") {
+			t.Errorf("run %q, want -run ^TestM10 and -timeout 130m", runs[0])
 		}
 		if !strings.Contains(r.calls(), "scan ") {
 			t.Errorf("no token scan:\n%s", r.calls())
@@ -169,8 +169,8 @@ func TestGateM10Approver(t *testing.T) {
 	})
 }
 
-// TestGateM10Budget: harness/versions.env holds the provisional limits of M10, 70 minutes and a timeout of 140 minutes, each with a comment that names
-// it provisional. gate.sh m10 stops before every check and test when one is empty, and it passes a changed timeout on.
+// TestGateM10Budget: harness/versions.env holds the limits of M10 that the live runs set, 65 minutes and a timeout of 130 minutes. No line keeps the
+// provisional mark. gate.sh m10 stops before every check and test when one is empty, and it passes a changed timeout on.
 func TestGateM10Budget(t *testing.T) {
 	t.Parallel()
 	b, err := os.ReadFile("../../harness/versions.env")
@@ -178,14 +178,13 @@ func TestGateM10Budget(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(b)
-	for _, want := range []string{"GATE_M10_BUDGET_MINUTES=70", "GATE_M10_TEST_TIMEOUT_MINUTES=140"} {
+	for _, want := range []string{"GATE_M10_BUDGET_MINUTES=65", "GATE_M10_TEST_TIMEOUT_MINUTES=130"} {
 		if !strings.Contains(text, "\n"+want+"\n") {
 			t.Errorf("harness/versions.env lacks the line %q", want)
 		}
 	}
-	i := strings.Index(text, "GATE_M10_BUDGET_MINUTES=")
-	if i < 0 || !strings.Contains(text[max(0, i-500):i], "provisional") {
-		t.Errorf("the comment above GATE_M10_BUDGET_MINUTES does not name it provisional")
+	if strings.Contains(text, "provisional until two clean live runs") {
+		t.Errorf("harness/versions.env still marks the limits of M10 as provisional")
 	}
 	for _, name := range []string{"GATE_M10_BUDGET_MINUTES", "GATE_M10_TEST_TIMEOUT_MINUTES"} {
 		t.Run("empty "+name, func(t *testing.T) {

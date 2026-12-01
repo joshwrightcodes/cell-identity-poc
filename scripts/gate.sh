@@ -18,7 +18,7 @@
 # It then runs the tests that match ^TestM15, and scans the logs of the M5 components for a token afterwards.
 # m10 runs the checks of m6 to m8, gate-m9-repair.sh --check and gate-m10-repair.sh --check, then the image check of m8. It needs POC_APPROVER (from the
 # environment or .envrc.local, with no default) and exits with status 3 without it. It then runs the tests that match ^TestM10 with the timeout of
-# harness/versions.env, and scans the logs of the M5 components for a token afterwards. Its budget and timeout are provisional until the live part of M10.
+# harness/versions.env, and scans the logs of the M5 components for a token afterwards.
 # m8, m9, m10 and m15 export POC_APPROVER in the same way, because the Go helpers approve cell sets as that approver.
 # m9 runs the slow tier of "The slow tier" in the M9 plan. Phase 0: gate-m6-repair.sh, gate-m7-repair.sh,
 # gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in spire-server-0 of dev-cp, cell-proxy of the

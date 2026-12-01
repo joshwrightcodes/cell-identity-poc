@@ -1032,6 +1032,7 @@ The gate runs in phases:
 A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
 `mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10` and `gate:m15`, and stops at the first failure.
+`GATE_FAST_BUDGET_MINUTES` is 525. This is 1.5 times one clean run, 20932 s on 2026-12-01, rounded up to 5 minutes.
 `mise run poc:gate -- slow` runs `gate:m9`, and `mise run poc:gate -- all` runs both. The estimate for a run of both tiers is about 10 hours.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
 
@@ -1230,8 +1231,9 @@ Four more cases:
 It needs `POC_APPROVER` in `.envrc.local`, and it exits with status 3 without it.
 The task runs the repair checks of M6 to M10 and the image check of M8. Then it runs the tests whose names start with `TestM10`.
 Afterwards it scans the logs for a token.
-`GATE_M10_BUDGET_MINUTES` is 70, and `GATE_M10_TEST_TIMEOUT_MINUTES` is 140.
-Both values are provisional until two clean live runs. A Go timeout skips every cleanup, so run `gate:m10:repair` after a timeout.
+`GATE_M10_BUDGET_MINUTES` is 65, and `GATE_M10_TEST_TIMEOUT_MINUTES` is 130.
+The budget is 1.5 times the slower of two clean runs, 2514 s on 2026-12-01, rounded up to 5 minutes. The timeout is twice the budget.
+A Go timeout skips every cleanup, so run `gate:m10:repair` after a timeout.
 
 The gate makes these checks:
 
