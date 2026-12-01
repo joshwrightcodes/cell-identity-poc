@@ -1408,6 +1408,15 @@ approval_state_recovery() {
   printf 'Scale celld to 0 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 0. Wait until no celld pod is left with: mise x -- kubectl --context kind-%s -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s. Delete the state with: mise x -- kubectl --context kind-%s -n cell-ops-system delete configmap approval-state. The recovery drops the held floor. Then scale celld to 1 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 1' "$c" "$c" "$c" "$c"
 }
 
+# gate_defaults <milestone> prints the default test pattern of gate.sh and the names of its budget and timeout variables, separated by
+# spaces. The names come from the bare milestone. The pattern selects the tests whose name holds the milestone and no digit after it, so M1
+# does not select M10 to M19 (gate.sh then replaces the pattern of the milestones that name their tests).
+gate_defaults() {
+  local bare
+  bare="$(echo "$1" | tr '[:lower:]' '[:upper:]')"
+  printf '%s %s %s\n' "${bare}([^0-9]|\$)" "GATE_${bare//-/_}_BUDGET_MINUTES" "GATE_${bare//-/_}_TEST_TIMEOUT_MINUTES"
+}
+
 # dependents_of <name> prints the commands that bring the copies of a change up to date, one command on each
 # line, in the order to run them. The name is a cluster that was rebuilt (management, dev-cp or a cell),
 # hostsvc for a restart of the host service, gateway-nodes for a gateway that holds old cell node addresses,

@@ -78,9 +78,7 @@ fi
 # The kubelet compares --since-time with the clock of the VM, so the start time of the token scan comes from a node, not from the Mac.
 gate_started="$(docker exec dev-cp-control-plane date -u +%Y-%m-%dT%H:%M:%SZ)" || die "cannot read the time of the node dev-cp-control-plane. Run: mise run harness:status"
 shift
-pattern="$(echo "$milestone" | tr '[:lower:]' '[:upper:]')"
-budget_var="GATE_${pattern//-/_}_BUDGET_MINUTES"
-timeout_var="GATE_${pattern//-/_}_TEST_TIMEOUT_MINUTES"
+read -r pattern budget_var timeout_var < <(gate_defaults "$milestone")
 [[ "$milestone" != m4-rotate ]] || pattern="^TestRotationSigningKey$"
 [[ "$milestone" != m5-soak ]] || pattern="^TestStreamSoakHalfHour$"
 [[ "$milestone" != m5-drill ]] || pattern="^TestGatewayVolumeLostDrill$"
