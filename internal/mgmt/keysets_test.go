@@ -7,7 +7,6 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -76,22 +75,12 @@ func mgmtSet(v keyset.Version, prev string, pubs ...ed25519.PublicKey) keyset.Se
 	return s
 }
 
-// newRoot returns a self-signed CA of the trust domain of env dev, with a key of the given kind.
-func newRoot(t testing.TB, bits int) keyset.Key {
+// newRoot returns a self-signed ECDSA P-256 CA of the trust domain of env dev.
+func newRoot(t testing.TB) keyset.Key {
 	t.Helper()
-	var pub, priv any
-	if bits == 0 {
-		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pub, priv = &k.PublicKey, k
-	} else {
-		k, err := rsa.GenerateKey(rand.Reader, bits)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pub, priv = &k.PublicKey, k
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
 	serial, _ := rand.Int(rand.Reader, big.NewInt(1<<60))
 	tpl := &x509.Certificate{
@@ -100,7 +89,7 @@ func newRoot(t testing.TB, bits int) keyset.Key {
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		URIs: []*url.URL{{Scheme: "spiffe", Host: "dev.env.poc.internal"}},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, pub, priv)
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &k.PublicKey, k)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +365,7 @@ func TestProposePlannedHoldsPending(t *testing.T) {
 	if r.plane.Keysets().Pending[keyset.ClassMgmtKeys] == nil {
 		t.Fatal("a refused proposal dropped the pending set")
 	}
-	_, err = r.plane.ProposeKeyset(t.Context(), rootSet(ver(1, 2), strings.Repeat("a", 64), newRoot(t, 0)), keyset.Planned, false)
+	_, err = r.plane.ProposeKeyset(t.Context(), rootSet(ver(1, 2), strings.Repeat("a", 64), newRoot(t)), keyset.Planned, false)
 	wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, detailNoSet)
 	_, err = r.plane.ProposeKeyset(t.Context(), set, keyset.Planned, true)
 	wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
@@ -502,7 +491,7 @@ func TestSignKeysetAdoptsAtRule(t *testing.T) {
 		set := recSet(append(slices.Clone(k.rec[:4]), fresh), ver(1, 2), heldOfSet(t, k.genR).PayloadSHA256)
 		view, _ := r.plane.ProposeKeyset(t.Context(), set, keyset.Planned, false)
 		pend := view.Pending[keyset.ClassRecovery]
-		for _, s := range k.rec[:4] {
+		for _, s := range k.rec[:3] {
 			view, _ = r.plane.SignKeyset(t.Context(), keyset.ClassRecovery, s.id, sigOf(t, pend, s.id, s.priv))
 		}
 		if view.Classes[keyset.ClassRecovery].Version != ver(1, 1) || view.Pending[keyset.ClassRecovery] == nil {
@@ -512,10 +501,10 @@ func TestSignKeysetAdoptsAtRule(t *testing.T) {
 
 	t.Run("quorum_env_roots", func(t *testing.T) {
 		r := boundKsRig(t)
-		root := newRoot(t, 0)
+		root := newRoot(t)
 		k := r.initKeysets(t, root)
 		r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1), keyset.ClassEnvRoots: ver(1, 1)})
-		two := rootSet(ver(1, 2), heldOfSet(t, signedBy(t, rootSet(ver(1, 1), "", root), k.rec[0])).PayloadSHA256, root, newRoot(t, 0))
+		two := rootSet(ver(1, 2), heldOfSet(t, signedBy(t, rootSet(ver(1, 1), "", root), k.rec[0])).PayloadSHA256, root, newRoot(t))
 		view, err := r.plane.ProposeKeyset(t.Context(), two, keyset.Planned, false)
 		if err != nil {
 			t.Fatal(err)
@@ -564,10 +553,17 @@ func TestSignKeysetUnknownSigner(t *testing.T) {
 			wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
 		})
 	}
-	// An approver does not sign a recovery change.
-	if _, err := r.plane.SignKeyset(t.Context(), keyset.ClassRecovery, appr[0].id, good); err == nil || ReasonOf(err) != mgmtapi.ReasonKeysetInvalid {
-		t.Fatalf("approver on the recovery class: %v", err)
+	// An approver does not sign a recovery change. The change is pending, so the refusal comes from
+	// the signer rule and not from a missing proposal.
+	fresh := newRecKeys(t)[4]
+	fresh.id = "recovery-5"
+	rset := recSet(append(slices.Clone(k.rec[:4]), fresh), ver(1, 2), heldOfSet(t, k.genR).PayloadSHA256)
+	rview, err := r.plane.ProposeKeyset(t.Context(), rset, keyset.Planned, false)
+	if err != nil {
+		t.Fatal(err)
 	}
+	_, err = r.plane.SignKeyset(t.Context(), keyset.ClassRecovery, appr[0].id, sigOf(t, rview.Pending[keyset.ClassRecovery], appr[0].id, appr[0].priv))
+	wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
 	if _, err := r.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, appr[0].id, good[:10]); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Fatalf("short signature: %v", err)
 	}
@@ -577,7 +573,7 @@ func TestSignKeysetUnknownSigner(t *testing.T) {
 	if _, err := r.plane.SignKeyset(t.Context(), keyset.ClassEnvRoots, "recovery-1", good); ReasonOf(err) != mgmtapi.ReasonKeysetInvalid {
 		t.Fatalf("class with no set: %v", err)
 	}
-	if r.plane.Status().Seq != seq || r.plane.Keysets().Pending[keyset.ClassMgmtKeys] == nil {
+	if r.plane.Status().Seq != seq+1 || r.plane.Keysets().Pending[keyset.ClassMgmtKeys] == nil {
 		t.Fatal("a refused signature changed the state")
 	}
 }
@@ -636,6 +632,34 @@ func TestChangeGateWaitsForAck(t *testing.T) {
 			t.Fatalf("a retired cell holds the gate: %v", err)
 		}
 	})
+	t.Run("emergency_needs_quorum", func(t *testing.T) {
+		r := boundKsRig(t)
+		k := r.initKeysets(t)
+		appr := k.approvers(t)
+		view, err := r.plane.ProposeKeyset(t.Context(), next(t, k), keyset.Quorum, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pend := view.Pending[keyset.ClassMgmtKeys]
+		// The signature of the plane and two platform approvers would adopt a planned change. For
+		// an emergency change they are refused, and they take no signature slot.
+		for _, a := range appr[:2] {
+			_, err := r.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, a.id, sigOf(t, pend, a.id, a.priv))
+			wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+		}
+		view = r.plane.Keysets()
+		if got := view.Classes[keyset.ClassMgmtKeys].Version; got != ver(1, 1) || view.Pending[keyset.ClassMgmtKeys] == nil {
+			t.Fatalf("an emergency change adopted with no quorum: version %v", got)
+		}
+		for _, s := range k.rec[:3] {
+			if view, err = r.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, s.id, sigOf(t, pend, s.id, s.priv)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := view.Classes[keyset.ClassMgmtKeys].Version; got != ver(1, 2) {
+			t.Fatalf("the quorum did not adopt: version %v", got)
+		}
+	})
 	t.Run("emergency_skips", func(t *testing.T) {
 		r := boundKsRig(t)
 		k := r.initKeysets(t)
@@ -675,25 +699,28 @@ func TestAckSetRecoveryIncludesEnvd(t *testing.T) {
 	}
 }
 
-// restoreChain restores the first n versions of a mgmt-keys chain, each one the next of the last.
-func restoreChain(t *testing.T, r *rig, n int) [][]byte {
+// quorumChain moves the mgmt-keys class to version upTo by emergency changes that three recovery
+// keys sign. Each set holds the key of the plane and one new key.
+func (k *ksRig) quorumChain(t *testing.T, upTo uint64) {
 	t.Helper()
-	var envs [][]byte
-	prev := ""
-	for i := 1; i <= n; i++ {
-		_, k, _ := ed25519.GenerateKey(rand.Reader)
-		set := mgmtSet(ver(1, uint64(i)), prev, r.pubOfPlane(), k.Public().(ed25519.PublicKey))
-		env, err := keyset.Sign(set, "mgmtd", r.plane.key)
+	for v := uint64(2); v <= upTo; v++ {
+		cur, _ := k.plane.snap.Load().st.heldKeyset(keyset.ClassMgmtKeys)
+		_, n, _ := ed25519.GenerateKey(rand.Reader)
+		set := mgmtSet(ver(1, v), cur.PayloadSHA256, k.pubOfPlane(), n.Public().(ed25519.PublicKey))
+		view, err := k.plane.ProposeKeyset(t.Context(), set, keyset.Quorum, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		envs = append(envs, env)
-		prev = heldOfSet(t, env).PayloadSHA256
+		pend := view.Pending[keyset.ClassMgmtKeys]
+		for _, s := range k.rec[:3] {
+			if _, err := k.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, s.id, sigOf(t, pend, s.id, s.priv)); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	if err := r.plane.RestoreKeysets(t.Context(), envs); err != nil {
-		t.Fatalf("RestoreKeysets: %v", err)
+	if got := k.plane.Keysets().Classes[keyset.ClassMgmtKeys].Version; got != ver(1, upTo) {
+		t.Fatalf("mgmt-keys version %v, want %d", got, upTo)
 	}
-	return envs
 }
 
 func TestRecordsCarryUnackedChain(t *testing.T) {
@@ -702,7 +729,7 @@ func TestRecordsCarryUnackedChain(t *testing.T) {
 	}
 	t.Run("all_acked_latest_only", func(t *testing.T) {
 		r := boundKsRig(t)
-		restoreChain(t, r, 3)
+		r.initKeysets(t).quorumChain(t, 3)
 		r.ack(cell1, mk(3))
 		r.ack(cell2, mk(3))
 		r.resign()
@@ -714,7 +741,7 @@ func TestRecordsCarryUnackedChain(t *testing.T) {
 	})
 	t.Run("one_cell_behind", func(t *testing.T) {
 		r := boundKsRig(t)
-		restoreChain(t, r, 3)
+		r.initKeysets(t).quorumChain(t, 3)
 		r.ack(cell1, mk(3))
 		r.ack(cell2, mk(1))
 		r.resign()
@@ -749,7 +776,7 @@ func TestRecordsCarryUnackedChain(t *testing.T) {
 	})
 	t.Run("revoked_cell_ignored", func(t *testing.T) {
 		r := boundKsRig(t)
-		restoreChain(t, r, 3)
+		r.initKeysets(t).quorumChain(t, 3)
 		r.ack(cell1, mk(2))
 		r.plane.Report(mgmtapi.StatusReport{Applied: r.plane.snap.Load().st.Last})
 		if _, err := r.plane.Revoke(t.Context(), cell2); err != nil {
@@ -762,7 +789,7 @@ func TestRecordsCarryUnackedChain(t *testing.T) {
 	})
 	t.Run("cap_four", func(t *testing.T) {
 		r := boundKsRig(t)
-		restoreChain(t, r, 6)
+		r.initKeysets(t).quorumChain(t, 6)
 		r.resign()
 		if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(3, 4, 5, 6)) {
 			t.Fatalf("chain %v, want the newest %d", got, keyset.MaxChain)
@@ -796,57 +823,75 @@ func (r *rig) liveSizedDirectory(t *testing.T) {
 	}
 }
 
+// epochStatement returns an epoch statement for epoch n that three recovery keys sign.
+func epochStatement(t testing.TB, n uint64, rec []recKey) []byte {
+	t.Helper()
+	body, err := json.Marshal(keyset.Statement{Env: "dev", Epoch: n, IssuedAt: time.Now().UTC().Truncate(time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := record.SignEnvelopeAs(keyset.EpochPayloadType, rec[0].id, body, rec[0].priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range rec[1:3] {
+		if env, err = record.AddSignature(env, keyset.EpochPayloadType, k.id, k.priv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return env
+}
+
 func TestRecordSizeWithFullChains(t *testing.T) {
-	for name, bits := range map[string]int{"ecdsa_roots": 0, "rsa4096_roots": 4096} {
-		t.Run(name, func(t *testing.T) {
-			r := boundKsRig(t)
-			r.liveSizedDirectory(t)
-			rec := newRecKeys(t)
-			chains := map[string][][]byte{}
-			prev := map[string]string{}
-			roots := []keyset.Key{newRoot(t, bits), newRoot(t, bits)}
-			for v := uint64(1); v <= 4; v++ {
-				var sets []keyset.Set
-				_, k2, _ := ed25519.GenerateKey(rand.Reader)
-				sets = append(sets,
-					recSet(rec, ver(1, v), prev[keyset.ClassRecovery]),
-					mgmtSet(ver(1, v), prev[keyset.ClassMgmtKeys], r.pubOfPlane(), k2.Public().(ed25519.PublicKey)),
-					rootSet(ver(1, v), prev[keyset.ClassEnvRoots], roots...))
-				for _, s := range sets {
-					// Four signatures: the most that an envelope holds.
-					env := signedBy(t, s, rec[0], rec[1], rec[2], rec[3])
-					chains[s.Class] = append(chains[s.Class], env)
-					prev[s.Class] = heldOfSet(t, env).PayloadSHA256
-				}
+	r := boundKsRig(t)
+	r.liveSizedDirectory(t)
+	rec := newRecKeys(t)
+	chains := map[string][][]byte{}
+	prev := map[string]string{}
+	roots := []keyset.Key{newRoot(t), newRoot(t)}
+	for v := uint64(1); v <= 4; v++ {
+		var sets []keyset.Set
+		_, k2, _ := ed25519.GenerateKey(rand.Reader)
+		sets = append(sets,
+			recSet(rec, ver(1, v), prev[keyset.ClassRecovery]),
+			mgmtSet(ver(1, v), prev[keyset.ClassMgmtKeys], r.pubOfPlane(), k2.Public().(ed25519.PublicKey)),
+			rootSet(ver(1, v), prev[keyset.ClassEnvRoots], roots...))
+		for _, s := range sets {
+			// Four signatures: the most that an envelope holds.
+			env := signedBy(t, s, rec[0], rec[1], rec[2], rec[3])
+			chains[s.Class] = append(chains[s.Class], env)
+			prev[s.Class] = heldOfSet(t, env).PayloadSHA256
+		}
+	}
+	// A forced envelope takes one of the four places of its class, so the count stays at 12. The
+	// envelope has the size of a held roots set.
+	forced := chains[keyset.ClassEnvRoots][3]
+	err := r.plane.commit(func(tx *txn) error {
+		tx.st.KeySets = map[string]*KeysetState{}
+		for class, envs := range chains {
+			ks := &KeysetState{}
+			for _, e := range envs {
+				ks.Envelopes = append(ks.Envelopes, e)
 			}
-			err := r.plane.commit(func(tx *txn) error {
-				tx.st.KeySets = map[string]*KeysetState{}
-				for class, envs := range chains {
-					ks := &KeysetState{}
-					for _, e := range envs {
-						ks.Envelopes = append(ks.Envelopes, e)
-					}
-					tx.st.KeySets[class] = ks
-				}
-				return tx.signAllKeysets()
-			})
-			if err != nil {
-				t.Fatalf("sign with full chains: %v", err)
-			}
-			for _, c := range []string{cell1, cell2} {
-				raw := r.plane.Records()[c]
-				rc := r.verifyRecord(c)
-				t.Logf("record of %s: %d bytes, %d key sets, %d directory links, limit %d", c, len(raw), len(rc.KeySets), len(chainOf(t, rc.Approvers)), maxRecordBytes)
-				if len(rc.KeySets) != 12 || len(raw) > maxRecordBytes || bits == 0 && len(chainOf(t, rc.Approvers)) != 8 {
-					t.Fatalf("record of %s: %d bytes, %d key sets, %d links", c, len(raw), len(rc.KeySets), len(chainOf(t, rc.Approvers)))
-				}
-			}
-			// Roots of 4096 bits fill the record, so the directory chain gives way. The key set chains
-			// stay whole.
-			if n := r.logs.count("approvers_chain_trimmed"); (n != 0) != (bits != 0) {
-				t.Fatalf("the directory chain was trimmed %d times with roots of %d bits", n, bits)
-			}
-		})
+			tx.st.KeySets[class] = ks
+		}
+		tx.st.KeySets[keyset.ClassEnvRoots].Forced = forced
+		tx.st.Epoch = epochStatement(t, 1, rec)
+		return tx.signAllKeysets()
+	})
+	if err != nil {
+		t.Fatalf("sign with full chains: %v", err)
+	}
+	for _, c := range []string{cell1, cell2} {
+		raw := r.plane.Records()[c]
+		rc := r.verifyRecord(c)
+		t.Logf("record of %s: %d bytes, %d key sets, %d directory links, proof %d bytes, limit %d", c, len(raw), len(rc.KeySets), len(chainOf(t, rc.Approvers)), len(rc.EpochProof), maxRecordBytes)
+		if len(rc.KeySets) != 12 || len(rc.EpochProof) == 0 || len(chainOf(t, rc.Approvers)) != 8 || len(raw) > maxRecordBytes {
+			t.Fatalf("record of %s: %d bytes, %d key sets, %d links", c, len(raw), len(rc.KeySets), len(chainOf(t, rc.Approvers)))
+		}
+	}
+	if n := r.logs.count("approvers_chain_trimmed"); n != 0 {
+		t.Fatalf("the directory chain was trimmed %d times", n)
 	}
 }
 
@@ -886,47 +931,114 @@ func TestRecordsWithoutKeysetsUnchanged(t *testing.T) {
 }
 
 func TestRestoreKeysetsAtOrAbove(t *testing.T) {
-	r := boundKsRig(t)
-	envs := restoreChain(t, r, 2)
-	signed := r.plane.Status().Signed
-	if got := r.plane.Keysets().Classes[keyset.ClassMgmtKeys].Version; got != ver(1, 2) {
-		t.Fatalf("version %v", got)
-	}
-	if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(1, 2)) {
-		t.Fatalf("chain %v", got)
-	}
-	seq := r.plane.Status().Seq
-	// The held envelope again changes nothing.
-	if err := r.plane.RestoreKeysets(t.Context(), [][]byte{envs[1]}); err != nil || r.plane.Status().Seq != seq {
-		t.Fatalf("same envelope: %v", err)
-	}
-	// Below the held version, another payload at the held version, another env, and junk.
-	wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{envs[0]}), mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
-	_, k, _ := ed25519.GenerateKey(rand.Reader)
-	other, _ := keyset.Sign(mgmtSet(ver(1, 2), "", k.Public().(ed25519.PublicKey)), "mgmtd", r.plane.key)
-	wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{other}), mgmtapi.ReasonKeysetInvalid, keyset.DetailConflict)
-	foreign := mgmtSet(ver(1, 3), "", k.Public().(ed25519.PublicKey))
-	foreign.Env = "prod"
-	fe, _ := keyset.Sign(foreign, "mgmtd", r.plane.key)
-	wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{fe}), mgmtapi.ReasonKeysetInvalid, keyset.DetailEnv)
-	wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{[]byte("{}")}), mgmtapi.ReasonKeysetInvalid, keyset.DetailDecode)
-	if r.plane.Status().Seq != seq {
-		t.Fatal("a refused restore changed the state")
-	}
-	// A set above the held version, with a gap, starts a chain of its own.
-	skip, _ := keyset.Sign(mgmtSet(ver(1, 5), strings.Repeat("b", 64), k.Public().(ed25519.PublicKey)), "mgmtd", r.plane.key)
-	if err := r.plane.RestoreKeysets(t.Context(), [][]byte{skip}); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(5)) {
-		t.Fatalf("chain after a gap %v", got)
-	}
-	if got := r.plane.Status().Signed; got.Counter != signed.Counter+1 {
-		t.Fatalf("signed %v after %v", got, signed)
-	}
-	if n := r.logs.count("keyset_adopted"); n != 3 {
-		t.Fatalf("keyset_adopted logged %d times", n)
-	}
+	held := map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1)}
+	pub := func() ed25519.PublicKey { p, _, _ := ed25519.GenerateKey(rand.Reader); return p }
+
+	t.Run("class_not_held", func(t *testing.T) {
+		r := boundKsRig(t)
+		env, err := keyset.Sign(mgmtSet(ver(1, 4), strings.Repeat("c", 64), r.pubOfPlane()), approve.KeyIDMgmt, r.plane.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed := r.plane.Status().Signed
+		if err := r.plane.RestoreKeysets(t.Context(), [][]byte{env}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.plane.Keysets().Classes[keyset.ClassMgmtKeys].Version; got != ver(1, 4) {
+			t.Fatalf("version %v", got)
+		}
+		if n := r.logs.count("keyset_restored_unchained"); n != 1 {
+			t.Fatalf("keyset_restored_unchained logged %d times", n)
+		}
+		if got := r.plane.Status().Signed; got.Counter != signed.Counter+1 {
+			t.Fatalf("signed %v after %v", got, signed)
+		}
+	})
+	t.Run("chained_runs_the_signer_rule", func(t *testing.T) {
+		r := boundKsRig(t)
+		k := r.initKeysets(t)
+		r.ackAll(held)
+		set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, r.pubOfPlane(), pub())
+		seq := r.plane.Status().Seq
+		weak, _ := keyset.Sign(set, approve.KeyIDMgmt, r.plane.key)
+		wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{weak}), mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+		if r.plane.Status().Seq != seq {
+			t.Fatal("a refused restore changed the state")
+		}
+		if err := r.plane.RestoreKeysets(t.Context(), [][]byte{signedBy(t, set, k.rec[0], k.rec[1], k.rec[2])}); err != nil {
+			t.Fatalf("a quorum envelope: %v", err)
+		}
+		if got := r.plane.Keysets().Classes[keyset.ClassMgmtKeys].Version; got != ver(1, 2) {
+			t.Fatalf("version %v", got)
+		}
+		if n := r.logs.count("keyset_restored_unchained"); n != 0 {
+			t.Fatalf("a chained envelope was logged as unchained %d times", n)
+		}
+	})
+	t.Run("chained_planned_rule", func(t *testing.T) {
+		r := boundKsRig(t)
+		k := r.initKeysets(t)
+		appr := k.approvers(t)
+		r.ackAll(held)
+		set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, r.pubOfPlane(), pub())
+		env, _ := keyset.Sign(set, approve.KeyIDMgmt, r.plane.key)
+		for _, a := range appr[:2] {
+			env, _ = record.AddSignature(env, keyset.PayloadType, a.id, a.priv)
+		}
+		if err := r.plane.RestoreKeysets(t.Context(), [][]byte{env}); err != nil {
+			t.Fatalf("a planned envelope: %v", err)
+		}
+	})
+	t.Run("gate", func(t *testing.T) {
+		r := boundKsRig(t)
+		k := r.initKeysets(t)
+		r.ack(cell1, held)
+		r.ackEnvd(ver(1, 1))
+		set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, r.pubOfPlane(), pub())
+		env := signedBy(t, set, k.rec[0], k.rec[1], k.rec[2])
+		wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{env}), mgmtapi.ReasonNotAcknowledged, cell2)
+		r.ack(cell2, held)
+		if err := r.plane.RestoreKeysets(t.Context(), [][]byte{env}); err != nil {
+			t.Fatalf("after the last acknowledgement: %v", err)
+		}
+	})
+	t.Run("unchained_jump", func(t *testing.T) {
+		r := boundKsRig(t)
+		k := r.initKeysets(t)
+		r.ackAll(held)
+		jump, _ := keyset.Sign(mgmtSet(ver(1, 5), strings.Repeat("b", 64), r.pubOfPlane()), approve.KeyIDMgmt, r.plane.key)
+		if err := r.plane.RestoreKeysets(t.Context(), [][]byte{jump}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(5)) {
+			t.Fatalf("chain after a gap %v", got)
+		}
+		if n := r.logs.count("keyset_restored_unchained"); n != 1 {
+			t.Fatalf("keyset_restored_unchained logged %d times", n)
+		}
+		_ = k
+	})
+	t.Run("same_below_conflict_env_decode", func(t *testing.T) {
+		r := boundKsRig(t)
+		k := r.initKeysets(t)
+		seq := r.plane.Status().Seq
+		if err := r.plane.RestoreKeysets(t.Context(), [][]byte{k.genM}); err != nil || r.plane.Status().Seq != seq {
+			t.Fatalf("same envelope: %v", err)
+		}
+		k.quorumChain(t, 2)
+		seq = r.plane.Status().Seq
+		wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{k.genM}), mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
+		other, _ := keyset.Sign(mgmtSet(ver(1, 2), "", pub()), approve.KeyIDMgmt, r.plane.key)
+		wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{other}), mgmtapi.ReasonKeysetInvalid, keyset.DetailConflict)
+		foreign := mgmtSet(ver(1, 3), "", pub())
+		foreign.Env = "prod"
+		fe, _ := keyset.Sign(foreign, approve.KeyIDMgmt, r.plane.key)
+		wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{fe}), mgmtapi.ReasonKeysetInvalid, keyset.DetailEnv)
+		wantKeyset(t, r.plane.RestoreKeysets(t.Context(), [][]byte{[]byte("{}")}), mgmtapi.ReasonKeysetInvalid, keyset.DetailDecode)
+		if r.plane.Status().Seq != seq {
+			t.Fatal("a refused restore changed the state")
+		}
+	})
 }
 
 func TestServeKeysetForce(t *testing.T) {
@@ -942,6 +1054,9 @@ func TestServeKeysetForce(t *testing.T) {
 	}
 	if got := r.chainOfClass(cell1, keyset.ClassRecovery); !slices.Equal(got, versions(1, 2)) {
 		t.Fatalf("chain with the forged set %v", got)
+	}
+	if got := r.plane.Keysets().Classes[keyset.ClassRecovery].Forced; !bytes.Equal(got, forged) {
+		t.Fatalf("the view shows forced %s", got)
 	}
 	if got := r.plane.Keysets().Classes[keyset.ClassRecovery].Version; got != ver(1, 1) {
 		t.Fatalf("the forged set became the held set: %v", got)
@@ -961,6 +1076,12 @@ func TestServeKeysetForce(t *testing.T) {
 	}
 	if _, ok := r.plane.snap.Load().st.heldKeyset(keyset.ClassEnvRoots); ok {
 		t.Fatal("a served envelope became a held set")
+	}
+	if kv, ok := r.plane.Keysets().Classes[keyset.ClassEnvRoots]; !ok || !bytes.Equal(kv.Forced, forged) || kv.Envelope != nil {
+		t.Fatalf("the view of a class with a forced envelope only: %+v", kv)
+	}
+	if b, _ := json.Marshal(r.plane.Keysets().Classes[keyset.ClassMgmtKeys]); bytes.Contains(b, []byte("forced")) {
+		t.Fatalf("a class with no forced envelope shows one: %s", b)
 	}
 }
 
@@ -1050,15 +1171,7 @@ func TestKeysetMetrics(t *testing.T) {
 	if u = byClass(t, reader, "mgmtd.keysets.unacked"); u[keyset.ClassRecovery] != 0 || u[keyset.ClassMgmtKeys] != 0 {
 		t.Fatalf("unacked after all %v", u)
 	}
-	_, n, _ := ed25519.GenerateKey(rand.Reader)
-	set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, n.Public().(ed25519.PublicKey))
-	env, err := keyset.Sign(set, approve.KeyIDMgmt, r.plane.key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.plane.RestoreKeysets(t.Context(), [][]byte{env}); err != nil {
-		t.Fatal(err)
-	}
+	k.quorumChain(t, 2)
 	if v = byClass(t, reader, "mgmtd.keysets.version"); v[keyset.ClassMgmtKeys] != 2 {
 		t.Fatalf("version after the change %v", v)
 	}
@@ -1122,7 +1235,7 @@ func TestDirectoryQuorumThroughPlane(t *testing.T) {
 			t.Fatalf("one recovery key adopted a directory: %+v", v.Version)
 		}
 	})
-	t.Run("removal_by_two", func(t *testing.T) {
+	t.Run("removal_with_plane_and_two", func(t *testing.T) {
 		k, appr := setup(t)
 		next := k.nextDirectory(t, appr[:2])
 		if _, err := k.plane.ProposeApprovers(t.Context(), next, false); err != nil {
@@ -1151,4 +1264,119 @@ func TestDirectoryQuorumThroughPlane(t *testing.T) {
 		_, err := r.plane.ApproveDirectory(t.Context(), rec[0].id, env)
 		wantInvalid(t, err, detailUnknown)
 	})
+}
+
+func TestSignKeysetRecoveryRoom(t *testing.T) {
+	r := boundKsRig(t)
+	k := r.initKeysets(t)
+	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1)})
+	fresh := newRecKeys(t)[4]
+	fresh.id = "recovery-5"
+	set := recSet(append(slices.Clone(k.rec[:4]), fresh), ver(1, 2), heldOfSet(t, k.genR).PayloadSHA256)
+	view, err := r.plane.ProposeKeyset(t.Context(), set, keyset.Planned, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pend := view.Pending[keyset.ClassRecovery]
+	sign := func(s recKey) error {
+		_, err := r.plane.SignKeyset(t.Context(), keyset.ClassRecovery, s.id, sigOf(t, pend, s.id, s.priv))
+		return err
+	}
+	// The key that the change replaces cannot count, and it must not block the new key.
+	seq := r.plane.Status().Seq
+	wantKeyset(t, sign(k.rec[4]), mgmtapi.ReasonConflict, detailReplacedKey)
+	for _, s := range k.rec[:3] {
+		if err := sign(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seq += 3
+	// A fourth holder would take the slot of the new key.
+	wantKeyset(t, sign(k.rec[3]), mgmtapi.ReasonConflict, detailQuorumFull)
+	wantKeyset(t, sign(k.rec[4]), mgmtapi.ReasonConflict, detailReplacedKey)
+	if got := r.plane.Status().Seq; got != seq {
+		t.Fatalf("a refused signature changed the state: %d, want %d", got, seq)
+	}
+	if err := sign(k.rec[0]); err != nil {
+		t.Fatalf("a repeated signature: %v", err)
+	}
+	if err := sign(fresh); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.plane.Keysets().Classes[keyset.ClassRecovery].Version; got != ver(1, 2) {
+		t.Fatalf("recovery version %v", got)
+	}
+}
+
+func TestProposePlannedNeedsHeldPlaneKey(t *testing.T) {
+	r := boundKsRig(t)
+	k := r.initKeysets(t)
+	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1)})
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	cur := heldOfSet(t, k.genM)
+	// A change by the quorum removes the key of the plane from the held set.
+	view, err := r.plane.ProposeKeyset(t.Context(), mgmtSet(ver(1, 2), cur.PayloadSHA256, other.Public().(ed25519.PublicKey)), keyset.Quorum, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range k.rec[:3] {
+		if _, err := r.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, s.id, sigOf(t, view.Pending[keyset.ClassMgmtKeys], s.id, s.priv)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 2)})
+	held, _ := r.plane.snap.Load().st.heldKeyset(keyset.ClassMgmtKeys)
+	_, err = r.plane.ProposeKeyset(t.Context(), mgmtSet(ver(1, 3), held.PayloadSHA256, other.Public().(ed25519.PublicKey)), keyset.Planned, false)
+	wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+}
+
+func TestDirectorySignersHoldEveryMgmtKey(t *testing.T) {
+	r := boundKsRig(t)
+	rec := newRecKeys(t)
+	_, second, _ := ed25519.GenerateKey(rand.Reader)
+	secondPub := second.Public().(ed25519.PublicKey)
+	genR := signedBy(t, recSet(rec, ver(1, 1), ""), rec[0])
+	genM := signedBy(t, mgmtSet(ver(1, 1), "", r.pubOfPlane(), secondPub), rec[0], rec[1], rec[2])
+	if err := r.plane.InitKeysets(t.Context(), map[string][]byte{keyset.ClassRecovery: genR, keyset.ClassMgmtKeys: genM}, popFor(t, genR, rec)); err != nil {
+		t.Fatal(err)
+	}
+	sg := r.plane.snap.Load().st.signers(r.plane.key)
+	if len(sg.MgmtKeys) != 2 || len(sg.Recovery) != 5 || !slices.ContainsFunc(sg.MgmtKeys, func(k ed25519.PublicKey) bool { return k.Equal(secondPub) }) {
+		t.Fatalf("signers %+v", sg)
+	}
+}
+
+func TestRecordsCarryOnlyAVerifiedStatement(t *testing.T) {
+	r := boundKsRig(t)
+	k := r.initKeysets(t)
+	set := func(env []byte) {
+		t.Helper()
+		err := r.plane.commit(func(tx *txn) error { tx.st.Epoch = env; return tx.signAllKeysets() })
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	good := epochStatement(t, 1, k.rec)
+	set(good)
+	if got := r.verifyRecord(cell1).EpochProof; !bytes.Equal(got, good) {
+		t.Fatalf("epochProof %s", got)
+	}
+	// Two signatures do not reach the quorum, and the statement of another env does not verify.
+	two := epochStatement(t, 1, k.rec)
+	two, _, _ = dropLastSignature(t, two)
+	set(two)
+	if got := r.verifyRecord(cell1).EpochProof; got != nil {
+		t.Fatalf("an unverified statement rides in the record: %s", got)
+	}
+}
+
+// dropLastSignature returns env with all but its last signature.
+func dropLastSignature(t *testing.T, env []byte) ([]byte, []byte, error) {
+	t.Helper()
+	body, sigs, err := record.Signatures(env, keyset.EpochPayloadType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := record.Assemble(keyset.EpochPayloadType, body, sigs[:len(sigs)-1])
+	return out, body, err
 }

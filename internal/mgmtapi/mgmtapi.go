@@ -183,13 +183,15 @@ func ReportsPath(env string) string { return "/v1/envs/" + url.PathEscape(env) +
 func StepPath(id string) string { return "/v1/steps/" + url.PathEscape(id) }
 
 // KeysetView is the held set of one key set class. Keys lists the member keys, Acked the names that
-// acknowledged the version, and Unacked the names of the ack set that did not.
+// acknowledged the version, and Unacked the names of the ack set that did not. Forced is an envelope
+// that the plane serves in every record with no check, and it is absent for a plane that serves none.
 type KeysetView struct {
 	Version  bundle.Version  `json:"version"`
 	Envelope json.RawMessage `json:"envelope"`
 	Keys     []string        `json:"keys"`
 	Acked    []string        `json:"acked"`
 	Unacked  []string        `json:"unacked"`
+	Forced   json.RawMessage `json:"forced,omitempty"`
 }
 
 // KeysetsView is the answer of the key set admin calls. Pending holds, for each class, the envelope

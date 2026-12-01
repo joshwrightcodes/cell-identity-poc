@@ -2,8 +2,11 @@ package keyset
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -73,7 +76,10 @@ func mgmtSet(ver Version, prev string, keys ...ed25519.PrivateKey) Set {
 // rootKey returns an x509 key entry for a self-signed CA with the given URI SAN.
 func rootKey(t *testing.T, seed byte, uri string, notBefore, notAfter time.Time) Key {
 	t.Helper()
-	k := key(seed)
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	u, err := url.Parse(uri)
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +89,53 @@ func rootKey(t *testing.T, seed byte, uri string, notBefore, notAfter time.Time)
 		NotBefore: notBefore, NotAfter: notAfter, IsCA: true, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageCertSign, URIs: []*url.URL{u},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub(k), k)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Key{ID: rootID(cert), Kind: KindX509, Data: b64(der)}
+}
+
+// oddRoot returns a root that differs from goodRoot by its key algorithm or its size. A pad adds
+// bytes of subject name.
+func oddRoot(t *testing.T, seed byte, algo string, pad int) Key {
+	t.Helper()
+	var priv, pubk any
+	switch algo {
+	case "ed25519":
+		k := key(seed)
+		priv, pubk = k, pub(k)
+	case "p384":
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		priv, pubk = k, &k.PublicKey
+	case "rsa":
+		k, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		priv, pubk = k, &k.PublicKey
+	default:
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		priv, pubk = k, &k.PublicKey
+	}
+	u, _ := url.Parse("spiffe://dev.env.poc.internal")
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(int64(seed)), Subject: pkix.Name{CommonName: "root" + strings.Repeat("x", pad)},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, URIs: []*url.URL{u},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pubk, priv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +227,43 @@ func wantDetail(t *testing.T, err error, detail string) {
 	if got := Detail(err); got != detail {
 		t.Fatalf("detail %q (%v), want %q", got, err, detail)
 	}
+}
+
+// TestKeysetRootIntake pins the intake of a new root: ECDSA P-256 only, and at most MaxRootDER bytes.
+// A root that a held set already holds is not checked again.
+func TestKeysetRootIntake(t *testing.T) {
+	huge := oddRoot(t, 60, "p256", MaxRootDER)
+	for name, c := range map[string]struct {
+		root Key
+		ok   bool
+	}{
+		"p256":         {goodRoot(t, 50), true},
+		"ed25519":      {oddRoot(t, 51, "ed25519", 0), false},
+		"p384":         {oddRoot(t, 52, "p384", 0), false},
+		"rsa2048":      {oddRoot(t, 53, "rsa", 0), false},
+		"p256_too_big": {huge, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := rootsSet(ver(1, 1), "", c.root)
+			_, signErr := Sign(set, "recovery-1", recKeys[0])
+			raw := rawBy(t, set, rec(0), rec(1), rec(2))
+			_, genErr := GenesisSigned(raw, testEnv, Trust{Recovery: heldOf(t, envelope(t, recoverySet(ver(1, 1), "", recKeys), rec(0)))})
+			for what, err := range map[string]error{"Sign": signErr, "GenesisSigned": genErr} {
+				if c.ok && err != nil || !c.ok && Detail(err) != DetailShape {
+					t.Errorf("%s: %v", what, err)
+				}
+			}
+		})
+	}
+	t.Run("adopt_added_root", func(t *testing.T) {
+		held := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", goodRoot(t, 61)), rec(0)))
+		recovery := heldOf(t, envelope(t, recoverySet(ver(1, 1), "", recKeys), rec(0)))
+		next := rootsSet(ver(1, 2), held.PayloadSHA256, held.Set.Keys[0], oddRoot(t, 62, "rsa", 0))
+		_, _, err := Adopt(held, rawBy(t, next, rec(0), rec(1), rec(2)), testEnv, Trust{Recovery: recovery}, Quorum)
+		if Detail(err) != DetailShape {
+			t.Fatalf("an added RSA root: %v", err)
+		}
+	})
 }
 
 func TestKeysetFormatRules(t *testing.T) {

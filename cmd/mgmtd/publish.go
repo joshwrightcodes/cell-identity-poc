@@ -477,16 +477,25 @@ func (p *approversPublisher) latest() []byte {
 	return p.envelope
 }
 
-// run writes the newest envelope until ctx ends, and writes it again after each resync interval, so
-// that a ConfigMap that someone changed is repaired. A failed write waits backoff, doubling up to
-// 30 s, with jitter. The log gets one line when the error changes and one when the write recovers.
+// run writes the newest envelope until ctx ends. See runConfigMapPublisher.
 func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, namespace, name string, log *slog.Logger, backoff, resync time.Duration) {
+	runConfigMapPublisher(ctx, p.wake, func() bool { return len(p.latest()) > 0 }, func(ctx context.Context) error {
+		return PublishApprovers(ctx, c, namespace, name, p.latest())
+	}, "approvers", []any{"namespace", namespace, "name", name}, log, backoff, resync)
+}
+
+// runConfigMapPublisher calls publish until ctx ends, while ready reports that there is something
+// to write. It calls publish again after each resync interval, so that a ConfigMap that someone
+// changed is repaired, and at once after each value on wake. A failed write waits backoff, doubling
+// up to 30 s, with jitter. The log gets <event>_published with attrs when the first write or a
+// recovery succeeds, and <event>_publish_failed when the error changes.
+func runConfigMapPublisher(ctx context.Context, wake <-chan struct{}, ready func() bool, publish func(context.Context) error, event string, attrs []any, log *slog.Logger, backoff, resync time.Duration) {
 	wait, lastErr, published := backoff, "", false
 	for {
 		next := resync
-		if env := p.latest(); len(env) > 0 {
+		if ready() {
 			actx, cancel := context.WithTimeout(ctx, registryAttempt)
-			err := PublishApprovers(actx, c, namespace, name, env)
+			err := publish(actx)
 			cancel()
 			if ctx.Err() != nil {
 				return
@@ -494,7 +503,7 @@ func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, na
 			switch {
 			case err == nil:
 				if lastErr != "" || !published {
-					log.Info("approvers_published", "namespace", namespace, "name", name)
+					log.Info(event+"_published", attrs...)
 				}
 				lastErr, published, wait = "", true, backoff
 			default:
@@ -503,7 +512,7 @@ func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, na
 					msg = msg[:registryMaxError]
 				}
 				if msg != lastErr {
-					log.Warn("approvers_publish_failed", "error", msg, "retry_in", wait.String())
+					log.Warn(event+"_publish_failed", "error", msg, "retry_in", wait.String())
 				}
 				lastErr = msg
 				next = wait + time.Duration(rand.Int64N(int64(wait)/4+1))
@@ -517,7 +526,7 @@ func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, na
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-p.wake:
+		case <-wake:
 		case <-timer.C:
 		}
 		timer.Stop()
@@ -558,49 +567,9 @@ func (p *keysetsPublisher) latest() map[string][]byte {
 	return p.envelopes
 }
 
-// run writes the newest envelopes until ctx ends, and writes them again after each resync interval,
-// so that a ConfigMap that someone changed is repaired. A failed write waits backoff, doubling up to
-// 30 s, with jitter. The log gets one line when the error changes and one when the write recovers.
+// run writes the newest envelopes until ctx ends. See runConfigMapPublisher.
 func (p *keysetsPublisher) run(ctx context.Context, c kubernetes.Interface, namespace, name string, log *slog.Logger, backoff, resync time.Duration) {
-	wait, lastErr, published := backoff, "", false
-	for {
-		next := resync
-		if envs := p.latest(); len(envs) > 0 {
-			actx, cancel := context.WithTimeout(ctx, registryAttempt)
-			err := PublishKeysets(actx, c, namespace, name, envs)
-			cancel()
-			if ctx.Err() != nil {
-				return
-			}
-			switch {
-			case err == nil:
-				if lastErr != "" || !published {
-					log.Info("keysets_published", "namespace", namespace, "name", name)
-				}
-				lastErr, published, wait = "", true, backoff
-			default:
-				msg := err.Error()
-				if len(msg) > registryMaxError {
-					msg = msg[:registryMaxError]
-				}
-				if msg != lastErr {
-					log.Warn("keysets_publish_failed", "error", msg, "retry_in", wait.String())
-				}
-				lastErr = msg
-				next = wait + time.Duration(rand.Int64N(int64(wait)/4+1))
-				if wait *= 2; wait > maxPublishBackoff {
-					wait = maxPublishBackoff
-				}
-			}
-		}
-		timer := time.NewTimer(next)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-p.wake:
-		case <-timer.C:
-		}
-		timer.Stop()
-	}
+	runConfigMapPublisher(ctx, p.wake, func() bool { return len(p.latest()) > 0 }, func(ctx context.Context) error {
+		return PublishKeysets(ctx, c, namespace, name, p.latest())
+	}, "keysets", []any{"namespace", namespace, "name", name}, log, backoff, resync)
 }

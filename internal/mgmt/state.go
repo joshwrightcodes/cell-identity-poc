@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -129,10 +130,13 @@ type State struct {
 // first, at most keyset.MaxChain, and it ends with the held set. Pending is a proposed set that
 // waits for signatures. Forced is an envelope that ServeKeyset put into the records with no check,
 // and it never becomes the held set. The plane replaces the value on a change and never mutates it
-// in place.
+// in place. Mode and Emergency are the signer rule and the gate skip of the proposal that Pending
+// holds. An emergency proposal adopts only through the quorum rule.
 type KeysetState struct {
 	Envelopes []json.RawMessage `json:"envelopes"`
 	Pending   json.RawMessage   `json:"pending,omitempty"`
+	Mode      keyset.Mode       `json:"mode,omitempty"`
+	Emergency bool              `json:"emergency,omitempty"`
 	Forced    json.RawMessage   `json:"forced,omitempty"`
 }
 

@@ -5,7 +5,9 @@ package keyset
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -49,6 +51,10 @@ const (
 	// MaxStatementEnvelopeBytes is the most bytes of one epoch statement envelope, checked before
 	// any decode.
 	MaxStatementEnvelopeBytes = 4 << 10
+
+	// MaxRootDER is the most DER bytes of one root at intake. A record carries up to four sets of
+	// each class, so the bound keeps them under the record limit of the management plane.
+	MaxRootDER = 2 << 10
 
 	// rootSkew is the clock skew that intake allows on the NotBefore of a new root.
 	rootSkew = 5 * time.Minute
@@ -278,8 +284,9 @@ func parseRoot(env, data string) (*x509.Certificate, error) {
 	return cert, nil
 }
 
-// checkNewRoots checks that each root of s that held does not hold is valid now. It allows rootSkew
-// of clock skew on NotBefore. A nil held means that every root is new.
+// checkNewRoots checks that each root of s that held does not hold is an ECDSA P-256 certificate of
+// at most MaxRootDER bytes and is valid now. It allows rootSkew of clock skew on NotBefore. A nil
+// held means that every root is new.
 func checkNewRoots(held *Held, s Set) error {
 	if s.Class != ClassEnvRoots {
 		return nil
@@ -292,6 +299,12 @@ func checkNewRoots(held *Held, s Set) error {
 		cert, err := parseRoot(s.Env, k.Data)
 		if err != nil {
 			return refuse(DetailShape, "env-roots set: root %q: %v", k.ID, err)
+		}
+		if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
+			return refuse(DetailShape, "env-roots set: root %q is not an ECDSA P-256 certificate", k.ID)
+		}
+		if len(cert.Raw) > MaxRootDER {
+			return refuse(DetailShape, "env-roots set: root %q is %d bytes, at most %d", k.ID, len(cert.Raw), MaxRootDER)
 		}
 		if now.Add(rootSkew).Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
 			return refuse(DetailShape, "env-roots set: root %q is not valid now", k.ID)

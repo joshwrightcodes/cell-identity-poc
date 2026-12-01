@@ -86,11 +86,19 @@ func (s *State) trust() keyset.Trust {
 	return tr
 }
 
-// signers returns the keys that sign a directory change: the key of the plane, the held recovery
-// keys and the epoch of the held statement.
+// signers returns the keys that sign a directory change: the key of the plane and each held mgmtd
+// key, the held recovery keys and the epoch of the held statement.
 func (s *State) signers(key ed25519.PrivateKey) approve.Signers {
 	tr := s.trust()
-	sg := approve.Signers{MgmtKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, Epoch: tr.Epoch}
+	cur := key.Public().(ed25519.PublicKey)
+	sg := approve.Signers{MgmtKeys: []ed25519.PublicKey{cur}, Epoch: tr.Epoch}
+	if h, ok := s.heldKeyset(keyset.ClassMgmtKeys); ok {
+		for _, k := range keyset.MgmtKeys(h) {
+			if !k.Equal(cur) {
+				sg.MgmtKeys = append(sg.MgmtKeys, k)
+			}
+		}
+	}
 	if tr.Recovery != nil {
 		sg.Recovery = keyset.RecoveryKeys(*tr.Recovery)
 	}
@@ -187,8 +195,8 @@ func (t *txn) keysetFields() ([]json.RawMessage, json.RawMessage) {
 	for _, class := range sortedKeys(t.st.KeySets) {
 		t.ksField = append(t.ksField, t.p.recordChain(t.st, class, t.st.KeySets[class])...)
 	}
-	if len(t.ksField) > 0 && len(t.st.Epoch) > 0 {
-		t.ksProof = t.st.Epoch
+	if len(t.ksField) > 0 {
+		t.ksProof = t.st.trust().Statement
 	}
 	return t.ksField, t.ksProof
 }
@@ -255,9 +263,12 @@ func (p *Plane) Keysets() mgmtapi.KeysetsView {
 	for _, class := range sortedKeys(st.KeySets) {
 		h, ok := st.heldKeyset(class)
 		if !ok {
+			if f := st.KeySets[class].Forced; len(f) > 0 {
+				view.Classes[class] = mgmtapi.KeysetView{Keys: []string{}, Acked: []string{}, Unacked: []string{}, Forced: slices.Clone(f)}
+			}
 			continue
 		}
-		kv := mgmtapi.KeysetView{Version: h.Set.Version, Envelope: slices.Clone(json.RawMessage(h.Envelope)), Keys: []string{}, Acked: []string{}, Unacked: []string{}}
+		kv := mgmtapi.KeysetView{Version: h.Set.Version, Envelope: slices.Clone(json.RawMessage(h.Envelope)), Keys: []string{}, Acked: []string{}, Unacked: []string{}, Forced: slices.Clone(st.KeySets[class].Forced)}
 		for _, k := range h.Set.Keys {
 			kv.Keys = append(kv.Keys, k.ID)
 		}
@@ -354,9 +365,9 @@ func (p *Plane) genesisSets(genesis map[string][]byte, pop [][]byte) (map[string
 // ProposeKeyset signs next as mgmtd and holds it as the pending set of its class, in place of an
 // earlier proposal. The change gate comes first: the plane refuses with not_acknowledged while a
 // member of the ack set reports a version below the held one, unless emergency is set. Signatures
-// then arrive through SignKeyset. The signature of mgmtd counts only for a planned mgmt-keys
-// change. mode is the signer rule that the proposal must be able to meet, and a mgmt-keys change
-// in mode Planned needs a held key of the plane.
+// then arrive through SignKeyset. The plane stores mode and emergency with the proposal. An
+// emergency proposal adopts only through the quorum rule. A mgmt-keys change in mode Planned needs
+// a key of the plane in the held set, because the rule counts the signature of mgmtd.
 func (p *Plane) ProposeKeyset(ctx context.Context, next keyset.Set, mode keyset.Mode, emergency bool) (mgmtapi.KeysetsView, error) {
 	if err := ctx.Err(); err != nil {
 		return mgmtapi.KeysetsView{}, err
@@ -368,6 +379,12 @@ func (p *Plane) ProposeKeyset(ctx context.Context, next keyset.Set, mode keyset.
 		}
 		if emergency && next.Class == keyset.ClassMgmtKeys && mode != keyset.Quorum {
 			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+		}
+		if next.Class == keyset.ClassMgmtKeys && mode == keyset.Planned {
+			pub := t.key.Public().(ed25519.PublicKey)
+			if !slices.ContainsFunc(keyset.MgmtKeys(cur), func(k ed25519.PublicKey) bool { return k.Equal(pub) }) {
+				return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+			}
 		}
 		if !emergency {
 			if names := unackedNames(p.ackSet(t.st, next.Class), cur.Set.Version); len(names) > 0 {
@@ -386,7 +403,7 @@ func (p *Plane) ProposeKeyset(ctx context.Context, next keyset.Set, mode keyset.
 			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
 		}
 		ks := *t.st.KeySets[next.Class]
-		ks.Pending = env
+		ks.Pending, ks.Mode, ks.Emergency = env, mode, emergency
 		t.st.KeySets[next.Class] = &ks
 		t.dirty = true
 		return nil
@@ -397,33 +414,62 @@ func (p *Plane) ProposeKeyset(ctx context.Context, next keyset.Set, mode keyset.
 	return p.Keysets(), nil
 }
 
-// modesFor returns the signer modes that SignKeyset tries for a class, in order.
-func modesFor(class string) []keyset.Mode {
-	switch class {
-	case keyset.ClassMgmtKeys:
-		return []keyset.Mode{keyset.Planned, keyset.Quorum}
-	case keyset.ClassEnvRoots:
+// modesFor returns the signer modes that SignKeyset tries for the pending set of a class. A
+// mgmt-keys proposal adopts only under the mode that it was made for, and an emergency proposal
+// only under the quorum. An env-roots change always needs the quorum, and the recovery rule has
+// one form.
+func modesFor(class string, ks *KeysetState) []keyset.Mode {
+	switch {
+	case quorumOnly(class, ks):
 		return []keyset.Mode{keyset.Quorum}
+	case class == keyset.ClassMgmtKeys:
+		return []keyset.Mode{ks.Mode}
 	}
 	return []keyset.Mode{keyset.Planned}
 }
 
+// quorumOnly reports whether the pending set of a class adopts only through the quorum rule: an
+// emergency proposal, and every env-roots change. No signature of mgmtd or of an approver counts
+// for such a set.
+func quorumOnly(class string, ks *KeysetState) bool {
+	return ks.Emergency || class == keyset.ClassEnvRoots
+}
+
+// replacedSlot returns the ID of the one recovery key that pending replaces in held, and false when
+// the sets do not differ in exactly one key.
+func replacedSlot(held, pending keyset.Held) (string, bool) {
+	if held.Set.Class != keyset.ClassRecovery || pending.Set.Class != keyset.ClassRecovery {
+		return "", false
+	}
+	slot := ""
+	for i, k := range pending.Set.Keys {
+		if i < len(held.Set.Keys) && k.Data != held.Set.Keys[i].Data {
+			if slot != "" {
+				return "", false
+			}
+			slot = k.ID
+		}
+	}
+	return slot, slot != ""
+}
+
 // signerKeys returns the keys that may have made a signature under id over the pending set: a
-// held recovery key, the new key of a recovery change, or an approver of the held directory for a
-// mgmt-keys change. mgmtd never signs through SignKeyset.
-func signerKeys(tr keyset.Trust, pending keyset.Held, id string) []ed25519.PublicKey {
+// held recovery key, or the new key under the ID of the slot that a recovery change replaces, or
+// an approver of the held directory for a mgmt-keys change. mgmtd never signs through SignKeyset.
+func signerKeys(tr keyset.Trust, pending keyset.Held, id string, quorum bool) []ed25519.PublicKey {
 	var out []ed25519.PublicKey
 	switch {
 	case strings.HasPrefix(id, approve.KeyIDRecoveryPrefix):
-		if tr.Recovery != nil {
-			if k, ok := keyset.RecoveryKeys(*tr.Recovery)[id]; ok {
+		if slot, ok := replacedSlot(*tr.Recovery, pending); ok && slot == id {
+			if k, ok := keyset.RecoveryKeys(pending)[id]; ok {
 				out = append(out, k)
 			}
+			return out
 		}
-		if k, ok := keyset.RecoveryKeys(pending)[id]; ok {
+		if k, ok := keyset.RecoveryKeys(*tr.Recovery)[id]; ok {
 			out = append(out, k)
 		}
-	case approve.IsApproverKeyID(id) && pending.Set.Class == keyset.ClassMgmtKeys && tr.Directory != nil:
+	case !quorum && approve.IsApproverKeyID(id) && pending.Set.Class == keyset.ClassMgmtKeys && tr.Directory != nil:
 		for _, a := range tr.Directory.Directory.Approvers {
 			if a.ID == id {
 				out = append(out, a.PublicKey)
@@ -433,9 +479,18 @@ func signerKeys(tr keyset.Trust, pending keyset.Held, id string) []ed25519.Publi
 	return out
 }
 
+// Details of a conflict that SignKeyset answers for a signature that cannot count.
+const (
+	detailReplacedKey   = "replaced_key"
+	detailQuorumFull    = "quorum_complete"
+	recoveryChangeSlots = 3
+)
+
 // SignKeyset merges the signature sig of the key id over the pending set of class. The plane
 // adopts the set once keyset.Adopt passes against the held sets, and signs every record. A
-// signature that no held key verifies is refused. A repeated signature changes nothing.
+// signature that no held key verifies is refused. A repeated signature changes nothing. A
+// signature of the key that a recovery change replaces, and a fourth holder of a recovery change,
+// answer a conflict, because neither can count and each would take the slot of the new key.
 func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (mgmtapi.KeysetsView, error) {
 	if err := ctx.Err(); err != nil {
 		return mgmtapi.KeysetsView{}, err
@@ -466,16 +521,30 @@ func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (m
 		}
 		tr := t.st.trust()
 		s := record.Signature{KeyID: id, Sig: sig}
-		if !slices.ContainsFunc(signerKeys(tr, pend, id), func(k ed25519.PublicKey) bool {
+		if tr.Recovery == nil && strings.HasPrefix(id, approve.KeyIDRecoveryPrefix) {
+			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+		}
+		if tr.Recovery != nil {
+			if slot, ok := replacedSlot(*tr.Recovery, pend); ok && slot == id {
+				old := keyset.RecoveryKeys(*tr.Recovery)[id]
+				if record.VerifySignature(keyset.PayloadType, body, s, old) {
+					return refuse(mgmtapi.ReasonConflict, detailReplacedKey)
+				}
+			}
+		}
+		if !slices.ContainsFunc(signerKeys(tr, pend, id, quorumOnly(class, ks)), func(k ed25519.PublicKey) bool {
 			return record.VerifySignature(keyset.PayloadType, body, s, k)
 		}) {
 			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
 		}
-		merged, err := mergeSignature(class, body, sigs, s)
+		if err := checkRoom(class, cur, pend, sigs, id); err != nil {
+			return err
+		}
+		merged, err := mergeSignature(class == keyset.ClassRecovery || quorumOnly(class, ks), body, sigs, s)
 		if err != nil {
 			return refuse(mgmtapi.ReasonTooManyApprovals, "")
 		}
-		for _, mode := range modesFor(class) {
+		for _, mode := range modesFor(class, ks) {
 			h, changed, err := keyset.Adopt(&cur, merged, p.cfg.Intent.Env, tr, mode)
 			switch {
 			case err == nil && changed:
@@ -506,13 +575,36 @@ func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (m
 	return p.Keysets(), nil
 }
 
+// checkRoom refuses a signature of a fourth holder of a recovery change. Three other holders
+// and the new key fill the four slots, and a fourth holder would take the slot of the new key.
+func checkRoom(class string, held, pending keyset.Held, sigs []record.Signature, id string) error {
+	if class != keyset.ClassRecovery {
+		return nil
+	}
+	slot, ok := replacedSlot(held, pending)
+	if !ok || id == slot {
+		return nil
+	}
+	others := map[string]bool{}
+	for _, g := range sigs {
+		if g.KeyID != slot && g.KeyID != approve.KeyIDMgmt {
+			others[g.KeyID] = true
+		}
+	}
+	if !others[id] && len(others) >= recoveryChangeSlots {
+		return refuse(mgmtapi.ReasonConflict, detailQuorumFull)
+	}
+	return nil
+}
+
 // mergeSignature adds s to the signatures of a pending envelope. A repeated key ID changes nothing.
-// A recovery change needs all four slots for the quorum and the new key, so the proposal signature
-// of mgmtd leaves with the first signature that arrives.
-func mergeSignature(class string, body []byte, sigs []record.Signature, s record.Signature) ([]byte, error) {
+// A recovery change needs all four slots for the quorum and the new key, and a quorum-only change
+// ignores mgmtd, so the proposal signature of mgmtd leaves with the first signature that arrives
+// when dropMgmt is set.
+func mergeSignature(dropMgmt bool, body []byte, sigs []record.Signature, s record.Signature) ([]byte, error) {
 	var out []record.Signature
 	for _, g := range sigs {
-		if class == keyset.ClassRecovery && g.KeyID == approve.KeyIDMgmt {
+		if dropMgmt && g.KeyID == approve.KeyIDMgmt {
 			continue
 		}
 		out = append(out, g)
@@ -523,11 +615,13 @@ func mergeSignature(class string, body []byte, sigs []record.Signature, s record
 	return record.Assemble(keyset.PayloadType, body, out)
 }
 
-// RestoreKeysets adopts each well-formed envelope at or above the held version of its class, or
-// any well-formed envelope for a class that the plane does not hold. It checks no signature,
-// because the admin socket is the authority here and each cell checks the set itself. The same
-// payload as the held one changes nothing, except that it ends a pending proposal and a forced
-// envelope.
+// RestoreKeysets adopts each well-formed envelope at or above the held version of its class. A
+// class that the plane holds goes through the change gate, and an envelope that chains to the held
+// set also goes through keyset.Adopt: the quorum rule, then the planned rule for mgmt-keys. An
+// envelope that does not chain, and any envelope of a class that the plane does not hold, is taken
+// on the authority of the admin socket, and the plane logs keyset_restored_unchained. Each cell
+// checks every set itself. The same payload as the held one changes nothing, except that it ends a
+// pending proposal and a forced envelope.
 func (p *Plane) RestoreKeysets(ctx context.Context, envelopes [][]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -549,27 +643,45 @@ func (p *Plane) RestoreKeysets(ctx context.Context, envelopes [][]byte) error {
 		}
 		return a.Set.Version.Compare(b.Set.Version)
 	})
-	var adopted []keyset.Held
+	var adopted, unchained []keyset.Held
 	err := p.commit(func(t *txn) error {
 		resign := false
-		adopted = adopted[:0]
+		adopted, unchained = adopted[:0], unchained[:0]
+		gated := map[string]bool{}
 		for _, h := range parsed {
 			class := h.Set.Class
 			cur, ok := t.st.heldKeyset(class)
-			if ok {
-				switch c := h.Set.Version.Compare(cur.Set.Version); {
-				case c < 0:
-					return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
-				case c == 0 && h.PayloadSHA256 != cur.PayloadSHA256:
-					return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailConflict)
-				case c == 0:
-					if ks := t.st.KeySets[class]; len(ks.Pending) > 0 || len(ks.Forced) > 0 {
-						resign = resign || len(ks.Forced) > 0
-						t.st.KeySets[class] = &KeysetState{Envelopes: ks.Envelopes}
-						t.dirty = true
-					}
-					continue
+			if !ok {
+				t.putKeyset(h)
+				adopted, unchained, resign = append(adopted, h), append(unchained, h), true
+				continue
+			}
+			c := h.Set.Version.Compare(cur.Set.Version)
+			switch {
+			case c < 0:
+				return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
+			case c == 0 && h.PayloadSHA256 != cur.PayloadSHA256:
+				return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailConflict)
+			case c == 0:
+				if ks := t.st.KeySets[class]; len(ks.Pending) > 0 || len(ks.Forced) > 0 {
+					resign = resign || len(ks.Forced) > 0
+					t.st.KeySets[class] = &KeysetState{Envelopes: ks.Envelopes}
+					t.dirty = true
 				}
+				continue
+			}
+			if _, done := gated[class]; !done {
+				gated[class] = true
+				if names := unackedNames(p.ackSet(t.st, class), cur.Set.Version); len(names) > 0 {
+					return refuse(mgmtapi.ReasonNotAcknowledged, strings.Join(names, ","))
+				}
+			}
+			if h.Set.PreviousSHA256 == cur.PayloadSHA256 {
+				if err := p.adoptRestored(t, &cur, h); err != nil {
+					return err
+				}
+			} else {
+				unchained = append(unchained, h)
 			}
 			t.putKeyset(h)
 			adopted, resign = append(adopted, h), true
@@ -585,10 +697,30 @@ func (p *Plane) RestoreKeysets(ctx context.Context, envelopes [][]byte) error {
 	for _, h := range adopted {
 		p.keysetAdopted(h, keysetViaRestore)
 	}
+	for _, h := range unchained {
+		v := h.Set.Version
+		p.cfg.Log.Warn("keyset_restored_unchained", "class", h.Set.Class, "epoch", v.Epoch, "counter", v.Counter)
+	}
 	if len(adopted) > 0 {
 		p.notifyKeysets()
 	}
 	return nil
+}
+
+// adoptRestored runs keyset.Adopt for an envelope that chains to cur. mgmt-keys tries the quorum
+// rule and then the planned rule, and the other classes have one rule.
+func (p *Plane) adoptRestored(t *txn, cur *keyset.Held, h keyset.Held) error {
+	modes := []keyset.Mode{keyset.Quorum}
+	if h.Set.Class == keyset.ClassMgmtKeys {
+		modes = append(modes, keyset.Planned)
+	}
+	var err error
+	for _, m := range modes {
+		if _, _, err = keyset.Adopt(cur, h.Envelope, p.cfg.Intent.Env, t.st.trust(), m); err == nil {
+			return nil
+		}
+	}
+	return invalidKeyset(err)
 }
 
 // ServeKeyset puts an envelope into the chain of class in every record, with no check of the

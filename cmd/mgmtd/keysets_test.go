@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -193,14 +194,16 @@ func TestKeysetsConfigMapWritten(t *testing.T) {
 func TestKeysetsPublisherWritesOnlyWithASet(t *testing.T) {
 	client := fake.NewClientset()
 	pub := newKeysetsPublisher()
-	ctx := t.Context()
 	var logs lockedBuffer
-	go pub.run(ctx, client, "mgmt-system", "keysets", jsonLogger(&logs), time.Millisecond, time.Hour)
-
-	time.Sleep(50 * time.Millisecond)
-	if _, err := client.CoreV1().ConfigMaps("mgmt-system").Get(ctx, "keysets", metav1.GetOptions{}); err == nil {
+	// The publisher stops at once, because its context ends. With no key set it has nothing to write.
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	pub.run(stopped, client, "mgmt-system", "keysets", jsonLogger(&logs), time.Millisecond, time.Hour)
+	if _, err := client.CoreV1().ConfigMaps("mgmt-system").Get(t.Context(), "keysets", metav1.GetOptions{}); err == nil {
 		t.Fatal("the publisher wrote before the plane held a key set")
 	}
+	ctx := t.Context()
+	go pub.run(ctx, client, "mgmt-system", "keysets", jsonLogger(&logs), time.Millisecond, time.Hour)
 	rec := ctlRecKeys(t)
 	gen := ctlSignedBy(t, ctlRecSet(rec, keyset.Version{Epoch: 1, Counter: 1}, ""), rec[0])
 	pub.set(map[string][]byte{"recovery": gen})
