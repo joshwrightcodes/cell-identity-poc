@@ -291,8 +291,11 @@ func TestGateM15RepairReportsRotation(t *testing.T) {
 			t.Parallel()
 			r := newRepairM15Rig(t)
 			r.write(marker, "2026-12-01T10:00:00Z\n")
-			r.state("ns-dev-cell-1", "namespace/m15-ab12cd\n")
+			r.state("ns-dev-cell-1", "namespace/m15-ab12cd\nnamespace/m8-keep\n")
 			_, errOut, code := r.run("gate-m15-repair.sh", nil)
+			if got := strings.TrimSpace(r.read("stub/ns-dev-cell-1")); got != "namespace/m8-keep" {
+				t.Fatalf("namespaces left %q; want the cleanup to run before the exit", got)
+			}
 			if code != 1 || !strings.Contains(errOut, "The owner runs: CELL=dev-cp mise run pki:rotate-intermediate") || !strings.Contains(errOut, marker[strings.LastIndex(marker, "/")+1:]) {
 				t.Fatalf("exit %d, stderr %q; want exit 1 with the owner command and the marker", code, errOut)
 			}
@@ -339,7 +342,10 @@ func TestGateM15Intermediate(t *testing.T) {
 // The stub of mise reads the root key, as the real rotation does, so a script that starts the rotation fills the log.
 func TestGateM15IntermediateReadsNoRoot(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ name, seconds string }{{"enough time", "864000"}, {"no series", ""}, {"under 7 days", "300000"}} {
+	for _, tc := range []struct {
+		name, seconds string
+		want          int
+	}{{"enough time", "864000", 0}, {"no series", "", 0}, {"under 7 days", "300000", 1}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRepairM15Rig(t)
@@ -349,7 +355,10 @@ func TestGateM15IntermediateReadsNoRoot(t *testing.T) {
 			r.write("bin/mise.orig", m9Mise)
 			r.write("bin/mise", "#!/usr/bin/env bash\n[[ \"$1 $2\" != \"run pki:rotate-intermediate\" ]] || bash -c \"$POC_SECRET_READ_CMD\" _ \"$POC_ROOT_CA/key\" >/dev/null\nexec \"$(dirname \"$0\")/mise.orig\" \"$@\"\n")
 			env := []string{`POC_SECRET_READ_CMD=echo "$1" >>"$STUB_DIR/reads.log"`, "POC_ROOT_CA=vault/root-ca"}
-			r.run("gate-m15-intermediate.sh", env)
+			_, errOut, code := r.run("gate-m15-intermediate.sh", env)
+			if code != tc.want {
+				t.Fatalf("exit %d, stderr %q; want exit %d", code, errOut, tc.want)
+			}
 			if got := r.read("stub/reads.log"); got != "" {
 				t.Fatalf("the script read %q", got)
 			}

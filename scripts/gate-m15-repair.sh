@@ -4,9 +4,9 @@
 #   1. runs scripts/gate-m9-repair.sh, which heals the gate-m9-cut- rules, un-revokes the cells of build/gate/m9-revoked and repairs the test
 #      key of the API server. gate-m9-repair.sh also deletes the m9- namespaces and runs svid-ttl.sh restore, which restarts dev-cp and each
 #      live cell. Then it waits for harness:status;
-#   2. when build/pki/intermediate-rotating or build/gate/m15-intermediate-rotated exists, exits 1 and names the command that the owner runs:
-#      CELL=dev-cp mise run pki:rotate-intermediate. That command reads the root CA key, so this script runs no rotation, and it keeps the marker;
-#   3. deletes each namespace m15-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left.
+#   2. deletes each namespace m15-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
+#   3. when build/pki/intermediate-rotating or build/gate/m15-intermediate-rotated exists, exits 1 and names the command that the owner runs:
+#      CELL=dev-cp mise run pki:rotate-intermediate. That command reads the root CA key, and only the owner starts it. The marker stays.
 # A synthetic series needs no repair. Its own step deletes only namespaces m15-<name> with the label. Each run repeats the restart of the
 # clusters, so a run takes several minutes. It is safe to run again.
 #
@@ -65,13 +65,6 @@ die() { printf 'error: %s. Run: %s again\n' "$*" "$repair" >&2; exit 1; }
 
 "$ROOT/scripts/gate-m9-repair.sh" || die "scripts/gate-m9-repair.sh failed"
 
-for marker in "${markers[@]}"; do
-  if [[ -e "$marker" ]]; then
-    printf 'error: the marker %s shows a rotation of the intermediate CA that may not have ended. The owner runs: %s. Then run: %s again\n' "$marker" "$owner_command" "$repair" >&2
-    exit 1
-  fi
-done
-
 for c in $existing; do
   namespaces="$(m15_namespaces "$c")" || die "could not list the namespaces of $c"
   for ns in $namespaces; do
@@ -91,5 +84,12 @@ until no_namespaces; do
   ((waited < wait_seconds)) || die "a test namespace m15-* is still there after ${wait_seconds}s"
   sleep "$poll"
   waited=$((waited + poll))
+done
+log "the test namespaces m15-* are deleted"
+for marker in "${markers[@]}"; do
+  if [[ -e "$marker" ]]; then
+    printf 'error: the marker %s shows a rotation of the intermediate CA that may not have ended. The owner runs: %s. Then run: %s again\n' "$marker" "$owner_command" "$repair" >&2
+    exit 1
+  fi
 done
 log "every trace of a run of gate:m15 is repaired"

@@ -374,9 +374,9 @@ load_local_settings() {
   done
 }
 
-# secret_name <item> <section> <field> prints the remote key <item>/<section>/<field>. Each part must be non-empty, and must hold
-# no "/" and no white space. Callers build every remote key through this function, and set a variable from it before they use it,
-# because a die inside a command substitution ends only the substitution.
+# secret_name <item> <section> <field> prints the remote key <item>/<section>/<field>. Each part must be non-empty.
+# A part holds no "/" and no white space. Callers build every remote key through this function.
+# A caller sets a variable from it before use, because a die inside a command substitution ends only the substitution.
 secret_name() {
   (($# == 3)) || die "secret_name takes three parts: an item, a section and a field"
   local part

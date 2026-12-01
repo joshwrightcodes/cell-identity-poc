@@ -1665,7 +1665,7 @@ The cell gateway is a late harness component, so `cell:publish` does not reach i
 
 `mise run gate:m15` runs the end-to-end tests of this section. Build the images first with `mise run images`.
 The task runs the repair checks of M6 to M9 and the image check of M8. Then it runs the tests whose names start with `TestM15`.
-Before the budget clock starts, `gate.sh` runs `gate-m15-intermediate.sh`. It rotates the intermediate CA of `dev-cp` when it has less than 7 days left, and the rotation does not count against the budget.
+Before the budget clock starts, `gate.sh` runs `gate-m15-intermediate.sh`. It stops the gate with exit status 1 when the intermediate CA of `dev-cp` has less than 7 days left, and it names the owner command `CELL=dev-cp mise run pki:rotate-intermediate`.
 Afterwards it scans the logs for a token. `GATE_M15_BUDGET_MINUTES` is 35, and `GATE_M15_TEST_TIMEOUT_MINUTES` is 70.
 A Go timeout skips every cleanup, so run `gate:m15:repair` after a timeout.
 
@@ -1685,7 +1685,8 @@ The group label of each series holds a value that starts with `m15-`. The alert 
 The panels and the variables exclude these series. They stay in Prometheus for 48 hours, and the gate needs no cleanup for them.
 
 `mise run gate:m15:repair` runs `gate:m9:repair`, which heals the cuts, un-revokes the test cells and deletes the namespaces `m9-*`.
-It then finishes a rotation of the intermediate CA that stopped half way, and it deletes the namespaces `m15-*`.
+It then deletes the namespaces `m15-*`.
+Last, it fails with the owner command `CELL=dev-cp mise run pki:rotate-intermediate` when a marker of an unfinished rotation exists, and it keeps the marker.
 `mise run gate:m15:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
 Each run repeats the restart of `dev-cp` and each live cell, so a run takes several minutes.
 `mise run poc:gate -- fast` runs `gate:m10` and then `gate:m15`, after `gate:m8`.
@@ -2425,7 +2426,8 @@ The keys live in your secret manager. The External Secrets Operator in `dev-cp` 
 No script in this repository writes a key to a file. etcd in `dev-cp` still stores each Secret on the disk of the VM, with no encryption.
 
 A remote key has three parts, `<item>/<section>/<field>`, and no part holds a `/` or white space.
-A cluster reads each key from the remote key `<cluster>/<service>/<key>`, so the cluster is the item, the service is the section, and the key is the field.
+A cluster reads each key from the remote key `<cluster>/<service>/<key>`.
+The cluster is the item, the service is the section, and the key is the field.
 Every script builds a remote key with `secret_name` in `scripts/lib.sh`.
 The ExternalSecret `spire-upstream` reads these three keys:
 

@@ -11,14 +11,14 @@
 #   5. Restart the SPIRE server, so that it signs a new CA through the new intermediate.
 #   6. Check that the active X.509 authority of the server names the new intermediate as its
 #      upstream authority.
-#   7. Remove build/pki/intermediate-rotating. A failure after the first write keeps the marker, so that a later run knows that a
-#      rotation did not end.
+#   7. Remove build/pki/intermediate-rotating and build/gate/m15-intermediate-rotated, the marker of older gate runs. A failure after the
+#      first write keeps both markers, so that a later run knows that a rotation did not end.
 # Every remote key has three parts, <item>/<section>/<field>, and the script builds each one with secret_name.
 # Three settings come from .envrc.local, next to the two of secrets:connect:
 #   POC_SECRET_READ_CMD   a command that prints the value of the remote key "$1"
 #   POC_SECRET_WRITE_CMD  a command that stores standard input at the remote key "$1"
 #   POC_ROOT_CA           the <item>/<section> of the root CA, with the fields key and cert
-# build/pki/root.env names the active root with ROOT_CA, and it takes the place of POC_ROOT_CA when it exists.
+# build/pki/root.env names the active root with ROOT_CA. When that file exists, POC_ROOT_CA is not needed.
 # PKI_INTERMEDIATE_DAYS sets the validity of the new intermediate. The default is 30.
 # PKI_ROTATE_CHECK_WAIT bounds the last check in seconds. The default is 120.
 # The root key stays in pipes. The new intermediate key stays in a shell variable and a pipe. No step prints a key or writes one to disk.
@@ -32,7 +32,8 @@ done
 [[ "${SPIRE_UPSTREAM:-}" == disk ]] || die "the SPIRE server of $CELL_NAME has no upstream authority, so it has no intermediate CA. Run: CELL=dev-cp mise run pki:rotate-intermediate"
 
 load_local_settings POC_SECRET_READ_CMD POC_SECRET_WRITE_CMD POC_ROOT_CA
-for name in POC_SECRET_READ_CMD POC_SECRET_WRITE_CMD POC_ROOT_CA; do
+# POC_ROOT_CA is required only while build/pki/root.env is absent, and pki_active_root decides that.
+for name in POC_SECRET_READ_CMD POC_SECRET_WRITE_CMD; do
   [[ -n "${!name:-}" ]] || die "$name is not set. Copy it from .envrc.local.example to .envrc.local and complete it. direnv loads .envrc.local after you run direnv allow, and this script reads it when a setting is unset"
 done
 days="${PKI_INTERMEDIATE_DAYS:-30}"
@@ -49,6 +50,7 @@ root_cert_name="$(secret_name "${root%%/*}" "${root#*/}" cert)"
 key_name="$(secret_name "$CELL_NAME" spire-server intermediate-key)"
 cert_name="$(secret_name "$CELL_NAME" spire-server intermediate-cert)"
 marker="$BUILD_ROOT/pki/intermediate-rotating"
+legacy_marker="$BUILD_ROOT/gate/m15-intermediate-rotated"
 
 # pem_bodies prints the base64 body of each certificate on standard input, one line for each.
 pem_bodies() {
@@ -109,4 +111,4 @@ until got="$(active_upstream 2>/dev/null)" && [[ "$got" == "$want_ski" ]]; do
   sleep 5
 done
 log "the active X.509 authority of the SPIRE server chains to the new intermediate $want_ski"
-rm -f "$marker"
+rm -f "$marker" "$legacy_marker"

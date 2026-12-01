@@ -18,12 +18,15 @@ export POC_SECRET_STORE_PROVIDER='<provider block JSON for your secret manager>'
 # key as "$1". The read command prints the value of that key. The write command stores its standard
 # input at that key. Use a write identity that can change these items, and not the cluster access
 # token.
-# A key with three parts, <item>/<section>/<field>, names one field in one section of one item.
-# The read command prints that field byte for byte, with one trailing newline, and exits non-zero when the field is missing.
-# The write command stores standard input as that field, creates the item and the section when they are missing, and replaces the
-# value when the field exists. It drops one trailing newline.
-# A key with one part, for the seeds of the operator key and the approver keys, names one item by its title.
-# The read command then prints the single value of that item, and the write command creates one new item with that title.
+# A name with exactly three parts, <item>/<section>/<field>, addresses one field of one section of one item.
+# When that field exists, the read command prints its value byte for byte, with one newline at the end.
+# Any other name is the title of one item. The read command then prints the single value of that item, as for the seeds below.
+# On a failure, the read command prints no value and exits with a non-zero status.
+# For a three-part name, the write command stores standard input as that field, creates the item and the section when they are missing,
+# and replaces the value of an existing field. It drops one newline at the end of standard input.
+# For any other name, the write command creates one new item with that title. It never prints the value.
+# The operator seed names have a prefix and a time. The approver seed names have a prefix, an approver ID and a time.
+# Both seeds keep these names, so they resolve as item titles, and the commands read them as they do today.
 export POC_SECRET_READ_CMD='<your secret CLI> read "$1"'
 export POC_SECRET_WRITE_CMD='<your secret CLI> write "$1"'
 # operator:create-key, operator:check-key, operator:rotate-key and revoke only. The prefix of the

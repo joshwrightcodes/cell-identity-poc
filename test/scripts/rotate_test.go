@@ -312,6 +312,15 @@ func TestRotateIntermediateFailsClosed(t *testing.T) {
 		{name: "root read fails", early: true, env: []string{"POC_ROOT_CA=other/root"}, want: "POC_SECRET_READ_CMD failed for the root CA certificate other/root/cert"},
 		{name: "root not in root-cert", early: true, env: []string{"STUB_TRUSTED=trusted-other"}, want: "is not one of the certificates in dev-cp/spire-server/root-cert"},
 		{name: "POC_ROOT_CA with three parts", early: true, env: []string{"POC_ROOT_CA=vault/root-ca/key"}, want: "does not have two parts"},
+		{name: "root.env with POC_ROOT_CA unset", env: []string{"POC_ROOT_CA=", "STUB_SERVE=vault/active"}, ok: true, want: "the active root CA is vault/active",
+			setup: func(dir string) {
+				if err := os.MkdirAll(filepath.Join(dir, "build", "pki"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "build", "pki", "root.env"), []byte("ROOT_CA=vault/active\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}},
 		{name: "root.env wins", env: []string{"STUB_SERVE=vault/active"}, ok: true, want: "the active root CA is vault/active",
 			setup: func(dir string) {
 				if err := os.MkdirAll(filepath.Join(dir, "build", "pki"), 0o755); err != nil {
@@ -387,34 +396,84 @@ func TestRotateIntermediateKeepsRootInPipes(t *testing.T) {
 	}
 }
 
-// TestRotateIntermediateMarker: the marker build/pki/intermediate-rotating exists at the first write, goes after a rotation that ends, and
-// stays after a failure that follows the first write.
+// TestPkiRootBundleKeepsRootInPipes: the function that reads the root key in scripts/lib.sh sends each read to standard output.
+// No line of its body assigns a read, writes a here-string or a file, or turns on xtrace.
+func TestPkiRootBundleKeepsRootInPipes(t *testing.T) {
+	t.Parallel()
+	b, err := os.ReadFile("../../scripts/lib.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := strings.Index(string(b), "\npki_root_bundle() {")
+	if start < 0 {
+		t.Fatal("scripts/lib.sh has no pki_root_bundle")
+	}
+	end := strings.Index(string(b)[start+1:], "\n}\n")
+	body := string(b)[start+1 : start+1+end]
+	read := regexp.MustCompile(`^bash -c "\$POC_SECRET_READ_CMD" _ "\$(key_name|cert_name)" \|\| return 1$`)
+	for i, line := range strings.Split(body, "\n") {
+		code := strings.TrimSpace(line)
+		if strings.HasPrefix(code, "#") {
+			continue
+		}
+		if strings.Contains(code, "POC_SECRET_READ_CMD") && !read.MatchString(code) {
+			t.Errorf("pki_root_bundle line %d reads the secret manager outside a plain call that writes to standard output: %s", i+1, line)
+		}
+		for _, bad := range []*regexp.Regexp{regexp.MustCompile(`<<<`), regexp.MustCompile(`>\s*["$/]`), regexp.MustCompile(`\bmktemp\b`), regexp.MustCompile(`xtrace`),
+			regexp.MustCompile(`\bset\s+-[a-wyz]*x`), regexp.MustCompile(`\btee\b`), regexp.MustCompile(`=\s*"?\$\(.*(key_name|cert_name|POC_SECRET)`)} {
+			if bad.MatchString(code) {
+				t.Errorf("pki_root_bundle line %d has %q: %s", i+1, bad, line)
+			}
+		}
+	}
+}
+
+// TestRotateIntermediateMarker: the marker build/pki/intermediate-rotating exists at the first write, and a rotation that ends removes it and the
+// marker build/gate/m15-intermediate-rotated of older gate runs. A failure that follows the first write keeps both markers.
 func TestRotateIntermediateMarker(t *testing.T) {
 	t.Parallel()
+	seedLegacy := func(dir string) {
+		if err := os.MkdirAll(filepath.Join(dir, "build", "gate"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "build", "gate", "m15-intermediate-rotated"), []byte("2026-12-01T10:00:00Z\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct {
-		name       string
-		env        []string
-		ok, marker bool
+		name   string
+		env    []string
+		setup  func(dir string)
+		ok     bool
+		marker bool // both markers exist after the run
 	}{
-		{"written_before_first_write", nil, true, false},
-		{"removed_after_check", nil, true, false},
-		{"kept_after_failed_restart", []string{"STUB_RESTART_FAIL=1"}, false, true},
+		{"written_before_first_write", nil, nil, true, false},
+		{"removed_after_check", nil, nil, true, false},
+		{"kept_after_failed_restart", []string{"STUB_RESTART_FAIL=1"}, nil, false, true},
+		{"legacy_removed_after_check", nil, seedLegacy, true, false},
+		{"legacy_kept_after_failed_restart", []string{"STUB_RESTART_FAIL=1"}, seedLegacy, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			r := runRotate(t, tc.env...)
+			r := runRotateWith(t, tc.setup, tc.env...)
 			if tc.ok != (r.err == nil) {
 				t.Fatalf("rotation error %v, want success %v:\n%s", r.err, tc.ok, r.out)
 			}
-			_, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating"))
-			if (err == nil) != tc.marker {
-				t.Fatalf("marker exists %v, want %v:\n%s", err == nil, tc.marker, r.out)
+			markers := []string{filepath.Join("build", "pki", "intermediate-rotating")}
+			if tc.setup != nil {
+				markers = append(markers, filepath.Join("build", "gate", "m15-intermediate-rotated"))
+			}
+			for _, m := range markers {
+				_, err := os.Stat(filepath.Join(r.dir, m))
+				if (err == nil) != tc.marker {
+					t.Fatalf("marker %s exists %v, want %v:\n%s", m, err == nil, tc.marker, r.out)
+				}
 			}
 			writes, err := os.ReadFile(filepath.Join(r.dir, "writes.log"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "written_before_first_write" && strings.Contains(string(writes), "marker=no") {
+			if strings.Contains(string(writes), "marker=no") {
 				t.Fatalf("a write ran before the marker existed:\n%s", writes)
 			}
 		})

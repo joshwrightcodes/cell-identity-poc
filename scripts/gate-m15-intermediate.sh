@@ -3,7 +3,7 @@
 # gate.sh m15 runs this script before it starts the clock of the budget.
 # The script reads no secret. It reads the time left from Prometheus in lgtm-0. When under GATE_M15_ROTATE_DAYS days (default 7) are left,
 # it exits 1 and names the days left and the command that the owner runs: CELL=dev-cp mise run pki:rotate-intermediate.
-# That command reads the root CA key, so only the owner starts it. The script runs no rotation and writes no marker.
+# That command reads the root CA key, so only the owner starts it.
 # It changes nothing when enough time is left, or when Prometheus holds no intermediate CA series.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
