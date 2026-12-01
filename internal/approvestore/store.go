@@ -113,7 +113,7 @@ func (s *Store) read(ctx context.Context) error {
 	case s.held == nil:
 		s.held = h
 	case h.Directory.Version.Compare(s.held.Directory.Version) > 0:
-		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, s.Keys); err == nil && changed {
+		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, approve.Signers{MgmtKeys: s.Keys}); err == nil && changed {
 			s.held = &next
 		}
 	}
@@ -301,7 +301,7 @@ func (s *Store) Pin(ctx context.Context, envelope []byte, env string, keys []ed2
 }
 
 func (s *Store) apply(ctx context.Context, chain [][]byte, env string, keys []ed25519.PublicKey) (bool, error) {
-	next, changed, err := approve.AdoptChain(s.held, chain, env, keys)
+	next, changed, err := approve.AdoptChain(s.held, chain, env, approve.Signers{MgmtKeys: keys})
 	if err != nil {
 		return false, err
 	}

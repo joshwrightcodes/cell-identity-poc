@@ -194,7 +194,7 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		if err != nil {
 			return fakeFail(out, "too_many_approvals")
 		}
-		if _, changed, err := approve.Adopt(&cur, merged, fakeEnv, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}); err == nil && changed {
+		if _, changed, err := approve.Adopt(&cur, merged, fakeEnv, approve.Signers{MgmtKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}}); err == nil && changed {
 			held, pending = merged, nil
 			if os.Getenv("STUB_ADOPT_REORDER") != "" {
 				held = fakeReorder(merged, key)

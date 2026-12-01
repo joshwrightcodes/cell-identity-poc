@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -24,6 +25,8 @@ const (
 	DirectoryPayloadType = "application/vnd.poc.approver-directory+json"
 	// KeyIDMgmt is the keyid of the signature of mgmtd. No approver may use it as an ID.
 	KeyIDMgmt = "mgmtd"
+	// KeyIDRecoveryPrefix starts the keyid of a recovery key. No approver ID may start with it.
+	KeyIDRecoveryPrefix = "recovery-"
 	// RolePlatform and RoleApp are the only roles.
 	RolePlatform = "platform"
 	RoleApp      = "app"
@@ -38,6 +41,7 @@ const (
 	maxIDLen            = 32
 	minApprovers        = 2
 	needChangeApprovers = 2
+	needRecovery        = 3
 )
 
 // The details of a directory refusal.
@@ -129,7 +133,7 @@ func (d Directory) validate() error {
 	platform := false
 	for i, a := range d.Approvers {
 		platform = platform || slices.Contains(a.Roles, RolePlatform)
-		if !idRE.MatchString(a.ID) || len(a.ID) > maxIDLen || a.ID == KeyIDMgmt {
+		if !idRE.MatchString(a.ID) || len(a.ID) > maxIDLen || a.ID == KeyIDMgmt || strings.HasPrefix(a.ID, KeyIDRecoveryPrefix) {
 			return refuse(DetailDecode, "directory: approver %d has an invalid ID", i)
 		}
 		if i > 0 {
@@ -298,13 +302,66 @@ func TrustPin(envelope []byte, env string) (Held, error) {
 	return h, nil
 }
 
-// Adopt applies a directory envelope to held. The change rule holds: the same epoch, counter plus
-// one, the digest of the held payload as previous, a signature of mgmtd under mgmtKeys, valid
-// signatures of two distinct approvers of the held directory, and no approver key that is a key of
-// mgmtd. It returns the new directory and true when it changed. The same payload as the held one
-// returns held and false with no error. A nil held refuses with detail unpinned. The error carries a
-// RefusalDetail.
-func Adopt(held *Held, envelope []byte, env string, mgmtKeys []ed25519.PublicKey) (Held, bool, error) {
+// Signers holds the keys that sign a directory change. MgmtKeys are the held keys of mgmtd.
+// Recovery holds the held recovery keys by keyid, for example recovery-1. Epoch is the highest epoch
+// that the caller holds a verified statement for.
+type Signers struct {
+	MgmtKeys []ed25519.PublicKey
+	Recovery map[string]ed25519.PublicKey
+	Epoch    uint64
+}
+
+// recoverySigners returns how many distinct recovery keys signed body.
+func (s Signers) recoverySigners(body []byte, sigs []record.Signature) int {
+	var ids []string
+	for _, g := range sigs {
+		k, ok := s.Recovery[g.KeyID]
+		if ok && !slices.Contains(ids, g.KeyID) && record.VerifySignature(DirectoryPayloadType, body, g, k) {
+			ids = append(ids, g.KeyID)
+		}
+	}
+	return len(ids)
+}
+
+// mgmtSigned reports whether a valid signature of mgmtd under one of the held keys covers body.
+func (s Signers) mgmtSigned(body []byte, sigs []record.Signature) bool {
+	for _, g := range sigs {
+		if g.KeyID != KeyIDMgmt {
+			continue
+		}
+		for _, k := range s.MgmtKeys {
+			if record.VerifySignature(DirectoryPayloadType, body, g, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// onlyRemoves reports whether next holds fewer approvers than cur, and each of them is an
+// unchanged approver of cur.
+func onlyRemoves(cur, next Directory) bool {
+	if len(next.Approvers) >= len(cur.Approvers) {
+		return false
+	}
+	for _, a := range next.Approvers {
+		o, ok := cur.find(a.ID)
+		if !ok || !o.PublicKey.Equal(a.PublicKey) || !slices.Equal(o.Roles, a.Roles) {
+			return false
+		}
+	}
+	return true
+}
+
+// Adopt applies a directory envelope to held. The version is the same epoch with counter plus one,
+// or a higher epoch at counter 1 that s.Epoch covers. The previous digest is the held digest. One
+// of three signer groups passes the change. The first is a signature of mgmtd under s.MgmtKeys and
+// two distinct approvers of the held directory. The second is three distinct recovery keys of
+// s.Recovery. The third is two approvers alone, for a change that only removes approvers. No
+// approver key may be a key of mgmtd. It returns the new directory and true when it changed. The
+// same payload as the held one returns held and false with no error. A nil held refuses with detail
+// unpinned. The error carries a RefusalDetail.
+func Adopt(held *Held, envelope []byte, env string, s Signers) (Held, bool, error) {
 	h, sigs, err := ParseDirectory(envelope)
 	if err != nil {
 		return Held{}, false, err
@@ -320,40 +377,34 @@ func Adopt(held *Held, envelope []byte, env string, mgmtKeys []ed25519.PublicKey
 	if cur.Env != env {
 		return Held{}, false, refuse(DetailEnv, "held directory: env %q, want %q", cur.Env, env)
 	}
+	next := d.Version.Epoch == cur.Version.Epoch && d.Version.Counter == cur.Version.Counter+1
+	raise := d.Version.Epoch > cur.Version.Epoch && d.Version.Counter == 1 && d.Version.Epoch <= s.Epoch
 	switch c := d.Version.Compare(cur.Version); {
 	case c == 0 && h.PayloadSHA256 == held.PayloadSHA256:
 		return *held, false, nil
 	case c == 0:
 		return Held{}, false, refuse(DetailConflict, "directory: version %d.%d with another payload", d.Version.Epoch, d.Version.Counter)
-	case d.Version.Epoch != cur.Version.Epoch || d.Version.Counter != cur.Version.Counter+1:
+	case !next && !raise:
 		return Held{}, false, refuse(DetailVersion, "directory: version %d.%d after %d.%d", d.Version.Epoch, d.Version.Counter, cur.Version.Epoch, cur.Version.Counter)
 	}
 	if d.PreviousSHA256 != held.PayloadSHA256 {
 		return Held{}, false, refuse(DetailPrevious, "directory: previousSHA256 is not the held digest")
 	}
 	body := payload(envelope)
-	mgmt := false
-	for _, s := range sigs {
-		if s.KeyID != KeyIDMgmt {
-			continue
-		}
-		for _, k := range mgmtKeys {
-			if record.VerifySignature(DirectoryPayloadType, body, s, k) {
-				mgmt = true
-			}
-		}
-	}
-	if !mgmt {
-		return Held{}, false, refuse(DetailSigners, "directory: no valid signature of %s", KeyIDMgmt)
-	}
 	for _, a := range d.Approvers {
-		if slices.ContainsFunc(mgmtKeys, func(k ed25519.PublicKey) bool { return k.Equal(a.PublicKey) }) {
+		if slices.ContainsFunc(s.MgmtKeys, func(k ed25519.PublicKey) bool { return k.Equal(a.PublicKey) }) {
 			return Held{}, false, refuse(DetailSigners, "directory: approver %q has a key of %s", a.ID, KeyIDMgmt)
 		}
+	}
+	if s.recoverySigners(body, sigs) >= needRecovery {
+		return h, true, nil
 	}
 	got := signedBy(cur, body, sigs)
 	if len(got) < needChangeApprovers {
 		return Held{}, false, refuse(DetailSigners, "directory: %d approvers of the held directory signed, need %d", len(got), needChangeApprovers)
+	}
+	if !s.mgmtSigned(body, sigs) && !onlyRemoves(cur, d) {
+		return Held{}, false, refuse(DetailSigners, "directory: no valid signature of %s, and the change does more than remove approvers", KeyIDMgmt)
 	}
 	if platformKeys(cur).differs(platformKeys(d)) && !slices.ContainsFunc(got, func(id string) bool {
 		a, _ := cur.find(id)
@@ -372,7 +423,7 @@ const MaxChain = 8
 // ahead of part of the chain still takes the rest. A chain of more than MaxChain links is refused
 // with detail decode. A refused link refuses the whole chain and changes nothing. It returns the
 // directory reached and true when any link changed it.
-func AdoptChain(held *Held, chain [][]byte, env string, mgmtKeys []ed25519.PublicKey) (Held, bool, error) {
+func AdoptChain(held *Held, chain [][]byte, env string, s Signers) (Held, bool, error) {
 	if held == nil {
 		return Held{}, false, refuse(DetailUnpinned, "directory: no held directory")
 	}
@@ -388,7 +439,7 @@ func AdoptChain(held *Held, chain [][]byte, env string, mgmtKeys []ed25519.Publi
 		if h.Directory.Version.Compare(cur.Directory.Version) < 0 && h.Directory.Env == env {
 			continue
 		}
-		next, ch, err := Adopt(&cur, link, env, mgmtKeys)
+		next, ch, err := Adopt(&cur, link, env, s)
 		if err != nil {
 			return Held{}, false, err
 		}

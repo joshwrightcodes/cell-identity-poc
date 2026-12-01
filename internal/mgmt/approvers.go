@@ -455,7 +455,7 @@ func (p *Plane) ApproveDirectory(ctx context.Context, id string, envelope []byte
 			}
 			return nil
 		}
-		h, changed, err := approve.Adopt(&cur, merged, p.cfg.Intent.Env, []ed25519.PublicKey{t.key.Public().(ed25519.PublicKey)})
+		h, changed, err := approve.Adopt(&cur, merged, p.cfg.Intent.Env, approve.Signers{MgmtKeys: []ed25519.PublicKey{t.key.Public().(ed25519.PublicKey)}})
 		if err != nil {
 			return invalidDirectory(err)
 		}

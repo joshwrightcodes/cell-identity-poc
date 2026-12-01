@@ -276,7 +276,7 @@ func TestDirectoryInitAndChange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, changed, err := approve.Adopt(&held, pending, "dev", []ed25519.PublicKey{mgmt.Public().(ed25519.PublicKey)})
+	got, changed, err := approve.Adopt(&held, pending, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{mgmt.Public().(ed25519.PublicKey)}})
 	if err != nil || !changed {
 		t.Fatalf("Adopt: changed %v, %v", changed, err)
 	}
