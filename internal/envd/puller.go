@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"sort"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	nooptrace "go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/net/http2"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/lograte"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
@@ -90,6 +92,9 @@ type PullerConfig struct {
 	// OperatorKeys verifies none.
 	OperatorKeys func() []ed25519.PublicKey
 	Revocations  RevocationSource
+	// RecoveryPin is the recovery genesis that envd takes on trust while it holds no recovery set.
+	// A nil pin leaves the epoch rule off until envd holds a set.
+	RecoveryPin *keyset.Held
 }
 
 // Puller pulls the bundle of one environment in rounds, accepts it, saves it and reports.
@@ -105,12 +110,13 @@ type Puller struct {
 	// unverifiable is true from a Load that failed with ErrStateUnverifiable until the first save.
 	unverifiable bool
 	// refusedNow is true when the round has already recorded a refusal.
-	refusedNow bool
-	logs       *lograte.Limiter
-	counter    metric.Int64Gauge
-	refusals   metric.Int64Counter
-	relayCount metric.Int64Counter
-	outbox     metric.Int64Gauge
+	refusedNow   bool
+	logs         *lograte.Limiter
+	counter      metric.Int64Gauge
+	refusals     metric.Int64Counter
+	epochRefused metric.Int64Counter
+	relayCount   metric.Int64Counter
+	outbox       metric.Int64Gauge
 	// hintMarks holds, for each cell, the newest hint that a status report has carried.
 	hintMarks map[string]time.Time
 	// gwHints holds, for each cell, the newest gateway hint that no status report has carried yet.
@@ -171,6 +177,8 @@ func NewPuller(cfg PullerConfig) *Puller {
 		metric.WithDescription("Counter of the last saved spec revision"))
 	p.refusals, _ = cfg.Meter.Int64Counter("envd.spec.refusals",
 		metric.WithDescription("Rounds in which envd refused the bundle"))
+	p.epochRefused, _ = cfg.Meter.Int64Counter("envd.epoch.refused",
+		metric.WithDescription("Specs that envd refused because the epoch statement is missing or does not verify, by detail"))
 	p.relayCount, _ = cfg.Meter.Int64Counter("envd.relay.items",
 		metric.WithDescription("Report items that the management plane decided, by outcome"))
 	p.outbox, _ = cfg.Meter.Int64Gauge("envd.gateway.outbox",
@@ -341,7 +349,11 @@ func (p *Puller) round(ctx context.Context) (failed bool) {
 	hints := p.pendingHints(ctx, gw)
 	steps, stepsAt := p.stepStatus(ctx)
 	rep := mgmtapi.StatusReport{Applied: p.applied, LastRefusal: p.refusal, StoreError: storeErr,
-		KeyHints: hints, Gateway: gw, Steps: steps, StepsAt: stepsAt, LocalRevocations: p.overlayEnvelopes()}
+		KeyHints: hints, Gateway: gw, Steps: steps, StepsAt: stepsAt, LocalRevocations: p.overlayEnvelopes(),
+		Epoch: p.state.Epoch, Revoked: revokedCells(p.state)}
+	if p.state.Recovery != nil {
+		rep.KeySets = p.state.Recovery.Set.Version
+	}
 	if p.cfg.Plane != nil {
 		rep.PlaneBundle, rep.PlaneBundleStatus = p.cfg.Plane.Report()
 	}
@@ -351,11 +363,28 @@ func (p *Puller) round(ctx context.Context) (failed bool) {
 	return failed
 }
 
+// revokedCells returns the sorted names of the cells that the held records of st mark revoked.
+func revokedCells(st *State) []string {
+	var out []string
+	for name, c := range st.Cells {
+		if c.Revoked {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// acceptOptions returns the options that Accept takes from the configuration.
+func (p *Puller) acceptOptions() []AcceptOption {
+	return []AcceptOption{WithRecoveryPin(p.cfg.RecoveryPin)}
+}
+
 // accept runs the spec bundle through Accept and saves a changed result. It reports whether the
 // round failed in a way that calls for a backoff.
 func (p *Puller) accept(ctx, rctx context.Context, bundle mgmtapi.SpecBundle) (failed bool) {
 	_, acceptSpan := p.cfg.Tracer.Start(rctx, "envd.accept")
-	next, changed, err := Accept(p.state, bundle, p.cfg.Env, p.cfg.Keys)
+	next, changed, err := Accept(p.state, bundle, p.cfg.Env, p.cfg.Keys, p.acceptOptions()...)
 	var refused *Refused
 	switch {
 	case errors.As(err, &refused):
@@ -448,6 +477,7 @@ func (p *Puller) stepStatus(ctx context.Context) ([]mgmtapi.StepStatus, time.Tim
 // sameContent reports whether two states hold the same signed spec, records and overlay.
 func sameContent(a, b *State) bool {
 	if a.SpecSHA256 != b.SpecSHA256 || !bytes.Equal(a.SpecEnvelope, b.SpecEnvelope) || len(a.Records) != len(b.Records) ||
+		!sameRecovery(a.Recovery, b.Recovery) || !bytes.Equal(a.Statement, b.Statement) ||
 		!maps.EqualFunc(a.Revocations, b.Revocations, bytes.Equal) {
 		return false
 	}
@@ -457,6 +487,13 @@ func sameContent(a, b *State) bool {
 		}
 	}
 	return true
+}
+
+func sameRecovery(a, b *keyset.Held) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return bytes.Equal(a.Envelope, b.Envelope)
 }
 
 // syncStore compares the store with the accepted state. Before the first accept it writes nothing
@@ -473,6 +510,9 @@ func (p *Puller) syncStore(ctx context.Context) {
 	switch {
 	case errors.Is(err, ErrStateUnverifiable):
 		live, clean = Empty(), false
+		if len(p.state.SpecEnvelope) == 0 {
+			live.Revision = p.state.Revision
+		}
 	case err != nil:
 		fail(span, err)
 		p.storeErr = mgmtapi.ReasonStoreFailed
@@ -489,7 +529,7 @@ func (p *Puller) syncStore(ctx context.Context) {
 		for k, v := range live.Records {
 			b.Records[k] = v
 		}
-		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys)
+		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys, acceptOpts{pin: p.cfg.RecoveryPin})
 		var refused *Refused
 		switch {
 		case errors.As(aerr, &refused):
@@ -529,6 +569,9 @@ func (p *Puller) syncStore(ctx context.Context) {
 // last refusal, and again once in each window for the same one.
 func (p *Puller) refuse(ctx context.Context, r *Refused) {
 	p.refusals.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", r.Reason)))
+	if r.Reason == mgmtapi.ReasonEpochUnproven {
+		p.epochRefused.Add(ctx, 1, metric.WithAttributes(attribute.String("detail", r.KeyDetail)))
+	}
 	p.refusedNow = true
 	p.refusal = &mgmtapi.Refusal{Reason: r.Reason, Revision: r.Revision, At: p.cfg.Now().UTC()}
 	pair := fmt.Sprintf("%s/%d.%d", r.Reason, r.Revision.Epoch, r.Revision.Counter)
@@ -542,7 +585,7 @@ func (p *Puller) refuse(ctx context.Context, r *Refused) {
 	}
 	if ok {
 		p.cfg.Log.WarnContext(ctx, "spec refused", "reason", r.Reason, "cell", r.Cell, "epoch", r.Revision.Epoch,
-			"counter", r.Revision.Counter, "detail", r.Detail, "suppressed", suppressed)
+			"counter", r.Revision.Counter, "detail", r.Detail, "key_detail", r.KeyDetail, "suppressed", suppressed)
 	}
 }
 

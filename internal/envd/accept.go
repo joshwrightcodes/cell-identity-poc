@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/revoke"
@@ -34,12 +35,14 @@ const Code = mgmtapi.ReasonSpecInvalid
 
 // Refused is the error of a bundle that envd does not accept. Reason is one of the detail reasons of
 // package mgmtapi. Cell names the cell of a record failure, and Revision is the revision of the
-// spec when the spec itself verified.
+// spec when the spec itself verified. KeyDetail is the detail name of keyset that a refusal of the
+// reasons keyset_invalid and epoch_unproven carries.
 type Refused struct {
-	Reason   string
-	Cell     string
-	Revision spec.Revision
-	Detail   string
+	Reason    string
+	Cell      string
+	Revision  spec.Revision
+	Detail    string
+	KeyDetail string
 }
 
 func (r *Refused) Error() string {
@@ -62,6 +65,11 @@ type State struct {
 	Records      map[string][]byte
 	Cells        map[string]record.Cell
 	Marks        map[string]spec.Revision
+	// Recovery is the held recovery key set, and is nil while envd holds none. Statement is the
+	// envelope of the held epoch statement and Epoch is its epoch, both zero while none is held.
+	Recovery  *keyset.Held
+	Statement []byte
+	Epoch     uint64
 	// Steps holds the signed step envelope of each cell that the spec indexes a step for.
 	Steps map[string][]byte
 	// stepsVerified is true only when Accept filled Steps from a bundle that it checked.
@@ -85,8 +93,12 @@ func Empty() *State {
 // state with the same spec and false when the bundle holds the spec that cur already has. The steps
 // of the bundle are checked in both cases, and the returned state holds them. A refusal is a
 // *Refused. Accept never changes cur.
-func Accept(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicKey) (*State, bool, error) {
-	next, changed, s, err := acceptRecords(cur, b, env, keys)
+func Accept(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicKey, opts ...AcceptOption) (*State, bool, error) {
+	var o acceptOpts
+	for _, f := range opts {
+		f(&o)
+	}
+	next, changed, s, err := acceptRecords(cur, b, env, keys, o)
 	if err != nil {
 		return nil, false, err
 	}
@@ -106,15 +118,15 @@ func Accept(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicK
 // acceptRecords runs every check of Accept except the steps. The store paths use it, because they
 // build a bundle from the records ConfigMap, which holds no step envelopes. It returns the verified
 // spec too. The state that it returns when the spec is unchanged is cur itself.
-func acceptRecords(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicKey) (*State, bool, spec.Spec, error) {
-	next, changed, s, err := acceptRecordsCore(cur, b, env, keys)
+func acceptRecords(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicKey, o acceptOpts) (*State, bool, spec.Spec, error) {
+	next, changed, s, err := acceptRecordsCore(cur, b, env, keys, o)
 	if next != nil && changed && next.Steps == nil {
 		next.Steps = map[string][]byte{}
 	}
 	return next, changed, s, err
 }
 
-func acceptRecordsCore(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicKey) (*State, bool, spec.Spec, error) {
+func acceptRecordsCore(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicKey, o acceptOpts) (*State, bool, spec.Spec, error) {
 	if cur == nil {
 		cur = Empty()
 	}
@@ -186,6 +198,16 @@ func acceptRecordsCore(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25
 			return nil, false, s, refuse(mgmtapi.ReasonRecordUnindexed, name, "bundle has a record that the spec does not index")
 		}
 	}
+	recovery, statement, epoch := cur.Recovery, cur.Statement, cur.Epoch
+	if !o.trusted {
+		var err error
+		recovery, statement, epoch, err = adoptKeys(cur, s, env, cells, o)
+		if err != nil {
+			var ke *keyRefusal
+			errors.As(err, &ke)
+			return nil, false, s, &Refused{Reason: ke.reason, Revision: s.Revision, Detail: clip(ke.err.Error()), KeyDetail: ke.detail}
+		}
+	}
 
 	for _, e := range s.Cells {
 		mark, seen := cur.Marks[e.Name]
@@ -245,6 +267,108 @@ func acceptRecordsCore(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25
 		Records:      records,
 		Cells:        cells,
 		Marks:        marks,
+		Recovery:     recovery,
+		Statement:    statement,
+		Epoch:        epoch,
 		Revocations:  cur.Revocations,
 	}, true, s, nil
+}
+
+// AcceptOption changes how Accept treats key sets.
+type AcceptOption func(*acceptOpts)
+
+type acceptOpts struct {
+	// pin is the genesis of the recovery set, and is used only while no recovery set is held.
+	pin *keyset.Held
+	// trusted skips the key sets and the epoch proof. The store uses it to read its own content,
+	// whose recovery set and statement it keeps in their own keys.
+	trusted bool
+}
+
+// WithRecoveryPin gives Accept the recovery genesis that it takes on trust while it holds no
+// recovery set. Without a pin and without a held set, Accept takes no epoch rule.
+func WithRecoveryPin(pin *keyset.Held) AcceptOption {
+	return func(o *acceptOpts) { o.pin = pin }
+}
+
+// ParseRecoveryPin checks the recovery genesis that an operator pins for env: a recovery set at
+// version 1.1 with no previous digest. It checks no signature, because the pin is the root of trust.
+func ParseRecoveryPin(raw []byte, env string) (*keyset.Held, error) {
+	h, _, err := keyset.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("recovery pin: %w", err)
+	}
+	if h.Set.Class != keyset.ClassRecovery || h.Set.Env != env ||
+		h.Set.Version != (keyset.Version{Epoch: 1, Counter: 1}) || h.Set.PreviousSHA256 != "" {
+		return nil, fmt.Errorf("recovery pin: want the version 1.1 recovery set of env %q", env)
+	}
+	return &h, nil
+}
+
+// keyRefusal is a refusal of the key set or epoch rules.
+type keyRefusal struct {
+	reason string
+	detail string
+	err    error
+}
+
+func (k *keyRefusal) Error() string { return k.err.Error() }
+
+func keyErr(reason string, err error) error {
+	return &keyRefusal{reason: reason, detail: keyset.Detail(err), err: err}
+}
+
+// adoptKeys applies the recovery sets of the records, and then checks the epoch proof of the spec.
+// It returns the recovery set, the epoch statement and its epoch that follow. cur is never changed.
+// A genesis comes only from the pin. The proof must verify under the held set after the adoption.
+func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell, o acceptOpts) (*keyset.Held, []byte, uint64, error) {
+	held := cur.Recovery
+	if held == nil {
+		held = o.pin
+	}
+	statement, epoch := cur.Statement, cur.Epoch
+	if held == nil {
+		return nil, statement, epoch, nil
+	}
+	var chain []keyset.Held
+	seen := map[string]bool{}
+	for _, e := range s.Cells {
+		for _, raw := range cells[e.Name].KeySets {
+			h, _, err := keyset.Parse(raw)
+			if err != nil || h.Set.Class != keyset.ClassRecovery || seen[h.PayloadSHA256] {
+				continue
+			}
+			seen[h.PayloadSHA256] = true
+			chain = append(chain, h)
+		}
+	}
+	slices.SortFunc(chain, func(a, b keyset.Held) int { return a.Set.Version.Compare(b.Set.Version) })
+	for _, h := range chain {
+		if h.Set.Version.Compare(held.Set.Version) < 0 {
+			continue
+		}
+		t := keyset.Trust{Recovery: held, Epoch: epoch, Statement: statement}
+		if st, err := keyset.ParseStatement(s.EpochProof, env, *held); err == nil && st.Epoch > t.Epoch {
+			t.Epoch, t.Statement = st.Epoch, s.EpochProof
+		}
+		next, _, err := keyset.Adopt(held, h.Envelope, env, t, keyset.Quorum)
+		if err != nil {
+			return nil, nil, 0, keyErr(mgmtapi.ReasonKeysetInvalid, err)
+		}
+		held = &next
+	}
+	st, err := keyset.ParseStatement(s.EpochProof, env, *held)
+	if cur.Revision.Epoch > 0 && s.Revision.Epoch > cur.Revision.Epoch {
+		switch {
+		case err != nil:
+			return nil, nil, 0, keyErr(mgmtapi.ReasonEpochUnproven, err)
+		case st.Epoch < s.Revision.Epoch:
+			return nil, nil, 0, &keyRefusal{reason: mgmtapi.ReasonEpochUnproven, detail: keyset.DetailLower,
+				err: fmt.Errorf("epoch statement: epoch %d below the epoch %d of the spec", st.Epoch, s.Revision.Epoch)}
+		}
+	}
+	if err == nil && st.Epoch > epoch {
+		statement, epoch = slices.Clone(s.EpochProof), st.Epoch
+	}
+	return held, statement, epoch, nil
 }

@@ -187,7 +187,7 @@ func TestStoreSaveUsesResourceVersion(t *testing.T) {
 	}
 }
 
-func TestStoreResetsOnlyOnPinChange(t *testing.T) {
+func TestStoreKeepsMarkOnPinChange(t *testing.T) {
 	f := newFx(t)
 	cur, _ := f.base()
 	c := fake.NewClientset()
@@ -209,11 +209,13 @@ func TestStoreResetsOnlyOnPinChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflectEqual(got, Empty()) {
-		t.Errorf("got %+v, want Empty()", got)
+	want := Empty()
+	want.Revision = cur.Revision
+	if !reflectEqual(got, want) {
+		t.Errorf("got %+v, want the empty state at the stored revision %v", got, cur.Revision)
 	}
-	if n := logs.count("state_reset"); n != 1 {
-		t.Errorf("state_reset lines: %d, want 1", n)
+	if n := logs.count("state_key_changed"); n != 1 || logs.count("state_reset") != 0 {
+		t.Errorf("state_key_changed lines: %d, state_reset lines: %d, want 1 and 0", n, logs.count("state_reset"))
 	}
 }
 

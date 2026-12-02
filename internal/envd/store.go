@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/revoke"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
@@ -31,6 +32,10 @@ const (
 	// RevocationsKey holds the held overlay: a JSON array of entry envelopes, sorted by cell. The
 	// key is present only while the overlay holds an entry.
 	RevocationsKey = "local-revocations.json"
+	// KeysetsKey holds the envelope of the held recovery set, and EpochKey the envelope of the held
+	// epoch statement. Each key is present only while envd holds the value.
+	KeysetsKey = "keysets.json"
+	EpochKey   = "epoch.json"
 )
 
 // StoreOption changes a store that NewConfigMapStore returns.
@@ -95,6 +100,8 @@ func KeyFingerprint(keys []ed25519.PublicKey) string {
 // absent ConfigMap, and for one whose spec does not verify under the pinned keys and whose key
 // annotation differs from the pin. A stored spec that verifies is kept, whatever the annotation says.
 // A state that does not verify and carries the pin gives an error that wraps ErrStateUnverifiable.
+// When the pin differs, Load returns an empty state that keeps the stored revision as its mark and the
+// stored recovery set and statement.
 func NewConfigMapStore(c kubernetes.Interface, namespace, name, env string, keys []ed25519.PublicKey, log *slog.Logger, opts ...StoreOption) Store {
 	s := &configMapStore{c: c, namespace: namespace, name: name, env: env, keys: keys, pin: KeyFingerprint(keys), log: log}
 	for _, o := range opts {
@@ -133,20 +140,52 @@ func (s *configMapStore) decode(cm *corev1.ConfigMap) (st *State, clean bool, er
 			b.Records[e.Name] = json.RawMessage(v)
 		}
 	}
-	st, _, _, err = acceptRecords(Empty(), b, s.env, s.keys)
+	st, _, _, err = acceptRecords(Empty(), b, s.env, s.keys, acceptOpts{trusted: true})
 	if err != nil {
 		return nil, false, unverifiable("configmap %s/%s: %v", s.namespace, s.name, err)
+	}
+	keysClean := true
+	st.Recovery, st.Statement, st.Epoch = s.heldKeys(cm)
+	if st.Recovery != nil {
+		want[KeysetsKey] = true
+		keysClean = cm.Data[KeysetsKey] == string(st.Recovery.Envelope)
+	}
+	if len(st.Statement) > 0 {
+		want[EpochKey] = true
+		keysClean = keysClean && cm.Data[EpochKey] == string(st.Statement)
 	}
 	overlayClean := true
 	if raw, ok := cm.Data[RevocationsKey]; ok && s.operatorKeys != nil {
 		want[RevocationsKey] = true
 		st.Revocations, overlayClean = s.decodeOverlay(raw)
 	}
-	clean = overlayClean && len(cm.BinaryData) == 0 && len(cm.Data) == len(want) &&
+	clean = overlayClean && keysClean && len(cm.BinaryData) == 0 && len(cm.Data) == len(want) &&
 		cm.Annotations[AnnotationKeySHA] == s.pin &&
 		cm.Annotations[AnnotationEpoch] == strconv.FormatUint(st.Revision.Epoch, 10) &&
 		cm.Annotations[AnnotationCounter] == strconv.FormatUint(st.Revision.Counter, 10)
 	return st, clean, nil
+}
+
+// heldKeys reads the recovery set and the epoch statement that cm keeps. A value that does not parse,
+// or a statement that does not verify under the stored recovery set, reads as absent.
+func (s *configMapStore) heldKeys(cm *corev1.ConfigMap) (*keyset.Held, []byte, uint64) {
+	raw, ok := cm.Data[KeysetsKey]
+	if !ok {
+		return nil, nil, 0
+	}
+	h, _, err := keyset.Parse([]byte(raw))
+	if err != nil || h.Set.Class != keyset.ClassRecovery || h.Set.Env != s.env {
+		return nil, nil, 0
+	}
+	stmt, ok := cm.Data[EpochKey]
+	if !ok {
+		return &h, nil, 0
+	}
+	st, err := keyset.ParseStatement([]byte(stmt), s.env, h)
+	if err != nil {
+		return &h, nil, 0
+	}
+	return &h, []byte(stmt), st.Epoch
 }
 
 // maxStoredOverlayBytes bounds the stored overlay that decodeOverlay parses. The canonical form of
@@ -200,10 +239,25 @@ func (s *configMapStore) Load(ctx context.Context) (*State, error) {
 		return st, nil
 	}
 	if got := cm.Annotations[AnnotationKeySHA]; got != s.pin {
-		s.log.Warn("state_reset", "configmap", s.namespace+"/"+s.name, "stored_key_sha256", clip(got), "pinned_key_sha256", s.pin)
-		return Empty(), nil
+		kept := Empty()
+		kept.Revision = storedRevision(cm)
+		kept.Recovery, kept.Statement, kept.Epoch = s.heldKeys(cm)
+		s.log.Warn("state_key_changed", "configmap", s.namespace+"/"+s.name, "stored_key_sha256", clip(got), "pinned_key_sha256", s.pin,
+			"kept_epoch", kept.Revision.Epoch, "kept_counter", kept.Revision.Counter)
+		return kept, nil
 	}
 	return nil, err
+}
+
+// storedRevision reads the revision that the annotations of cm name. A value that does not parse
+// reads as zero.
+func storedRevision(cm *corev1.ConfigMap) spec.Revision {
+	e, errE := strconv.ParseUint(cm.Annotations[AnnotationEpoch], 10, 64)
+	c, errC := strconv.ParseUint(cm.Annotations[AnnotationCounter], 10, 64)
+	if errE != nil || errC != nil {
+		return spec.Revision{}
+	}
+	return spec.Revision{Epoch: e, Counter: c}
 }
 
 func (s *configMapStore) Peek(ctx context.Context) (*State, bool, error) {
@@ -234,6 +288,12 @@ func (s *configMapStore) write(ctx context.Context, st *State, guard bool) error
 	}
 	if len(st.Revocations) > 0 {
 		data[RevocationsKey] = overlayJSON(st.Revocations)
+	}
+	if st.Recovery != nil {
+		data[KeysetsKey] = string(st.Recovery.Envelope)
+	}
+	if len(st.Statement) > 0 {
+		data[EpochKey] = string(st.Statement)
 	}
 	annotations := map[string]string{
 		AnnotationEpoch:   strconv.FormatUint(st.Revision.Epoch, 10),

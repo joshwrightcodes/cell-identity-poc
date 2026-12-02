@@ -43,6 +43,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/envd"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/gwapi"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
@@ -1150,5 +1151,49 @@ func TestEnvdReportRateFlag(t *testing.T) {
 		if _, err := parseRun(append(slices.Clone(base), "--report-rate", bad)); err == nil || !strings.Contains(err.Error(), "--report-rate") {
 			t.Errorf("--report-rate %s: err %v", bad, err)
 		}
+	}
+}
+
+func TestEnvdRecoveryPinFlag(t *testing.T) {
+	base := planeBase(t)
+	env := "dev"
+	for i, a := range base {
+		if a == "--env" {
+			env = base[i+1]
+		}
+	}
+	var keys []keyset.Key
+	for i := range 5 {
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		keys = append(keys, keyset.Key{ID: fmt.Sprintf("recovery-%d", i+1), Kind: keyset.KindEd25519, Data: base64.StdEncoding.EncodeToString(pub)})
+	}
+	_, signKey, _ := ed25519.GenerateKey(rand.Reader)
+	write := func(v keyset.Version) string {
+		env, err := keyset.Sign(keyset.Set{Class: keyset.ClassRecovery, Env: env, Version: v, Keys: keys}, "recovery-1", signKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "recovery.json")
+		if err := os.WriteFile(path, env, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	if cfg, err := parseRun(base); err != nil || cfg.recoveryPin != nil {
+		t.Fatalf("no flag: %v, %v", cfg.recoveryPin, err)
+	}
+	cfg, err := parseRun(append(slices.Clone(base), "--recovery-pin", write(keyset.Version{Epoch: 1, Counter: 1})))
+	if err != nil || cfg.recoveryPin == nil {
+		t.Fatalf("genesis pin: %v, %v", cfg.recoveryPin, err)
+	}
+	pc := pullerConfig(cfg, fake.NewClientset(), &http.Client{}, nil, &telemetry.T{Log: slog.New(slog.DiscardHandler), Meter: noop.NewMeterProvider().Meter("t")})
+	if pc.RecoveryPin != cfg.recoveryPin {
+		t.Error("the puller config does not carry the pin")
+	}
+	if _, err := parseRun(append(slices.Clone(base), "--recovery-pin", write(keyset.Version{Epoch: 1, Counter: 2}))); err == nil || !strings.Contains(err.Error(), "--recovery-pin") {
+		t.Fatalf("version 1.2 pin: %v", err)
+	}
+	if _, err := parseRun(append(slices.Clone(base), "--recovery-pin", filepath.Join(t.TempDir(), "none"))); err == nil || !strings.Contains(err.Error(), "--recovery-pin") {
+		t.Fatalf("missing file: %v", err)
 	}
 }

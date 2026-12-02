@@ -122,6 +122,7 @@ var Catalogue = []Metric{
 	own("cellgw.revocations.overlay", KindGauge, "", ClusterControlPlane),
 	own("cellgw.streams", KindGauge, "", ClusterControlPlane),
 
+	own("envd.epoch.refused", KindCounter, "", ClusterControlPlane),
 	own("envd.gateway.outbox", KindGauge, "", ClusterControlPlane),
 	own("envd.relay.items", KindCounter, "", ClusterControlPlane),
 	own("envd.reports.throttled", KindCounter, "", ClusterControlPlane),
