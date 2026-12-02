@@ -72,21 +72,52 @@ func (e *Executor) refuseDirectory(ctx context.Context, detail, source string, e
 	}
 }
 
-// TakeRecord handles the cell record of a record frame. It verifies the record with the operation
-// keys and checks the cell and the environment, and then passes the directory chain to the store.
-// A record that fails a check changes nothing. It returns nothing: a refusal is counted and logged.
+// TakeRecord handles the cell record of a record frame, in this order. It decodes the record with no
+// signature check and checks the cell and the environment. It adopts the epoch statement and then the
+// key sets, which verify on their own signers. It verifies the record under the held mgmt-keys keys,
+// so a record under a new key that its own quorum set introduces verifies. It writes the trust
+// bundles, and then passes the directory chain to the store. A cell with no approval store skips the
+// directory step only. A record that fails a check adopts nothing after that check. It returns
+// nothing: a refusal is counted and logged.
 func (e *Executor) TakeRecord(ctx context.Context, envelope []byte) {
-	st := e.cfg.Approvals
-	if st == nil {
+	ks, st := e.cfg.Keysets, e.cfg.Approvals
+	if ks == nil && st == nil {
 		return
 	}
-	rec, err := record.Verify(envelope, e.cfg.Keys)
+	body, _, err := record.Signatures(envelope, record.PayloadType)
+	var c record.Cell
+	if err == nil {
+		err = record.DecodeStrict(body, &c)
+	}
 	if err != nil {
-		e.refuseDirectory(ctx, detailRecord, "record", err)
+		e.refuseRecord(ctx, err)
+		return
+	}
+	if c.Name != e.cfg.Cell || c.Env != e.cfg.Env {
+		e.refuseRecord(ctx, errors.New("the record names another cell or environment"))
+		return
+	}
+	if ks != nil {
+		e.takeKeysets(ctx, c)
+	}
+	signers, err := e.signers(ctx)
+	if err != nil {
+		e.cfg.Log.LogAttrs(ctx, slog.LevelWarn, "key set state read failed", slog.String("error", err.Error()))
+		return
+	}
+	rec, err := record.Verify(envelope, signers.MgmtKeys)
+	if err != nil {
+		e.refuseRecord(ctx, err)
 		return
 	}
 	if rec.Name != e.cfg.Cell || rec.Env != e.cfg.Env {
-		e.refuseDirectory(ctx, detailRecord, "record", errors.New("the record names another cell or environment"))
+		e.refuseRecord(ctx, errors.New("the record names another cell or environment"))
+		return
+	}
+	if ks != nil {
+		e.writeBundles(ctx)
+	}
+	if st == nil {
 		return
 	}
 	field := bytes.TrimSpace(rec.Approvers)
@@ -96,8 +127,37 @@ func (e *Executor) TakeRecord(ctx context.Context, envelope []byte) {
 	}
 	kctx, cancel := context.WithTimeout(ctx, kubeTimeout)
 	defer cancel()
-	changed, err := st.Adopt(kctx, field, e.cfg.Env, e.cfg.Keys)
+	changed, err := st.Adopt(kctx, field, e.cfg.Env, signers)
 	e.reportAdopt(ctx, changed, "record", err)
+}
+
+// refuseRecord counts and logs a record that fails a decode, cell or signature check.
+func (e *Executor) refuseRecord(ctx context.Context, err error) {
+	if e.refusedDirs != nil {
+		e.refusedDirs.Add(ctx, 1, metric.WithAttributes(attribute.String("detail", detailRecord)))
+	}
+	if e.refusedLog.due(detailRecord, e.cfg.Now()) {
+		e.cfg.Log.LogAttrs(ctx, slog.LevelWarn, "approvers_refused",
+			slog.String("detail", detailRecord), slog.String("source", "record"), slog.String("error", err.Error()))
+	}
+}
+
+// signers returns the signers of the held sets. The mgmt-keys keys are those of the held set, or the
+// operation keys of the pin while the cell holds no mgmt-keys set. A held set never falls back.
+func (e *Executor) signers(ctx context.Context) (approve.Signers, error) {
+	if e.cfg.Keysets == nil {
+		return approve.Signers{MgmtKeys: e.cfg.Keys}, nil
+	}
+	kctx, cancel := context.WithTimeout(ctx, kubeTimeout)
+	defer cancel()
+	sg, err := e.cfg.Keysets.Signers(kctx)
+	if err != nil {
+		return approve.Signers{}, err
+	}
+	if len(sg.MgmtKeys) == 0 {
+		sg.MgmtKeys = e.cfg.Keys
+	}
+	return sg, nil
 }
 
 // TakePin applies the directory of the render pin at the start of celld. It returns an error only
@@ -107,9 +167,13 @@ func (e *Executor) TakePin(ctx context.Context, envelope []byte) error {
 	if st == nil {
 		return nil
 	}
+	signers, err := e.signers(ctx)
+	if err != nil {
+		return err
+	}
 	kctx, cancel := context.WithTimeout(ctx, kubeTimeout)
 	defer cancel()
-	changed, err := st.Pin(kctx, envelope, e.cfg.Env, e.cfg.Keys)
+	changed, err := st.Pin(kctx, envelope, e.cfg.Env, signers)
 	if errors.Is(err, approvestore.ErrRead) {
 		return err
 	}

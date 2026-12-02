@@ -267,7 +267,7 @@ func chainOf(field []byte) ([][]byte, error) {
 // A store that holds no directory refuses with detail unpinned, because only the pin seeds a
 // directory. It reports whether the held directory changed. A failed write keeps the directory in
 // memory and returns true with an error that wraps ErrWrite; the next call writes it again.
-func (s *Store) Adopt(ctx context.Context, field []byte, env string, keys []ed25519.PublicKey) (bool, error) {
+func (s *Store) Adopt(ctx context.Context, field []byte, env string, signers approve.Signers) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.prepare(ctx); err != nil {
@@ -277,13 +277,13 @@ func (s *Store) Adopt(ctx context.Context, field []byte, env string, keys []ed25
 	if err != nil {
 		return false, err
 	}
-	return s.apply(ctx, chain, env, keys)
+	return s.apply(ctx, chain, env, signers)
 }
 
 // Pin applies the directory of the render pin. A store that holds none takes it on trust at any
 // version. A store that holds a directory treats a pin above it as one more change, so the change
 // rule applies, and a pin at or below the held version changes nothing.
-func (s *Store) Pin(ctx context.Context, envelope []byte, env string, keys []ed25519.PublicKey) (bool, error) {
+func (s *Store) Pin(ctx context.Context, envelope []byte, env string, signers approve.Signers) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.prepare(ctx); err != nil {
@@ -297,11 +297,11 @@ func (s *Store) Pin(ctx context.Context, envelope []byte, env string, keys []ed2
 		s.held = &h
 		return true, s.flush(ctx)
 	}
-	return s.apply(ctx, [][]byte{envelope}, env, keys)
+	return s.apply(ctx, [][]byte{envelope}, env, signers)
 }
 
-func (s *Store) apply(ctx context.Context, chain [][]byte, env string, keys []ed25519.PublicKey) (bool, error) {
-	next, changed, err := approve.AdoptChain(s.held, chain, env, approve.Signers{MgmtKeys: keys})
+func (s *Store) apply(ctx context.Context, chain [][]byte, env string, signers approve.Signers) (bool, error) {
+	next, changed, err := approve.AdoptChain(s.held, chain, env, signers)
 	if err != nil {
 		return false, err
 	}

@@ -37,6 +37,14 @@ func NewStatus(cell, pod, podUID, version string, svidExpiry func() time.Time, e
 				s.Approvers = h.Directory.Version
 			}
 		}
+		if ks := e.cfg.Keysets; ks != nil {
+			// A read loads the stored state, so a status after a restart reports what the cell holds.
+			_, _ = ks.Held(ctx)
+			if v := ks.Versions(); len(v) > 0 {
+				s.KeySets = v
+			}
+			s.Epoch = ks.Epoch()
+		}
 		if e.bundle != nil {
 			if b, err := e.bundle.Status(ctx); err == nil {
 				s.Bundle = b

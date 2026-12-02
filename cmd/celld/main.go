@@ -16,6 +16,13 @@
 // in that ConfigMap. --approvers-pin names the file of the render pin, which seeds the first
 // directory. Later directories come from the signed record of the cell.
 //
+// With --keyset-state-configmap <namespace>/<name>, celld keeps the held key sets and the epoch in that
+// ConfigMap. It takes key sets and the epoch statement from the record frame before it verifies the
+// record, and it verifies the record under the held mgmt-keys keys. --keysets-pin-dir names the
+// directory of the render pins (recovery.json, mgmt-keys.json and env-roots.json), which seed a class
+// that celld holds no set of. --trust-bundle-targets lists <namespace>/<configmap>=<deployment>
+// entries: celld writes the held env-roots set into each ConfigMap and restarts its Deployment.
+//
 // The bind loop and the stream run in their own goroutines and never stop the SVID watch. The
 // environment names the pod: POD_NAME, POD_UID, POD_NAMESPACE and SERVICE_ACCOUNT. Each *.pub file
 // in --op-key-dir holds the standard base64 of one operation public key.
@@ -28,7 +35,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -61,6 +70,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/cli"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/executor"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/ocistore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/satoken"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spireclient"
@@ -125,12 +135,14 @@ type options struct {
 	rootGuardSet                                                         bool
 	approversPin                                                         string
 	approvalNS, approvalName                                             string
+	keysetsPinDir, keysetNS, keysetName                                  string
+	bundleTargets                                                        []keyset.BundleTarget
 	pod                                                                  struct{ name, uid, namespace, serviceAccount string }
 }
 
 func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options, error) {
 	var o options
-	var gatewayID, approvalState string
+	var gatewayID, approvalState, keysetState, bundleTargets string
 	fs := flag.NewFlagSet("celld", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&o.cell, "cell", "", "name of this cell")
@@ -149,6 +161,9 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	fs.DurationVar(&o.rootGuardEvery, "root-guard-every", defaultRootGuardEvery, "time between checks of the root tag, which the guard moves back after a foreign sync; 0 turns the guard off")
 	fs.StringVar(&o.approversPin, "approvers-pin", "", "file with the approver directory envelope of the render pin; the file may be absent")
 	fs.StringVar(&approvalState, "approval-state-configmap", "", "ConfigMap that holds the approver directory and the floor, as <namespace>/<name>; turns on approver directories")
+	fs.StringVar(&o.keysetsPinDir, "keysets-pin-dir", "", "directory with the key set pins recovery.json, mgmt-keys.json and env-roots.json; a file may be absent")
+	fs.StringVar(&keysetState, "keyset-state-configmap", "", "ConfigMap that holds the key sets and the epoch, as <namespace>/<name>; turns on key set intake")
+	fs.StringVar(&bundleTargets, "trust-bundle-targets", "", "<namespace>/<configmap>=<deployment> entries, separated by commas: the trust bundles that celld writes and the Deployments that it restarts")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -174,6 +189,26 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	}
 	if o.approversPin != "" && o.approvalName == "" {
 		return o, errors.New("--approvers-pin needs --approval-state-configmap")
+	}
+	if keysetState != "" {
+		ns, name, ok := strings.Cut(keysetState, "/")
+		if !ok || ns == "" || name == "" || strings.Contains(name, "/") {
+			return o, errors.New("--keyset-state-configmap must be <namespace>/<name>")
+		}
+		o.keysetNS, o.keysetName = ns, name
+	}
+	if o.keysetsPinDir != "" && o.keysetName == "" {
+		return o, errors.New("--keysets-pin-dir needs --keyset-state-configmap")
+	}
+	if bundleTargets != "" {
+		if o.keysetName == "" {
+			return o, errors.New("--trust-bundle-targets needs --keyset-state-configmap")
+		}
+		targets, err := keyset.ParseTargets(bundleTargets)
+		if err != nil {
+			return o, fmt.Errorf("--trust-bundle-targets: %w", err)
+		}
+		o.bundleTargets = targets
 	}
 	for _, f := range []struct{ name, value string }{
 		{"cell", o.cell}, {"env", o.env}, {"gateway", o.gateway}, {"gateway-bind", o.gatewayBind},
@@ -401,6 +436,22 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		store = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName, Env: opts.env, Keys: keys}
 		execCfg.Approvals = store
 	}
+	if opts.keysetName != "" {
+		roots, err := loadPEM(opts.trustBundle)
+		if err != nil {
+			cli.Fail(stdout, "celld", err)
+			return 1
+		}
+		execCfg.PinRoots = roots
+		ks := &keyset.Store{Client: kube, Namespace: opts.keysetNS, Name: opts.keysetName, Env: opts.env}
+		if store != nil {
+			ks.Directory = store
+		}
+		execCfg.Keysets = ks
+		if len(opts.bundleTargets) > 0 {
+			execCfg.Bundles = &keyset.BundleWriter{Client: kube, Targets: opts.bundleTargets, Log: tel.Log}
+		}
+	}
 	var applier *bundleapply.Applier
 	if opts.bundleMirror != "" {
 		dyn, err := d.dynamicClient()
@@ -423,6 +474,10 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		execCfg.Bundle = applier
 	}
 	exec := executor.New(execCfg)
+	if err := takeKeysetPins(ctx, opts.keysetsPinDir, exec, tel.Log); err != nil {
+		tel.Log.Error("celld failed", "error", err.Error())
+		return 1
+	}
 	if err := takePin(ctx, opts.approversPin, exec, tel.Log); err != nil {
 		tel.Log.Error("celld failed", "error", err.Error())
 		return 1
@@ -525,6 +580,73 @@ func takePin(ctx context.Context, path string, exec *executor.Executor, log *slo
 		case <-time.After(pinWait):
 		}
 	}
+}
+
+// loadPEM reads the certificates of a PEM file.
+func loadPEM(path string) ([]*x509.Certificate, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--trust-bundle: %w", err)
+	}
+	var out []*x509.Certificate
+	for {
+		var blk *pem.Block
+		blk, raw = pem.Decode(raw)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("--trust-bundle: %w", err)
+		}
+		out = append(out, cert)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("--trust-bundle: no certificate")
+	}
+	return out, nil
+}
+
+// pinClasses lists the pin files of --keysets-pin-dir in the order that celld takes them: the recovery
+// set first, because the others adopt under its quorum.
+var pinClasses = []string{keyset.ClassRecovery, keyset.ClassMgmtKeys, keyset.ClassEnvRoots}
+
+// takeKeysetPins gives the key set pins in dir to the executor. A file that is absent or empty is no
+// pin for its class. A pin that the cell refuses is counted and logged, and celld starts without it.
+// A failed read of the key set state is tried again, and then ends the start.
+func takeKeysetPins(ctx context.Context, dir string, exec *executor.Executor, log *slog.Logger) error {
+	if dir == "" {
+		return nil
+	}
+	for _, class := range pinClasses {
+		path := filepath.Join(dir, class+".json")
+		raw, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && len(strings.TrimSpace(string(raw))) == 0) {
+			log.Info("no key set pin", "class", class)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("--keysets-pin-dir: %w", err)
+		}
+		for i := 1; ; i++ {
+			err = exec.TakeKeysetPin(ctx, class, []byte(strings.TrimSpace(string(raw))))
+			if err == nil {
+				break
+			}
+			if i == pinTries {
+				return fmt.Errorf("take the %s pin: %w", class, err)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(pinWait):
+			}
+		}
+	}
+	return nil
 }
 
 // svidWatcher logs each new default X.509 SVID once, as "x509 svid updated", and counts it. The
