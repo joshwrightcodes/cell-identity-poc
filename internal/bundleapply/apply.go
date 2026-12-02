@@ -106,6 +106,9 @@ type Config struct {
 // KeySource gives the keys and the epoch that the cell holds. MgmtKeys returns the keys of the held
 // mgmt-keys set, or the pin while the cell holds no set. Epoch returns the epoch floor that a held
 // statement proved, and it is 0 until a statement raises it.
+//
+// With a KeySource, a set whose epoch is above max(mark epoch, held floor) needs the held statement.
+// A first set on an empty mark is accepted on the key alone.
 type KeySource interface {
 	MgmtKeys(ctx context.Context) ([]ed25519.PublicKey, error)
 	Epoch(ctx context.Context) (uint64, error)

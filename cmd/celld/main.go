@@ -123,6 +123,8 @@ type deps struct {
 	streamRun     func(ctx context.Context, cfg executor.StreamConfig) error
 	// newApplier builds the bundle applier. Nil takes newBundleApplier.
 	newApplier func(options, kubernetes.Interface, dynamic.Interface, *telemetry.T, bundleapply.Approvals) (*bundleapply.Applier, error)
+	// seeExecutor, when set, receives the executor configuration before the executor starts.
+	seeExecutor func(executor.Config)
 	// effectGrace is how long an effect may run after the first signal. Zero takes effectGrace.
 	effectGrace time.Duration
 }
@@ -479,6 +481,9 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 			return 1
 		}
 		execCfg.Bundle = applier
+	}
+	if d.seeExecutor != nil {
+		d.seeExecutor(execCfg)
 	}
 	exec := executor.New(execCfg)
 	if err := takeKeysetPins(ctx, opts.keysetsPinDir, exec, tel.Log); err != nil {
