@@ -35,7 +35,7 @@ const (
 	maxApproversInput = 32 << 10
 	// maxKeysetsInput matches the body limit of the admin socket for a key set route.
 	maxKeysetsInput = 256 << 10
-	ctlUsage        = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--author <a>] [--raise-floor] [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | bundle pending --target <t> | bundle approve --target <t> --id <id> [--no-check] (the signature as base64 on standard input) | bundle serve --target <t> [--force] [--envelope -] (an attestation on standard input with --envelope) | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input) | keysets get | keysets init|restore (JSON on standard input) | keysets propose --class <c> [--planned|--emergency] (the set as JSON on standard input) | keysets sign --class <c> --id <id> (the signature as base64 on standard input) | keysets serve --class <c> --force (an envelope on standard input) | epoch show | epoch propose --epoch <n> | epoch sign --id <id> (the signature as base64 on standard input) | epoch serve --force (a statement on standard input) | backup | backups"
+	ctlUsage        = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--author <a>] [--raise-floor] [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | bundle pending --target <t> | bundle approve --target <t> --id <id> [--no-check] (the signature as base64 on standard input) | bundle serve --target <t> [--force] [--envelope -] (an attestation on standard input with --envelope) | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input) | keysets get | keysets init|restore (JSON on standard input) | keysets propose --class <c> [--planned|--emergency] (the set as JSON on standard input) | keysets sign --class <c> --id <id> (the signature as base64 on standard input) | keysets serve --class <c> --force (an envelope on standard input) | epoch get | epoch propose --epoch <n> | epoch sign --id <id> (the signature as base64 on standard input) | epoch serve --force (a statement on standard input) | backup | backups"
 )
 
 // Hooks that tests replace.
@@ -173,7 +173,7 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	digest := sub.String("bootstrap-sha256", "", "portal request, recreate, retry: the SHA-256 of the bootstrap bundle, as 64 lowercase hex characters")
 	subArgs := rest[1:]
 	opSub := ""
-	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get, cosign, pending, approve or serve", "approvers": "get, init, propose, approve or restore", "keysets": "get, init, propose, sign, restore or serve", "epoch": "show, propose, sign or serve"}[rest[0]]; ok {
+	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get, cosign, pending, approve or serve", "approvers": "get, init, propose, approve or restore", "keysets": "get, init, propose, sign, restore or serve", "epoch": "get, propose, sign or serve"}[rest[0]]; ok {
 		if len(subArgs) == 0 {
 			cli.Fail(stdout, name, fmt.Errorf("%s needs %s; %s", rest[0], verbs, ctlUsage))
 			return exitConfig
@@ -674,12 +674,12 @@ type epochArgs struct {
 	force bool
 }
 
-// epochRequest returns the admin request of `ctl epoch <sub>`. show reads the held statement and
+// epochRequest returns the admin request of `ctl epoch <sub>`. get reads the held statement and
 // the proposal. propose takes the epoch from --epoch. sign reads one signature as standard base64,
 // and serve reads an epoch statement. The plane checks each body.
 func epochRequest(sub string, a epochArgs, in io.Reader) (method, path string, body io.Reader, err error) {
 	switch sub {
-	case "show":
+	case "get":
 		return http.MethodGet, "/epoch", nil, nil
 	case "propose":
 		if a.epoch == 0 {

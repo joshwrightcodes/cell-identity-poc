@@ -161,3 +161,28 @@ func TestRestoreStateCommand(t *testing.T) {
 		t.Errorf("a bad name: exit %d %s", code, out.String())
 	}
 }
+
+// A copy that cannot be written leaves the live state in place.
+func TestRestoreStateFailedCopyKeepsLive(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	d := newRestoreDir(t)
+	must(t, os.Chmod(d.dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(d.dir, 0o700) })
+	if _, err := restoreState(d.dir, backupName, restoreAt); err == nil {
+		t.Fatal("the restore succeeded in a read-only directory")
+	}
+	live, err := os.ReadFile(filepath.Join(d.dir, "state.json"))
+	if err != nil || !bytes.Equal(live, d.live) {
+		t.Fatalf("the live state changed: %v", err)
+	}
+	must(t, os.Chmod(d.dir, 0o700))
+	ents, err := os.ReadDir(d.dir)
+	must(t, err)
+	for _, e := range ents {
+		if strings.Contains(e.Name(), "replaced") || strings.Contains(e.Name(), "restore-") {
+			t.Fatalf("a file %s is left", e.Name())
+		}
+	}
+}

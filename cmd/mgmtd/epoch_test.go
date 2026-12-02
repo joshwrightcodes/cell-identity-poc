@@ -54,14 +54,14 @@ func TestCtlEpochBackup(t *testing.T) {
 	}
 	one(string(initBody), "keysets", "init")
 
-	if v := one("", "epoch", "show"); v["epoch"] != float64(0) || v["pending"] != nil {
+	if v := one("", "epoch", "get"); v["epoch"] != float64(0) || v["pending"] != nil {
 		t.Fatalf("show: %v", v)
 	}
 	for name, args := range map[string][]string{
 		"no_word": {"epoch"}, "unknown_word": {"epoch", "nope"}, "propose_no_epoch": {"epoch", "propose"},
 		"sign_no_id": {"epoch", "sign"}, "serve_no_force": {"epoch", "serve"}, "id_on_propose": {"epoch", "propose", "--epoch", "2", "--id", "x"},
 		"epoch_on_sign": {"epoch", "sign", "--id", "x", "--epoch", "2"}, "force_on_sign": {"epoch", "sign", "--id", "x", "--force"},
-		"expect_seq": {"--expect-seq", "1", "epoch", "show"}, "epoch_on_status": {"status", "--epoch", "2"}, "backup_flag": {"backup", "--force"},
+		"expect_seq": {"--expect-seq", "1", "epoch", "get"}, "epoch_on_status": {"status", "--epoch", "2"}, "backup_flag": {"backup", "--force"},
 	} {
 		if code, out := ctl("x", args...); code != 2 {
 			t.Errorf("%s: exit %d output %q", name, code, out)
@@ -77,7 +77,7 @@ func TestCtlEpochBackup(t *testing.T) {
 	for _, k := range rec[:2] {
 		fails(ctlEpochSig(t, env, k), 1, mgmtapi.ReasonQuorum, "epoch", "sign", "--id", k.id)
 	}
-	if v := one("", "epoch", "show"); v["signed"] != float64(2) || v["epoch"] != float64(0) {
+	if v := one("", "epoch", "get"); v["signed"] != float64(2) || v["epoch"] != float64(0) {
 		t.Fatalf("show after two signatures: %v", v)
 	}
 	fails(ctlEpochSig(t, env, rec[4]), 1, mgmtapi.ReasonKeysetInvalid, "epoch", "sign", "--id", rec[3].id)

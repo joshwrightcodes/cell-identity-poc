@@ -496,7 +496,7 @@ func (p *Plane) reportBind(ctx context.Context, it mgmtapi.ReportItem, b *bindBa
 		b.failed[it.Cell] = true
 		return retry(e.Detail)
 	case e.Reason == mgmtapi.ReasonStateBehind:
-		return retry(e.Detail)
+		return mgmtapi.ItemOutcome{ID: it.ID, OpID: it.OpID, Outcome: mgmtapi.OutcomeRetry, Reason: mgmtapi.ReasonStateBehind, Detail: e.Detail}
 	case e.Reason == mgmtapi.ReasonNonceInvalid && e.Detail == "consumed":
 		if resp, ok := p.storedBind(key); ok {
 			return mgmtapi.ItemOutcome{ID: it.ID, OpID: it.OpID, Outcome: mgmtapi.OutcomeAccepted, Bind: &resp}

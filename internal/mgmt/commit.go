@@ -33,9 +33,12 @@ type txn struct {
 	proof []byte
 	// forceEpoch starts the revision at the first counter of that epoch. Only ServeEpoch sets it.
 	forceEpoch uint64
-	dirty      bool
-	after      []func()
-	onFail     []func()
+	// divert runs after the seal and replaces the state before the save. ServeEpoch uses it to keep
+	// the forced bundle out of the held state.
+	divert func()
+	dirty  bool
+	after  []func()
+	onFail []func()
 	// ksField and ksProof are the key set chains and the epoch proof that signCell puts into a
 	// record. ksReady is false until the first record of the change computes them.
 	ksReady bool
@@ -62,7 +65,12 @@ func (p *Plane) notifySpec() {
 	}
 	p.cbmu.Lock()
 	defer p.cbmu.Unlock()
-	if l := p.snap.Load().st.latest(); l != nil {
+	st := p.snap.Load().st
+	l := st.EpochForced
+	if l == nil {
+		l = st.latest()
+	}
+	if l != nil {
 		p.cfg.OnSpec(slices.Clone(l.Bundle.Spec))
 	}
 }
@@ -124,6 +132,9 @@ func (p *Plane) commitTxn(fn func(*txn) error) (changed, sealed bool, err error)
 	case t.revised:
 		if err = t.seal(); err != nil {
 			return false, false, err
+		}
+		if t.divert != nil {
+			t.divert()
 		}
 	case t.dirty:
 	default:
@@ -277,6 +288,7 @@ func (t *txn) seal() error {
 		return err
 	}
 	t.st.Last = t.rev
+	t.st.EpochForced = nil
 	if t.reset {
 		t.st.History = nil
 	}

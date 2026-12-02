@@ -83,6 +83,9 @@ func (p *Plane) ProposeEpoch(ctx context.Context, n uint64) (mgmtapi.EpochView, 
 	}
 	err := p.commit(func(t *txn) error {
 		t.exempt = true
+		if err := p.reportsSeen(t.st); err != nil {
+			return err
+		}
 		if _, ok := t.st.heldKeyset(keyset.ClassRecovery); !ok {
 			return refuse(mgmtapi.ReasonKeysetInvalid, detailNoSet)
 		}
@@ -148,6 +151,9 @@ func (p *Plane) SignEpoch(ctx context.Context, id string, sig []byte) (mgmtapi.E
 		st, err := keyset.ParseStatement(env, p.cfg.Intent.Env, rec)
 		switch {
 		case err == nil:
+			if err := p.reportsSeen(t.st); err != nil {
+				return err
+			}
 			if st.Epoch <= p.epochFloor(t.st) {
 				return refuse(mgmtapi.ReasonEpochUnproven, keyset.DetailLower)
 			}
@@ -207,8 +213,9 @@ func mergeEpochSignature(body []byte, sigs []record.Signature, s record.Signatur
 	return record.Assemble(keyset.EpochPayloadType, body, out)
 }
 
-// mergeRevoked revokes each bound cell that the last report of envd holds revoked and that the
-// plane holds unrevoked, in the revision of the transaction. It returns the cells. The caller
+// mergeRevoked revokes each cell of the intent that the last report of envd holds revoked and that
+// the plane holds unrevoked, in the revision of the transaction. A cell that the state does not
+// hold gets the event only: its next bind comes back revoked. It returns the cells. The caller
 // signs every record afterwards.
 func (t *txn) mergeRevoked() []string {
 	t.p.rmu.Lock()
@@ -217,10 +224,13 @@ func (t *txn) mergeRevoked() []string {
 	var out []string
 	for _, name := range slices.Sorted(slices.Values(revoked)) {
 		cs := t.st.Cells[name]
-		if cs == nil || cs.Revoked || slices.Contains(out, name) {
+		_, listed := t.p.catalog[name]
+		if slices.Contains(out, name) || cs != nil && cs.Revoked || cs == nil && !listed {
 			continue
 		}
-		cs.Revoked = true
+		if cs != nil {
+			cs.Revoked = true
+		}
 		t.st.LastRevocation = t.rev
 		t.st.Revocations = append(t.st.Revocations, mgmtapi.RevocationEvent{
 			Cell: name, Revision: t.rev, Kind: mgmtapi.RevocationRevoke, Source: mgmtapi.RevocationSourceAdmin, At: t.now,
@@ -231,8 +241,10 @@ func (t *txn) mergeRevoked() []string {
 }
 
 // ServeEpoch signs every record and the spec at the first revision of the epoch of statement, and
-// carries the statement as the proof. It checks no signature, and it never changes the held
-// statement: it models a compromised plane, and a reader must refuse what it signs. The epoch must
+// carries the statement as the proof. It checks no signature. The plane serves that bundle in
+// place of the newest revision and holds nothing of it: the signed revision, the records, the
+// operations, the steps, the statement and every mark stay as they were, and the next signed
+// revision ends the served bundle. It models a compromised plane, and a reader must refuse it. The epoch must
 // be above the signed epoch, else the refusal is epoch_unproven with detail lower. It runs while
 // the plane is behind.
 func (p *Plane) ServeEpoch(ctx context.Context, statement []byte) error {
@@ -255,12 +267,22 @@ func (p *Plane) ServeEpoch(ctx context.Context, statement []byte) error {
 		if st.Epoch <= t.st.Last.Epoch {
 			return refuse(mgmtapi.ReasonEpochUnproven, keyset.DetailLower)
 		}
+		orig := t.st.clone()
 		t.st.Served, t.forceEpoch = 0, st.Epoch
 		t.proof, t.ksReady = slices.Clone(statement), false
 		if err := t.revise(); err != nil {
 			return err
 		}
-		return t.signEverything()
+		if err := t.signEverything(); err != nil {
+			return err
+		}
+		// The bundle that the seal signs is served, and the held state stays as it was.
+		t.divert = func() {
+			forced := *t.st.latest()
+			orig.EpochForced = &forced
+			t.st = orig
+		}
+		return nil
 	})
 	if err != nil {
 		return err

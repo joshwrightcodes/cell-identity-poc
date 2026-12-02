@@ -127,6 +127,9 @@ type State struct {
 	// EpochPending is a proposed epoch statement that waits for recovery signatures, with the
 	// signature of the plane. The plane replaces the value on a change and never mutates it in place.
 	EpochPending json.RawMessage `json:"epochPending,omitempty"`
+	// EpochForced is the bundle that ServeEpoch signed. The plane serves it in place of the newest
+	// revision, and the next signed revision ends it. It changes no held state and no mark.
+	EpochForced *Signed `json:"epochForced,omitempty"`
 }
 
 // KeysetState is the key set chain of one class. Envelopes holds the adopted envelopes, oldest
@@ -234,6 +237,9 @@ func (s *State) latest() *Signed {
 
 // served returns the bundle that the plane serves.
 func (s *State) served() *Signed {
+	if s.EpochForced != nil {
+		return s.EpochForced
+	}
 	if s.Served != 0 {
 		for i := range s.History {
 			if h := &s.History[i]; h.Revision.Epoch == s.Last.Epoch && h.Revision.Counter == s.Served {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -45,8 +46,12 @@ var freeBytes = func(dir string) (uint64, error) {
 // BackupName reports whether name is the name of a backup of the state file stateName. It stops a
 // restore from reading any other file.
 func BackupName(stateName, name string) bool {
-	return regexp.MustCompile(`^` + regexp.QuoteMeta(stateName+BackupPrefix) + `\d{8}T\d{6}\.\d{3}Z$`).MatchString(name)
+	tail, ok := strings.CutPrefix(name, stateName+BackupPrefix)
+	return ok && backupTailRE.MatchString(tail)
 }
+
+// backupTailRE matches the UTC time at the end of a backup name.
+var backupTailRE = regexp.MustCompile(`^\d{8}T\d{6}\.\d{3}Z$`)
 
 // Backup copies the state to <state file>.backup-<UTC time> in the directory of the state file,
 // and keeps the newest BackupKeep copies. The copy holds the state only: no key file. It refuses

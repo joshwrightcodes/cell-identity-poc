@@ -124,9 +124,13 @@ func (p *Plane) marks(st *State) []mark {
 	}
 	if g := p.rep.gateway; g != nil {
 		for _, cell := range sortedKeys(g.Records) {
+			// A record of a cell that the state does not hold is held at the signed revision: the plane
+			// cannot have signed a record above it.
+			held := rv(st.Last)
 			if cs := st.Cells[cell]; cs != nil {
-				out = append(out, mark{name: markGateway + "/" + cell, held: rv(cs.Record), reported: rv(g.Records[cell])})
+				held = rv(cs.Record)
 			}
+			out = append(out, mark{name: markGateway + "/" + cell, held: held, reported: rv(g.Records[cell])})
 		}
 	}
 	var dir bundle.Version
@@ -200,5 +204,30 @@ func (p *Plane) observeBehind(_ context.Context, o metric.Observer) error {
 	}
 	o.ObserveInt64(p.stateBehind, behind)
 	o.ObserveInt64(p.epochGauge, int64(st.Last.Epoch))
+	return nil
+}
+
+// reportsSeen refuses with state_behind and detail no_report_since_start until envd and each
+// bound, unrevoked cell of the intent sent a report since the start. The epoch calls need it,
+// although they skip the value marks: the revocations that envd holds and the epochs that the
+// components hold reach the plane only through those reports.
+func (p *Plane) reportsSeen(st *State) error {
+	if p.cfg.AssumeReport {
+		return nil
+	}
+	p.rmu.Lock()
+	defer p.rmu.Unlock()
+	missing := p.rep.lastReportAt.IsZero()
+	for _, name := range sortedKeys(st.Cells) {
+		if _, in := p.cellIn(st, name); !in || st.Cells[name].Revoked {
+			continue
+		}
+		if c := p.rt.cells[name]; c == nil || c.lastStatusAt.IsZero() {
+			missing = true
+		}
+	}
+	if missing {
+		return refuse(mgmtapi.ReasonStateBehind, markFirstReport)
+	}
 	return nil
 }

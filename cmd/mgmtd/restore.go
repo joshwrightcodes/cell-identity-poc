@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/atomicfile"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/cli"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmt"
 )
@@ -29,11 +31,12 @@ type restoredFile struct {
 	From     string `json:"from"`
 }
 
-// restoreState checks the backup name in dir, moves the live state file to
-// <state file>.replaced-<UTC time>, and copies the backup to the state file. It reads the backup
-// and validates it as a state before it moves anything. It deletes nothing and never touches a key
-// file: the signing key and the staged key stay as they are. A live state that is absent is not an
-// error, so a volume that lost its state can restore too.
+// restoreState checks the backup name in dir, reads the backup without following a link, and
+// validates it as a state. It writes the copy to a temporary file in dir, moves the live state
+// file to <state file>.replaced-<UTC time>, and renames the copy into place. A failure before the
+// move leaves the live state where it is, and a failed rename puts it back. It deletes nothing
+// and never touches a key file: the signing key and the staged key stay as they are. A live state
+// that is absent is not an error, so a volume that lost its state can restore too.
 func restoreState(dir, from string, now time.Time) (restoredFile, error) {
 	if !mgmt.BackupName(stateFileName, from) {
 		return restoredFile{}, fmt.Errorf("%q is not the name of a state backup", from)
@@ -52,28 +55,51 @@ func restoreState(dir, from string, now time.Time) (restoredFile, error) {
 		return restoredFile{}, fmt.Errorf("backup %s is not a usable state: %w", from, err)
 	}
 	live := filepath.Join(dir, stateFileName)
+	aside := live + ".replaced-" + now.UTC().Format(restoreStamp)
+	tmp, err := atomicfile.WriteTemp(dir, stateFileName+".restore-", data, 0o600)
+	if err != nil {
+		return restoredFile{}, fmt.Errorf("write the copy of the backup: %w", err)
+	}
 	out := restoredFile{Restored: live, From: src}
+	moved := false
 	if _, err := os.Lstat(live); err == nil {
-		aside := live + ".replaced-" + now.UTC().Format(restoreStamp)
 		if _, err := os.Lstat(aside); err == nil {
+			_ = os.Remove(tmp)
 			return restoredFile{}, fmt.Errorf("%s already exists", aside)
 		}
 		if err := os.Rename(live, aside); err != nil {
+			_ = os.Remove(tmp)
 			return restoredFile{}, fmt.Errorf("move the live state aside: %w", err)
 		}
-		out.Replaced = aside
+		out.Replaced, moved = aside, true
 	} else if !errors.Is(err, fs.ErrNotExist) {
+		_ = os.Remove(tmp)
 		return restoredFile{}, fmt.Errorf("check the live state: %w", err)
 	}
-	if err := writeFileAtomic(live, data, 0o600); err != nil {
-		return out, fmt.Errorf("write the restored state (the live state is at %s): %w", out.Replaced, err)
+	if err := os.Rename(tmp, live); err != nil {
+		_ = os.Remove(tmp)
+		if moved {
+			if rerr := os.Rename(aside, live); rerr != nil {
+				return out, fmt.Errorf("put the copy in place: %w; the live state is at %s: %v", err, aside, rerr)
+			}
+		}
+		return restoredFile{}, fmt.Errorf("put the copy in place: %w", err)
+	}
+	if err := atomicfile.SyncDir(dir); err != nil {
+		return out, fmt.Errorf("sync the data directory: %w", err)
 	}
 	return out, nil
 }
 
-// readBackup reads a regular backup file of at most maxBackupBytes.
+// readBackup opens a regular backup file without following a link, and reads at most
+// maxBackupBytes.
 func readBackup(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("backup: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("backup: %w", err)
@@ -82,41 +108,7 @@ func readBackup(path string) ([]byte, error) {
 	case info.Size() > maxBackupBytes:
 		return nil, fmt.Errorf("backup %s is larger than %d bytes", path, maxBackupBytes)
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("backup: %w", err)
-	}
-	defer f.Close()
 	return io.ReadAll(io.LimitReader(f, maxBackupBytes+1))
-}
-
-// writeFileAtomic writes data to path through a temporary file in the same directory, a sync and
-// a rename.
-func writeFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	if err = f.Chmod(mode); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 // restoreCommand runs mgmtd restore-state. It prints one JSON line with the moved and the

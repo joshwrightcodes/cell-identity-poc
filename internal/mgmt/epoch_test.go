@@ -354,6 +354,7 @@ func TestServeEpochForce(t *testing.T) {
 	if err := k.plane.ServeEpoch(t.Context(), two); err != nil {
 		t.Fatalf("ServeEpoch: %v", err)
 	}
+	signedBefore := k.status().Signed
 	s := k.verifySpec()
 	if s.Revision != rev(7, 1) || string(s.EpochProof) != string(two) {
 		t.Fatalf("spec %v, proof equal %v", s.Revision, string(s.EpochProof) == string(two))
@@ -364,9 +365,16 @@ func TestServeEpochForce(t *testing.T) {
 	if after := k.plane.Epoch(); after.Epoch != heldBefore.Epoch || len(after.Statement) != 0 || len(k.plane.snap.Load().st.Epoch) != 0 {
 		t.Fatalf("ServeEpoch changed the held statement: %+v", after)
 	}
+	// The held state stays as it was: the signed revision, the served bundle aside.
+	if st := k.status(); st.Signed != signedBefore || st.Served != rev(7, 1) {
+		t.Fatalf("status signed %v served %v", st.Signed, st.Served)
+	}
+	if k.plane.snap.Load().st.Last != signedBefore {
+		t.Fatal("ServeEpoch raised the signed revision")
+	}
 	// An epoch at or below the signed one and a body that is no statement are refused.
-	if r, d := reasonDetail(k.plane.ServeEpoch(t.Context(), two)); r != mgmtapi.ReasonEpochUnproven || d != keyset.DetailLower {
-		t.Fatalf("served epoch again: %s %s", r, d)
+	if r, d := reasonDetail(k.plane.ServeEpoch(t.Context(), epochStatement(t, 1, k.rec))); r != mgmtapi.ReasonEpochUnproven || d != keyset.DetailLower {
+		t.Fatalf("served epoch 1: %s %s", r, d)
 	}
 	if err := k.plane.ServeEpoch(t.Context(), []byte(`{"x":1}`)); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Fatalf("garbage: %v", err)
@@ -410,5 +418,131 @@ func TestStateWithEpochPendingLoads(t *testing.T) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil || len(m["epochPending"]) == 0 {
 		t.Fatalf("state fields: %v %v", err, len(m["epochPending"]))
+	}
+}
+
+// A forced serve changes no mark: the plane stays behind, signs nothing, and the gauges show the
+// held values. The next signed revision ends the served bundle.
+func TestServeEpochKeepsBehind(t *testing.T) {
+	r, reader := boundRig(t, cell1, cell2)
+	k := r.initKeysets(t)
+	k.release()
+	last := k.status().Signed
+	k.plane.Report(mgmtapi.StatusReport{Applied: spec.Revision{Epoch: last.Epoch, Counter: last.Counter + 5}})
+	if !k.plane.Behind().Behind {
+		t.Fatal("setup: not behind")
+	}
+	view, err := k.plane.ProposeEpoch(t.Context(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := k.plane.ServeEpoch(t.Context(), view.Pending); err != nil {
+		t.Fatal(err)
+	}
+	if !k.plane.Behind().Behind || !k.status().Behind {
+		t.Fatal("a forced serve cleared the behind rule")
+	}
+	if _, err := k.plane.SignBundle(t.Context(), cell1, cellComps(), 0, false, "", false); ReasonOf(err) != mgmtapi.ReasonStateBehind {
+		t.Fatalf("SignBundle after a serve: %v", err)
+	}
+	if _, _, err := k.plane.CreateOp(t.Context(), cell1, op.KindDemoAppend, []byte(`{"line":"x"}`), 0, true); ReasonOf(err) != mgmtapi.ReasonStateBehind {
+		t.Fatalf("CreateOp after a serve: %v", err)
+	}
+	if gaugeValue(t, reader, "mgmtd.epoch") != 1 || gaugeValue(t, reader, "mgmtd.state.behind") != 1 {
+		t.Fatal("the gauges show the served epoch")
+	}
+	// The next signed revision ends the served bundle.
+	k.plane.Report(mgmtapi.StatusReport{Applied: k.status().Signed})
+	if _, err := k.plane.RotateKey(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if k.plane.snap.Load().st.EpochForced != nil || k.verifySpec().Revision != next(last) {
+		t.Fatal("the served bundle outlived the next revision")
+	}
+}
+
+// The epoch calls skip the value marks and still need a report from envd and from every bound,
+// unrevoked cell, so that the merge sees the revocations and the floor sees the epochs.
+func TestEpochNeedsReports(t *testing.T) {
+	k := ksBound(t)
+	k.release()
+	pending, err := k.plane.ProposeEpoch(t.Context(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The plane restarts, as after a restore: no report arrived yet.
+	k.mod = func(c *Config) { c.AssumeReport = false }
+	k.restart(nil)
+	k.initHeld(t)
+	noReport := func(err error) {
+		t.Helper()
+		if r, d := reasonDetail(err); r != mgmtapi.ReasonStateBehind || d != markFirstReport {
+			t.Fatalf("want state_behind %s, got %v", markFirstReport, err)
+		}
+	}
+	_, err = k.plane.ProposeEpoch(t.Context(), 3)
+	noReport(err)
+	sign := func(i int) error {
+		_, err := k.plane.SignEpoch(t.Context(), k.rec[i].id, epochSigOf(t, pending.Pending, k.rec[i]))
+		return err
+	}
+	for _, i := range []int{0, 1} {
+		if err := sign(i); ReasonOf(err) != mgmtapi.ReasonQuorum {
+			t.Fatalf("signature %d: %v", i, err)
+		}
+	}
+	noReport(sign(2))
+	if k.plane.Epoch().Epoch != 0 || k.status().Signed.Epoch != 1 {
+		t.Fatal("the epoch moved before the reports")
+	}
+	// envd reports: still no adoption while a bound cell sent no status.
+	k.plane.Report(mgmtapi.StatusReport{Applied: k.status().Signed, Revoked: []string{cell1}})
+	noReport(sign(2))
+	k.statusWith(cell2, func(s *op.Status) {})
+	noReport(sign(2))
+	// A cell that envd holds revoked and the plane does not: it is bound, so it needs no status
+	// once the plane revokes it, but the plane has not yet.
+	k.statusWith(cell1, func(s *op.Status) { s.Epoch = 0 })
+	if err := sign(2); err != nil {
+		t.Fatalf("adoption after the reports: %v", err)
+	}
+	if !k.verifyRecord(cell1).Revoked || k.verifyRecord(cell2).Revoked {
+		t.Fatal("the merge did not see the reported revocation")
+	}
+}
+
+func TestProposeEpochLowerAfterReports(t *testing.T) {
+	k := ksBound(t)
+	k.release()
+	k.mod = func(c *Config) { c.AssumeReport = false }
+	k.restart(nil)
+	k.initHeld(t)
+	k.plane.Report(mgmtapi.StatusReport{Applied: k.status().Signed, Epoch: 5})
+	k.statusWith(cell1, func(s *op.Status) {})
+	k.statusWith(cell2, func(s *op.Status) {})
+	for _, n := range []uint64{5, 4} {
+		if r, d := reasonDetail(func() error { _, err := k.plane.ProposeEpoch(t.Context(), n); return err }()); r != mgmtapi.ReasonEpochUnproven || d != keyset.DetailLower {
+			t.Fatalf("epoch %d: %s %s", n, r, d)
+		}
+	}
+	if _, err := k.plane.ProposeEpoch(t.Context(), 6); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A cell that envd holds revoked and that the restored state does not hold comes back revoked.
+func TestResumeKeepsUnheldRevoked(t *testing.T) {
+	r, _ := boundRig(t, cell1)
+	k := r.initKeysets(t)
+	k.release()
+	k.plane.Report(mgmtapi.StatusReport{Applied: k.status().Signed, Revoked: []string{cell2}})
+	k.bump(t, 2)
+	st := k.plane.snap.Load().st
+	if len(st.Revocations) != 1 || st.Revocations[0].Cell != cell2 || st.Revocations[0].Kind != mgmtapi.RevocationRevoke {
+		t.Fatalf("mirror %+v", st.Revocations)
+	}
+	k.mustBind(cell2, k.signers[cell2], mgmtapi.StatusBound)
+	if !k.verifyRecord(cell2).Revoked {
+		t.Fatal("a revoked cell bound again unrevoked")
 	}
 }

@@ -1,8 +1,10 @@
 package mgmt
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -232,5 +234,105 @@ func TestEpochAndBehindMetrics(t *testing.T) {
 	k.bump(t, 4)
 	if gaugeValue(t, reader, "mgmtd.epoch") != 4 || gaugeValue(t, reader, "mgmtd.state.behind") != 0 {
 		t.Fatal("gauges after the statement")
+	}
+}
+
+// Every other guarded path: each needs a state that reaches its signature before the refusal.
+func TestBehindRefusesEveryAdoptionPath(t *testing.T) {
+	behind := func(k *rig) {
+		k.plane.Report(mgmtapi.StatusReport{Applied: k.status().Signed, Epoch: 9})
+		if !k.plane.Behind().Behind {
+			t.Fatal("setup: not behind")
+		}
+	}
+	refused := func(t *testing.T, err error) {
+		t.Helper()
+		if r, d := reasonDetail(err); r != mgmtapi.ReasonStateBehind || d != markEnvdEpoch {
+			t.Fatalf("want state_behind %s, got %v", markEnvdEpoch, err)
+		}
+	}
+	t.Run("bind", func(t *testing.T) {
+		r, _ := boundRig(t, cell1)
+		r.release()
+		behind(r)
+		n := r.nonce(cell2)
+		req := mgmtapi.BindRequest{Nonce: n, Token: r.token(cell2, n, r.signers[cell2], nil)}
+		_, err := r.plane.Bind(t.Context(), cell2, req)
+		refused(t, err)
+		// A cell that meets the rule in a report batch gets retry, so it asks again.
+		it := mgmtapi.ReportItem{ID: "b1", Cell: cell2, Kind: "bind", Body: json.RawMessage(marshal(t, req))}
+		out := r.plane.Reports(t.Context(), mgmtapi.ReportBatch{Items: []mgmtapi.ReportItem{it}}).Outcomes
+		if len(out) != 1 || out[0].Outcome != mgmtapi.OutcomeRetry || out[0].Reason != mgmtapi.ReasonStateBehind {
+			t.Fatalf("outcome %+v", out)
+		}
+	})
+	t.Run("keycheck", func(t *testing.T) {
+		r, _ := boundRig(t, cell1)
+		r.release()
+		behind(r)
+		r.keys.set(cell1, "https://dev-cell-1.test", r.signers[cell1], newSigner(t, "kid-b"))
+		r.clk.Advance(61 * time.Second)
+		_, err := r.plane.KeyCheck(t.Context(), cell1)
+		refused(t, err)
+	})
+	t.Run("unrevoke", func(t *testing.T) {
+		r, _ := boundRig(t, cell1)
+		r.release()
+		if _, err := r.plane.Revoke(t.Context(), cell1); err != nil {
+			t.Fatal(err)
+		}
+		r.release()
+		behind(r)
+		_, err := r.plane.Unrevoke(t.Context(), cell1)
+		refused(t, err)
+	})
+	t.Run("portal", func(t *testing.T) {
+		r, _ := boundRig(t, cell1)
+		r.release()
+		behind(r)
+		_, err := r.plane.PortalRecreate(t.Context(), cell1, step.TestDigest)
+		refused(t, err)
+		_, err = r.plane.PortalWithdraw(t.Context(), []string{cell1})
+		refused(t, err)
+	})
+	t.Run("init_approvers", func(t *testing.T) {
+		r, _ := boundRig(t, cell1)
+		r.release()
+		behind(r)
+		keys := newApprKeys(t)
+		refused(t, r.plane.InitApprovers(t.Context(), genesis(t, keys)))
+	})
+	t.Run("init_keysets", func(t *testing.T) {
+		r, _ := boundRig(t, cell1)
+		r.release()
+		behind(r)
+		rec := newRecKeys(t)
+		genR := signedBy(t, recSet(rec, ver(1, 1), ""), rec[0])
+		refused(t, r.plane.InitKeysets(t.Context(), map[string][]byte{keyset.ClassRecovery: genR}, popFor(t, genR, rec)))
+	})
+	t.Run("serve_bundle", func(t *testing.T) {
+		r, _ := boundRig(t, cell1)
+		res := r.signBundle(cell1, cellComps(), false)
+		r.release()
+		behind(r)
+		_, err := r.plane.ServeBundle(t.Context(), cell1, false, res.Envelope)
+		refused(t, err)
+	})
+}
+
+// A gateway record of a cell that the state does not hold is a mark when it is above the signed
+// revision.
+func TestBehindGatewayRecordOfUnheldCell(t *testing.T) {
+	r, _ := boundRig(t, cell1)
+	last := r.release()
+	r.plane.Report(mgmtapi.StatusReport{Applied: last, Gateway: &mgmtapi.GatewayStatus{
+		Records: map[string]spec.Revision{cell2: last}}})
+	if r.plane.Behind().Behind {
+		t.Fatal("a record at the signed revision is not behind")
+	}
+	r.plane.Report(mgmtapi.StatusReport{Applied: last, Gateway: &mgmtapi.GatewayStatus{
+		Records: map[string]spec.Revision{cell2: {Epoch: last.Epoch, Counter: last.Counter + 1}}}})
+	if !r.plane.Behind().Behind {
+		t.Fatal("a record above the signed revision raised no mark")
 	}
 }
