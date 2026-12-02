@@ -81,6 +81,8 @@ type Executor struct {
 	// bundleMu guards writtenRoots, the digest of the env-roots set that the trust bundles hold.
 	bundleMu     sync.Mutex
 	writtenRoots string
+	// verifiedRoots is the digest of the env-roots set that a verified record vouched for.
+	verifiedRoots string
 
 	applied, refused, forged, rolledBack, alreadyApplied atomic.Uint64
 

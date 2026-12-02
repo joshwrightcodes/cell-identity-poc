@@ -402,11 +402,26 @@ func TestStoreReadAdoptsOnlyAChainedDirectory(t *testing.T) {
 			if err != nil || h == nil || h.Directory.Version.Counter != tc.want {
 				t.Fatalf("held %+v, %v, want counter %d", h, err, tc.want)
 			}
-			if tc.want == 1 && stored(t, c)["directory.json"] != string(g) {
-				t.Fatal("the ConfigMap was not written back to the held directory")
+			if tc.want == 1 && stored(t, c)["directory.json"] != string(tc.cm) {
+				t.Fatal("the store wrote the held directory over a higher stored directory")
 			}
 		})
 	}
+	t.Run("lower_directory_never_overwrites_a_higher_one", func(t *testing.T) {
+		s, c := newStore()
+		s.Env, s.Keys = "dev", mgmtKeys
+		if _, err := s.Pin(t.Context(), g, "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
+			t.Fatal(err)
+		}
+		d3 := next(t, next(t, g))
+		putDirectory(t, c, d3)
+		if err := s.RaiseFloor(t.Context(), bundle.Version{Epoch: 1, Counter: 5}); err != nil {
+			t.Fatal(err)
+		}
+		if stored(t, c)["directory.json"] != string(d3) {
+			t.Fatal("a floor write put the held directory over the higher stored one")
+		}
+	})
 	t.Run("cold start in another env", func(t *testing.T) {
 		s, c := newStore()
 		s.Env, s.Keys = "dev", mgmtKeys

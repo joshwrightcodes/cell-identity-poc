@@ -46,8 +46,11 @@ type BundleWriter struct {
 	Log *slog.Logger
 
 	mu sync.Mutex
-	// restart holds the targets whose bundle changed and whose owner patch did not succeed yet.
-	restart map[int]string
+	// patched holds, for each target, the digest that its owner annotation carries after a patch of
+	// this process. A write patches an owner whose digest differs, so the first write after a start
+	// patches each owner once with the value that it may hold already. Such a patch starts no
+	// rollout, and it restarts an owner whose restart a crash lost.
+	patched map[int]string
 }
 
 // PEM returns the PEM of roots, in the order of the set.
@@ -66,11 +69,17 @@ func (w *BundleWriter) log() *slog.Logger {
 	return w.Log
 }
 
+func (w *BundleWriter) missing(ctx context.Context, kind, ns, name string) {
+	w.log().LogAttrs(ctx, slog.LevelWarn, "trust_bundle_target_missing",
+		slog.String("kind", kind), slog.String("namespace", ns), slog.String("name", name))
+}
+
 // Write updates each target ConfigMap whose bundle.crt differs from the PEM of roots. The update names
 // the resource version that the read returned. Then, in the order of Targets, it patches the restart
-// annotation on the pod template of each changed owner. A target that does not exist is logged, and
-// the other targets go on. It returns the number of ConfigMaps that it changed. An owner whose patch
-// fails stays due, and the next call patches it again.
+// annotation on the pod template of each owner whose bundle changed, or whose annotation this process
+// has not set to the digest yet. A target that does not exist is logged, and the other targets go on.
+// It returns the number of ConfigMaps that it changed. An error means that a bundle or an owner is not
+// current, and the next call tries again.
 func (w *BundleWriter) Write(ctx context.Context, roots []*x509.Certificate) (changed int, err error) {
 	if len(roots) == 0 {
 		return 0, errors.New("trust bundle: no roots")
@@ -81,23 +90,23 @@ func (w *BundleWriter) Write(ctx context.Context, roots []*x509.Certificate) (ch
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.restart == nil {
-		w.restart = map[int]string{}
+	if w.patched == nil {
+		w.patched = map[int]string{}
 	}
 	var errs []error
+	due := map[int]bool{}
 	for i, t := range w.Targets {
 		cms := w.Client.CoreV1().ConfigMaps(t.ConfigMap.Namespace)
 		cm, gerr := cms.Get(ctx, t.ConfigMap.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(gerr) {
-			w.log().LogAttrs(ctx, slog.LevelWarn, "trust_bundle_target_missing",
-				slog.String("kind", "configmap"), slog.String("namespace", t.ConfigMap.Namespace), slog.String("name", t.ConfigMap.Name))
-			delete(w.restart, i)
+			w.missing(ctx, "configmap", t.ConfigMap.Namespace, t.ConfigMap.Name)
 			continue
 		}
 		if gerr != nil {
 			errs = append(errs, fmt.Errorf("get configmap %s: %w", t.ConfigMap, gerr))
 			continue
 		}
+		due[i] = w.patched[i] != digest
 		if cm.Data[BundleKey] == string(pemBytes) {
 			continue
 		}
@@ -108,25 +117,24 @@ func (w *BundleWriter) Write(ctx context.Context, roots []*x509.Certificate) (ch
 		next.Data[BundleKey] = string(pemBytes)
 		if _, uerr := cms.Update(ctx, next, metav1.UpdateOptions{FieldManager: FieldManager}); uerr != nil {
 			if apierrors.IsNotFound(uerr) {
-				w.log().LogAttrs(ctx, slog.LevelWarn, "trust_bundle_target_missing",
-					slog.String("kind", "configmap"), slog.String("namespace", t.ConfigMap.Namespace), slog.String("name", t.ConfigMap.Name))
-				continue
+				w.missing(ctx, "configmap", t.ConfigMap.Namespace, t.ConfigMap.Name)
+			} else {
+				errs = append(errs, fmt.Errorf("update configmap %s: %w", t.ConfigMap, uerr))
 			}
-			errs = append(errs, fmt.Errorf("update configmap %s: %w", t.ConfigMap, uerr))
+			delete(due, i)
 			continue
 		}
 		changed++
-		w.restart[i] = digest
+		due[i] = true
 		w.log().LogAttrs(ctx, slog.LevelInfo, "trust_bundle_written",
 			slog.String("namespace", t.ConfigMap.Namespace), slog.String("name", t.ConfigMap.Name), slog.String("sha256", digest))
 	}
 	for i, t := range w.Targets {
-		d, due := w.restart[i]
-		if !due {
+		if !due[i] {
 			continue
 		}
 		patch, merr := json.Marshal(map[string]any{"spec": map[string]any{"template": map[string]any{
-			"metadata": map[string]any{"annotations": map[string]string{RestartAnnotation: d}}}}})
+			"metadata": map[string]any{"annotations": map[string]string{RestartAnnotation: digest}}}}})
 		if merr != nil {
 			errs = append(errs, merr)
 			continue
@@ -135,15 +143,14 @@ func (w *BundleWriter) Write(ctx context.Context, roots []*x509.Certificate) (ch
 			metav1.PatchOptions{FieldManager: FieldManager})
 		switch {
 		case apierrors.IsNotFound(perr):
-			w.log().LogAttrs(ctx, slog.LevelWarn, "trust_bundle_target_missing",
-				slog.String("kind", "deployment"), slog.String("namespace", t.ConfigMap.Namespace), slog.String("name", t.Deployment))
-			delete(w.restart, i)
+			w.missing(ctx, "deployment", t.ConfigMap.Namespace, t.Deployment)
+			w.patched[i] = digest
 		case perr != nil:
 			errs = append(errs, fmt.Errorf("patch deployment %s/%s: %w", t.ConfigMap.Namespace, t.Deployment, perr))
 		default:
-			delete(w.restart, i)
+			w.patched[i] = digest
 			w.log().LogAttrs(ctx, slog.LevelInfo, "trust_bundle_restart",
-				slog.String("namespace", t.ConfigMap.Namespace), slog.String("deployment", t.Deployment), slog.String("sha256", d))
+				slog.String("namespace", t.ConfigMap.Namespace), slog.String("deployment", t.Deployment), slog.String("sha256", digest))
 		}
 	}
 	return changed, errors.Join(errs...)

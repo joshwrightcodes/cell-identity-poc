@@ -91,6 +91,9 @@ const (
 	defaultBundleRefillEvery = time.Minute
 	// defaultRootGuardEvery is how often celld checks the root tag against the signed root.
 	defaultRootGuardEvery = 10 * time.Second
+	// bundleSyncEvery is how often celld writes the trust bundles again while they differ from the
+	// held env-roots set or an owner restart is due.
+	bundleSyncEvery = 30 * time.Second
 	// bundleStateName names the ConfigMap of the bundle state in the operations namespace.
 	bundleStateName = "bundle-state"
 )
@@ -433,7 +436,7 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	}
 	var store *approvestore.Store
 	if opts.approvalName != "" {
-		store = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName, Env: opts.env, Keys: keys}
+		store = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName, Env: opts.env, Keys: keys, Log: tel.Log}
 		execCfg.Approvals = store
 	}
 	if opts.keysetName != "" {
@@ -443,7 +446,7 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 			return 1
 		}
 		execCfg.PinRoots = roots
-		ks := &keyset.Store{Client: kube, Namespace: opts.keysetNS, Name: opts.keysetName, Env: opts.env}
+		ks := &keyset.Store{Client: kube, Namespace: opts.keysetNS, Name: opts.keysetName, Env: opts.env, Log: tel.Log}
 		if store != nil {
 			ks.Directory = store
 		}
@@ -499,6 +502,9 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		stopGrace()
 		stopEffect()
 	}()
+	if execCfg.Bundles != nil {
+		background.Go(func() { exec.RunBundles(bgCtx, bundleSyncEvery) })
+	}
 	if applier != nil && opts.bundleRefillEvery > 0 {
 		background.Go(func() { applier.RunRefill(bgCtx, opts.bundleRefillEvery) })
 	}

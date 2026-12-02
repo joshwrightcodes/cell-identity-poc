@@ -86,16 +86,33 @@ func TestTrustBundleRestartsOwner(t *testing.T) {
 			}
 		}
 	})
-	t.Run("unchanged_no_patch", func(t *testing.T) {
+	t.Run("unchanged_patches_once", func(t *testing.T) {
 		c := fake.NewClientset(bundleObjects(pem, bundleTargets...)...)
 		w := &BundleWriter{Client: c, Targets: bundleTargets}
-		n, err := w.Write(t.Context(), roots)
-		if err != nil || n != 0 {
+		if n, err := w.Write(t.Context(), roots); err != nil || n != 0 {
 			t.Fatalf("Write: %d, %v", n, err)
 		}
 		for _, v := range verbs(c) {
-			if !strings.HasPrefix(v, "get ") {
+			if strings.HasPrefix(v, "update ") {
 				t.Fatalf("unchanged bundles caused %q", v)
+			}
+		}
+		patches := 0
+		for _, v := range verbs(c) {
+			if strings.HasPrefix(v, "patch ") {
+				patches++
+			}
+		}
+		if patches != len(bundleTargets) {
+			t.Fatalf("first write patched %d owners, want %d", patches, len(bundleTargets))
+		}
+		base := len(c.Actions())
+		if _, err := w.Write(t.Context(), roots); err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range verbs(c)[base:] {
+			if !strings.HasPrefix(v, "get ") {
+				t.Fatalf("a second write of the same roots caused %q", v)
 			}
 		}
 	})
@@ -252,5 +269,25 @@ func TestParseTargets(t *testing.T) {
 		if _, err := ParseTargets(bad); err == nil {
 			t.Errorf("%q parsed", bad)
 		}
+	}
+}
+
+// A restart between the ConfigMap update and the owner patch must not lose the owner restart.
+func TestTrustBundleRestartAfterCrash(t *testing.T) {
+	tg := bundleTargets[0]
+	c := fake.NewClientset(bundleObjects("old", tg)...)
+	roots := testRoots(t)
+	cm, _ := c.CoreV1().ConfigMaps(tg.ConfigMap.Namespace).Get(t.Context(), tg.ConfigMap.Name, metav1.GetOptions{})
+	cm.Data[BundleKey] = string(PEM(roots))
+	if _, err := c.CoreV1().ConfigMaps(tg.ConfigMap.Namespace).Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	w := &BundleWriter{Client: c, Targets: []BundleTarget{tg}}
+	if _, err := w.Write(t.Context(), roots); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := c.AppsV1().Deployments(tg.ConfigMap.Namespace).Get(t.Context(), tg.Deployment, metav1.GetOptions{})
+	if d.Spec.Template.Annotations[RestartAnnotation] == "" {
+		t.Fatalf("no owner patch after the restart: %v", verbs(c))
 	}
 }

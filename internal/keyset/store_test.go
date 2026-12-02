@@ -1,9 +1,12 @@
 package keyset
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -320,5 +323,74 @@ func TestPinGenesisMustMatchFiles(t *testing.T) {
 				t.Fatalf("%v, %v", ok, err)
 			}
 		})
+	}
+}
+
+// Two stores share one ConfigMap during a rolling update. A store that lags two steps must not write
+// its older set over the newer stored one.
+func TestStoreNeverWritesLowerOverHigher(t *testing.T) {
+	var logs bytes.Buffer
+	a, c, f := seeded(t)
+	b := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv, Directory: dirStub{approverDir()}, Log: slog.New(slog.NewJSONHandler(&logs, nil))}
+	if _, err := b.Held(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e2 := envelope(t, f.nextMgmt(2), rec(0), rec(1), rec(2))
+	e3 := envelope(t, mgmtSet(ver(1, 3), heldOf(t, e2).PayloadSHA256, mgmtA), rec(0), rec(1), rec(2))
+	for _, e := range [][]byte{e2, e3} {
+		if ok, err := a.Adopt(t.Context(), e, testEnv); !ok || err != nil {
+			t.Fatalf("adopt: %v %v", ok, err)
+		}
+	}
+	if _, err := b.Held(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fresh := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv}
+	_, _ = fresh.Held(t.Context())
+	if v := fresh.Versions()[ClassMgmtKeys]; v.Counter != 3 {
+		t.Fatalf("stored mgmt-keys after the lagging store read: %+v, want 1.3", v)
+	}
+	if v, _ := b.Current(ClassMgmtKeys); v.Counter != 1 {
+		t.Fatalf("the lagging store holds %+v, want its own 1.1", v)
+	}
+	if !strings.Contains(logs.String(), "keyset_store_ahead") {
+		t.Fatalf("no keyset_store_ahead line: %s", logs.String())
+	}
+}
+
+func TestPinConflictAtAnyVersion(t *testing.T) {
+	s, _, f := seeded(t)
+	if _, err := s.Adopt(t.Context(), envelope(t, f.nextMgmt(2), rec(0), rec(1), rec(2)), testEnv); err != nil {
+		t.Fatal(err)
+	}
+	other := envelope(t, mgmtSet(ver(1, 2), f.mgmt.PayloadSHA256, mgmtB), rec(0), rec(1), rec(2))
+	_, err := s.Pin(t.Context(), other, testEnv, nil)
+	wantDetail(t, err, DetailConflict)
+}
+
+// A statement is bounded by the epoch of the held sets, as in envd, even when the floor is lost.
+func TestStatementBelowHeldSetEpochRefused(t *testing.T) {
+	s, _, f := seeded(t)
+	proof := statementEnv(t, Statement{Env: testEnv, Epoch: 2, IssuedAt: time.Now().UTC()}, rec(0), rec(1), rec(2))
+	if _, err := s.AdoptStatement(t.Context(), proof, testEnv); err != nil {
+		t.Fatal(err)
+	}
+	up := envelope(t, mgmtSet(ver(2, 1), f.mgmt.PayloadSHA256, mgmtA, mgmtB), rec(0), rec(1), rec(2))
+	if _, err := s.Adopt(t.Context(), up, testEnv); err != nil {
+		t.Fatal(err)
+	}
+	// The stored epoch is lost.
+	s2, c := newStore()
+	_ = c
+	for _, h := range []*Held{f.recovery, heldOf(t, up)} {
+		if _, err := s2.Pin(t.Context(), h.Envelope, testEnv, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := statementEnv(t, Statement{Env: testEnv, Epoch: 1, IssuedAt: time.Now().UTC()}, rec(0), rec(1), rec(2))
+	_, err := s2.AdoptStatement(t.Context(), old, testEnv)
+	wantDetail(t, err, DetailLower)
+	if s2.StatementMissing() {
+		t.Fatal("a cell at epoch 0 holds no statement and misses none")
 	}
 }

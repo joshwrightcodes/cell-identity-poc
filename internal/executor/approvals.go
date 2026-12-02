@@ -97,8 +97,12 @@ func (e *Executor) TakeRecord(ctx context.Context, envelope []byte) {
 		e.refuseRecord(ctx, errors.New("the record names another cell or environment"))
 		return
 	}
+	var pass *keysetPass
 	if ks != nil {
-		e.takeKeysets(ctx, c)
+		if pass = e.takeKeysets(ctx, c); pass == nil {
+			return
+		}
+		defer e.finishKeysets(ctx, pass)
 	}
 	signers, err := e.signers(ctx)
 	if err != nil {
@@ -115,7 +119,7 @@ func (e *Executor) TakeRecord(ctx context.Context, envelope []byte) {
 		return
 	}
 	if ks != nil {
-		e.writeBundles(ctx)
+		e.verifyRoots(ctx)
 	}
 	if st == nil {
 		return
@@ -127,12 +131,22 @@ func (e *Executor) TakeRecord(ctx context.Context, envelope []byte) {
 	}
 	kctx, cancel := context.WithTimeout(ctx, kubeTimeout)
 	defer cancel()
+	before, _ := st.Current()
 	changed, err := st.Adopt(kctx, field, e.cfg.Env, signers)
 	e.reportAdopt(ctx, changed, "record", err)
+	// A planned mgmt-keys set needs two platform approvers of the held directory, and the directory
+	// of this record can add them. The sets that did not apply run once more.
+	if after, _ := st.Current(); pass != nil && after != before {
+		e.runKeysets(ctx, pass)
+	}
 }
 
 // refuseRecord counts and logs a record that fails a decode, cell or signature check.
 func (e *Executor) refuseRecord(ctx context.Context, err error) {
+	if e.refusedDirs == nil && e.refusedKeys != nil {
+		e.refuseKeyset(ctx, classRecord, detailRecord, "record", err)
+		return
+	}
 	if e.refusedDirs != nil {
 		e.refusedDirs.Add(ctx, 1, metric.WithAttributes(attribute.String("detail", detailRecord)))
 	}

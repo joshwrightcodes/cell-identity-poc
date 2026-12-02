@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -58,6 +59,8 @@ type Store struct {
 	Env string
 	// Directory is the held approver directory. Nil means the cell holds none.
 	Directory Directory
+	// Log receives keyset_store_ahead. Nil logs nothing.
+	Log *slog.Logger
 
 	mu     sync.Mutex
 	loaded bool
@@ -67,6 +70,9 @@ type Store struct {
 	floor     uint64
 	statement []byte
 
+	// ahead lists the classes whose stored set is above the held set and does not chain from it. A
+	// write would put the lower set over the higher one, so the store skips the write.
+	ahead  []string
 	exists bool
 	marked bool
 	rv     string
@@ -136,6 +142,7 @@ func (s *Store) read(ctx context.Context) error {
 	if s.sets == nil {
 		s.sets = map[string]*Held{}
 	}
+	s.ahead = nil
 	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		s.exists, s.marked, s.rv, s.stored = false, false, "", nil
@@ -171,6 +178,8 @@ func (s *Store) read(ctx context.Context) error {
 			if next, ok := s.tryChange(ctx, cur, h.Envelope); ok {
 				s.sets[class] = &next
 				s.settle()
+			} else {
+				s.ahead = append(s.ahead, class)
 			}
 		}
 	}
@@ -259,6 +268,13 @@ func (s *Store) flush(ctx context.Context) error {
 	for range writeTries {
 		data := s.desired()
 		if !s.dirty(data) {
+			return nil
+		}
+		if len(s.ahead) > 0 {
+			if s.Log != nil {
+				s.Log.LogAttrs(ctx, slog.LevelWarn, "keyset_store_ahead", slog.String("class", s.ahead[0]),
+					slog.Int("classes", len(s.ahead)))
+			}
 			return nil
 		}
 		cm := &corev1.ConfigMap{
@@ -369,6 +385,24 @@ func (s *Store) Versions() map[string]Version {
 	return out
 }
 
+// PayloadSHA returns the payload digest of the held set of a class from memory, or the empty string.
+func (s *Store) PayloadSHA(class string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h := s.sets[class]; h != nil {
+		return h.PayloadSHA256
+	}
+	return ""
+}
+
+// StatementMissing reports whether the epoch floor is above zero while the held recovery set verifies
+// no statement for it. It is a state after a rotation of a signer of the statement, not a refusal.
+func (s *Store) StatementMissing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.floor > 0 && len(s.statement) == 0
+}
+
 // Epoch returns the epoch floor from memory, with no read. It is 0 until a statement raises it.
 func (s *Store) Epoch() uint64 {
 	s.mu.Lock()
@@ -420,9 +454,13 @@ func (s *Store) AdoptStatement(ctx context.Context, envelope []byte, env string)
 	if err != nil {
 		return false, err
 	}
+	floor := s.floor
+	for _, h := range s.sets {
+		floor = max(floor, h.Set.Version.Epoch)
+	}
 	switch {
-	case st.Epoch < s.floor:
-		return false, refuse(DetailLower, "epoch statement: epoch %d below the held epoch %d", st.Epoch, s.floor)
+	case st.Epoch < floor:
+		return false, refuse(DetailLower, "epoch statement: epoch %d below the held epoch %d", st.Epoch, floor)
 	case st.Epoch == s.floor && len(s.statement) > 0:
 		return false, nil
 	}
@@ -431,8 +469,8 @@ func (s *Store) AdoptStatement(ctx context.Context, envelope []byte, env string)
 }
 
 // Pin takes the first set of a class from its pin, on trust, while the cell holds none. check tests
-// the set against the pin files of the cell. A pin never replaces a held set. A held set at version
-// 1.1 that differs from a pin at version 1.1 is a conflict.
+// the set against the pin files of the cell. A pin never replaces a held set. A held set at the version of the
+// pin with another payload is a conflict.
 func (s *Store) Pin(ctx context.Context, envelope []byte, env string, check func(Held) error) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -447,9 +485,8 @@ func (s *Store) Pin(ctx context.Context, envelope []byte, env string, check func
 		return false, refuse(DetailEnv, "pin: env %q, want %q", h.Set.Env, env)
 	}
 	if cur := s.sets[h.Set.Class]; cur != nil {
-		genesis := Version{Epoch: 1, Counter: 1}
-		if cur.Set.Version == genesis && h.Set.Version == genesis && cur.PayloadSHA256 != h.PayloadSHA256 {
-			return false, refuse(DetailConflict, "pin: held %s set at version 1.1 differs from the pin", h.Set.Class)
+		if cur.Set.Version == h.Set.Version && cur.PayloadSHA256 != h.PayloadSHA256 {
+			return false, refuse(DetailConflict, "pin: held %s set at version %d.%d differs from the pin", h.Set.Class, cur.Set.Version.Epoch, cur.Set.Version.Counter)
 		}
 		return false, nil
 	}
