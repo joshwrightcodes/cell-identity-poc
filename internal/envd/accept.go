@@ -3,7 +3,9 @@
 package envd
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -65,8 +67,9 @@ type State struct {
 	Records      map[string][]byte
 	Cells        map[string]record.Cell
 	Marks        map[string]spec.Revision
-	// Recovery is the held recovery key set, and is nil while envd holds none. Statement is the
-	// envelope of the held epoch statement and Epoch is its epoch, both zero while none is held.
+	// Recovery is the held recovery key set, and is nil while envd holds none. Epoch is the epoch
+	// floor: the highest epoch that a statement proved. Statement is the envelope of that statement.
+	// It is nil while the held recovery set does not verify it, and the floor stays.
 	Recovery  *keyset.Held
 	Statement []byte
 	Epoch     uint64
@@ -203,7 +206,7 @@ func acceptRecordsCore(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25
 		var err error
 		recovery, statement, epoch, err = adoptKeys(cur, s, env, cells, o)
 		if err != nil {
-			var ke *keyRefusal
+			ke := &keyRefusal{reason: mgmtapi.ReasonKeysetInvalid, detail: keyset.DetailDecode, err: err}
 			errors.As(err, &ke)
 			return nil, false, s, &Refused{Reason: ke.reason, Revision: s.Revision, Detail: clip(ke.err.Error()), KeyDetail: ke.detail}
 		}
@@ -330,6 +333,11 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 	if held == nil {
 		return nil, statement, epoch, nil
 	}
+	if cur.Recovery != nil && o.pin != nil && cur.Recovery.Set.Version == o.pin.Set.Version &&
+		cur.Recovery.PayloadSHA256 != o.pin.PayloadSHA256 {
+		return nil, nil, 0, &keyRefusal{reason: mgmtapi.ReasonKeysetInvalid, detail: keyset.DetailConflict,
+			err: errors.New("held recovery set at version 1.1 differs from the pin")}
+	}
 	var chain []keyset.Held
 	seen := map[string]bool{}
 	for _, e := range s.Cells {
@@ -357,8 +365,15 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 		}
 		held = &next
 	}
+	if len(statement) > 0 && !statementHolds(statement, env, *held, epoch) {
+		statement = nil
+	}
 	st, err := keyset.ParseStatement(s.EpochProof, env, *held)
-	if cur.Revision.Epoch > 0 && s.Revision.Epoch > cur.Revision.Epoch {
+	floor := max(cur.Revision.Epoch, cur.Epoch)
+	if cur.Recovery != nil {
+		floor = max(floor, cur.Recovery.Set.Version.Epoch)
+	}
+	if floor > 0 && s.Revision.Epoch > floor {
 		switch {
 		case err != nil:
 			return nil, nil, 0, keyErr(mgmtapi.ReasonEpochUnproven, err)
@@ -367,8 +382,18 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 				err: fmt.Errorf("epoch statement: epoch %d below the epoch %d of the spec", st.Epoch, s.Revision.Epoch)}
 		}
 	}
-	if err == nil && st.Epoch > epoch {
-		statement, epoch = slices.Clone(s.EpochProof), st.Epoch
+	if err == nil && (st.Epoch > epoch || st.Epoch == epoch && len(statement) == 0) {
+		var buf bytes.Buffer
+		if json.Compact(&buf, s.EpochProof) == nil {
+			statement, epoch = buf.Bytes(), st.Epoch
+		}
 	}
 	return held, statement, epoch, nil
+}
+
+// statementHolds reports whether statement verifies under recovery and is the statement of the
+// epoch floor. The store applies the same rule when it reads its own keys.
+func statementHolds(statement []byte, env string, recovery keyset.Held, floor uint64) bool {
+	st, err := keyset.ParseStatement(statement, env, recovery)
+	return err == nil && st.Epoch == floor
 }

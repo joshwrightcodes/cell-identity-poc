@@ -32,8 +32,8 @@ const (
 	// RevocationsKey holds the held overlay: a JSON array of entry envelopes, sorted by cell. The
 	// key is present only while the overlay holds an entry.
 	RevocationsKey = "local-revocations.json"
-	// KeysetsKey holds the envelope of the held recovery set, and EpochKey the envelope of the held
-	// epoch statement. Each key is present only while envd holds the value.
+	// KeysetsKey holds the envelope of the held recovery set, and EpochKey the epoch floor with the
+	// held epoch statement. Each key is present only while envd holds the value.
 	KeysetsKey = "keysets.json"
 	EpochKey   = "epoch.json"
 )
@@ -150,9 +150,9 @@ func (s *configMapStore) decode(cm *corev1.ConfigMap) (st *State, clean bool, er
 		want[KeysetsKey] = true
 		keysClean = cm.Data[KeysetsKey] == string(st.Recovery.Envelope)
 	}
-	if len(st.Statement) > 0 {
+	if st.Epoch > 0 || len(st.Statement) > 0 {
 		want[EpochKey] = true
-		keysClean = keysClean && cm.Data[EpochKey] == string(st.Statement)
+		keysClean = keysClean && cm.Data[EpochKey] == epochJSON(st)
 	}
 	overlayClean := true
 	if raw, ok := cm.Data[RevocationsKey]; ok && s.operatorKeys != nil {
@@ -166,26 +166,41 @@ func (s *configMapStore) decode(cm *corev1.ConfigMap) (st *State, clean bool, er
 	return st, clean, nil
 }
 
-// heldKeys reads the recovery set and the epoch statement that cm keeps. A value that does not parse,
-// or a statement that does not verify under the stored recovery set, reads as absent.
+// epochDoc is the content of EpochKey: the epoch floor and, while the held recovery set verifies it,
+// the statement of that epoch.
+type epochDoc struct {
+	Epoch     uint64          `json:"epoch"`
+	Statement json.RawMessage `json:"statement,omitempty"`
+}
+
+// epochJSON returns the canonical content of EpochKey for st.
+func epochJSON(st *State) string {
+	raw, _ := json.Marshal(epochDoc{Epoch: st.Epoch, Statement: st.Statement})
+	return string(raw)
+}
+
+// heldKeys reads the recovery set, the statement and the epoch floor that cm keeps. A value that does
+// not parse reads as absent. The statement counts only when the stored recovery set verifies it for
+// the floor, the same rule that adoptKeys applies.
 func (s *configMapStore) heldKeys(cm *corev1.ConfigMap) (*keyset.Held, []byte, uint64) {
+	var doc epochDoc
+	if raw, ok := cm.Data[EpochKey]; ok {
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			doc = epochDoc{}
+		}
+	}
 	raw, ok := cm.Data[KeysetsKey]
 	if !ok {
-		return nil, nil, 0
+		return nil, nil, doc.Epoch
 	}
 	h, _, err := keyset.Parse([]byte(raw))
 	if err != nil || h.Set.Class != keyset.ClassRecovery || h.Set.Env != s.env {
-		return nil, nil, 0
+		return nil, nil, doc.Epoch
 	}
-	stmt, ok := cm.Data[EpochKey]
-	if !ok {
-		return &h, nil, 0
+	if len(doc.Statement) == 0 || !statementHolds(doc.Statement, s.env, h, doc.Epoch) {
+		return &h, nil, doc.Epoch
 	}
-	st, err := keyset.ParseStatement([]byte(stmt), s.env, h)
-	if err != nil {
-		return &h, nil, 0
-	}
-	return &h, []byte(stmt), st.Epoch
+	return &h, []byte(doc.Statement), doc.Epoch
 }
 
 // maxStoredOverlayBytes bounds the stored overlay that decodeOverlay parses. The canonical form of
@@ -292,8 +307,8 @@ func (s *configMapStore) write(ctx context.Context, st *State, guard bool) error
 	if st.Recovery != nil {
 		data[KeysetsKey] = string(st.Recovery.Envelope)
 	}
-	if len(st.Statement) > 0 {
-		data[EpochKey] = string(st.Statement)
+	if st.Epoch > 0 || len(st.Statement) > 0 {
+		data[EpochKey] = epochJSON(st)
 	}
 	annotations := map[string]string{
 		AnnotationEpoch:   strconv.FormatUint(st.Revision.Epoch, 10),

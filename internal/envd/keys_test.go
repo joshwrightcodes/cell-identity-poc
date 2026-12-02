@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"testing"
@@ -101,6 +102,14 @@ func (r *recFx) next(g *keyset.Held) []byte {
 	return r.env(r.set(keyset.Version{Epoch: 1, Counter: 2}, g.PayloadSHA256, true), r.by(0), r.by(1), r.by(2), r.replaced())
 }
 
+// nextAt is the version 1.2 set that replaces the key at slot with the sixth key, signed by by and
+// the new key.
+func (r *recFx) nextAt(g *keyset.Held, slot int, by ...recSigner) []byte {
+	s := r.set(keyset.Version{Epoch: 1, Counter: 2}, g.PayloadSHA256, false)
+	s.Keys[slot].Data = base64.StdEncoding.EncodeToString(r.more.Public().(ed25519.PublicKey))
+	return r.env(s, append(by, recSigner{s.Keys[slot].ID, r.more})...)
+}
+
 func (r *recFx) statement(env string, epoch uint64, by ...recSigner) []byte {
 	body, err := json.Marshal(keyset.Statement{Env: env, Epoch: epoch, IssuedAt: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)})
 	if err != nil {
@@ -171,11 +180,11 @@ func TestEnvdEpochNeedsStatement(t *testing.T) {
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			before := *cur
+			before := snapshot(cur)
 			got, changed, err := Accept(cur, f.bundleKS(rev(2, 1), row.proof, pin.Envelope), testEnv, f.keys(), WithRecoveryPin(pin))
 			if row.detail != "" {
 				wantKeyRefusal(t, err, mgmtapi.ReasonEpochUnproven, row.detail)
-				if !reflectEqual(*cur, before) {
+				if !reflectEqual(snapshot(cur), before) {
 					t.Error("a refused spec changed the state")
 				}
 				return
@@ -247,15 +256,23 @@ func TestEnvdRecoveryPinGenesisOnly(t *testing.T) {
 			t.Fatalf("got %+v, %v", got, err)
 		}
 	})
-	t.Run("held_set_ignores_another_pin", func(t *testing.T) {
+	t.Run("held_genesis_must_equal_pin", func(t *testing.T) {
 		cur, _ := heldAtGenesis(t, f, r)
 		otherPin := rogue.held(rogueGenesis)
-		got, _, err := Accept(cur, f.bundleKS(rev(1, 3), nil, r.next(pin)), testEnv, f.keys(), WithRecoveryPin(otherPin))
+		_, _, err := Accept(cur, f.bundleKS(rev(1, 3), nil, pin.Envelope), testEnv, f.keys(), WithRecoveryPin(otherPin))
+		wantKeyRefusal(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailConflict)
+	})
+	t.Run("held_set_ignores_another_pin", func(t *testing.T) {
+		cur, _ := heldAtGenesis(t, f, r)
+		cur, _, err := Accept(cur, f.bundleKS(rev(1, 3), nil, r.next(pin)), testEnv, f.keys(), WithRecoveryPin(pin))
+		if err != nil || cur.Recovery.Set.Version.Counter != 2 {
+			t.Fatalf("got %+v, %v", cur, err)
+		}
+		otherPin := rogue.held(rogueGenesis)
+		got, _, err := Accept(cur, f.bundleKS(rev(1, 4), nil, r.next(pin)), testEnv, f.keys(), WithRecoveryPin(otherPin))
 		if err != nil || got.Recovery.Set.Version.Counter != 2 {
 			t.Fatalf("got %+v, %v", got, err)
 		}
-		_, _, err = Accept(cur, f.bundleKS(rev(1, 3), nil, rogue.next(otherPin)), testEnv, f.keys(), WithRecoveryPin(otherPin))
-		wantKeyRefusal(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailPrevious)
 	})
 	t.Run("pin_rules", func(t *testing.T) {
 		if _, err := ParseRecoveryPin(r.genesis(), testEnv); err != nil {
@@ -418,5 +435,99 @@ func TestEnvdEpochRefusedMetric(t *testing.T) {
 	}
 	if h.store.state.Revision != rev(1, 2) {
 		t.Errorf("the refused spec changed the store: %v", h.store.state.Revision)
+	}
+}
+
+// snapshot returns a deep copy of st, so that a later change to its maps shows.
+func snapshot(st *State) State {
+	c := *st
+	c.Records = maps.Clone(st.Records)
+	c.Cells = maps.Clone(st.Cells)
+	c.Marks = maps.Clone(st.Marks)
+	c.Steps = maps.Clone(st.Steps)
+	c.Statement = slices.Clone(st.Statement)
+	for k, v := range c.Records {
+		c.Records[k] = slices.Clone(v)
+	}
+	return c
+}
+
+// rotatedStatementSigner holds a state at epoch 2 whose statement recovery-1, 2 and 3 signed, then
+// rotates recovery-5 for recovery-1's slot: the new set holds the statement no more.
+func rotatedStatementSigner(t *testing.T) (*fx, *recFx, *State, *keyset.Held) {
+	t.Helper()
+	f, r := newFx(t), newRecFx(t)
+	cur, pin := heldAtGenesis(t, f, r)
+	proof := r.statement(testEnv, 2, r.by(0), r.by(1), r.by(2))
+	cur, _, err := Accept(cur, f.bundleKS(rev(2, 1), proof, pin.Envelope), testEnv, f.keys(), WithRecoveryPin(pin))
+	if err != nil || cur.Epoch != 2 || len(cur.Statement) == 0 {
+		t.Fatalf("epoch 2: %+v, %v", cur, err)
+	}
+	// The change replaces the first key. Signers: keys 2, 3, 4 and the new key.
+	next := r.nextAt(pin, 0, r.by(1), r.by(2), r.by(3))
+	cur, _, err = Accept(cur, f.bundleKS(rev(2, 2), nil, pin.Envelope, next), testEnv, f.keys(), WithRecoveryPin(pin))
+	if err != nil {
+		t.Fatalf("rotation: %v", err)
+	}
+	return f, r, cur, pin
+}
+
+func TestEnvdKeepsEpochFloorOnSignerRotation(t *testing.T) {
+	f, r, cur, pin := rotatedStatementSigner(t)
+	if cur.Epoch != 2 || len(cur.Statement) != 0 || cur.Recovery.Set.Version.Counter != 2 {
+		t.Fatalf("after the rotation: epoch %d statement %d bytes", cur.Epoch, len(cur.Statement))
+	}
+	c := fake.NewClientset()
+	s := NewConfigMapStore(c, testNS, testName, testEnv, f.keys(), newLog(io.Discard))
+	if err := s.Save(t.Context(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if _, clean, err := s.Peek(t.Context()); err != nil || !clean {
+		t.Fatalf("Peek clean=%v err=%v: the store would drift every round", clean, err)
+	}
+	back, err := s.Load(t.Context())
+	if err != nil || back.Epoch != 2 || len(back.Statement) != 0 {
+		t.Fatalf("reload: %+v, %v", back, err)
+	}
+	t.Run("epoch_3_needs_a_new_statement", func(t *testing.T) {
+		_, _, err := Accept(back, f.bundleKS(rev(3, 1), nil, pin.Envelope, r.nextAt(pin, 0, r.by(1), r.by(2), r.by(3))), testEnv, f.keys(), WithRecoveryPin(pin))
+		wantKeyRefusal(t, err, mgmtapi.ReasonEpochUnproven, keyset.DetailMissing)
+	})
+	t.Run("reported_epoch_survives_a_restart", func(t *testing.T) {
+		h := newHarnessWith(t, 1, func(f *fx) (mgmtapi.SpecBundle, *State) { return f.bundleKS(rev(2, 2), nil), back }, nil)
+		runRounds(t, h.p, h.clk)
+		reps := h.up.got()
+		if len(reps) == 0 || reps[len(reps)-1].Epoch != 2 {
+			t.Fatalf("reports %+v", reps)
+		}
+	})
+}
+
+func TestEnvdFloorIgnoresZeroedAnnotations(t *testing.T) {
+	_, f, r := func() (int, *fx, *recFx) { return 0, newFx(t), newRecFx(t) }()
+	cur, pin := heldAtGenesis(t, f, r)
+	proof := r.statement(testEnv, 2, r.by(0), r.by(1), r.by(2))
+	cur, _, err := Accept(cur, f.bundleKS(rev(2, 1), proof, pin.Envelope), testEnv, f.keys(), WithRecoveryPin(pin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroed := Empty()
+	zeroed.Recovery, zeroed.Statement, zeroed.Epoch = cur.Recovery, cur.Statement, cur.Epoch
+	_, _, err = Accept(zeroed, f.bundleKS(rev(3, 1), nil, pin.Envelope), testEnv, f.keys(), WithRecoveryPin(pin))
+	wantKeyRefusal(t, err, mgmtapi.ReasonEpochUnproven, keyset.DetailMissing)
+	if _, _, err := Accept(zeroed, f.bundleKS(rev(2, 1), nil, pin.Envelope), testEnv, f.keys(), WithRecoveryPin(pin)); err != nil {
+		t.Fatalf("a spec at the floor needs no proof: %v", err)
+	}
+}
+
+func TestEnvdReportsPinBeforeFirstAccept(t *testing.T) {
+	r := newRecFx(t)
+	h := newHarnessWith(t, 1, func(f *fx) (mgmtapi.SpecBundle, *State) { return f.bundleKS(rev(1, 2), nil), nil },
+		func(c *PullerConfig) { c.RecoveryPin = r.held(r.genesis()) })
+	h.up.failGet.Store(true)
+	runRounds(t, h.p, h.clk)
+	reps := h.up.got()
+	if len(reps) == 0 || reps[0].KeySets != (keyset.Version{Epoch: 1, Counter: 1}) {
+		t.Fatalf("reports %+v", reps)
 	}
 }

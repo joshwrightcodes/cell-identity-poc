@@ -178,7 +178,7 @@ func NewPuller(cfg PullerConfig) *Puller {
 	p.refusals, _ = cfg.Meter.Int64Counter("envd.spec.refusals",
 		metric.WithDescription("Rounds in which envd refused the bundle"))
 	p.epochRefused, _ = cfg.Meter.Int64Counter("envd.epoch.refused",
-		metric.WithDescription("Specs that envd refused because the epoch statement is missing or does not verify, by detail"))
+		metric.WithDescription("Rounds in which envd refused the spec because the epoch statement is missing or does not verify, by detail"))
 	p.relayCount, _ = cfg.Meter.Int64Counter("envd.relay.items",
 		metric.WithDescription("Report items that the management plane decided, by outcome"))
 	p.outbox, _ = cfg.Meter.Int64Gauge("envd.gateway.outbox",
@@ -351,8 +351,11 @@ func (p *Puller) round(ctx context.Context) (failed bool) {
 	rep := mgmtapi.StatusReport{Applied: p.applied, LastRefusal: p.refusal, StoreError: storeErr,
 		KeyHints: hints, Gateway: gw, Steps: steps, StepsAt: stepsAt, LocalRevocations: p.overlayEnvelopes(),
 		Epoch: p.state.Epoch, Revoked: revokedCells(p.state)}
-	if p.state.Recovery != nil {
+	switch {
+	case p.state.Recovery != nil:
 		rep.KeySets = p.state.Recovery.Set.Version
+	case p.cfg.RecoveryPin != nil:
+		rep.KeySets = p.cfg.RecoveryPin.Set.Version
 	}
 	if p.cfg.Plane != nil {
 		rep.PlaneBundle, rep.PlaneBundleStatus = p.cfg.Plane.Report()
@@ -583,7 +586,10 @@ func (p *Puller) refuse(ctx context.Context, r *Refused) {
 	for _, h := range held {
 		p.cfg.Log.WarnContext(ctx, "log lines held back", "key", h.Key, "suppressed", h.Suppressed)
 	}
-	if ok {
+	if ok && r.Reason == mgmtapi.ReasonKeysetInvalid {
+		p.cfg.Log.WarnContext(ctx, "keyset_refused", "class", keyset.ClassRecovery, "detail", r.KeyDetail, "epoch", r.Revision.Epoch,
+			"counter", r.Revision.Counter, "suppressed", suppressed)
+	} else if ok {
 		p.cfg.Log.WarnContext(ctx, "spec refused", "reason", r.Reason, "cell", r.Cell, "epoch", r.Revision.Epoch,
 			"counter", r.Revision.Counter, "detail", r.Detail, "key_detail", r.KeyDetail, "suppressed", suppressed)
 	}
