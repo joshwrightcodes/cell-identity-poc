@@ -1,7 +1,9 @@
 package executor
 
 import (
+	"context"
 	"crypto/ed25519"
+	"errors"
 	"testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
@@ -63,5 +65,25 @@ func TestExecutorNewKeyWithoutRestart(t *testing.T) {
 	f.switchKeys(t, newKey)
 	if res := f.e.Execute(ctx, f.r.signedBy(newKey), fence(1, 2)); res.Outcome != op.OutcomeApplied {
 		t.Fatalf("after the switch, on the same executor: %+v", res)
+	}
+}
+
+type failingSource struct{}
+
+func (failingSource) MgmtKeys(context.Context) ([]ed25519.PublicKey, error) {
+	return nil, errors.New("store unreadable")
+}
+
+func (failingSource) Epoch(context.Context) (uint64, error) { return 0, errors.New("store unreadable") }
+
+func TestExecutorKeySourceErrorFailsClosed(t *testing.T) {
+	r := newRig(t)
+	e := r.executor("uid-1", func(c *Config) { c.KeySource = failingSource{} })
+	res := e.Execute(ctx, r.signedBy(r.priv), fence(1, 1))
+	if res.Outcome != op.OutcomeLeaseLost || res.Reason != ReasonStoreError {
+		t.Fatalf("result = %+v, want lease_lost store_error", res)
+	}
+	if n := r.cnt.count(); n != 0 {
+		t.Fatalf("the effect ran %d times", n)
 	}
 }

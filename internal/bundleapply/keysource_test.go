@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"sync"
 	"testing"
+
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
@@ -16,18 +20,20 @@ type fakeSource struct {
 	mu    sync.Mutex
 	keys  []ed25519.PublicKey
 	epoch uint64
+	// keysErr and epochErr make the matching call fail.
+	keysErr, epochErr error
 }
 
 func (f *fakeSource) MgmtKeys(context.Context) ([]ed25519.PublicKey, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.keys, nil
+	return f.keys, f.keysErr
 }
 
 func (f *fakeSource) Epoch(context.Context) (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.epoch, nil
+	return f.epoch, f.epochErr
 }
 
 func (f *fakeSource) set(epoch uint64, keys ...ed25519.PublicKey) {
@@ -118,4 +124,92 @@ func TestKeySourceNilKeepsM10(t *testing.T) {
 	wantOutcome(t, e.apply("op2", low), op.OutcomeApplied, "", "")
 	up := e.setAt(bundle.Version{Epoch: 5, Counter: 1}, e.priv, std("v3"))
 	wantOutcome(t, e.apply("op3", up), op.OutcomeApplied, "", "")
+}
+
+func TestBundleFloorAboveZeroFencesEmptyMark(t *testing.T) {
+	for name, tc := range map[string]struct {
+		floor, epoch uint64
+		want         Outcome
+	}{
+		"floor_zero_first_set":  {0, 3, Outcome{Outcome: op.OutcomeApplied}},
+		"floor_at_set_epoch":    {3, 3, Outcome{Outcome: op.OutcomeApplied}},
+		"floor_below_set_epoch": {2, 3, refused(op.ReasonVersionOld, DetailEpoch)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.withSource(&fakeSource{keys: []ed25519.PublicKey{e.pub}, epoch: tc.floor})
+			b := e.setAt(bundle.Version{Epoch: tc.epoch, Counter: 1}, e.priv, std("v1"))
+			wantOutcome(t, e.apply("op1", b), tc.want.Outcome, tc.want.Reason, tc.want.Detail)
+		})
+	}
+}
+
+func TestBundleResumeNeedsNoStatement(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.KeySource = &fakeSource{keys: []ed25519.PublicKey{e.pub}}
+	e.a = e.applier(e.cfg)
+	b := e.setAt(bundle.Version{Epoch: 2, Counter: 1}, e.priv, std("v1"))
+	second := e.crashedAfterTag(t, &fakeApprovals{}, b, nil)
+	if st := e.state(); st.State != stateApplying {
+		t.Fatalf("setup: state %s", st.State)
+	}
+	out, err := second.Apply(t.Context(), "op1", tTarget, b.att)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOutcome(t, out, op.OutcomeApplied, "", "")
+}
+
+func TestBundleKeySourceErrorsFailClosed(t *testing.T) {
+	boom := errors.New("store unreadable")
+	t.Run("keys", func(t *testing.T) {
+		e := newEnv(t)
+		e.withSource(&fakeSource{keys: []ed25519.PublicKey{e.pub}, keysErr: boom})
+		before := e.state()
+		if _, err := e.a.Apply(t.Context(), "op1", tTarget, e.set(1, std("v1")).att); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want the key read error", err)
+		}
+		if st := e.state(); st.Result != nil || st.Version != before.Version {
+			t.Fatalf("state changed: %+v", st)
+		}
+	})
+	t.Run("epoch", func(t *testing.T) {
+		e := newEnv(t)
+		src := &fakeSource{keys: []ed25519.PublicKey{e.pub}}
+		e.withSource(src)
+		wantOutcome(t, e.apply("op1", e.set(9, std("v1"))), op.OutcomeApplied, "", "")
+		before := e.state()
+		src.mu.Lock()
+		src.epochErr = boom
+		src.mu.Unlock()
+		up := e.setAt(bundle.Version{Epoch: 2, Counter: 1}, e.priv, std("v2"))
+		if _, err := e.a.Apply(t.Context(), "op2", tTarget, up.att); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want the epoch read error", err)
+		}
+		if st := e.state(); st.Result == nil || st.Result.OpID != "op1" || st.Version != before.Version {
+			t.Fatalf("state changed: %+v", st)
+		}
+	})
+}
+
+func TestBundleEpochRefusalIsNotCountedAsApproved(t *testing.T) {
+	e := newEnv(t)
+	reader := sdkmetric.NewManualReader()
+	e.cfg.Meter = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test")
+	e.cfg.Approvals = &fakeApprovals{}
+	e.cfg.KeySource = &fakeSource{keys: []ed25519.PublicKey{e.pub}, epoch: 1}
+	e.a = e.applier(e.cfg)
+	b := e.setAt(bundle.Version{Epoch: 2, Counter: 1}, e.priv, std("v1"))
+	wantOutcome(t, e.apply("op1", b), op.OutcomeRefused, op.ReasonVersionOld, DetailEpoch)
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == metricApprovalChecks {
+				t.Fatalf("an epoch refusal counted an approval check: %+v", m.Data)
+			}
+		}
+	}
 }

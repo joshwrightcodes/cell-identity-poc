@@ -108,7 +108,7 @@ type Config struct {
 // statement proved, and it is 0 until a statement raises it.
 //
 // With a KeySource, a set whose epoch is above max(mark epoch, held floor) needs the held statement.
-// A first set on an empty mark is accepted on the key alone.
+// A first set on an empty mark is accepted on the key alone while the held floor is 0.
 type KeySource interface {
 	MgmtKeys(ctx context.Context) ([]ed25519.PublicKey, error)
 	Epoch(ctx context.Context) (uint64, error)
@@ -433,6 +433,17 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 		if resume && s.State == stateRollingBack {
 			r.rollingBack, r.failed = true, s.Failed
 		}
+		if a.cfg.KeySource != nil && !resume && r.set.Version.Epoch > mark.Epoch {
+			floor, err := a.cfg.KeySource.Epoch(ctx)
+			if err != nil {
+				return fmt.Errorf("read the held epoch: %w", err)
+			}
+			if r.set.Version.Epoch > floor && (mark != (bundle.Version{}) || floor > 0) {
+				out = refused(op.ReasonVersionOld, DetailEpoch)
+				s.Result = a.result(r.opID, out)
+				return nil
+			}
+		}
 		if !resume {
 			var err error
 			if out, check, err = a.gate(ctx, r, s); err != nil {
@@ -441,15 +452,6 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 			if out != (Outcome{}) {
 				s.Result = a.result(r.opID, out)
 				return nil
-			}
-		}
-		if !resume && a.cfg.KeySource != nil && mark != (bundle.Version{}) && r.set.Version.Epoch > mark.Epoch {
-			floor, err := a.cfg.KeySource.Epoch(ctx)
-			if err != nil {
-				return fmt.Errorf("read the held epoch: %w", err)
-			}
-			if r.set.Version.Epoch > floor {
-				out = refused(op.ReasonVersionOld, DetailEpoch)
 			}
 		}
 		if !resume && out == (Outcome{}) {
