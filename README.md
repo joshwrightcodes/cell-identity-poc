@@ -1279,7 +1279,7 @@ To check at once, run `mise run mgmt -- keycheck --cell <cell>`.
 The answer `keys_updated` means `mgmtd` signed a new record with both key IDs.
 `envd` then writes the record, and the SPIRE server reloads it 50 to 60 seconds later in the measured runs.
 The answer `rate_limited` means the last check or key update is less than 60 seconds old. Run the command again after 61 seconds.
-The answer `keys_held` means the cluster has more than two new keys. `mgmtd` keeps the record until a `platform` approver signs the key-change statement that `mise run mgmt -- held` shows. A held set expires after 1 hour.
+The answer `keys_held` means the cluster has more than two new keys. `mgmtd` keeps the record until a `platform` approver signs the key-change statement that `mise run mgmt -- keys held` shows. A held set expires after 1 hour.
 Other answers are `unchanged`, `not_bound`, `issuer_unavailable`, `issuer_untrusted` and `keys_untrusted`.
 `mise run mgmt -- status` shows the key IDs and the last check of each cell.
 

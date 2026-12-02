@@ -18,13 +18,15 @@ type KeyChangeRecord struct {
 
 // KeyChange is the statement that a platform approver signs to approve more new cluster keys than
 // one key check accepts. It binds the environment, the cell, the record that the new keys replace,
-// the digest of the full key set and the key IDs that the change adds.
+// the digest of the full key set, the key IDs that the change adds and the time of the hold, so that
+// a signature cannot release a later hold of the same set.
 type KeyChange struct {
 	Env        string          `json:"env"`
 	Cell       string          `json:"cell"`
 	Record     KeyChangeRecord `json:"record"`
 	JWKSSHA256 string          `json:"jwksSHA256"`
 	Added      []string        `json:"added"`
+	HeldAt     string          `json:"heldAt"`
 }
 
 // Marshal returns the payload bytes that the approver signs. A nil Added becomes an empty list.

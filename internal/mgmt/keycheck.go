@@ -224,7 +224,7 @@ const (
 	CheckUnchanged         CheckResult = "unchanged"
 	CheckKeysUpdated       CheckResult = "keys_updated"
 	CheckKeysUntrusted     CheckResult = "keys_untrusted"
-	CheckKeysHeld          CheckResult = "keys_held"
+	CheckKeysHeld          CheckResult = mgmtapi.ReasonKeysHeld
 	CheckIssuerUntrusted   CheckResult = "issuer_untrusted"
 	CheckIssuerUnavailable CheckResult = "issuer_unavailable"
 	CheckNotBound          CheckResult = "not_bound"

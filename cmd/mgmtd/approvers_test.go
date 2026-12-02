@@ -218,22 +218,22 @@ func TestServeApproversConfigMapFlag(t *testing.T) {
 
 func TestCtlHeldKeys(t *testing.T) {
 	ctl, _ := bundleCtl(t)
-	code, out := ctl("", "held")
+	code, out := ctl("", "keys", "held")
 	if code != 0 || strings.TrimSpace(out) != "[]" {
 		t.Fatalf("held: exit %d output %q", code, out)
 	}
 	for name, args := range map[string][]string{
-		"no_cell": {"approve-keys", "--id", "approver-a"}, "no_id": {"approve-keys", "--cell", "c"},
-		"held_flag": {"held", "--cell", "c"},
+		"no_cell": {"keys", "approve", "--id", "approver-a"}, "no_id": {"keys", "approve", "--cell", "c"},
+		"held_flag": {"keys", "held", "--cell", "c"}, "held_old": {"held"}, "approve_old": {"approve-keys", "--cell", "c", "--id", "a"},
 	} {
 		if code, out := ctl("QQ==", args...); code != 2 {
 			t.Errorf("%s: exit %d output %q", name, code, out)
 		}
 	}
-	if code, out := ctl("not base64", "approve-keys", "--cell", "dev-cell-1", "--id", "approver-a"); code != 2 {
+	if code, out := ctl("not base64", "keys", "approve", "--cell", "dev-cell-1", "--id", "approver-a"); code != 2 {
 		t.Errorf("bad signature: exit %d output %q", code, out)
 	}
-	if code, out := ctl("QQ==", "approve-keys", "--cell", "dev-cell-1", "--id", "approver-a"); code != 1 || jsonLines(t, out)[0]["reason"] != "payload_invalid" {
+	if code, out := ctl("QQ==", "keys", "approve", "--cell", "dev-cell-1", "--id", "approver-a"); code != 1 || jsonLines(t, out)[0]["reason"] != "payload_invalid" {
 		t.Errorf("short signature: exit %d output %q", code, out)
 	}
 }

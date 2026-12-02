@@ -21,7 +21,7 @@ const maxIntentFile = 1 << 20
 
 var envRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
-var reservedNames = []string{"cp", "dev-cp", "management", "rogue"}
+var reservedNames = []string{"cp", "dev-cp", "management", "rogue", "held"}
 
 // Intent is the catalog: the cells that the portal may request, and the service accounts that each
 // one may present. A cell is in the intent of the plane only while the catalog lists it and a

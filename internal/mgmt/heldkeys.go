@@ -88,11 +88,46 @@ func (t *txn) dropHeld(cell string) {
 }
 
 // keyChange returns the statement that an approver signs for a cell.
-func (p *Plane) keyChange(cell string, cs *CellState, sum string, kids []string) approve.KeyChange {
+func (p *Plane) keyChange(cell string, cs *CellState, h *HeldKeysState) approve.KeyChange {
 	return approve.KeyChange{
 		Env: p.cfg.Intent.Env, Cell: cell, Record: approve.KeyChangeRecord{Epoch: cs.Record.Epoch, Counter: cs.Record.Counter},
-		JWKSSHA256: sum, Added: kids,
+		JWKSSHA256: h.JWKSSHA256, Added: h.Kids, HeldAt: h.Added.UTC().Format(time.RFC3339Nano),
 	}
+}
+
+// checkApproval checks, in this order, the hold, the held directory, the role of the approver and
+// the signature over the statement of the hold. It reads st and changes nothing.
+func (p *Plane) checkApproval(st *State, cell, id string, sig []byte, now time.Time) error {
+	cs, h := st.Cells[cell], st.HeldKeys[cell]
+	if cs == nil {
+		return refuse(mgmtapi.ReasonNotBound, "")
+	}
+	if h == nil || h.expired(now) {
+		return refuse(mgmtapi.ReasonConflict, detailNotHeld)
+	}
+	if st.Approvers == nil {
+		return refuse(mgmtapi.ReasonApproversInvalid, detailNoDirectory)
+	}
+	dir, _, err := approve.ParseDirectory(st.Approvers.Envelope)
+	if err != nil {
+		return invalidDirectory(err)
+	}
+	i := slices.IndexFunc(dir.Directory.Approvers, func(a approve.Approver) bool { return a.ID == id })
+	if i < 0 {
+		return refuse(mgmtapi.ReasonApprovalMissing, approve.DetailUnknown)
+	}
+	a := dir.Directory.Approvers[i]
+	if !slices.Contains(a.Roles, approve.RolePlatform) {
+		return refuse(mgmtapi.ReasonApprovalMissing, approve.DetailRole)
+	}
+	body, err := p.keyChange(cell, cs, h).Marshal()
+	if err != nil {
+		return err
+	}
+	if !record.VerifySignature(approve.KeyChangePayloadType, body, record.Signature{KeyID: id, Sig: sig}, a.PublicKey) {
+		return refuse(mgmtapi.ReasonApprovalMissing, approve.DetailSignature)
+	}
+	return nil
 }
 
 // HeldKeys lists the cluster keys that wait for an approver, by cell. A held set older than one hour
@@ -106,7 +141,7 @@ func (p *Plane) HeldKeys() []mgmtapi.HeldKeysView {
 		if cs == nil || h.expired(now) {
 			continue
 		}
-		stmt, err := p.keyChange(cell, cs, h.JWKSSHA256, h.Kids).Marshal()
+		stmt, err := p.keyChange(cell, cs, h).Marshal()
 		if err != nil {
 			continue
 		}
@@ -135,6 +170,9 @@ func (p *Plane) ApproveKeys(ctx context.Context, cell, id string, sig []byte) er
 	if err := p.guardNow(); err != nil {
 		return err
 	}
+	if err := p.checkApproval(p.snap.Load().st, cell, id, sig, p.cfg.Now()); err != nil {
+		return err
+	}
 	keys, at, _, ferr := p.cachedKeys(ctx, cell, fetchFresh)
 	if ferr != nil {
 		return ferr
@@ -146,14 +184,10 @@ func (p *Plane) ApproveKeys(ctx context.Context, cell, id string, sig []byte) er
 		if _, ok := p.cellIn(t.st, cell); !ok {
 			return refuse(mgmtapi.ReasonCellUnknown, "")
 		}
-		cs := t.st.Cells[cell]
-		if cs == nil {
-			return refuse(mgmtapi.ReasonNotBound, "")
+		if err := p.checkApproval(t.st, cell, id, sig, t.now); err != nil {
+			return err
 		}
-		h := t.st.HeldKeys[cell]
-		if h == nil || h.expired(t.now) {
-			return refuse(mgmtapi.ReasonConflict, detailNotHeld)
-		}
+		cs, h := t.st.Cells[cell], t.st.HeldKeys[cell]
 		if keys.Issuer != cs.Issuer {
 			return refuse(mgmtapi.ReasonIssuerUntrusted, detailIssuerChanged)
 		}
@@ -167,25 +201,6 @@ func (p *Plane) ApproveKeys(ctx context.Context, cell, id string, sig []byte) er
 			return refuse(mgmtapi.ReasonConflict, detailDigestChanged)
 		case d.added == 0 && d.removed == 0:
 			return refuse(mgmtapi.ReasonConflict, detailNoChange)
-		}
-		dir, err := t.held()
-		if err != nil {
-			return err
-		}
-		i := slices.IndexFunc(dir.Directory.Approvers, func(a approve.Approver) bool { return a.ID == id })
-		if i < 0 {
-			return refuse(mgmtapi.ReasonApprovalMissing, approve.DetailUnknown)
-		}
-		a := dir.Directory.Approvers[i]
-		if !slices.Contains(a.Roles, approve.RolePlatform) {
-			return refuse(mgmtapi.ReasonApprovalMissing, approve.DetailRole)
-		}
-		body, err := p.keyChange(cell, cs, h.JWKSSHA256, addedKids(old, fresh)).Marshal()
-		if err != nil {
-			return err
-		}
-		if !record.VerifySignature(approve.KeyChangePayloadType, body, record.Signature{KeyID: id, Sig: sig}, a.PublicKey) {
-			return refuse(mgmtapi.ReasonApprovalMissing, approve.DetailSignature)
 		}
 		if err := t.revise(); err != nil {
 			return err

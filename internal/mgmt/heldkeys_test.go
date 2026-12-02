@@ -197,6 +197,7 @@ func TestApproveKeysRefusals(t *testing.T) {
 		{"other_digest", "approver-a", sign(func(c *approve.KeyChange) { c.JWKSSHA256 = "00" }), mgmtapi.ReasonApprovalMissing, approve.DetailSignature},
 		{"other_kids", "approver-a", sign(func(c *approve.KeyChange) { c.Added = []string{"n1"} }), mgmtapi.ReasonApprovalMissing, approve.DetailSignature},
 		{"other_env", "approver-a", sign(func(c *approve.KeyChange) { c.Env = "prod" }), mgmtapi.ReasonApprovalMissing, approve.DetailSignature},
+		{"other_held_at", "approver-a", sign(func(c *approve.KeyChange) { c.HeldAt = "2020-01-01T00:00:00Z" }), mgmtapi.ReasonApprovalMissing, approve.DetailSignature},
 		{"other_record", "approver-a", sign(func(c *approve.KeyChange) { c.Record.Counter++ }), mgmtapi.ReasonApprovalMissing, approve.DetailSignature},
 		{"wrong_signer", "approver-b", good, mgmtapi.ReasonApprovalMissing, approve.DetailSignature},
 		{"unknown", "approver-z", good, mgmtapi.ReasonApprovalMissing, approve.DetailUnknown},
@@ -266,6 +267,9 @@ func TestHeldKeysExpire(t *testing.T) {
 		t.Fatalf("an expired hold was approved: %v", err)
 	}
 	calls := h.keys.count(cell1)
+	if err := h.plane.ApproveKeys(t.Context(), cell1, "approver-a", sig); h.keys.count(cell1) != calls {
+		t.Fatalf("a refused approval fetched: %v", err)
+	}
 	if res, err := h.plane.KeyCheck(t.Context(), cell1); err != nil || res != CheckKeysHeld {
 		t.Fatalf("check: %v, %v", res, err)
 	}
@@ -273,15 +277,65 @@ func TestHeldKeysExpire(t *testing.T) {
 		t.Fatal("the check after the expiry did not fetch")
 	}
 	w := h.plane.HeldKeys()
-	if len(w) != 1 || !w[0].Added.After(v.Added) {
+	if len(w) != 1 || !w[0].Added.After(v.Added) || w[0].JWKSSHA256 != v.JWKSSHA256 {
 		t.Fatalf("no new hold: %+v", w)
+	}
+	err := h.plane.ApproveKeys(t.Context(), cell1, "approver-a", sig)
+	if r, d := reasonDetail(err); r != mgmtapi.ReasonApprovalMissing || d != approve.DetailSignature {
+		t.Fatalf("the old signature released a later hold: %q %q", r, d)
+	}
+	if err := h.plane.ApproveKeys(t.Context(), cell1, "approver-a", signStatement(t, w[0], h.approvers[0])); err != nil {
+		t.Fatalf("the new signature: %v", err)
+	}
+}
+
+func TestApproveKeysChangesBetweenHoldAndApproval(t *testing.T) {
+	cases := []struct {
+		name         string
+		change       func(h *heldRig)
+		reason, want string
+	}{
+		{"issuer_changed", func(h *heldRig) { h.keys.set(cell1, "https://other.test", h.signers...) }, mgmtapi.ReasonIssuerUntrusted, detailIssuerChanged},
+		{"keys_invalid", func(h *heldRig) { h.keys.set(cell1, issuer1, newSigner(t, "o1"), newSigner(t, "o2")) }, mgmtapi.ReasonKeysUntrusted, detailKeysInvalid},
+		{"keys_empty", func(h *heldRig) { h.keys.set(cell1, issuer1) }, mgmtapi.ReasonKeysUntrusted, detailKeysInvalid},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHeldRig(t)
+			v := h.hold(t)
+			sig := signStatement(t, v, h.approvers[0])
+			c.change(h)
+			signed := h.status().Signed
+			err := h.plane.ApproveKeys(t.Context(), cell1, "approver-a", sig)
+			if r, d := reasonDetail(err); r != c.reason || d != c.want {
+				t.Fatalf("got %q %q: %v", r, d, err)
+			}
+			if h.status().Signed != signed || len(h.kids()) != 1 {
+				t.Fatal("a refused approval changed the cell")
+			}
+		})
+	}
+}
+
+func TestApproveKeysNoDirectory(t *testing.T) {
+	r := newRig(t)
+	r.mustBind(cell1, r.signers[cell1], mgmtapi.StatusBound)
+	h := &heldRig{rig: r, approvers: newApprKeys(t)}
+	h.signers = []*kubetoken.Signer{r.signers[cell1], newSigner(t, "n1"), newSigner(t, "n2"), newSigner(t, "n3")}
+	h.hold(t)
+	calls := r.keys.count(cell1)
+	err := r.plane.ApproveKeys(t.Context(), cell1, "approver-a", make([]byte, 64))
+	if rs, d := reasonDetail(err); rs != mgmtapi.ReasonApproversInvalid || d != detailNoDirectory {
+		t.Fatalf("got %q %q: %v", rs, d, err)
+	}
+	if r.keys.count(cell1) != calls || len(r.plane.HeldKeys()) != 1 {
+		t.Fatal("a refused approval fetched or dropped the hold")
 	}
 }
 
 func TestBindTooManyNewKeysUnchanged(t *testing.T) {
 	r := newRig(t)
 	r.mustBind(cell1, r.signers[cell1], mgmtapi.StatusBound)
-	r.keys.set(cell1, issuer1, r.signers[cell1], newSigner(t, "n1"), newSigner(t, "n2"), newSigner(t, "n3"))
 	r.clk.Advance(61 * time.Second)
 	signer := newSigner(t, "n3")
 	r.keys.set(cell1, issuer1, r.signers[cell1], newSigner(t, "n1"), newSigner(t, "n2"), signer)
