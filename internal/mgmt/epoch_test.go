@@ -80,8 +80,25 @@ func ksBound(t *testing.T) *ksRig {
 	return boundKsRig(t).initKeysets(t)
 }
 
+// ksRecoveryOnly returns a ksRig with two bound cells and the recovery set alone, so that an
+// automatic rotation is allowed.
+func ksRecoveryOnly(t *testing.T) *ksRig {
+	t.Helper()
+	return recoveryOnly(t, boundKsRig(t))
+}
+
+func recoveryOnly(t *testing.T, r *rig) *ksRig {
+	t.Helper()
+	rec := newRecKeys(t)
+	genR := signedBy(t, recSet(rec, ver(1, 1), ""), rec[0])
+	if err := r.plane.InitKeysets(t.Context(), map[string][]byte{keyset.ClassRecovery: genR}, popFor(t, genR, rec)); err != nil {
+		t.Fatalf("InitKeysets: %v", err)
+	}
+	return &ksRig{rig: r, rec: rec, genR: genR}
+}
+
 func TestRotateKeepsEpoch(t *testing.T) {
-	k := ksBound(t)
+	k := ksRecoveryOnly(t)
 	k.release()
 	before := k.status().Signed
 	if _, err := k.plane.RotateKey(t.Context()); err != nil {
@@ -425,7 +442,7 @@ func TestStateWithEpochPendingLoads(t *testing.T) {
 // held values. The next signed revision ends the served bundle.
 func TestServeEpochKeepsBehind(t *testing.T) {
 	r, reader := boundRig(t, cell1, cell2)
-	k := r.initKeysets(t)
+	k := recoveryOnly(t, r)
 	k.release()
 	last := k.status().Signed
 	k.plane.Report(mgmtapi.StatusReport{Applied: spec.Revision{Epoch: last.Epoch, Counter: last.Counter + 5}})
@@ -464,7 +481,7 @@ func TestServeEpochKeepsBehind(t *testing.T) {
 // The epoch calls skip the value marks and still need a report from envd and from every bound,
 // unrevoked cell, so that the merge sees the revocations and the floor sees the epochs.
 func TestEpochNeedsReports(t *testing.T) {
-	k := ksBound(t)
+	k := ksRecoveryOnly(t)
 	k.release()
 	pending, err := k.plane.ProposeEpoch(t.Context(), 2)
 	if err != nil {

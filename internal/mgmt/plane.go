@@ -395,7 +395,10 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 		if err := t.expectSeq(expect); err != nil {
 			return err
 		}
-		if _, held := t.st.heldKeyset(keyset.ClassMgmtKeys); held && mode != rotateAuto {
+		if _, held := t.st.heldKeyset(keyset.ClassMgmtKeys); held {
+			if mode == rotateAuto {
+				return refuse(mgmtapi.ReasonKeysetInvalid, detailKeysetHeld)
+			}
 			bySet = true
 			return p.rotateBySet(t, mode)
 		}

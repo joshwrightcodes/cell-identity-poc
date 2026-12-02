@@ -286,3 +286,14 @@ func TestRotateKeyHTTPAnswersWithPendingSet(t *testing.T) {
 		t.Fatalf("emergency answer %v", em)
 	}
 }
+
+func TestAutomaticRotationRefusedWhileSetHeld(t *testing.T) {
+	k := boundKsRig(t).initKeysets(t)
+	old := k.pubOfPlane()
+	signed := k.status().Signed
+	_, err := k.plane.RotateKey(t.Context())
+	wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, detailKeysetHeld)
+	if !k.pubOfPlane().Equal(old) || k.status().Signed != signed {
+		t.Fatal("a refused rotation changed the key or the revision")
+	}
+}

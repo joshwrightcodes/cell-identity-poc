@@ -36,7 +36,7 @@ func (k *ksRig) signPaths() map[string]func() error {
 			return err
 		},
 		"revoke":    func() error { _, err := k.plane.Revoke(ctx, cell1); return err },
-		"rotate":    func() error { _, err := k.plane.RotateKey(ctx); return err },
+		"stage":     func() error { _, err := k.plane.StageKey(ctx); return err },
 		"emergency": func() error { _, err := k.plane.RotateKeyEmergency(ctx); return err },
 		"portal": func() error {
 			_, err := k.plane.PortalRecreate(ctx, cell1, step.TestDigest)

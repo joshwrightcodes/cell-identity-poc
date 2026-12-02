@@ -16,6 +16,9 @@ import (
 // detailNotAdopted is the detail of a commit while the set with the staged key is still pending.
 const detailNotAdopted = "not_adopted"
 
+// detailKeysetHeld is the detail of an automatic rotation on a plane that holds a mgmt-keys set.
+const detailKeysetHeld = "keyset_held"
+
 // keyEntryOf returns the entry of a mgmtd key in a mgmt-keys set.
 func keyEntryOf(pub ed25519.PublicKey) keyset.Key {
 	return keyset.Key{ID: keyset.MgmtKeyID(pub), Kind: keyset.KindEd25519, Data: base64.StdEncoding.EncodeToString(pub)}
