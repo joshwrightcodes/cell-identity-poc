@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/lograte"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
@@ -389,9 +390,14 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 			expect = &next
 		}
 	}
+	var bySet bool
 	err := p.commit(func(t *txn) error {
 		if err := t.expectSeq(expect); err != nil {
 			return err
+		}
+		if _, held := t.st.heldKeyset(keyset.ClassMgmtKeys); held && mode != rotateAuto {
+			bySet = true
+			return p.rotateBySet(t, mode)
 		}
 		next, staged := p.stagedKey(t.st)
 		if mode == rotateFresh {
@@ -406,36 +412,46 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 				return fmt.Errorf("make signing key: %w", err)
 			}
 		}
-		old := t.key
-		t.onFail = append(t.onFail, func() {
-			if err := WriteKey(p.cfg.KeyPath, old); err != nil {
-				p.cfg.Log.Error("signing_key_rollback_failed", "error", err.Error())
-			}
-		})
-		if err := WriteKey(p.cfg.KeyPath, next); err != nil {
-			return err
-		}
-		t.key = next
-		if err := p.resignAll(fingerprint(next.Public().(ed25519.PublicKey)))(t); err != nil {
-			return err
-		}
-		if staged {
-			t.st.StagedKeySHA256 = ""
-			t.after = append(t.after, func() {
-				if err := os.Remove(p.nextKeyPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-					p.cfg.Log.Error("staged_key_remove_failed", "error", err.Error())
-				}
-			})
-		}
-		return nil
+		return p.switchKey(t, next, staged)
 	})
 	if err != nil {
 		return nil, err
 	}
-	p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch)
+	p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch, "keyset", p.keysetLabel())
 	// The rotation signed the held directory again, so the pin source gets the new envelope.
 	p.notifyApprovers()
+	if bySet && mode == rotateFresh {
+		pub, _ := p.StagedPublicKey()
+		return pub, nil
+	}
 	return p.PublicKey(), nil
+}
+
+// switchKey makes next the signing key and signs everything again at the next counter. A failed
+// change puts the old key file back. The staged key file goes when next is the staged key.
+func (p *Plane) switchKey(t *txn, next ed25519.PrivateKey, staged bool) error {
+	old := t.key
+	t.onFail = append(t.onFail, func() {
+		if err := WriteKey(p.cfg.KeyPath, old); err != nil {
+			p.cfg.Log.Error("signing_key_rollback_failed", "error", err.Error())
+		}
+	})
+	if err := WriteKey(p.cfg.KeyPath, next); err != nil {
+		return err
+	}
+	t.key = next
+	if err := p.resignAll(fingerprint(next.Public().(ed25519.PublicKey)))(t); err != nil {
+		return err
+	}
+	if staged {
+		t.st.StagedKeySHA256 = ""
+		t.after = append(t.after, func() {
+			if err := os.Remove(p.nextKeyPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				p.cfg.Log.Error("staged_key_remove_failed", "error", err.Error())
+			}
+		})
+	}
+	return nil
 }
 
 // moveStagedAside renames the staged key file to <name>.stale-<unix time>. An absent file is fine.
@@ -490,21 +506,14 @@ func (p *Plane) stage(ctx context.Context, expect *uint64) (ed25519.PublicKey, e
 		if err := t.expectSeq(expect); err != nil {
 			return err
 		}
-		if key, ok := p.stagedKey(t.st); ok {
-			pub = key.Public().(ed25519.PublicKey)
-			return nil
-		}
-		_, key, err := ed25519.GenerateKey(rand.Reader)
+		key, err := p.stageIn(t)
 		if err != nil {
-			return fmt.Errorf("make signing key: %w", err)
-		}
-		if err := WriteKey(p.nextKeyPath(), key); err != nil {
 			return err
 		}
-		t.onFail = append(t.onFail, func() { _ = os.Remove(p.nextKeyPath()) })
 		pub = key.Public().(ed25519.PublicKey)
-		t.st.StagedKeySHA256 = fingerprint(pub)
-		t.dirty = true
+		if _, held := t.st.heldKeyset(keyset.ClassMgmtKeys); held {
+			return p.proposeStaged(t, pub)
+		}
 		return nil
 	})
 	if err != nil {

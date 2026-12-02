@@ -566,7 +566,20 @@ func (h *adminHandler) rotate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	st := h.p.Status()
-	writeJSON(w, http.StatusOK, map[string]any{"spec.pub": base64.StdEncoding.EncodeToString(pub), "signed": st.Signed, "seq": st.Seq})
+	if !pub.Equal(h.p.PublicKey()) {
+		// The plane holds a mgmt-keys set: the new key signs only after the quorum adopts its set.
+		writeJSON(w, http.StatusOK, h.pendingAnswer(map[string]any{"next.pub": base64.StdEncoding.EncodeToString(pub), "staged": true, "emergency": true, "seq": st.Seq}))
+		return
+	}
+	writeJSON(w, http.StatusOK, h.pendingAnswer(map[string]any{"spec.pub": base64.StdEncoding.EncodeToString(pub), "signed": st.Signed, "seq": st.Seq}))
+}
+
+// pendingAnswer adds the pending mgmt-keys set to the answer of a rotation, as field keyset.
+func (h *adminHandler) pendingAnswer(out map[string]any) map[string]any {
+	if pend := h.p.Keysets().Pending[keyset.ClassMgmtKeys]; len(pend) > 0 {
+		out["keyset"] = pend
+	}
+	return out
 }
 
 // stage makes the next signing key and publishes its public half as next.pub. The signing key does
@@ -594,7 +607,7 @@ func (h *adminHandler) stage(w http.ResponseWriter, r *http.Request, seq uint64,
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"next.pub": base64.StdEncoding.EncodeToString(pub), "staged": true, "seq": h.p.Status().Seq})
+	writeJSON(w, http.StatusOK, h.pendingAnswer(map[string]any{"next.pub": base64.StdEncoding.EncodeToString(pub), "staged": true, "seq": h.p.Status().Seq}))
 }
 
 type createOpRequest struct {

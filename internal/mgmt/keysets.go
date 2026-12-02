@@ -372,49 +372,59 @@ func (p *Plane) ProposeKeyset(ctx context.Context, next keyset.Set, mode keyset.
 	if err := ctx.Err(); err != nil {
 		return mgmtapi.KeysetsView{}, err
 	}
-	err := p.commit(func(t *txn) error {
-		if err := t.guard(); err != nil {
-			return err
-		}
-		cur, ok := t.st.heldKeyset(next.Class)
-		if !ok {
-			return refuse(mgmtapi.ReasonKeysetInvalid, detailNoSet)
-		}
-		if emergency && next.Class == keyset.ClassMgmtKeys && mode != keyset.Quorum {
-			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
-		}
-		if next.Class == keyset.ClassMgmtKeys && mode == keyset.Planned {
-			pub := t.key.Public().(ed25519.PublicKey)
-			if !slices.ContainsFunc(keyset.MgmtKeys(cur), func(k ed25519.PublicKey) bool { return k.Equal(pub) }) {
-				return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
-			}
-		}
-		if !emergency {
-			if names := unackedNames(p.ackSet(t.st, next.Class), cur.Set.Version); len(names) > 0 {
-				return refuse(mgmtapi.ReasonNotAcknowledged, strings.Join(names, ","))
-			}
-		}
-		env, err := keyset.Sign(next, approve.KeyIDMgmt, t.key)
-		if err != nil {
-			return invalidKeyset(err)
-		}
-		_, changed, err := keyset.Adopt(&cur, env, p.cfg.Intent.Env, t.st.trust(), mode)
-		switch {
-		case err != nil && keyset.Detail(err) != keyset.DetailSigners:
-			return invalidKeyset(err)
-		case err == nil && !changed:
-			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
-		}
-		ks := *t.st.KeySets[next.Class]
-		ks.Pending, ks.Mode, ks.Emergency = env, mode, emergency
-		t.st.KeySets[next.Class] = &ks
-		t.dirty = true
-		return nil
-	})
+	err := p.commit(func(t *txn) error { return p.proposeIn(t, next, mode, emergency) })
 	if err != nil {
 		return mgmtapi.KeysetsView{}, err
 	}
 	return p.Keysets(), nil
+}
+
+// proposeIn is the body of ProposeKeyset inside a transaction, so that a key rotation proposes its
+// set in the same save as its key change.
+func (p *Plane) proposeIn(t *txn, next keyset.Set, mode keyset.Mode, emergency bool) error {
+	if err := t.guard(); err != nil {
+		return err
+	}
+	cur, ok := t.st.heldKeyset(next.Class)
+	if !ok {
+		return refuse(mgmtapi.ReasonKeysetInvalid, detailNoSet)
+	}
+	if emergency && next.Class == keyset.ClassMgmtKeys && mode != keyset.Quorum {
+		return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+	}
+	if next.Class == keyset.ClassMgmtKeys && mode == keyset.Planned {
+		pub := t.key.Public().(ed25519.PublicKey)
+		if !slices.ContainsFunc(keyset.MgmtKeys(cur), func(k ed25519.PublicKey) bool { return k.Equal(pub) }) {
+			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
+		}
+	}
+	if !emergency {
+		if names := unackedNames(p.ackSet(t.st, next.Class), cur.Set.Version); len(names) > 0 {
+			return refuse(mgmtapi.ReasonNotAcknowledged, strings.Join(names, ","))
+		}
+	}
+	return p.holdProposal(t, cur, next, mode, emergency)
+}
+
+// holdProposal signs next as mgmtd and holds it as the pending set of its class. The caller has
+// applied the change gate.
+func (p *Plane) holdProposal(t *txn, cur keyset.Held, next keyset.Set, mode keyset.Mode, emergency bool) error {
+	env, err := keyset.Sign(next, approve.KeyIDMgmt, t.key)
+	if err != nil {
+		return invalidKeyset(err)
+	}
+	_, changed, err := keyset.Adopt(&cur, env, p.cfg.Intent.Env, t.st.trust(), mode)
+	switch {
+	case err != nil && keyset.Detail(err) != keyset.DetailSigners:
+		return invalidKeyset(err)
+	case err == nil && !changed:
+		return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailVersion)
+	}
+	ks := *t.st.KeySets[next.Class]
+	ks.Pending, ks.Mode, ks.Emergency = env, mode, emergency
+	t.st.KeySets[next.Class] = &ks
+	t.dirty = true
+	return nil
 }
 
 // modesFor returns the signer modes that SignKeyset tries for the pending set of a class. A
@@ -505,6 +515,7 @@ func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (m
 		return mgmtapi.KeysetsView{}, refuse(mgmtapi.ReasonPayloadInvalid, "signature")
 	}
 	var adopted *keyset.Held
+	var switched bool
 	err := p.commit(func(t *txn) error {
 		cur, ok := t.st.heldKeyset(class)
 		if !ok {
@@ -553,6 +564,10 @@ func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (m
 			case err == nil && changed:
 				adopted = &h
 				t.putKeyset(h)
+				if next, ok := p.stagedKeyOf(t, h); ok {
+					switched = true
+					return p.switchKey(t, next, true)
+				}
 				return t.signAllKeysets()
 			case err == nil:
 				return nil
@@ -573,6 +588,10 @@ func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (m
 	}
 	if adopted != nil {
 		p.keysetAdopted(*adopted, keysetViaSigned)
+		if switched {
+			p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch, "keyset", versionLabel(adopted.Set.Version))
+			p.notifyApprovers()
+		}
 		p.notifyKeysets()
 	}
 	return p.Keysets(), nil
