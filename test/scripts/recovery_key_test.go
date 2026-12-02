@@ -3,6 +3,7 @@ package scripts
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -28,7 +29,7 @@ import (
 )
 
 const (
-	recoverySeedPrefix = "RECOVERY-ED25519-SEED:"
+	recoverySeedPrefix = keyseed.RecoveryPrefix
 	recoveryEnv        = "dev"
 	recoveryOldTime    = "20260101T000000Z"
 )
@@ -101,6 +102,11 @@ func fakeKeysets(args []string, in io.Reader, out io.Writer) int {
 		var next keyset.Set
 		if record.DecodeStrict(body, &next) != nil || next.Version.Counter != cur.Set.Version.Counter+1 || next.PreviousSHA256 != cur.PayloadSHA256 {
 			return fakeKeysetsFail(out, "keyset_invalid version")
+		}
+		if os.Getenv("STUB_MGMT_SWAP") != "" {
+			// Another proposer replaces the pending set with a valid one that holds a key of its own.
+			_, evil, _ := ed25519.GenerateKey(rand.Reader)
+			next.Keys[4].Data = base64.StdEncoding.EncodeToString(evil.Public().(ed25519.PublicKey))
 		}
 		env, err := keyset.Sign(next, "mgmtd", mgmtKey)
 		if err != nil {
@@ -717,7 +723,8 @@ func TestRecoveryKeyRotateUsesThreeOthers(t *testing.T) {
 // keysetctl, no line holds a seed in a variable, a here-string, a heredoc or a temporary file, and a run under xtrace leaks no seed.
 func TestRecoveryScriptsKeepSeedsInPipes(t *testing.T) {
 	t.Parallel()
-	readLine := regexp.MustCompile(`^\s*bash -c "\$POC_SECRET_READ_CMD" _ "\$name" \| mise run keysetctl -- (pub|"\$@")$`)
+	readLine := regexp.MustCompile(`^\s*bash -c "\$POC_SECRET_READ_CMD" _ "\$name" \| mise run keysetctl -- (pub|sign "\$@")$`)
+	buildLine := regexp.MustCompile(`^\s*mise run keysetctl -- build --class recovery --from "\$work/held.env" --replace "recovery-\$index=\$NEW_PUB" >"\$work/change.json" \|\| step "keysetctl build failed"$`)
 	keygenLine := regexp.MustCompile(`^\s*if ! mise run keysetctl -- keygen --public-file "\$pub_file" \| bash -c "\$POC_SECRET_WRITE_CMD" _ "\$name" >/dev/null; then$`)
 	settingsLine := regexp.MustCompile(`^\s*(load_local_settings|need_settings) |^\s*for name in`)
 	for _, f := range []string{"../../scripts/recovery-key.sh", "../../scripts/recovery-seed.sh"} {
@@ -740,8 +747,16 @@ func TestRecoveryScriptsKeepSeedsInPipes(t *testing.T) {
 			if (strings.Contains(line, "$POC_SECRET_READ_CMD") || strings.Contains(line, "{POC_SECRET_READ_CMD")) && !settingsLine.MatchString(line) && !readLine.MatchString(line) {
 				t.Errorf("%s line %d uses the read command outside a pipe into keysetctl: %s", filepath.Base(f), i+1, line)
 			}
-			if strings.Contains(line, "keysetctl -- keygen") && !keygenLine.MatchString(line) {
-				t.Errorf("%s line %d runs keygen outside a pipe into the write command: %s", filepath.Base(f), i+1, line)
+			if regexp.MustCompile(`\bkeygen\b`).MatchString(line) && !keygenLine.MatchString(line) && !strings.HasPrefix(strings.TrimSpace(line), "STEP_REASON=") &&
+				!strings.HasPrefix(strings.TrimSpace(line), "[[ \"$arg\" != keygen ]]") && !strings.Contains(line, "refuses keygen") {
+				t.Errorf("%s line %d names keygen outside the pipe into the write command: %s", filepath.Base(f), i+1, line)
+			}
+			if regexp.MustCompile(`mise\s+run\s+keysetctl`).MatchString(line) && !keygenLine.MatchString(line) && !readLine.MatchString(line) && !buildLine.MatchString(line) &&
+				!strings.HasPrefix(strings.TrimSpace(line), "source ") && !strings.Contains(line, "refuses") {
+				t.Errorf("%s line %d runs keysetctl in a form that the scan does not pin: %s", filepath.Base(f), i+1, line)
+			}
+			if strings.Contains(line, `recovery_seed_sign "$`) && !strings.Contains(line, `--expect "$work/change.json"`) {
+				t.Errorf("%s line %d calls recovery_seed_sign with no --expect of the built change: %s", filepath.Base(f), i+1, line)
 			}
 			if (strings.Contains(line, "$POC_SECRET_WRITE_CMD") || strings.Contains(line, "{POC_SECRET_WRITE_CMD")) && !settingsLine.MatchString(line) && !keygenLine.MatchString(line) {
 				t.Errorf("%s line %d uses the write command outside the keygen pipe: %s", filepath.Base(f), i+1, line)
@@ -762,4 +777,53 @@ func TestRecoveryScriptsKeepSeedsInPipes(t *testing.T) {
 			t.Fatalf("%v under xtrace: exit %d, traced %v\nstdout %s\nstderr %s", args, code, strings.Contains(errOut, "+ "), out, errOut)
 		}
 	}
+}
+
+// TestRecoveryKeyRotateSignsOnlyBuiltSet: a mgmtd that holds another set than the one that build made gets no signature. The rotation
+// fails with one error line, reads no signer seed, and leaves keys.env and the held set as they were.
+func TestRecoveryKeyRotateSignsOnlyBuiltSet(t *testing.T) {
+	t.Parallel()
+	r := newRcRig(t)
+	r.install(true)
+	before := r.keysEnv()
+	out, errOut, code := r.run([]string{"STUB_MGMT_SWAP=1"}, "rotate", "--index", "2")
+	if code != 1 {
+		t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	oneJSON(t, out)
+	if got := callsWith(r.calls(), "mgmt keysets sign "); len(got) != 0 {
+		t.Fatalf("mgmtd got signatures: %v", got)
+	}
+	if r.keysEnv() != before || r.held().Set.Version.Counter != 1 {
+		t.Error("keys.env or the held set changed")
+	}
+}
+
+// TestRecoverySignersSettingIsLiteral: POC_RECOVERY_SIGNERS takes digits and commas only, and a glob character expands to nothing.
+func TestRecoverySignersSettingIsLiteral(t *testing.T) {
+	t.Parallel()
+	r := newRcRig(t)
+	r.install(true)
+	for _, bad := range []string{"*", "1,*,3", "a,b", "1 2 3"} {
+		out, _, code := r.run([]string{"POC_RECOVERY_SIGNERS=" + bad}, "rotate", "--index", "2")
+		if code != 1 || !strings.Contains(out, "digits and commas only") {
+			t.Fatalf("POC_RECOVERY_SIGNERS=%q: exit %d, %s", bad, code, out)
+		}
+	}
+	rcNoSecretAccess(t, r.calls())
+}
+
+// TestRecoverySeedSignRefusesOtherVerbs: recovery_seed_sign reads no secret for keygen, or with no --expect.
+func TestRecoverySeedSignRefusesOtherVerbs(t *testing.T) {
+	t.Parallel()
+	r := newRcRig(t)
+	r.install(true)
+	for _, args := range []string{`keygen --public-file x`, `--id recovery-1 --envelope e`} {
+		cmd := exec.Command("bash", "-c", `source ../../scripts/recovery-seed.sh; recovery_seed_sign "$1" `+args, "_", r.keys[0].name)
+		cmd.Env = r.env()
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "error:") {
+			t.Fatalf("%s: err %v, %s", args, err, out)
+		}
+	}
+	rcNoSecretAccess(t, r.calls())
 }

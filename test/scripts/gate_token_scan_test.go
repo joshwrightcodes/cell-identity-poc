@@ -210,7 +210,8 @@ func TestTokenScanFindsApproverSeed(t *testing.T) {
 // gate file, with its place and line number, and the scan never prints the line. The fixture is no seed.
 func TestTokenScanFindsRecoverySeed(t *testing.T) {
 	t.Parallel()
-	const prefix, body = "RECOVERY-ED25519-SEED:", "fixture-not-a-seed"
+	const body = "fixture-not-a-seed"
+	prefix := keyseed.RecoveryPrefix
 	seed := prefix + body
 	if _, err := keyseed.Parse(prefix, strings.NewReader(seed+"\n")); err == nil {
 		t.Fatal("the fixture parses as a seed")
@@ -247,5 +248,17 @@ func TestTokenScanFindsRecoverySeed(t *testing.T) {
 		if strings.Contains(out+errOut, d) {
 			t.Errorf("the output holds %q", d)
 		}
+	}
+}
+
+// TestTokenScanShapeNamesRecoveryPrefix: the scan pattern holds the recovery seed prefix that keysetctl writes.
+func TestTokenScanShapeNamesRecoveryPrefix(t *testing.T) {
+	t.Parallel()
+	b, err := os.ReadFile("../../scripts/gate-token-scan.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "|"+keyseed.RecoveryPrefix+"'") {
+		t.Error("the shape of gate-token-scan.sh lacks the recovery seed prefix")
 	}
 }

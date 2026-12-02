@@ -18,11 +18,17 @@ recovery_seed_pub() {
   bash -c "$POC_SECRET_READ_CMD" _ "$name" | mise run keysetctl -- pub
 }
 
-# recovery_seed_sign <remote key name> <keysetctl arguments...> prints the output of keysetctl, which reads the seed on standard
-# input. Use it for sign.
+# recovery_seed_sign <remote key name> <sign arguments...> prints the output of keysetctl sign, which reads the seed on standard
+# input. The pipe names the verb sign, so no caller reaches another verb of keysetctl with a seed. The arguments must hold --expect,
+# so a seed never signs a payload that the caller did not build. It refuses the verb keygen.
 recovery_seed_sign() {
-  local name="$1"
+  local name="$1" arg has_expect=false
   shift
+  for arg in "$@"; do
+    [[ "$arg" != keygen ]] || { echo "error: recovery_seed_sign signs only, so it refuses keygen" >&2; return 1; }
+    [[ "$arg" != --expect ]] || has_expect=true
+  done
+  [[ "$has_expect" == true ]] || { echo "error: recovery_seed_sign needs --expect, so no secret is read" >&2; return 1; }
   recovery_key_name_valid "$name" || { echo "error: the remote key name is not valid, so no secret is read" >&2; return 1; }
-  bash -c "$POC_SECRET_READ_CMD" _ "$name" | mise run keysetctl -- "$@"
+  bash -c "$POC_SECRET_READ_CMD" _ "$name" | mise run keysetctl -- sign "$@"
 }

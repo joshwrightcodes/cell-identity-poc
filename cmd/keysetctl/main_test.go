@@ -29,9 +29,16 @@ const testEnv = "dev"
 // run runs keysetctl with stdin and returns standard output and the exit code.
 func run(t *testing.T, stdin string, args ...string) (string, int) {
 	t.Helper()
-	var out bytes.Buffer
-	code := execute(args, strings.NewReader(stdin), &out)
-	return out.String(), code
+	out, _, code := runErr(t, stdin, args...)
+	return out, code
+}
+
+// runErr is run with standard error.
+func runErr(t *testing.T, stdin string, args ...string) (string, string, int) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := execute(args, strings.NewReader(stdin), &out, &errOut)
+	return out.String(), errOut.String(), code
 }
 
 func mustRun(t *testing.T, stdin string, args ...string) string {
@@ -173,7 +180,7 @@ func TestKeysetctlShowPrintsChange(t *testing.T) {
 	if marks["added"] != 1 || marks["removed"] != 1 || marks["same"] != 4 {
 		t.Errorf("marks %v, want 1 added, 1 removed and 4 same:\n%s", marks, out)
 	}
-	if all := mustRun(t, "", "show", "--envelope", env); !strings.Contains(all, "added: 5") || strings.Contains(all, "removed") && strings.Contains(all, "removed: 1") {
+	if all := mustRun(t, "", "show", "--envelope", env); !strings.Contains(all, "added: 5") || !strings.Contains(all, "removed: 0") {
 		t.Errorf("show without --held:\n%s", all)
 	}
 }
@@ -384,7 +391,7 @@ func TestKeysetctlBuildRules(t *testing.T) {
 	var oldSet keyset.Set
 	oldSet.Class, oldSet.Env, oldSet.Version = keyset.ClassEnvRoots, testEnv, keyset.Version{Epoch: 1, Counter: 3}
 	for _, r := range []string{rootA, rootOld} {
-		k, err := keyOf(keyset.ClassEnvRoots, 0, r)
+		k, err := keyOf(keyset.ClassEnvRoots, "", r)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -401,7 +408,7 @@ func TestKeysetctlBuildRules(t *testing.T) {
 	mgmtTwo := envelopeFile("mgmt-two.env", genesis("mgmt-keys", mgmtA, mgmtB))
 
 	rootIDOf := func(r string) string {
-		k, err := keyOf(keyset.ClassEnvRoots, 0, r)
+		k, err := keyOf(keyset.ClassEnvRoots, "", r)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -502,5 +509,40 @@ func TestKeysetctlBuildRules(t *testing.T) {
 	}
 	if _, err := keyseed.Parse(approve.SeedPrefix, strings.NewReader(seed)); err == nil {
 		t.Error("a recovery seed parses as an approver seed")
+	}
+}
+
+func TestKeysetctlSignExpect(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ks := recoveryKeys(t)
+	held := heldRecovery(t, dir, ks)
+	built := mustRun(t, "", "build", "--class", "recovery", "--from", held, "--replace", "recovery-2="+pubText(gen(t)))
+	change := write(t, dir, "change.json", []byte(built))
+	signers := recoverySigners(ks)
+	good := write(t, dir, "good.env", envelopeOf(t, keyset.PayloadType, []byte(strings.TrimSpace(built)), signers, "mgmtd"))
+	// Another set: the same change with the key of index 5 swapped.
+	other := mustRun(t, "", "build", "--class", "recovery", "--from", held, "--replace", "recovery-5="+pubText(gen(t)))
+	bad := write(t, dir, "bad.env", envelopeOf(t, keyset.PayloadType, []byte(strings.TrimSpace(other)), signers, "mgmtd"))
+	st := mustRun(t, "", "epoch", "build", "--env", testEnv, "--epoch", "2")
+	badStatement := write(t, dir, "st.env", envelopeOf(t, keyset.EpochPayloadType, []byte(strings.TrimSpace(st)), signers, "mgmtd"))
+
+	out, errOut, code := runErr(t, seedLine(ks[0]), "sign", "--id", "recovery-1", "--envelope", good, "--expect", change)
+	if code != 0 || errOut != "" || !strings.Contains(out, `"keyid":"recovery-1"`) {
+		t.Fatalf("sign with a matching --expect: exit %d, %s, %s", code, out, errOut)
+	}
+	for _, env := range []string{bad, badStatement} {
+		out, _, code = runErr(t, seedLine(ks[0]), "sign", "--id", "recovery-1", "--envelope", env, "--expect", change)
+		if code != 1 || strings.Contains(out, `"sig"`) {
+			t.Fatalf("sign over another payload: exit %d, %s", code, out)
+		}
+		errorLine(t, out)
+	}
+	if out, _, code = runErr(t, seedLine(ks[0]), "sign", "--id", "recovery-1", "--envelope", good, "--expect", filepath.Join(dir, "none")); code != 1 {
+		t.Fatalf("sign with a missing --expect file: exit %d, %s", code, out)
+	}
+	out, errOut, code = runErr(t, seedLine(ks[0]), "sign", "--id", "recovery-1", "--envelope", bad)
+	if code != 0 || !strings.Contains(errOut, "warning") || strings.Contains(out, "warning") {
+		t.Fatalf("sign without --expect: exit %d, stdout %s, stderr %s", code, out, errOut)
 	}
 }

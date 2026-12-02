@@ -4,7 +4,7 @@
 //	keysetctl keygen --public-file <path>
 //	keysetctl pub
 //	keysetctl show --envelope <file> [--held <file>]
-//	keysetctl sign --id <id> --envelope <file>
+//	keysetctl sign --id <id> --envelope <file> [--expect <file>]
 //	keysetctl pop --id <id> --set <file>
 //	keysetctl build --class <c> --from <file> (--add <key> | --remove <id> | --replace <id>=<key>)
 //	keysetctl build --class <c> --env <env> --genesis --add <key> [--add <key> ...]
@@ -20,7 +20,9 @@
 //
 // sign reads one seed line on standard input and prints {"keyid","sig"}: the standard base64 signature over the exact payload bytes
 // that show decodes, for a key set envelope or an epoch statement envelope. It never encodes the payload again. The --id is
-// recovery-1 to recovery-5. A separate step merges the signature into the envelope that mgmtd holds.
+// recovery-1 to recovery-5. With --expect, sign refuses unless the payload bytes equal the content of the file (one trailing line break
+// aside): the output of build or of epoch build. A script always passes --expect. Without it, sign prints a warning on standard error.
+// A separate step merges the signature into the envelope that mgmtd holds.
 //
 // pop reads one seed line and prints a single-signature envelope of the genesis set in the set file, signed under --id. It refuses a
 // seed whose public key is not the key of --id in the set. The set file is the output of build --genesis for the recovery class.
@@ -41,6 +43,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -66,10 +69,10 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
-// SeedPrefix starts the seed line of a recovery key.
-const SeedPrefix = "RECOVERY-ED25519-SEED:"
+// SeedPrefix starts the seed line of a recovery key. The gate token scan and its tests read the same value from internal/keyseed.
+const SeedPrefix = keyseed.RecoveryPrefix
 
-const usage = "usage: keysetctl keygen --public-file <path> | pub | show --envelope <file> [--held <file>] | sign --id <id> --envelope <file> | " +
+const usage = "usage: keysetctl keygen --public-file <path> | pub | show --envelope <file> [--held <file>] | sign --id <id> --envelope <file> [--expect <file>] | " +
 	"pop --id <id> --set <file> | build --class <c> --from <file> (--add <key> | --remove <id> | --replace <id>=<key>) | " +
 	"build --class <c> --env <env> --genesis --add <key>... | epoch build --env <env> --epoch <n> | epoch show --envelope <file>"
 
@@ -82,12 +85,23 @@ var (
 )
 
 func main() {
-	os.Exit(execute(os.Args[1:], os.Stdin, os.Stdout))
+	os.Exit(execute(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 // execute runs one command. On failure it writes one compact JSON error line to stdout and returns 1.
-func execute(args []string, stdin io.Reader, stdout io.Writer) int {
-	return cli.Run(stdout, "keysetctl", func(out io.Writer) error { return dispatch(args, stdin, out) })
+func execute(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	// The output of keygen holds a seed. The buffer has room for it, so it never grows, and it is cleared after the copy.
+	var buf bytes.Buffer
+	buf.Grow(512)
+	defer func() { b := buf.Bytes(); clear(b[:cap(b)]) }()
+	if err := dispatch(args, stdin, &buf, stderr); err != nil {
+		cli.Fail(stdout, "keysetctl", err)
+		return 1
+	}
+	if _, err := stdout.Write(buf.Bytes()); err != nil {
+		return 1
+	}
+	return 0
 }
 
 // list is a flag that repeats.
@@ -103,14 +117,14 @@ var commands = map[string]command{
 	"keygen":      {single: []string{"public-file"}},
 	"pub":         {},
 	"show":        {single: []string{"envelope", "held"}},
-	"sign":        {single: []string{"id", "envelope"}},
+	"sign":        {single: []string{"id", "envelope", "expect"}},
 	"pop":         {single: []string{"id", "set"}},
 	"build":       {single: []string{"class", "from", "env"}, many: []string{"add", "remove", "replace"}, bools: []string{"genesis"}},
 	"epoch build": {single: []string{"env", "epoch"}},
 	"epoch show":  {single: []string{"envelope"}},
 }
 
-func dispatch(args []string, stdin io.Reader, out io.Writer) error {
+func dispatch(args []string, stdin io.Reader, out, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -155,7 +169,7 @@ func dispatch(args []string, stdin io.Reader, out io.Writer) error {
 	case "show":
 		return show(out, one("envelope"), one("held"))
 	case "sign":
-		return sign(stdin, out, one("id"), one("envelope"))
+		return sign(stdin, out, stderr, one("id"), one("envelope"), one("expect"))
 	case "pop":
 		return pop(stdin, out, one("id"), one("set"))
 	case "build":
@@ -401,7 +415,7 @@ func decodeStatement(data []byte) (keyset.Statement, []byte, []record.Signature,
 	return st, body, sigs, nil
 }
 
-func sign(stdin io.Reader, out io.Writer, id, envelopePath string) error {
+func sign(stdin io.Reader, out, stderr io.Writer, id, envelopePath, expectPath string) error {
 	if !recoveryIDRE.MatchString(id) {
 		return errors.New("sign needs --id recovery-1 to recovery-5")
 	}
@@ -412,6 +426,17 @@ func sign(stdin io.Reader, out io.Writer, id, envelopePath string) error {
 	it, err := decodeSignable(data)
 	if err != nil {
 		return err
+	}
+	if expectPath == "" {
+		io.WriteString(stderr, "warning: sign without --expect signs any payload. A script passes the file that build made\n")
+	} else {
+		want, err := readFile("expect", expectPath)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(bytes.TrimSuffix(want, []byte("\n")), it.body) {
+			return errors.New("the payload of the envelope is not the payload in --expect, so nothing is signed")
+		}
 	}
 	key, err := readSeed(stdin)
 	if err != nil {
@@ -500,8 +525,9 @@ type buildArgs struct {
 	genesis              bool
 }
 
-// keyOf makes the entry of a key set for the value of a flag. index is the position of the key in a recovery set, from 1.
-func keyOf(class string, index int, value string) (keyset.Key, error) {
+// keyOf makes the entry of a key set for the value of a flag. recoveryID is the ID that a recovery key takes, and the other classes
+// ignore it.
+func keyOf(class, recoveryID, value string) (keyset.Key, error) {
 	raw, err := base64.StdEncoding.Strict().DecodeString(value)
 	if err != nil {
 		return keyset.Key{}, errors.New("a key is not standard base64")
@@ -519,7 +545,7 @@ func keyOf(class string, index int, value string) (keyset.Key, error) {
 		}
 		id := keyset.MgmtKeyID(raw)
 		if class == keyset.ClassRecovery {
-			id = approve.KeyIDRecoveryPrefix + strconv.Itoa(index)
+			id = recoveryID
 		}
 		return keyset.Key{ID: id, Kind: keyset.KindEd25519, Data: value}, nil
 	}
@@ -558,7 +584,7 @@ func buildGenesis(a buildArgs) (keyset.Set, error) {
 	}
 	s := keyset.Set{Class: a.class, Env: a.env, Version: keyset.Version{Epoch: 1, Counter: 1}}
 	for i, v := range a.add {
-		k, err := keyOf(a.class, i+1, v)
+		k, err := keyOf(a.class, approve.KeyIDRecoveryPrefix+strconv.Itoa(i+1), v)
 		if err != nil {
 			return keyset.Set{}, err
 		}
@@ -591,7 +617,7 @@ func buildNext(a buildArgs) (keyset.Set, error) {
 		if !ok || i < 0 {
 			return keyset.Set{}, errors.New("--replace names a key of the set as <id>=<key>")
 		}
-		k, err := keyOf(cur.Class, i+1, value)
+		k, err := keyOf(cur.Class, id, value)
 		if err != nil {
 			return keyset.Set{}, err
 		}
@@ -611,7 +637,7 @@ func buildNext(a buildArgs) (keyset.Set, error) {
 			next.Keys = slices.DeleteFunc(next.Keys, expired)
 		}
 		if len(a.add) == 1 {
-			k, err := keyOf(cur.Class, 0, a.add[0])
+			k, err := keyOf(cur.Class, "", a.add[0])
 			if err != nil {
 				return keyset.Set{}, err
 			}

@@ -21,7 +21,8 @@
 #         set, the field keyset is not_applicable. The line holds match, one entry for each index and the mismatches.
 # rotate  --index <n>. It reads no seed of the index n. It refuses while mgmtd holds a pending recovery change. A new seed goes to the
 #         secret manager. keysetctl build makes the next recovery set with the new key, and mgmtd holds it as pending. Three other
-#         indices sign it, each in its own pipe, and the new key signs as recovery-<n>. The three come from POC_RECOVERY_SIGNERS
+#         indices sign it, each in its own pipe, and the new key signs as recovery-<n>. Each signs only a payload that equals the
+#         build output (sign --expect). The three come from POC_RECOVERY_SIGNERS
 #         without n, and then from the other indices of keys.env. keys.env changes when mgmtd holds the new key. The old seed stays in
 #         the secret manager. Delete it there by hand.
 #
@@ -225,10 +226,13 @@ cmd_rotate() {
   [[ -n "$(held_pub "$index")" ]] || fail "the recovery set of mgmtd holds no key recovery-$index. Run: mise run keysets -- init"
   [[ -z "$(printf '%s' "$VIEW" | jq -r '.pending.recovery // empty | tostring')" ]] \
     || fail "mgmtd holds a pending recovery change. Settle it first: mise run keysets -- show"
-  local signers=() candidate list
+  local signers=() candidate list parts=()
+  [[ "${POC_RECOVERY_SIGNERS:-1,2,3}" =~ ^[0-9]+(,[0-9]+)*$ ]] || fail "POC_RECOVERY_SIGNERS is a comma list of indices from 1 to 5, with digits and commas only"
   list="${POC_RECOVERY_SIGNERS:-1,2,3},$(env_indices | paste -sd, -)"
-  for candidate in ${list//,/ }; do
-    index_valid "$candidate" || fail "POC_RECOVERY_SIGNERS holds '$candidate', and an index is a whole number from 1 to 5"
+  IFS=, read -ra parts < <(printf '%s\n' "$list")
+  for candidate in "${parts[@]}"; do
+    [[ -n "$candidate" ]] || continue
+    index_valid "$candidate" || fail "POC_RECOVERY_SIGNERS holds an index that is not a whole number from 1 to 5"
     [[ "$candidate" != "$index" && -n "$(env_value "$candidate" NAME)" && " ${signers[*]:-} " != *" $candidate "* ]] || continue
     signers+=("$candidate")
     ((${#signers[@]} < 3)) || break
@@ -267,7 +271,7 @@ cmd_rotate() {
     local from
     from="$(env_value "$holder" NAME)"
     [[ "$holder" != "$index" ]] || from="$new_name"
-    sig="$(recovery_seed_sign "$from" sign --id "recovery-$holder" --envelope "$pending_env")" \
+    sig="$(recovery_seed_sign "$from" --id "recovery-$holder" --envelope "$pending_env" --expect "$work/change.json")" \
       || step "recovery-$holder could not sign ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true)). mgmtd can hold a pending recovery set, so look at it before you run the rotation again" "A pending recovery set stays in mgmtd. Look at: mise run keysets -- show"
     printf '%s' "$sig" | jq -e '.keyid and .sig' >/dev/null || step "recovery-$holder made no signature"
     printf '%s' "$sig" | jq -r .sig | mise run mgmt -- keysets sign --class recovery --id "recovery-$holder" >/dev/null \
