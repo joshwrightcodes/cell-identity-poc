@@ -36,6 +36,11 @@ export POC_OPERATOR_KEY='<remote key prefix for the operator key>'
 # approver:create-key, approver:check-key, approver:rotate-key and the approve tasks only. The prefix of the
 # remote keys that hold the approver keys. Each key lives at <prefix>/<approver ID>/<UTC time>.
 export POC_APPROVER_KEY='<remote key prefix for the approver keys>'
+# recovery:create-key, recovery:restore-key, recovery:check-key and recovery:rotate-key only. The item that holds the
+# recovery seeds, as one word with no slash. Each seed lives at <item>/recovery-<index>/<UTC time>, a new field at each write.
+export POC_RECOVERY_ITEM='<item for the recovery seeds>'
+# The indices of the recovery keys that sign without the owner, as a comma list. A rotation needs three other indices.
+export POC_RECOVERY_SIGNERS='1,2,3'
 # The approver for harness publishes and gates, and the author that they put on a set.
 export POC_APPROVER='approver-a'
 export POC_AUTHOR='harness'
