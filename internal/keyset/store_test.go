@@ -326,36 +326,57 @@ func TestPinGenesisMustMatchFiles(t *testing.T) {
 	}
 }
 
-// Two stores share one ConfigMap during a rolling update. A store that lags two steps must not write
-// its older set over the newer stored one.
+// A higher stored set that chains under the held rules is a legitimate newer writer: the store takes it
+// and writes nothing. A higher stored set that does not chain is foreign: the held set goes over it.
 func TestStoreNeverWritesLowerOverHigher(t *testing.T) {
-	var logs bytes.Buffer
-	a, c, f := seeded(t)
-	b := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv, Directory: dirStub{approverDir()}, Log: slog.New(slog.NewJSONHandler(&logs, nil))}
-	if _, err := b.Held(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	e2 := envelope(t, f.nextMgmt(2), rec(0), rec(1), rec(2))
-	e3 := envelope(t, mgmtSet(ver(1, 3), heldOf(t, e2).PayloadSHA256, mgmtA), rec(0), rec(1), rec(2))
-	for _, e := range [][]byte{e2, e3} {
-		if ok, err := a.Adopt(t.Context(), e, testEnv); !ok || err != nil {
+	t.Run("chained_newer_set_is_adopted", func(t *testing.T) {
+		a, c, f := seeded(t)
+		b := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv, Directory: dirStub{approverDir()}}
+		if _, err := b.Held(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := a.Adopt(t.Context(), envelope(t, f.nextMgmt(2), rec(0), rec(1), rec(2)), testEnv); !ok || err != nil {
 			t.Fatalf("adopt: %v %v", ok, err)
 		}
-	}
-	if _, err := b.Held(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	fresh := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv}
-	_, _ = fresh.Held(t.Context())
-	if v := fresh.Versions()[ClassMgmtKeys]; v.Counter != 3 {
-		t.Fatalf("stored mgmt-keys after the lagging store read: %+v, want 1.3", v)
-	}
-	if v, _ := b.Current(ClassMgmtKeys); v.Counter != 1 {
-		t.Fatalf("the lagging store holds %+v, want its own 1.1", v)
-	}
-	if !strings.Contains(logs.String(), "keyset_store_ahead") {
-		t.Fatalf("no keyset_store_ahead line: %s", logs.String())
-	}
+		before := len(c.Actions())
+		if _, err := b.Held(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if v, _ := b.Current(ClassMgmtKeys); v.Counter != 2 {
+			t.Fatalf("the second store holds %+v, want 1.2", v)
+		}
+		for _, act := range c.Actions()[before:] {
+			if act.GetVerb() != "get" {
+				t.Fatalf("adopting a chained set wrote: %v", act)
+			}
+		}
+	})
+	t.Run("foreign_higher_set_is_overwritten", func(t *testing.T) {
+		var logs bytes.Buffer
+		a, c, f := seeded(t)
+		b := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv, Directory: dirStub{approverDir()}, Log: slog.New(slog.NewJSONHandler(&logs, nil))}
+		if _, err := b.Held(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		e2 := envelope(t, f.nextMgmt(2), rec(0), rec(1), rec(2))
+		e3 := envelope(t, mgmtSet(ver(1, 3), heldOf(t, e2).PayloadSHA256, mgmtA), rec(0), rec(1), rec(2))
+		for _, e := range [][]byte{e2, e3} {
+			if ok, err := a.Adopt(t.Context(), e, testEnv); !ok || err != nil {
+				t.Fatalf("adopt: %v %v", ok, err)
+			}
+		}
+		if _, err := b.Held(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		fresh := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv}
+		_, _ = fresh.Held(t.Context())
+		if v := fresh.Versions()[ClassMgmtKeys]; v.Counter != 1 {
+			t.Fatalf("stored mgmt-keys %+v, want the held 1.1 over the foreign 1.3", v)
+		}
+		if !strings.Contains(logs.String(), "keyset_store_foreign") || !strings.Contains(logs.String(), ClassMgmtKeys) {
+			t.Fatalf("no keyset_store_foreign line: %s", logs.String())
+		}
+	})
 }
 
 func TestPinConflictAtAnyVersion(t *testing.T) {

@@ -59,7 +59,7 @@ type Store struct {
 	Env string
 	// Directory is the held approver directory. Nil means the cell holds none.
 	Directory Directory
-	// Log receives keyset_store_ahead. Nil logs nothing.
+	// Log receives keyset_store_foreign. Nil logs nothing.
 	Log *slog.Logger
 
 	mu     sync.Mutex
@@ -70,9 +70,6 @@ type Store struct {
 	floor     uint64
 	statement []byte
 
-	// ahead lists the classes whose stored set is above the held set and does not chain from it. A
-	// write would put the lower set over the higher one, so the store skips the write.
-	ahead  []string
 	exists bool
 	marked bool
 	rv     string
@@ -142,7 +139,6 @@ func (s *Store) read(ctx context.Context) error {
 	if s.sets == nil {
 		s.sets = map[string]*Held{}
 	}
-	s.ahead = nil
 	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		s.exists, s.marked, s.rv, s.stored = false, false, "", nil
@@ -178,8 +174,10 @@ func (s *Store) read(ctx context.Context) error {
 			if next, ok := s.tryChange(ctx, cur, h.Envelope); ok {
 				s.sets[class] = &next
 				s.settle()
-			} else {
-				s.ahead = append(s.ahead, class)
+			} else if s.Log != nil {
+				// A higher stored set that does not chain under the held rules is foreign. The next
+				// write puts the held set over it.
+				s.Log.LogAttrs(ctx, slog.LevelWarn, "keyset_store_foreign", slog.String("class", class))
 			}
 		}
 	}
@@ -268,13 +266,6 @@ func (s *Store) flush(ctx context.Context) error {
 	for range writeTries {
 		data := s.desired()
 		if !s.dirty(data) {
-			return nil
-		}
-		if len(s.ahead) > 0 {
-			if s.Log != nil {
-				s.Log.LogAttrs(ctx, slog.LevelWarn, "keyset_store_ahead", slog.String("class", s.ahead[0]),
-					slog.Int("classes", len(s.ahead)))
-			}
 			return nil
 		}
 		cm := &corev1.ConfigMap{

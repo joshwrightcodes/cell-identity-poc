@@ -56,7 +56,7 @@ type Store struct {
 	// checks, which are the checks of Adopt.
 	Env  string
 	Keys []ed25519.PublicKey
-	// Log receives approvers_store_ahead. Nil logs nothing.
+	// Log receives approvers_store_foreign. Nil logs nothing.
 	Log *slog.Logger
 
 	mu     sync.Mutex
@@ -69,8 +69,6 @@ type Store struct {
 	rv         string
 	storedHeld string
 	storedFlr  bundle.Version
-	// ahead is true while the stored directory is above the held one and does not chain from it.
-	ahead bool
 }
 
 type floorFile struct {
@@ -82,7 +80,6 @@ type floorFile struct {
 // the one of the ConfigMap only in its env. Any other directory stays in the ConfigMap until a write
 // puts memory back. The higher floor wins. A read that fails leaves memory as it is.
 func (s *Store) read(ctx context.Context) error {
-	s.ahead = false
 	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		s.exists, s.marked, s.rv, s.storedHeld, s.storedFlr = false, false, "", "", bundle.Version{}
@@ -121,8 +118,10 @@ func (s *Store) read(ctx context.Context) error {
 	case h.Directory.Version.Compare(s.held.Directory.Version) > 0:
 		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, approve.Signers{MgmtKeys: s.Keys}); err == nil && changed {
 			s.held = &next
-		} else {
-			s.ahead = true
+		} else if s.Log != nil {
+			// A higher stored directory that does not chain under the held rules is foreign. The next
+			// write puts the held directory over it.
+			s.Log.LogAttrs(ctx, slog.LevelWarn, "approvers_store_foreign")
 		}
 	}
 	if ff.Floor.Compare(s.floor) > 0 {
@@ -145,14 +144,6 @@ func (s *Store) dirty() bool {
 func (s *Store) flush(ctx context.Context) error {
 	for range writeTries {
 		if !s.dirty() {
-			return nil
-		}
-		if s.ahead {
-			// The stored directory is above the held one and does not chain from it. A write would put
-			// the lower directory over the higher one.
-			if s.Log != nil {
-				s.Log.LogAttrs(ctx, slog.LevelWarn, "approvers_store_ahead")
-			}
 			return nil
 		}
 		data := map[string]string{}

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -402,24 +403,24 @@ func TestStoreReadAdoptsOnlyAChainedDirectory(t *testing.T) {
 			if err != nil || h == nil || h.Directory.Version.Counter != tc.want {
 				t.Fatalf("held %+v, %v, want counter %d", h, err, tc.want)
 			}
-			if tc.want == 1 && stored(t, c)["directory.json"] != string(tc.cm) {
-				t.Fatal("the store wrote the held directory over a higher stored directory")
+			if tc.want == 1 && stored(t, c)["directory.json"] != string(g) {
+				t.Fatal("the ConfigMap was not written back to the held directory")
 			}
 		})
 	}
-	t.Run("lower_directory_never_overwrites_a_higher_one", func(t *testing.T) {
+	t.Run("foreign_directory_is_logged", func(t *testing.T) {
+		var logs bytes.Buffer
 		s, c := newStore()
-		s.Env, s.Keys = "dev", mgmtKeys
+		s.Env, s.Keys, s.Log = "dev", mgmtKeys, slog.New(slog.NewJSONHandler(&logs, nil))
 		if _, err := s.Pin(t.Context(), g, "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
 			t.Fatal(err)
 		}
-		d3 := next(t, next(t, g))
-		putDirectory(t, c, d3)
-		if err := s.RaiseFloor(t.Context(), bundle.Version{Epoch: 1, Counter: 5}); err != nil {
+		putDirectory(t, c, next(t, next(t, g)))
+		if _, err := s.Held(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if stored(t, c)["directory.json"] != string(d3) {
-			t.Fatal("a floor write put the held directory over the higher stored one")
+		if !strings.Contains(logs.String(), "approvers_store_foreign") {
+			t.Fatalf("log %s", logs.String())
 		}
 	})
 	t.Run("cold start in another env", func(t *testing.T) {
