@@ -87,12 +87,16 @@ type BindRefusal struct {
 // that RecordOld last rose. Records holds the record revision that the gateway has for each cell,
 // and KeyHints holds the hints from the hellos that it refused.
 type GatewayStatus struct {
-	Epoch           uint64                   `json:"epoch"`
-	SyncedAt        time.Time                `json:"syncedAt"`
-	OldestOutboxAt  time.Time                `json:"oldestOutboxAt"`
-	EpochChangedAt  time.Time                `json:"epochChangedAt"`
-	DroppedAt       time.Time                `json:"droppedAt"`
-	RecordOldAt     time.Time                `json:"recordOldAt"`
+	Epoch          uint64    `json:"epoch"`
+	SyncedAt       time.Time `json:"syncedAt"`
+	OldestOutboxAt time.Time `json:"oldestOutboxAt"`
+	EpochChangedAt time.Time `json:"epochChangedAt"`
+	DroppedAt      time.Time `json:"droppedAt"`
+	RecordOldAt    time.Time `json:"recordOldAt"`
+	// Restoring is true while the gateway runs on a restored store and has no accepted envd sync.
+	Restoring bool `json:"restoring"`
+	// RestoredAt is the time of the last open of a restored store, or zero.
+	RestoredAt      time.Time                `json:"restoredAt"`
 	OutboxItems     int                      `json:"outboxItems"`
 	Dropped         uint64                   `json:"dropped"`
 	RecordOld       uint64                   `json:"recordOld"`

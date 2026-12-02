@@ -221,6 +221,12 @@ func (h *envdHandler) sync(w http.ResponseWriter, r *http.Request) {
 		h.storeFailed(ctx, w, "mark_synced", err)
 		return
 	}
+	if r, ended, err := h.st.EndRestoring(ctx); err != nil {
+		h.storeFailed(ctx, w, "end_restoring", err)
+		return
+	} else if ended {
+		h.log.InfoContext(ctx, "queue_restored", "oldEpoch", r.OldEpoch, "newEpoch", r.NewEpoch, "revocations", r.Revocations)
+	}
 	items, err := h.st.Peek(ctx, peekItems, peekBytes)
 	if err != nil {
 		h.storeFailed(ctx, w, "peek", err)

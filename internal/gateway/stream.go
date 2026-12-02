@@ -357,6 +357,10 @@ func (h *StreamHandler) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if h.st.Restoring() {
+		refuse(gwapi.ReasonRestoring)
+		return
+	}
 	claims, err := proof.Verify(rec, hello.Token, proof.HelloAudience(cell, binding), h.cfg.Subject, h.cfg.Now())
 	if err != nil {
 		var pe *proof.Error

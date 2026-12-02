@@ -23,7 +23,7 @@ const (
 	ctlTimeout     = 60 * time.Second
 	maxCtlResponse = 16 << 20
 	maxCtlInput    = 1 << 20
-	ctlUsage       = "usage: cellgw ctl [--socket <path>] status | queue --cell <c> | enqueue --cell <c> [--replay] | inject | outbox"
+	ctlUsage       = "usage: cellgw ctl [--socket <path>] status | queue --cell <c> | enqueue --cell <c> [--replay] | inject | outbox | backup | backups"
 )
 
 // euid is replaced by tests.
@@ -125,6 +125,10 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 		if *replay {
 			path += "&replay=1"
 		}
+	case "backup":
+		method, path = http.MethodPost, "/backup"
+	case "backups":
+		method, path = http.MethodGet, "/backups"
 	case "inject":
 		method, path, input = http.MethodPost, "/inject", true
 	default:

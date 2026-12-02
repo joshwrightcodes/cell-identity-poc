@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/gwapi"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
@@ -148,6 +149,8 @@ func NewAdminHandler(st *Store, status func() any) http.Handler {
 	h.mux.HandleFunc("POST /enqueue", h.enqueue)
 	h.mux.HandleFunc("POST /inject", h.inject)
 	h.mux.HandleFunc("GET /outbox", h.outbox)
+	h.mux.HandleFunc("POST /backup", h.backup)
+	h.mux.HandleFunc("GET /backups", h.backups)
 	return h.mux
 }
 
@@ -267,4 +270,25 @@ func (h *adminHandler) outbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": rows})
+}
+
+func (h *adminHandler) backup(w http.ResponseWriter, r *http.Request) {
+	name, n, err := h.st.Backup(r.Context(), h.st.Dir(), time.Now())
+	switch {
+	case errors.Is(err, ErrNoSpace):
+		adminFail(w, http.StatusInsufficientStorage, ReasonNoSpace, err.Error())
+	case err != nil:
+		adminFail(w, http.StatusInternalServerError, "", err.Error())
+	default:
+		writeJSON(w, http.StatusOK, mgmtapi.BackupResult{Name: name, Bytes: n})
+	}
+}
+
+func (h *adminHandler) backups(w http.ResponseWriter, _ *http.Request) {
+	list, err := Backups(h.st.Dir())
+	if err != nil {
+		adminFail(w, http.StatusInternalServerError, "", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }

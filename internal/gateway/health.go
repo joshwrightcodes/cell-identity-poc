@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"time"
 
@@ -33,7 +34,8 @@ func NewHealthHandler(st *Store, svidReady func() bool) http.Handler {
 }
 
 // RegisterGauges registers cellgw.queue.depth and cellgw.streams (attribute cell) and
-// cellgw.outbox.items, and cellgw.revocations.overlay. streams may be nil.
+// cellgw.outbox.items, cellgw.revocations.overlay, cellgw.queue.epoch and cellgw.queue.restores.
+// streams may be nil.
 func RegisterGauges(m metric.Meter, st *Store, streams func() map[string]int) error {
 	depth, err := m.Int64ObservableGauge("cellgw.queue.depth", metric.WithDescription("Operations queued, by cell"))
 	if err != nil {
@@ -51,6 +53,14 @@ func RegisterGauges(m metric.Meter, st *Store, streams func() map[string]int) er
 	if err != nil {
 		return err
 	}
+	epoch, err := m.Int64ObservableGauge("cellgw.queue.epoch", metric.WithDescription("Fence epoch of the queue store"))
+	if err != nil {
+		return err
+	}
+	restores, err := m.Int64ObservableCounter("cellgw.queue.restores", metric.WithDescription("Opens of the queue store as a restored copy"))
+	if err != nil {
+		return err
+	}
 	_, err = m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
 		ctx, cancel := context.WithTimeout(ctx, healthTimeout)
 		defer cancel()
@@ -63,12 +73,14 @@ func RegisterGauges(m metric.Meter, st *Store, streams func() map[string]int) er
 		}
 		o.ObserveInt64(outbox, int64(stats.OutboxItems))
 		o.ObserveInt64(overlay, int64(st.OverlayCount()))
+		o.ObserveInt64(epoch, int64(min(st.Epoch(), math.MaxInt64))) //nolint:gosec // bounded above
+		o.ObserveInt64(restores, st.Restores())
 		if streams != nil {
 			for cell, n := range streams() {
 				o.ObserveInt64(open, int64(n), metric.WithAttributes(cellAttr(cell)))
 			}
 		}
 		return nil
-	}, depth, open, outbox, overlay)
+	}, depth, open, outbox, overlay, epoch, restores)
 	return err
 }
