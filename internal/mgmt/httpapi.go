@@ -282,7 +282,9 @@ func NewAdminHandler(p *Plane, publish func(context.Context, ed25519.PublicKey) 
 	mux.HandleFunc("GET /status", h.status)
 	mux.HandleFunc("GET /records", h.records)
 	mux.HandleFunc("GET /pubkey", h.pubkey)
+	mux.HandleFunc("GET /keys/held", h.keysHeld)
 	mux.HandleFunc("GET /keys/{cell}", h.keys)
+	mux.HandleFunc("POST /keys/{cell}/approve/{id}", h.keysApprove)
 	mux.HandleFunc("POST /keycheck/{cell}", h.keycheck)
 	mux.HandleFunc("POST /restore/{revision}", h.restore)
 	mux.HandleFunc("POST /revoke/{cell}", h.revoke)
@@ -421,6 +423,29 @@ func (h *adminHandler) keys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, keys)
+}
+
+func (h *adminHandler) keysHeld(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.p.HeldKeys())
+}
+
+// keysApprove takes one signature over the key-change statement of the cell.
+func (h *adminHandler) keysApprove(w http.ResponseWriter, r *http.Request) {
+	body, ok := keysetsBody(w, r)
+	if !ok {
+		return
+	}
+	var req mgmtapi.KeysApprove
+	if record.DecodeStrict(body, &req) != nil {
+		badRequest(w, "body_invalid")
+		return
+	}
+	cell := r.PathValue("cell")
+	if err := h.p.ApproveKeys(r.Context(), cell, r.PathValue("id"), req.Signature); err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"cell": cell, "result": string(CheckKeysUpdated)})
 }
 
 func (h *adminHandler) keycheck(w http.ResponseWriter, r *http.Request) {

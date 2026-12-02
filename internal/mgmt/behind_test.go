@@ -1,6 +1,7 @@
 package mgmt
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -49,6 +50,9 @@ func (k *ksRig) signPaths() map[string]func() error {
 		"keyset": func() error {
 			_, err := k.plane.ProposeKeyset(ctx, keyset.Set{Class: keyset.ClassRecovery}, keyset.Quorum, false)
 			return err
+		},
+		"approve_keys": func() error {
+			return k.plane.ApproveKeys(ctx, cell1, "approver-a", make([]byte, ed25519.SignatureSize))
 		},
 		"serve_keyset": func() error { return k.plane.ServeKeyset(ctx, keyset.ClassRecovery, []byte(`{}`)) },
 	}

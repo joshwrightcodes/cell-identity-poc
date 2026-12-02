@@ -112,6 +112,9 @@ func (p *Plane) judge(t *txn, cell string, cs *CellState, keys mgmtapi.ClusterKe
 			cs.CheckedAt, cs.LastCheck = fetchedAt, string(res)
 			t.dirty = true
 		}
+		if res != CheckKeysHeld {
+			t.dropHeld(cell)
+		}
 		return res, nil
 	}
 	if keys.Issuer != cs.Issuer {
@@ -120,7 +123,7 @@ func (p *Plane) judge(t *txn, cell string, cs *CellState, keys mgmtapi.ClusterKe
 	fresh := parseKeys(keys.JWKS)
 	d := diffKeys(parseKeys(cs.JWKS), fresh)
 	switch {
-	case len(fresh) == 0 || len(fresh) > maxKeys || d.common == 0 || d.added > maxNewKeys:
+	case len(fresh) == 0 || len(fresh) > maxKeys || d.common == 0:
 		return settle(CheckKeysUntrusted)
 	case d.added == 0 && d.removed == 0:
 		return settle(CheckUnchanged)
@@ -128,6 +131,10 @@ func (p *Plane) judge(t *txn, cell string, cs *CellState, keys mgmtapi.ClusterKe
 	jwks, err := encodeKeys(fresh)
 	if err != nil {
 		return settle(CheckKeysUntrusted)
+	}
+	if d.added > maxNewKeys {
+		t.holdKeys(cell, parseKeys(cs.JWKS), fresh, jwks, fetchedAt)
+		return settle(CheckKeysHeld)
 	}
 	if p.gapActive(cs, t.now) {
 		return CheckRateLimited, nil
@@ -217,6 +224,7 @@ const (
 	CheckUnchanged         CheckResult = "unchanged"
 	CheckKeysUpdated       CheckResult = "keys_updated"
 	CheckKeysUntrusted     CheckResult = "keys_untrusted"
+	CheckKeysHeld          CheckResult = "keys_held"
 	CheckIssuerUntrusted   CheckResult = "issuer_untrusted"
 	CheckIssuerUnavailable CheckResult = "issuer_unavailable"
 	CheckNotBound          CheckResult = "not_bound"

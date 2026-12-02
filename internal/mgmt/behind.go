@@ -187,7 +187,7 @@ func (p *Plane) Behind() mgmtapi.MarksView {
 // which are the ways out of a state that is behind.
 func (t *txn) guard() error {
 	if t.p.blocked.Load() {
-		return refuse(mgmtapi.ReasonKeysHeld, "")
+		return refuse(mgmtapi.ReasonSigningKeyNotInSet, "")
 	}
 	if t.exempt || !t.p.ready.Load() {
 		return nil
@@ -238,7 +238,7 @@ func (p *Plane) reportsSeen(st *State) error {
 // guardNow is the guard for a path that must refuse before it changes anything.
 func (p *Plane) guardNow() error {
 	if p.blocked.Load() {
-		return refuse(mgmtapi.ReasonKeysHeld, "")
+		return refuse(mgmtapi.ReasonSigningKeyNotInSet, "")
 	}
 	if !p.ready.Load() {
 		return nil

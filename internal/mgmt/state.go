@@ -130,6 +130,8 @@ type State struct {
 	// EpochForced is the bundle that ServeEpoch signed. The plane serves it in place of the newest
 	// revision, and the next signed revision ends it. It changes no held state and no mark.
 	EpochForced *Signed `json:"epochForced,omitempty"`
+	// HeldKeys holds, by cell, the cluster keys that a key check held for an approver.
+	HeldKeys map[string]*HeldKeysState `json:"heldKeys,omitempty"`
 }
 
 // KeysetState is the key set chain of one class. Envelopes holds the adopted envelopes, oldest
@@ -212,6 +214,14 @@ func (s *State) clone() *State {
 		}
 	}
 	c.KeySets = maps.Clone(s.KeySets)
+	if s.HeldKeys != nil {
+		c.HeldKeys = make(map[string]*HeldKeysState, len(s.HeldKeys))
+		for k, v := range s.HeldKeys {
+			h := *v
+			h.Kids = slices.Clone(v.Kids)
+			c.HeldKeys[k] = &h
+		}
+	}
 	if s.Requests != nil {
 		c.Requests = make(map[string]*Request, len(s.Requests))
 		for k, v := range s.Requests {

@@ -35,7 +35,7 @@ const (
 	maxApproversInput = 32 << 10
 	// maxKeysetsInput matches the body limit of the admin socket for a key set route.
 	maxKeysetsInput = 256 << 10
-	ctlUsage        = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--author <a>] [--raise-floor] [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | bundle pending --target <t> | bundle approve --target <t> --id <id> [--no-check] (the signature as base64 on standard input) | bundle serve --target <t> [--force] [--envelope -] (an attestation on standard input with --envelope) | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input) | keysets get | keysets init|restore (JSON on standard input) | keysets propose --class <c> [--planned|--emergency] (the set as JSON on standard input) | keysets sign --class <c> --id <id> (the signature as base64 on standard input) | keysets serve --class <c> --force (an envelope on standard input) | epoch get | epoch propose --epoch <n> | epoch sign --id <id> (the signature as base64 on standard input) | epoch serve --force (a statement on standard input) | backup | backups"
+	ctlUsage        = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | held | approve-keys --cell <c> --id <id> (the signature as base64 on standard input) | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--author <a>] [--raise-floor] [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | bundle pending --target <t> | bundle approve --target <t> --id <id> [--no-check] (the signature as base64 on standard input) | bundle serve --target <t> [--force] [--envelope -] (an attestation on standard input with --envelope) | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input) | keysets get | keysets init|restore (JSON on standard input) | keysets propose --class <c> [--planned|--emergency] (the set as JSON on standard input) | keysets sign --class <c> --id <id> (the signature as base64 on standard input) | keysets serve --class <c> --force (an envelope on standard input) | epoch get | epoch propose --epoch <n> | epoch sign --id <id> (the signature as base64 on standard input) | epoch serve --force (a statement on standard input) | backup | backups"
 )
 
 // Hooks that tests replace.
@@ -238,6 +238,33 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 			return exitConfig
 		}
 		method, path = http.MethodGet, "/keys/"+url.PathEscape(cell)
+	case "held":
+		method, path = http.MethodGet, "/keys/held"
+	case "approve-keys":
+		if cell == "" || *id == "" {
+			cli.Fail(stdout, name, errors.New("approve-keys needs --cell and --id"))
+			return exitConfig
+		}
+		if stdin == nil {
+			cli.Fail(stdout, name, errors.New("approve-keys needs the signature as standard base64 on standard input"))
+			return exitConfig
+		}
+		b, err := io.ReadAll(io.LimitReader(stdin, maxKeysetsInput+1))
+		if err != nil || len(b) > maxKeysetsInput {
+			cli.Fail(stdout, name, errors.New("approve-keys needs the signature as standard base64 on standard input"))
+			return exitConfig
+		}
+		sig, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(b)))
+		if err != nil || len(sig) == 0 {
+			cli.Fail(stdout, name, errors.New("approve-keys needs the signature as standard base64 on standard input"))
+			return exitConfig
+		}
+		req, err := json.Marshal(mgmtapi.KeysApprove{Signature: sig})
+		if err != nil {
+			cli.Fail(stdout, name, err)
+			return exitConfig
+		}
+		method, path, body = http.MethodPost, "/keys/"+url.PathEscape(cell)+"/approve/"+url.PathEscape(*id), bytes.NewReader(req)
 	case "keycheck":
 		if cell == "" {
 			cli.Fail(stdout, name, errors.New("keycheck needs --cell"))
@@ -391,6 +418,8 @@ func flagApplies(command, opSub, flagName string) bool {
 		return flagName == "cell"
 	case "restore":
 		return flagName == "revision"
+	case "approve-keys":
+		return flagName == "cell" || flagName == "id"
 	case "rotate-key":
 		return flagName == "stage" || flagName == "commit" || flagName == "emergency"
 	case "portal":

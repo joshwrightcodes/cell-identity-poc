@@ -825,7 +825,7 @@ func TestKeyCheck(t *testing.T) {
 		{"all_removed", cell1, func(r *rig) { r.keys.set(cell1, "https://dev-cell-1.test") }, CheckKeysUntrusted, []string{"kid-1", "kid-2"}},
 		{"three_added", cell1, func(r *rig) {
 			r.keys.set(cell1, "https://dev-cell-1.test", same(r), newSigner(t, "a"), newSigner(t, "b"), newSigner(t, "c"))
-		}, CheckKeysUntrusted, []string{"kid-1", "kid-2"}},
+		}, CheckKeysHeld, []string{"kid-1", "kid-2"}},
 		{"issuer_changed", cell1, func(r *rig) {
 			r.keys.set(cell1, "https://other.test", same(r))
 		}, CheckIssuerUntrusted, []string{"kid-1", "kid-2"}},

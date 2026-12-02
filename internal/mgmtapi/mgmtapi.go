@@ -227,12 +227,19 @@ type MarksView struct {
 	Marks  []Mark `json:"marks"`
 }
 
-// HeldKeysView is the cluster keys that the management plane holds for one cell.
+// HeldKeysView is the cluster keys that the management plane holds for one cell. Statement is the
+// key-change statement that a platform approver signs to release them.
 type HeldKeysView struct {
-	Cell       string    `json:"cell"`
-	JWKSSHA256 string    `json:"jwksSHA256"`
-	Added      time.Time `json:"added"`
-	FetchedAt  time.Time `json:"fetchedAt"`
+	Cell       string          `json:"cell"`
+	JWKSSHA256 string          `json:"jwksSHA256"`
+	Added      time.Time       `json:"added"`
+	FetchedAt  time.Time       `json:"fetchedAt"`
+	Statement  json.RawMessage `json:"statement,omitempty"`
+}
+
+// KeysApprove is the body of the held keys approve call: one signature over the statement.
+type KeysApprove struct {
+	Signature []byte `json:"signature"`
 }
 
 // BackupResult names the state backup that the management plane wrote and gives its size.

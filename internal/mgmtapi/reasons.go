@@ -55,6 +55,8 @@ const (
 	ReasonStateBehind     = "state_behind"
 	ReasonQuorum          = "quorum"
 	ReasonKeysHeld        = "keys_held"
+	// ReasonSigningKeyNotInSet means the plane signs nothing, because no key of the held mgmt-keys set is readable.
+	ReasonSigningKeyNotInSet = "signing_key_not_in_set"
 )
 
 // The values of ItemOutcome.Outcome. The reason of an item outcome reuses the detail reasons above.

@@ -387,7 +387,7 @@ func TestCrashInEmergencySwitchKeepsKeyInSet(t *testing.T) {
 			t.Fatal(err)
 		}
 		k.restart(nil)
-		if got := k.status().Reason; got != mgmtapi.ReasonKeysHeld {
+		if got := k.status().Reason; got != mgmtapi.ReasonSigningKeyNotInSet {
 			t.Fatalf("status reason %q", got)
 		}
 		if k.logs.count("signing_key_not_in_set") == 0 {
@@ -396,7 +396,7 @@ func TestCrashInEmergencySwitchKeepsKeyInSet(t *testing.T) {
 		if k.status().Signed != signed {
 			t.Fatal("a plane that holds no key of the set signed")
 		}
-		if _, err := k.plane.StageKey(t.Context()); ReasonOf(err) != mgmtapi.ReasonKeysHeld {
+		if _, err := k.plane.StageKey(t.Context()); ReasonOf(err) != mgmtapi.ReasonSigningKeyNotInSet {
 			t.Fatalf("stage: %v", err)
 		}
 	})

@@ -245,7 +245,7 @@ func NewPlane(cfg Config) (*Plane, error) {
 		}
 		if !ok {
 			p.blocked.Store(true)
-			cfg.Log.Error("signing_key_not_in_set", "reason", mgmtapi.ReasonKeysHeld)
+			cfg.Log.Error("signing_key_not_in_set", "reason", mgmtapi.ReasonSigningKeyNotInSet)
 			p.snap.Store(&snapshot{st: st, pub: key.Public().(ed25519.PublicKey)})
 			p.ready.Store(true)
 			return p, nil

@@ -65,7 +65,7 @@ type Status struct {
 	DroppedAt      time.Time              `json:"droppedAt,omitzero"`
 	EpochChangedAt time.Time              `json:"epochChangedAt,omitzero"`
 	StagedKey      string                 `json:"stagedKey,omitempty"`
-	// Reason is keys_held while the plane signs nothing, because the held mgmt-keys set holds no key that it can read.
+	// Reason is signing_key_not_in_set while the plane signs nothing, because the held mgmt-keys set holds no key that it can read.
 	Reason string `json:"reason,omitempty"`
 
 	// PlaneBundle is the last served set of the control plane, and PlaneBundleStatus the bundle state
@@ -345,7 +345,7 @@ func (p *Plane) Status() Status {
 		StagedKey: st.StagedKeySHA256,
 	}
 	if p.blocked.Load() {
-		s.Reason = mgmtapi.ReasonKeysHeld
+		s.Reason = mgmtapi.ReasonSigningKeyNotInSet
 	}
 	if a := st.Approvers; a != nil {
 		s.Approvers, s.ApproversAdoptedAt = a.Version, a.AdoptedAt

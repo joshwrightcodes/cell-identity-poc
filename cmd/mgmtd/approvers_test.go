@@ -215,3 +215,25 @@ func TestServeApproversConfigMapFlag(t *testing.T) {
 		t.Fatalf("flag absent: %+v %v", cfg, err)
 	}
 }
+
+func TestCtlHeldKeys(t *testing.T) {
+	ctl, _ := bundleCtl(t)
+	code, out := ctl("", "held")
+	if code != 0 || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("held: exit %d output %q", code, out)
+	}
+	for name, args := range map[string][]string{
+		"no_cell": {"approve-keys", "--id", "approver-a"}, "no_id": {"approve-keys", "--cell", "c"},
+		"held_flag": {"held", "--cell", "c"},
+	} {
+		if code, out := ctl("QQ==", args...); code != 2 {
+			t.Errorf("%s: exit %d output %q", name, code, out)
+		}
+	}
+	if code, out := ctl("not base64", "approve-keys", "--cell", "dev-cell-1", "--id", "approver-a"); code != 2 {
+		t.Errorf("bad signature: exit %d output %q", code, out)
+	}
+	if code, out := ctl("QQ==", "approve-keys", "--cell", "dev-cell-1", "--id", "approver-a"); code != 1 || jsonLines(t, out)[0]["reason"] != "payload_invalid" {
+		t.Errorf("short signature: exit %d output %q", code, out)
+	}
+}
