@@ -398,6 +398,17 @@ func (p *Plane) proposeIn(t *txn, next keyset.Set, mode keyset.Mode, emergency b
 			return refuse(mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
 		}
 	}
+	if next.Class == keyset.ClassMgmtKeys {
+		own := []ed25519.PublicKey{t.key.Public().(ed25519.PublicKey)}
+		if staged, ok := p.stagedKey(t.st); ok {
+			own = append(own, staged.Public().(ed25519.PublicKey))
+		}
+		if !slices.ContainsFunc(keyset.MgmtKeys(keyset.Held{Set: next}), func(k ed25519.PublicKey) bool {
+			return slices.ContainsFunc(own, func(o ed25519.PublicKey) bool { return o.Equal(k) })
+		}) {
+			return refuse(mgmtapi.ReasonKeysetInvalid, detailDropsSigningKey)
+		}
+	}
 	if !emergency {
 		if names := unackedNames(p.ackSet(t.st, next.Class), cur.Set.Version); len(names) > 0 {
 			return refuse(mgmtapi.ReasonNotAcknowledged, strings.Join(names, ","))
@@ -566,7 +577,7 @@ func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (m
 				t.putKeyset(h)
 				if next, ok := p.stagedKeyOf(t, h); ok {
 					switched = true
-					return p.switchKey(t, next, true)
+					return p.switchKeyDeferred(t, next)
 				}
 				return t.signAllKeysets()
 			case err == nil:
@@ -591,6 +602,9 @@ func (p *Plane) SignKeyset(ctx context.Context, class, id string, sig []byte) (m
 		if switched {
 			p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch, "keyset", versionLabel(adopted.Set.Version))
 			p.notifyApprovers()
+			if p.cfg.OnSigningKey != nil {
+				p.cfg.OnSigningKey()
+			}
 		}
 		p.notifyKeysets()
 	}

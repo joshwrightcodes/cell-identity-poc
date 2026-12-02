@@ -131,7 +131,7 @@ func TestRotateKeepsEpoch(t *testing.T) {
 }
 
 func TestSigningKeyChangedKeepsEpoch(t *testing.T) {
-	k := ksBound(t)
+	k := ksRecoveryOnly(t)
 	k.bump(t, 3)
 	k.release()
 	signed := k.status().Signed

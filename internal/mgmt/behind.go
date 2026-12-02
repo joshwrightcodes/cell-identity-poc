@@ -186,6 +186,9 @@ func (p *Plane) Behind() mgmtapi.MarksView {
 // through during NewPlane and for a change that sets exempt: the epoch calls and the restores,
 // which are the ways out of a state that is behind.
 func (t *txn) guard() error {
+	if t.p.blocked.Load() {
+		return refuse(mgmtapi.ReasonKeysHeld, "")
+	}
 	if t.exempt || !t.p.ready.Load() {
 		return nil
 	}
@@ -228,6 +231,20 @@ func (p *Plane) reportsSeen(st *State) error {
 	}
 	if missing {
 		return refuse(mgmtapi.ReasonStateBehind, markFirstReport)
+	}
+	return nil
+}
+
+// guardNow is the guard for a path that must refuse before it changes anything.
+func (p *Plane) guardNow() error {
+	if p.blocked.Load() {
+		return refuse(mgmtapi.ReasonKeysHeld, "")
+	}
+	if !p.ready.Load() {
+		return nil
+	}
+	if v, first := viewOf(p.marks(p.snap.Load().st)); v.Behind {
+		return refuse(mgmtapi.ReasonStateBehind, first)
 	}
 	return nil
 }

@@ -272,8 +272,10 @@ const publishTimeout = 30 * time.Second
 // NewAdminHandler serves the commands of `mgmtd ctl` on the local admin socket. The commands that
 // change keys or records take the query expect-seq, and then run only while the state version is
 // that number. POST /rotate-key calls publish before it answers: with the staged key for stage=1,
-// and with the new signing key for commit=1 and for a rotation with no query (the emergency
-// rotation, which needs no stage and moves any staged key aside).
+// and with the new signing key for commit=1. A rotation with no query is the emergency rotation. It
+// needs no stage and moves any staged key aside. With no mgmt-keys set held it publishes the new
+// signing key. With a set held it stages a new key and proposes the quorum set that holds it alone,
+// and Config.OnSigningKey wakes the publisher when the quorum adopts the set.
 func NewAdminHandler(p *Plane, publish func(context.Context, ed25519.PublicKey) error) http.Handler {
 	h := &adminHandler{p: p, publish: publish}
 	mux := http.NewServeMux()

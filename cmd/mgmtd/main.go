@@ -447,7 +447,13 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		keysets = newKeysetsPublisher()
 		pcfg.OnKeysets = keysets.set
 	}
-	plane, err := mgmt.NewPlane(pcfg)
+	var plane *mgmt.Plane
+	publisher := newKeyPublisher(func() ed25519.PublicKey { return plane.PublicKey() }, func(ctx context.Context, pub ed25519.PublicKey) error {
+		next, _ := plane.StagedPublicKey()
+		return PublishPublicKey(ctx, kube, cfg.cmNamespace, cfg.cmName, pub, next)
+	})
+	pcfg.OnSigningKey = publisher.wake
+	plane, err = mgmt.NewPlane(pcfg)
 	if err != nil {
 		return fmt.Errorf("start the plane: %w", err)
 	}
@@ -470,10 +476,6 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		return fmt.Errorf("api listener: %w", err)
 	}
 
-	publisher := newKeyPublisher(plane.PublicKey, func(ctx context.Context, pub ed25519.PublicKey) error {
-		next, _ := plane.StagedPublicKey()
-		return PublishPublicKey(ctx, kube, cfg.cmNamespace, cfg.cmName, pub, next)
-	})
 	adminLn, err := listenAdmin(cfg.adminSocket)
 	if err != nil {
 		_ = apiRaw.Close()

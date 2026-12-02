@@ -170,6 +170,14 @@ func (p *keyPublisher) publish(ctx context.Context, _ ed25519.PublicKey) error {
 	return p.write(ctx, p.current())
 }
 
+// wake asks the background loop to publish the current key at once.
+func (p *keyPublisher) wake() {
+	select {
+	case p.nudge <- struct{}{}:
+	default:
+	}
+}
+
 // adminPublish is publish for the admin handler. A failure wakes the background loop.
 func (p *keyPublisher) adminPublish(ctx context.Context, pub ed25519.PublicKey) error {
 	err := p.publish(ctx, pub)

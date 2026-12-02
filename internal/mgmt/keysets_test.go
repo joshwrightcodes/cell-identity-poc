@@ -434,7 +434,7 @@ func TestSignKeysetAdoptsAtRule(t *testing.T) {
 		k := r.initKeysets(t)
 		r.ackAll(acked)
 		_, next, _ := ed25519.GenerateKey(rand.Reader)
-		set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, next.Public().(ed25519.PublicKey))
+		set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, r.pubOfPlane(), next.Public().(ed25519.PublicKey))
 		view, err := r.plane.ProposeKeyset(t.Context(), set, keyset.Quorum, false)
 		if err != nil {
 			t.Fatal(err)
@@ -756,7 +756,7 @@ func TestRecordsCarryUnackedChain(t *testing.T) {
 		k := r.initKeysets(t)
 		r.ack(cell1, map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1)})
 		_, n, _ := ed25519.GenerateKey(rand.Reader)
-		set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, n.Public().(ed25519.PublicKey))
+		set := mgmtSet(ver(1, 2), heldOfSet(t, k.genM).PayloadSHA256, r.pubOfPlane(), n.Public().(ed25519.PublicKey))
 		view, err := r.plane.ProposeKeyset(t.Context(), set, keyset.Quorum, true)
 		if err != nil {
 			t.Fatal(err)
@@ -1312,20 +1312,11 @@ func TestProposePlannedNeedsHeldPlaneKey(t *testing.T) {
 	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1)})
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
 	cur := heldOfSet(t, k.genM)
-	// A change by the quorum removes the key of the plane from the held set.
-	view, err := r.plane.ProposeKeyset(t.Context(), mgmtSet(ver(1, 2), cur.PayloadSHA256, other.Public().(ed25519.PublicKey)), keyset.Quorum, true)
-	if err != nil {
-		t.Fatal(err)
+	// A change that drops the signing key is refused, whatever the mode.
+	for _, mode := range []keyset.Mode{keyset.Planned, keyset.Quorum} {
+		_, err := r.plane.ProposeKeyset(t.Context(), mgmtSet(ver(1, 2), cur.PayloadSHA256, other.Public().(ed25519.PublicKey)), mode, false)
+		wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, detailDropsSigningKey)
 	}
-	for _, s := range k.rec[:3] {
-		if _, err := r.plane.SignKeyset(t.Context(), keyset.ClassMgmtKeys, s.id, sigOf(t, view.Pending[keyset.ClassMgmtKeys], s.id, s.priv)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 2)})
-	held, _ := r.plane.snap.Load().st.heldKeyset(keyset.ClassMgmtKeys)
-	_, err = r.plane.ProposeKeyset(t.Context(), mgmtSet(ver(1, 3), held.PayloadSHA256, other.Public().(ed25519.PublicKey)), keyset.Planned, false)
-	wantKeyset(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailSigners)
 }
 
 func TestDirectorySignersHoldEveryMgmtKey(t *testing.T) {

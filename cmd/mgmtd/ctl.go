@@ -155,7 +155,7 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	revision := sub.String("revision", "", "revision counter or latest")
 	stage := sub.Bool("stage", false, "rotate-key: make the next signing key")
 	commit := sub.Bool("commit", false, "rotate-key: make the staged key the signing key")
-	emergency := sub.Bool("emergency", false, "rotate-key: rotate to a new key at once; keysets propose: skip the change gate for a change that the quorum signs")
+	emergency := sub.Bool("emergency", false, "rotate-key: stage a new key and propose the quorum set that holds it alone, or with no key set held rotate at once; keysets propose: skip the change gate for a change that the quorum signs")
 	line := sub.String("line", "", "op create, op sign: the line of a demo.append operation")
 	ttl := sub.String("ttl", "", "op create, op sign: the lifetime of the operation, for example 10m")
 	kind := sub.String("kind", "demo.append", "op create, op sign: the kind of the operation")
