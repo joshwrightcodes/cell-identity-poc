@@ -56,6 +56,8 @@ type Store struct {
 	ov      overlay
 	// path is the file of the database.
 	path string
+	// backupMu orders the choice of a backup name and the rename to it.
+	backupMu sync.Mutex
 
 	// restoring is true from the open of a restored copy until the first accepted envd sync.
 	restoring  atomic.Bool

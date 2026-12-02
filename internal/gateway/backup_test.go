@@ -435,3 +435,127 @@ func TestAdminBackup(t *testing.T) {
 func newRecorder() *httptest.ResponseRecorder { return httptest.NewRecorder() }
 
 func httpRequest(method, path string) *http.Request { return httptest.NewRequest(method, path, nil) }
+
+func TestBackupKeepsTheNewCopyWhenTheClockStepsBack(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	for range 3 {
+		f.clk.Advance(time.Hour)
+		if _, _, err := f.s.Backup(context.Background(), dir, f.clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name, _, err := f.s.Backup(context.Background(), dir, f.clk.Now().Add(-48*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+		t.Fatalf("the new backup is gone: %v", err)
+	}
+}
+
+func TestBackupsInOneInstantKeepDistinctNames(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	seen := map[string]bool{}
+	for range 3 {
+		name, _, err := f.s.Backup(context.Background(), dir, f.clk.Now())
+		if err != nil || seen[name] {
+			t.Fatalf("%q, %v", name, err)
+		}
+		seen[name] = true
+	}
+	if list, _ := Backups(dir); len(list) != 3 {
+		t.Fatalf("%v", list)
+	}
+}
+
+func TestBackupPrunesStaleCopiesInProgress(t *testing.T) {
+	f := newFixture(t)
+	dir := t.TempDir()
+	stale := filepath.Join(dir, StoreFileName+vacuumInfix+"old")
+	fresh := filepath.Join(dir, StoreFileName+vacuumInfix+"new")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	if err := os.Chtimes(stale, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	name, _, err := f.s.Backup(context.Background(), dir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("the stale copy stays: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("a recent copy was removed: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, name)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("backup mode %v, %v", fi, err)
+	}
+}
+
+func TestCheckBackupRunsQuickCheck(t *testing.T) {
+	f := newFixture(t)
+	for i := 1; i <= 20; i++ {
+		f.enqueue(i, cell1)
+	}
+	dir := t.TempDir()
+	name, _, err := f.s.Backup(context.Background(), dir, f.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := CheckBackup(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(path)
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Damage the last page, where a queue row lives.
+	junk := make([]byte, 2048)
+	for i := range junk {
+		junk[i] = 0xff
+	}
+	if _, err := file.WriteAt(junk, fi.Size()-int64(len(junk))); err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+	if err := CheckBackup(context.Background(), path); err == nil {
+		t.Fatal("a damaged copy passes the check")
+	}
+}
+
+func TestRestoringGateComesAfterTheCellChecks(t *testing.T) {
+	e := newGwEnv(t)
+	o := newOperator(t)
+	restoreEnv(t, e)
+	e.revoke(o, cell1)
+	_, addr := e.serveStream(StreamConfig{})
+	if f := e.open(addr, cell1, openOpts{}).expect(gwapi.TypeRefused); f.Reason != gwapi.ReasonCellRevoked {
+		t.Fatalf("revoked cell: %+v", f)
+	}
+	if f := e.open(addr, "dev-cell-9", openOpts{}).expect(gwapi.TypeRefused); f.Reason != gwapi.ReasonCellUnknown {
+		t.Fatalf("unknown cell: %+v", f)
+	}
+}
+
+func TestRefusedSyncLeavesTheStoreRestoring(t *testing.T) {
+	e := newGwEnv(t)
+	restoreEnv(t, e)
+	f := newEnvdFixture(t, e, envdSetup{})
+	req := e.syncRequest(nil, nil)
+	req.SpecEnvelope = []byte(`{"payload":"x"}`)
+	if code, _ := f.post(t, gwapi.SyncPath, req); code == http.StatusOK {
+		t.Fatal("a bad sync was accepted")
+	}
+	if !e.st.Restoring() {
+		t.Fatal("a refused sync ended the restoring state")
+	}
+}

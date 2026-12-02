@@ -36,6 +36,9 @@ const ReasonNoSpace = "no_space"
 // ErrNoSpace is the refusal of a backup when the volume has too little free space.
 var ErrNoSpace = errors.New("less than twice the store size is free")
 
+// vacuumInfix is between the store file name and the random suffix of a copy in progress.
+const vacuumInfix = ".vacuum-"
+
 // backupStamp is the layout of the time in a backup name. It sorts as text in time order.
 const backupStamp = "20060102T150405.000Z"
 
@@ -82,14 +85,24 @@ func (s *Store) Backup(ctx context.Context, dir string, now time.Time) (string, 
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return "", 0, err
 	}
-	tmp := filepath.Join(dir, StoreFileName+".vacuum-"+hex.EncodeToString(rnd[:]))
+	tmp := filepath.Join(dir, StoreFileName+vacuumInfix+hex.EncodeToString(rnd[:]))
 	defer func() { _ = os.Remove(tmp) }()
+	// SQLite accepts an empty file as the target. Creating it first fixes its mode at 0600.
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", 0, fmt.Errorf("create the copy: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return "", 0, err
+	}
 	if _, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, tmp); err != nil {
 		return "", 0, fmt.Errorf("vacuum into: %w", err)
 	}
 	if err := markCopy(ctx, tmp, s.storeID); err != nil {
 		return "", 0, err
 	}
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
 	stamp := now.UTC().Truncate(time.Millisecond)
 	var path string
 	for {
@@ -109,7 +122,7 @@ func (s *Store) Backup(ctx context.Context, dir string, now time.Time) (string, 
 	if err != nil {
 		return "", 0, err
 	}
-	if err := pruneBackups(dir, s.log.Error); err != nil {
+	if err := pruneBackups(dir, filepath.Base(path), now, s.log.Error); err != nil {
 		return "", 0, err
 	}
 	name := filepath.Base(path)
@@ -180,6 +193,10 @@ func CheckBackup(ctx context.Context, path string) error {
 	if version != SchemaVersion {
 		return fmt.Errorf("schema version %d is not supported, want %d", version, SchemaVersion)
 	}
+	var check string
+	if err := db.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&check); err != nil || check != "ok" {
+		return fmt.Errorf("the copy fails quick_check: %q, %v", check, err)
+	}
 	var from sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'backup_of'`).Scan(&from); err != nil || from.String == "" {
 		return errors.New("the file is not a backup: meta backup_of is not set")
@@ -203,14 +220,33 @@ func backupNames(dir string) ([]string, error) {
 	return names, nil
 }
 
-func pruneBackups(dir string, logErr func(string, ...any)) error {
+// pruneBackups removes the oldest backups above BackupKeep and the temporary copies that a crash
+// left more than an hour before now. It never removes the backup named keep.
+func pruneBackups(dir, keep string, now time.Time, logErr func(string, ...any)) error {
 	names, err := backupNames(dir)
 	if err != nil {
 		return err
 	}
 	for _, n := range names[:max(0, len(names)-BackupKeep)] {
+		if n == keep {
+			continue
+		}
 		if err := os.Remove(filepath.Join(dir, n)); err != nil {
 			logErr("backup_remove_failed", "name", n, "error", err.Error())
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("list copies: %w", err)
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), StoreFileName+vacuumInfix) {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > time.Hour {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				logErr("backup_remove_failed", "name", e.Name(), "error", err.Error())
+			}
 		}
 	}
 	return nil

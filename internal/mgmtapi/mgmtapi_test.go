@@ -196,7 +196,7 @@ func TestOpsWireNames(t *testing.T) {
 			MostClaimed: map[string]ClaimInfo{"c": {}}, Records: map[string]spec.Revision{"c": {}},
 			LastBindRefusal: map[string]BindRefusal{"c": {}}, KeyHints: []KeyHint{{Cell: "c"}}, StoreError: "x",
 		}, []string{
-			"epoch", "syncedAt", "oldestOutboxAt", "epochChangedAt", "droppedAt", "recordOldAt", "restoring", "restoredAt", "outboxItems",
+			"epoch", "syncedAt", "oldestOutboxAt", "epochChangedAt", "droppedAt", "recordOldAt", "outboxItems",
 			"dropped", "recordOld", "queued", "streams", "mostClaimed", "records", "lastBindRefusal", "keyHints", "storeError",
 		}},
 		{StatusReport{Applied: spec.Revision{Epoch: 1, Counter: 1}, KeyHints: []KeyHint{{Cell: "c", At: at}}, Gateway: &GatewayStatus{Epoch: 1}},

@@ -94,9 +94,9 @@ type GatewayStatus struct {
 	DroppedAt      time.Time `json:"droppedAt"`
 	RecordOldAt    time.Time `json:"recordOldAt"`
 	// Restoring is true while the gateway runs on a restored store and has no accepted envd sync.
-	Restoring bool `json:"restoring"`
+	Restoring bool `json:"restoring,omitempty"`
 	// RestoredAt is the time of the last open of a restored store, or zero.
-	RestoredAt      time.Time                `json:"restoredAt"`
+	RestoredAt      time.Time                `json:"restoredAt,omitzero"`
 	OutboxItems     int                      `json:"outboxItems"`
 	Dropped         uint64                   `json:"dropped"`
 	RecordOld       uint64                   `json:"recordOld"`
