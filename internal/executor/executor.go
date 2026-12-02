@@ -62,6 +62,9 @@ type Config struct {
 	// Keysets, when set, keeps the held key sets and the epoch. The record frame then adopts them
 	// before it verifies the record, and the record verifies under the held mgmt-keys keys.
 	Keysets *keyset.Store
+	// KeySource gives the keys that verify operations, read for each operation. Nil takes the held
+	// mgmt-keys keys of Keysets with Keys as the pin, or Keys alone while Keysets is nil.
+	KeySource bundleapply.KeySource
 	// Bundles, when set, writes the trust bundles of the cell after a record verifies.
 	Bundles *keyset.BundleWriter
 	// PinRoots are the roots of the trust bundle file, which the env-roots pin must equal.
@@ -110,6 +113,9 @@ func New(cfg Config) *Executor {
 	}
 	if cfg.Meter == nil {
 		cfg.Meter = metricnoop.NewMeterProvider().Meter("celld")
+	}
+	if cfg.KeySource == nil && cfg.Keysets != nil {
+		cfg.KeySource = &HeldKeys{Store: cfg.Keysets, Pin: cfg.Keys}
 	}
 	e := &Executor{cfg: cfg, renewEvery: renewEvery, margin: effectMargin, statusTimeout: statusReadTimeout}
 	if cfg.Bundle != nil {

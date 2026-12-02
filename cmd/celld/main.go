@@ -140,7 +140,9 @@ type options struct {
 	approvalNS, approvalName                                             string
 	keysetsPinDir, keysetNS, keysetName                                  string
 	bundleTargets                                                        []keyset.BundleTarget
-	pod                                                                  struct{ name, uid, namespace, serviceAccount string }
+	// keySource, when set, gives the engine the held mgmt-keys keys and the held epoch.
+	keySource bundleapply.KeySource
+	pod       struct{ name, uid, namespace, serviceAccount string }
 }
 
 func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options, error) {
@@ -349,7 +351,7 @@ func bundleConfig(o options, kube kubernetes.Interface, dyn dynamic.Interface, t
 	return bundleapply.Config{
 		Role: "cell", Env: o.env, Target: o.cell, Holder: o.pod.name,
 		Mirror: mirror, Store: store, Dynamic: dyn, Client: kube,
-		Policy: bundle.DefaultPolicy(), Keys: bundleKeys(o.opKeyDir),
+		Policy: bundle.DefaultPolicy(), Keys: bundleKeys(o.opKeyDir), KeySource: o.keySource,
 		State:         &bundleapply.ConfigMapStore{Client: kube, Namespace: o.opsNamespace, Name: bundleStateName, MadeBy: "celld"},
 		Approvals:     approvals,
 		HealthTimeout: o.bundleHealthTimeout,
@@ -451,6 +453,8 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 			ks.Directory = store
 		}
 		execCfg.Keysets = ks
+		held := &executor.HeldKeys{Store: ks, Pin: keys}
+		execCfg.KeySource, opts.keySource = held, held
 		if len(opts.bundleTargets) > 0 {
 			execCfg.Bundles = &keyset.BundleWriter{Client: kube, Targets: opts.bundleTargets, Log: tel.Log}
 		}
