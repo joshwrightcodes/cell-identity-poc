@@ -224,9 +224,12 @@ func TestM4StatusShowsSpec(t *testing.T) {
 		Applied      map[string]uint64 `json:"applied"`
 		LastReportAt time.Time         `json:"lastReportAt"`
 		Restore      bool              `json:"restoreActive"`
-		Cells        []struct {
-			Name  string `json:"name"`
-			Bound bool   `json:"bound"`
+		// Approvers is the version of the approver directory of mgmtd, and null while mgmtd holds none.
+		Approvers map[string]uint64 `json:"approvers"`
+		Cells     []struct {
+			Name      string            `json:"name"`
+			Bound     bool              `json:"bound"`
+			Approvers map[string]uint64 `json:"approvers"`
 		} `json:"cells"`
 		Hostsvc struct {
 			Running bool   `json:"running"`
@@ -270,6 +273,18 @@ func TestM4StatusShowsSpec(t *testing.T) {
 	}
 	if p.Restore {
 		t.Error("restoreActive is true, want false")
+	}
+	// harness:status exited 0, so a cell that is bound and connected holds a directory whenever mgmtd holds one. The directory of mgmtd is the one that
+	// mgmtd ctl status prints.
+	if got := (bundle.Version{Epoch: p.Approvers["epoch"], Counter: p.Approvers["counter"]}); got != live.Approvers {
+		t.Errorf("approvers %v, want the version %v of mgmtd ctl status", got, live.Approvers)
+	}
+	if live.Approvers != (bundle.Version{}) {
+		for _, c := range p.Cells {
+			if c.Bound && c.Approvers == nil {
+				t.Errorf("cell %s is bound and reports no approver directory, while mgmtd holds %v", c.Name, live.Approvers)
+			}
+		}
 	}
 	if !p.Hostsvc.Running || p.Hostsvc.Check != "" {
 		t.Errorf("hostsvc %+v, want a running service with an empty check", p.Hostsvc)

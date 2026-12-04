@@ -114,6 +114,7 @@ case "$2" in
     ;;
   pki) shift 3; exec "$STUB_PKIGEN" "$@" ;;
   bundlectl) shift 3; cd "$STUB_REPO" && exec go run ./cmd/bundlectl "$@" ;;
+  approverctl) shift 3; cd "$STUB_REPO" && exec go run ./cmd/approverctl "$@" ;;
   *) exit 2 ;;
 esac
 `
@@ -152,6 +153,9 @@ if [[ "$out" == - ]]; then cat "$src"; else cat "$src" >"$out"; fi
 // STUB_NO_STS, whatever STUB_NO_SERVER says. STUB_NO_SERVER_IN=<cluster> makes it fail the way
 // STUB_NO_SERVER does, but only in that cluster.
 //
+// It answers "get configmap approvers" with directory.json set to STUB_APPROVERS, an empty ConfigMap under STUB_APPROVERS_EMPTY, an
+// absent one by default, and a failure under STUB_APPROVERS_FAIL.
+//
 // It answers "get configmap operator-pub" with spec.pub stubOperatorKey (STUB_OPERATOR_KEY replaces it) and next.pub
 // STUB_OPERATOR_NEXT when that is set. STUB_NO_OPERATOR_PUB makes the ConfigMap absent, and STUB_OPERATOR_PUB_FAIL makes the
 // read fail. The live pins of the cluster are absent unless STUB_LIVE_PIN_ENVD, STUB_LIVE_PIN_GATEWAY, STUB_LIVE_PIN_MGMTD or
@@ -180,6 +184,13 @@ fi
 if [[ " $* " == *" get configmap spire-server "* ]]; then
   [[ -z "${STUB_LIVE_PIN_SERVER:-}" ]] || jq -cn --arg p "$STUB_LIVE_PIN_SERVER" \
     '{data: {"server.conf": ("plugins {\n  operator_public_keys = [" + ($p | split(",") | map("\"" + . + "\"") | join(", ")) + "]\n}\n")}}'
+  exit 0
+fi
+if [[ " $* " == *" get configmap approvers "* ]]; then
+  # STUB_APPROVERS is the exact value of key directory.json. Without it the ConfigMap is absent, and --ignore-not-found prints nothing.
+  [[ -z "${STUB_APPROVERS_FAIL:-}" ]] || { echo 'error: the server is currently unable to handle the request' >&2; exit 1; }
+  [[ -z "${STUB_APPROVERS:-}" ]] || jq -cn --arg d "$STUB_APPROVERS" '{data: {"directory.json": $d}}'
+  [[ -z "${STUB_APPROVERS_EMPTY:-}" ]] || echo '{"data":{}}'
   exit 0
 fi
 if [[ " $* " == *" get configmap mgmt-signing-pub "* ]]; then

@@ -76,22 +76,25 @@ func m8RunRefusals(t *testing.T, target, storeAddr string, live []bundle.Compone
 	}
 }
 
-// TestM8BundleVersionOld, in dev-cell-1 (row 14): two sets are signed and not served, set A and then set B with the next version.
-// The cell applies B, and then refuses A with version_old. The state and root stay at B. The test catches an applier that applies a
+// TestM8BundleVersionOld, in dev-cell-1 (row 14): two sets are signed and approved by POC_APPROVER, set A and then set B with the next
+// version. mgmtd serves B and then A through the replay path (bundle serve --envelope), which checks no approval, so the cell is the only
+// check of the approvals. The cell applies B, and then refuses A with version_old. The state and root stay at B. The test catches an applier that applies a
 // version below the state, and a root that moves back.
 func TestM8BundleVersionOld(t *testing.T) {
 	const cell = "dev-cell-1"
 	m8RestoreTarget(t, cell)
 	digestA := m8PushBundle(t, cell, "apps-sample", []byte(m8Marker("m8-marker", "a-"+randomHex(t, 8))))
 	digestB := m8PushBundle(t, cell, "apps-sample", []byte(m8Marker("m8-marker", "b-"+randomHex(t, 8))))
-	a := m8Sign(t, cell, m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestA), false)
-	b := m8Sign(t, cell, m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestB), false)
+	compsB := m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestB)
+	a := m8SignHeld(t, cell, m8SetWithDigest(t, cell, "apps-sample", m8AppWave, m8AppNS, digestA))
+	b := m8SignHeld(t, cell, compsB)
 	if b.Version.Compare(a.Version) <= 0 {
 		t.Fatalf("set B has the version %+v, want one above %+v of set A", b.Version, a.Version)
 	}
-	envA, envB := m8OperationEnvelope(t, a.OpID), m8OperationEnvelope(t, b.OpID)
 
-	enqueueSigned(t, cell, envB, false)
+	m10PushRoot(t, cell, compsB, b)
+	m8WaitNoOpen(t, cell)
+	b = m8ServeEnvelope(t, cell, b)
 	resB := m8WaitOp(t, b.OpID, m8SetWait)
 	m8WantResult(t, resB.Result, op.OutcomeApplied, "", "")
 	st := m8State(t, cell)
@@ -102,7 +105,7 @@ func TestM8BundleVersionOld(t *testing.T) {
 	before := m8Snapshot(t, cell)
 
 	since := time.Now().Add(-logMargin)
-	enqueueSigned(t, cell, envA, false)
+	a = m8ServeEnvelope(t, cell, a)
 	waitCelldSaw(t, cell, since, a.OpID, op.OutcomeRefused, op.ReasonVersionOld, m8RefusalWait)
 	resA := m8WaitOp(t, a.OpID, m8RefusalWait)
 	m8WantResult(t, resA.Result, op.OutcomeRefused, op.ReasonVersionOld, "")

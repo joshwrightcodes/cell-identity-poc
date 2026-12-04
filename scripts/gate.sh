@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the end-to-end tests of one milestone. Usage: gate.sh m1|m2|m3|m4|m4-rotate|m5|m5-soak|m5-drill|m6|m6-provision|m7|m8|m9|m15 [go test arguments]
+# Run the end-to-end tests of one milestone. Usage: gate.sh m1|m2|m3|m4|m4-rotate|m5|m5-soak|m5-drill|m6|m6-provision|m7|m8|m9|m10|m15 [go test arguments]
 # m4-rotate runs the one test that rotates the signing key of mgmtd, with the checks of m4.
 # m5-soak runs the one test that applies an operation each minute for 30 minutes on the open streams.
 # m5-drill runs the one test that loses the gateway volume with work in flight, and recovers it with gw:reset.
@@ -16,6 +16,10 @@
 # agent-ban in spire-server-0 of dev-cp and runs the image check of m8, which covers cluster-jwt-server.
 # Before the clock starts, it runs gate-m15-intermediate.sh, which rotates the intermediate CA of dev-cp when under 7 days are left.
 # It then runs the tests that match ^TestM15, and scans the logs of the M5 components for a token afterwards.
+# m10 runs the checks of m6 to m8, gate-m9-repair.sh --check and gate-m10-repair.sh --check, then the image check of m8. It needs POC_APPROVER (from the
+# environment or .envrc.local, with no default) and exits with status 3 without it. It then runs the tests that match ^TestM10 with the timeout of
+# harness/versions.env, and scans the logs of the M5 components for a token afterwards.
+# m8, m9, m10 and m15 export POC_APPROVER in the same way, because the Go helpers approve cell sets as that approver.
 # m9 runs the slow tier of "The slow tier" in the M9 plan. Phase 0: gate-m6-repair.sh, gate-m7-repair.sh,
 # gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in spire-server-0 of dev-cp, cell-proxy of the
 # mesh-view tunnel in each cell and the three cell-proxy servers of management added, svid-ttl.sh set at the slow-tier lifetime, and a token
@@ -46,7 +50,7 @@ cd "$ROOT"
 # A caller value of GATE_M9_SVID_TTL wins over harness/versions.env, and the value of the file stays the record value.
 m9_ttl_env="${GATE_M9_SVID_TTL:-}"
 source "$ROOT/harness/versions.env"
-milestone="${1:?usage: gate.sh m1|m2|m3|m4|m4-rotate|m5|m5-soak|m5-drill|m6|m6-provision|m7|m8|m9|m15 [go test arguments]}"
+milestone="${1:?usage: gate.sh m1|m2|m3|m4|m4-rotate|m5|m5-soak|m5-drill|m6|m6-provision|m7|m8|m9|m10|m15 [go test arguments]}"
 # The waits of the M8 and M9 tests are longer than the floor of the Go timeout, and a timeout skips every cleanup, so their limits must be set.
 if [[ "$milestone" == m8 ]]; then
   for _var in GATE_M8_BUDGET_MINUTES GATE_M8_TEST_TIMEOUT_MINUTES; do
@@ -58,6 +62,14 @@ if [[ "$milestone" == m15 ]]; then
     [[ -n "${!_var:-}" ]] || die "$_var is empty in harness/versions.env, and the M15 tests need it: a Go timeout skips every cleanup of a test that rotates the API server key. Set it, then run the gate again"
   done
 fi
+if [[ "$milestone" == m10 ]]; then
+  for _var in GATE_M10_BUDGET_MINUTES GATE_M10_TEST_TIMEOUT_MINUTES; do
+    [[ -n "${!_var:-}" ]] || die "$_var is empty in harness/versions.env, and the M10 tests need it: a Go timeout skips every cleanup of a test that changes the approver directory. Set it, then run the gate again"
+  done
+fi
+if [[ "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m15 ]]; then
+  require_approver
+fi
 if [[ "$milestone" == m9 ]]; then
   for _var in GATE_M9_SVID_TTL GATE_M9_BUDGET_MINUTES GATE_M9_TEST_TIMEOUT_MINUTES; do
     [[ -n "${!_var:-}" ]] || die "$_var is empty in harness/versions.env, and the slow tier needs it: a Go timeout skips every cleanup of an island test. Set it, then run the gate again"
@@ -66,9 +78,7 @@ fi
 # The kubelet compares --since-time with the clock of the VM, so the start time of the token scan comes from a node, not from the Mac.
 gate_started="$(docker exec dev-cp-control-plane date -u +%Y-%m-%dT%H:%M:%SZ)" || die "cannot read the time of the node dev-cp-control-plane. Run: mise run harness:status"
 shift
-pattern="$(echo "$milestone" | tr '[:lower:]' '[:upper:]')"
-budget_var="GATE_${pattern//-/_}_BUDGET_MINUTES"
-timeout_var="GATE_${pattern//-/_}_TEST_TIMEOUT_MINUTES"
+read -r pattern budget_var timeout_var < <(gate_defaults "$milestone")
 [[ "$milestone" != m4-rotate ]] || pattern="^TestRotationSigningKey$"
 [[ "$milestone" != m5-soak ]] || pattern="^TestStreamSoakHalfHour$"
 [[ "$milestone" != m5-drill ]] || pattern="^TestGatewayVolumeLostDrill$"
@@ -76,6 +86,7 @@ timeout_var="GATE_${pattern//-/_}_TEST_TIMEOUT_MINUTES"
 [[ "$milestone" != m7 ]] || pattern="^TestM7"
 [[ "$milestone" != m8 ]] || pattern="^TestM8"
 [[ "$milestone" != m15 ]] || pattern="^TestM15"
+[[ "$milestone" != m10 ]] || pattern="^TestM10"
 budget_minutes="${!budget_var:-}"
 
 # The live gates need the build output of the checkout that set up the clusters: build/images.env, and build/<cluster>/ with
@@ -210,12 +221,13 @@ fi
 # run old code, and a step does not end with bootstrap_mismatch because the images changed. gate-m6-repair.sh --check runs
 # gate-m5-repair.sh, which runs the M4 and M2 repairs once. The provision gate checks the same, and the check fails while the marker
 # of an earlier provision run exists.
-if [[ "$milestone" == m6 || "$milestone" == m6-provision || "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m15 ]]; then
+if [[ "$milestone" == m6 || "$milestone" == m6-provision || "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m15 ]]; then
   "$ROOT/scripts/gate-m6-repair.sh" --check || exit 1
-  if [[ "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m15 ]]; then
+  if [[ "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m15 ]]; then
     "$ROOT/scripts/gate-m7-repair.sh" --check || exit 1
-    [[ "$milestone" != m8 && "$milestone" != m9 && "$milestone" != m15 ]] || "$ROOT/scripts/gate-m8-repair.sh" --check || exit 1
-    [[ "$milestone" != m9 ]] || "$ROOT/scripts/gate-m9-repair.sh" --check || exit 1
+    [[ "$milestone" != m8 && "$milestone" != m9 && "$milestone" != m10 && "$milestone" != m15 ]] || "$ROOT/scripts/gate-m8-repair.sh" --check || exit 1
+    [[ "$milestone" != m9 && "$milestone" != m10 ]] || "$ROOT/scripts/gate-m9-repair.sh" --check || exit 1
+    [[ "$milestone" != m10 ]] || "$ROOT/scripts/gate-m10-repair.sh" --check || exit 1
     [[ "$milestone" != m15 ]] || "$ROOT/scripts/gate-m15-repair.sh" --check || exit 1
   fi
   if [[ "$milestone" == m7 ]]; then
@@ -231,14 +243,14 @@ if [[ "$milestone" == m6 || "$milestone" == m6-provision || "$milestone" == m7 |
     "dev-cp:cell-controller-system:deployment/cell-controller:mise run images -- cell-controller, then CELL=dev-cp mise run cell:up"
     "dev-cp:gateway-system:statefulset/cell-gateway:mise run images -- cellgw, then CELL=dev-cp mise run cell:up"
     "dev-cp:spire-system:statefulset/spire-server:mise run images -- cluster-jwt-server, then CELL=dev-cp mise run cell:up")
-  if [[ "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m15 ]]; then
+  if [[ "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m15 ]]; then
     cells="$(live_cells)" || die "$cells"
     for cluster in $cells; do
       targets+=("$cluster:cell-identity-system:deployment/celld:mise run images -- celld cluster-jwt-agent, then CELL=$cluster mise run cell:up")
     done
   fi
   # The bundle store proxy and the token client of the repo server run cell-proxy in dev-cp and in each live cell.
-  if [[ "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m15 ]]; then
+  if [[ "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m15 ]]; then
     for cluster in dev-cp $cells; do
       targets+=("$cluster:cell-system:statefulset/bundle-store:mise run images -- cell-proxy, then CELL=$cluster mise run cell:up"
         "$cluster:argocd:deployment/argocd-repo-server:mise run images -- cell-proxy, then CELL=$cluster mise run cell:up")
@@ -387,7 +399,7 @@ log "gate $milestone tests took ${elapsed}s"
 # Each test of M8 restored the targets that it changed, so a passing run leaves no record.
 [[ "$milestone" != m8 || "$status" -ne 0 ]] || rm -f "$BUILD_ROOT/gate/m8-bundles"
 # No token may reach a log of the M5 components. A hit fails the gate, like a failed test.
-if [[ "$milestone" == m5 || "$milestone" == m5-soak || "$milestone" == m5-drill || "$milestone" == m6 || "$milestone" == m6-provision || "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m15 ]]; then
+if [[ "$milestone" == m5 || "$milestone" == m5-soak || "$milestone" == m5-drill || "$milestone" == m6 || "$milestone" == m6-provision || "$milestone" == m7 || "$milestone" == m8 || "$milestone" == m10 || "$milestone" == m15 ]]; then
   "$ROOT/scripts/gate-token-scan.sh" "$gate_started" || { printf 'FAIL: gate %s found a token in a log\n' "$milestone" >&2; status=1; }
 fi
 # The duration of each top-level test, slowest first.

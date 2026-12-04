@@ -936,6 +936,103 @@ check_operator_pins() {
   return 1
 }
 
+# approvers_version_of <envelope JSON> prints "<env> <epoch>.<counter>" of an approver directory envelope, or fails when it is no directory.
+approvers_version_of() {
+  jq -er 'select(.payloadType == "application/vnd.poc.approver-directory+json") | .payload | @base64d | fromjson
+    | select((.env | type) == "string" and (.version.epoch | type) == "number" and (.version.counter | type) == "number")
+    | "\(.env) \(.version.epoch).\(.version.counter)"' <<<"$1" 2>/dev/null
+}
+
+# The harness applies its components without Argo CD, so cell:verify compares them with the bundle. The pin of the approver directory only
+# anchors a first directory and may lag behind the directory of mgmtd, so the comparison of cell-identity leaves out the data of ConfigMap
+# approvers-pin, its digest annotation and the same annotation in the pod template of celld. check_approvers_pin checks the pin instead.
+# Every other field of those two objects, and every other object, stays in the comparison.
+check_harness_drift() {
+  local bundle="$BUNDLES/$1/manifests.yaml" file out rc
+  [[ -f "$bundle" ]] || { echo "no $bundle. Run: $(fix_command "$1")"; return 1; }
+  file="$bundle"
+  if [[ "$1" == cell-identity ]]; then
+    file="$(mktemp)" || { echo "could not make a temporary file"; return 1; }
+    follow_live_pin "$bundle" "$file" || { rm -f "$file"; return 1; }
+  fi
+  out="$(k diff --server-side --force-conflicts -f "$file" 2>&1)"
+  rc=$?
+  [[ "$file" == "$bundle" ]] || rm -f "$file"
+  case "$rc" in
+    0) return 0 ;;
+    1) printf '%s\n' "$out" | head -n 40; echo "Run: $(fix_command "$1")"; return 1 ;;
+    *) echo "kubectl diff failed: $out"; return 1 ;;
+  esac
+}
+
+# follow_live_pin <bundle> <out> writes the bundle with the pin of the live objects in place of the pin of the render: the data and the
+# digest annotation of ConfigMap approvers-pin, and the digest annotation of the pod template of Deployment celld. An object that is absent
+# in the cluster keeps the render, so the diff shows it as missing.
+follow_live_pin() {
+  local cm dep pin sum tsum key="poc.internal/approvers-pin-sha256"
+  cm="$(k -n cell-identity-system get configmap approvers-pin --ignore-not-found -o json)" || { echo "could not read ConfigMap approvers-pin in cell-identity-system"; return 1; }
+  dep="$(k -n cell-identity-system get deployment celld --ignore-not-found -o json)" || { echo "could not read Deployment celld in cell-identity-system"; return 1; }
+  cp "$1" "$2" || return 1
+  if [[ -n "$cm" ]]; then
+    pin="$(jq -r '.data["directory.json"] // empty' <<<"$cm")"
+    sum="$(jq -r --arg k "$key" '.metadata.annotations[$k] // empty' <<<"$cm")"
+    if [[ -n "$pin" ]]; then
+      PIN="$pin" yq -i '(select(.kind == "ConfigMap" and .metadata.name == "approvers-pin") | .data["directory.json"]) = strenv(PIN)' "$2" || return 1
+    fi
+    if [[ -n "$sum" ]]; then
+      SUM="$sum" KEY="$key" yq -i '(select(.kind == "ConfigMap" and .metadata.name == "approvers-pin") | .metadata.annotations[strenv(KEY)]) = strenv(SUM)' "$2" || return 1
+    fi
+  fi
+  if [[ -n "$dep" ]]; then
+    tsum="$(jq -r --arg k "$key" '.spec.template.metadata.annotations[$k] // empty' <<<"$dep")"
+    if [[ -n "$tsum" ]]; then
+      SUM="$tsum" KEY="$key" yq -i '(select(.kind == "Deployment" and .metadata.name == "celld") | .spec.template.metadata.annotations[strenv(KEY)]) = strenv(SUM)' "$2" || return 1
+    fi
+  fi
+}
+
+# check_approvers_pin succeeds when ConfigMap approvers-pin of cell-identity-system holds a directory envelope that parses, names the env of the harness
+# and has a version at or below the one that celld holds in ConfigMap cell-ops-system/approval-state. A cell with no pin and no held directory passes, because
+# the owner has not made the directory yet (harness:status reports a cell that lacks the directory of mgmtd).
+check_approvers_pin() {
+  local pin held pv hv env
+  pin="$(k -n cell-identity-system get configmap approvers-pin --ignore-not-found -o 'jsonpath={.data.directory\.json}')" \
+    || { echo "could not read ConfigMap approvers-pin in cell-identity-system. Run: mise run harness:status"; return 1; }
+  held="$(k -n cell-ops-system get configmap approval-state --ignore-not-found -o 'jsonpath={.data.directory\.json}')" \
+    || { echo "could not read ConfigMap approval-state in cell-ops-system. Run: mise run harness:status"; return 1; }
+  if [[ -z "$pin" ]]; then
+    [[ -z "$held" ]] && return 0
+    echo "ConfigMap approvers-pin of $CELL_NAME is absent, and celld holds a directory. Run: CELL=$CELL_NAME mise run cell:up"
+    return 1
+  fi
+  pv="$(approvers_version_of "$pin")" || { echo "ConfigMap approvers-pin of $CELL_NAME holds no approver directory envelope that parses. Run: mise run approvers -- show, then CELL=$CELL_NAME mise run cell:up"; return 1; }
+  env="${pv%% *}"
+  if [[ "$env" != "$POC_ENV" ]]; then
+    echo "ConfigMap approvers-pin of $CELL_NAME names the env $env, and the harness runs the env $POC_ENV. Run: CELL=$CELL_NAME mise run cell:up"
+    return 1
+  fi
+  [[ -n "$held" ]] || return 0
+  hv="$(approvers_version_of "$held")" || { echo "ConfigMap approval-state of $CELL_NAME holds no approver directory envelope that parses. $(approval_state_recovery "$CELL_NAME")"; return 1; }
+  if ! jq -en --arg p "${pv#* }" --arg h "${hv#* }" '($p | split(".") | map(tonumber)) as $a | ($h | split(".") | map(tonumber)) as $b | $a <= $b' >/dev/null; then
+    echo "the pin of $CELL_NAME is version ${pv#* }, which is above version ${hv#* } that celld holds, so celld has refused the directory or has not read it yet. Read the line approvers_refused in the log of celld: mise x -- kubectl --context kind-$CELL_NAME -n cell-identity-system logs deploy/celld. Then run: mise run harness:status. A cell more than 8 changes behind needs this recovery. $(approval_state_recovery "$CELL_NAME")"
+    return 1
+  fi
+}
+
+# check_root_guard succeeds when ConfigMap bundle-state of the cluster carries no annotation cell.poc.internal/root-guard. The break glass of
+# BUNDLE_PUBLISH_UNSIGNED=1 sets it, and the next write of the bundle engine drops it. While it stays, the root guard does not restore a moved root tag.
+check_root_guard() {
+  local role ns value
+  role="$(bundle_role)" || return 1
+  ns="$(bundle_state_ns "$role")" || return 1
+  value="$(k -n "$ns" get configmap bundle-state --ignore-not-found -o 'jsonpath={.metadata.annotations.cell\.poc\.internal/root-guard}')" \
+    || { echo "could not read ConfigMap bundle-state in $ns of $CELL_NAME. Run: mise run harness:status"; return 1; }
+  [[ -z "$value" ]] && return 0
+  echo "ConfigMap bundle-state of $CELL_NAME carries cell.poc.internal/root-guard=$value, so the root guard does not restore a moved root tag."
+  echo "Run: mise run bundle -- publish --target $CELL_NAME --wait, or remove the pause with: mise x -- kubectl --context kind-$CELL_NAME -n $ns annotate configmap bundle-state cell.poc.internal/root-guard-"
+  return 1
+}
+
 # check_agent_ban fails unless the container agent-ban in pod spire-server-0 of dev-cp is Ready and has restart count 0. The
 # container has no probe of its own, so a stopped ban loop shows only here. With no live cell the render leaves the container out,
 # so an absent container passes then, and a present container must still be Ready.

@@ -74,9 +74,15 @@
 | Trace a signed operation (`trace <id>`: its state at `mgmtd` and its gateway queue rows) or close it (`close <id>`) | `mise run ops -- trace <id>` |
 | Run the M9 slow tier overnight (see README "Gate of M9"; build the images first) | `mise run gate:m9` |
 | Repair what `gate:m9` leaves: cuts, revoked test cells, held entries, the lifetime and `m9-*` namespaces (`--check` only reports) | `mise run gate:m9:repair` |
+| Create, check and rotate approver keys (see README "Approvals in the cell"; `--emergency` replaces a key at once) | `mise run approver:create-key -- --id approver-a --role platform`, `mise run approver:check-key`, `mise run approver:rotate-key -- --id approver-a` |
+| Make, read, change and restore the approver directory of `mgmtd` (see README "Approvals in the cell") | `mise run approvers -- init`, `mise run approvers -- show` |
+| Read and sign the bundle set that `mgmtd` holds for a cell (see README "Approvals in the cell"): `pending`, `show` or `sign` | `mise run approve -- show --target dev-cell-1` |
+| Run the approver key tool of this Mac (the seed moves only through standard input and output) | `mise run approverctl -- pub` |
+| Run the M10 end-to-end gate: approvals, the floor, directory changes and the root guard (see README "Gate of M10"; it needs `POC_APPROVER`; build the images first) | `mise run gate:m10` |
+| Repair what `gate:m10` leaves: cuts, a forced or pending directory, a raised floor, a guard pause and `m10-*` namespaces (`--check` only reports) | `mise run gate:m10:repair` |
 | Run the M15 end-to-end gate: dashboards, alert rules and the checks of the telemetry store (see README "Gate of M15"; build the images first) | `mise run gate:m15` |
 | Repair what `gate:m15` leaves: it runs `gate:m9:repair`, then deletes `m15-*` namespaces (`--check` only reports) | `mise run gate:m15:repair` |
-| Run the gates as tiers: `fast` (M1 to M8, then M15), `slow` (M9) or `all` | `mise run poc:gate -- fast` |
+| Run the gates as tiers: `fast` (M1 to M8, then M10 and M15), `slow` (M9) or `all` | `mise run poc:gate -- fast` |
 | Cut and heal the traffic between two clusters: `cut`, `heal` or `list` (see README "Island mode and revocation") | `mise run partition -- cut --from dev-cell-2 --to dev-cp --hold 10` |
 | Switch the SVID lifetime of `dev-cp` for the slow tier: `set <ttl>`, `restore` or `show` | `mise run svid-ttl -- show` |
 | Revoke a cell through `mgmtd`, or undo it, while `dev-cp` is connected | `mise run mgmt -- revoke --cell dev-cell-2`, `mise run mgmt -- unrevoke --cell dev-cell-2` |

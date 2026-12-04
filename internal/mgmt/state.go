@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -116,6 +117,27 @@ type State struct {
 	Revocations    []mgmtapi.RevocationEvent `json:"revocations,omitempty"`
 	LastRevocation spec.Revision             `json:"lastRevocation,omitzero"`
 	PendingRevokes []PendingRevoke           `json:"pendingRevokes,omitempty"`
+	// Approvers is the held approver directory, and nil until an init or a restore adopts one.
+	Approvers *ApproverState `json:"approvers,omitempty"`
+}
+
+// ApproverState is the approver directory that the plane holds. Envelope is the adopted
+// directory and Version its version. Chain holds the envelopes of the directories after the genesis,
+// oldest first, at most directoryChainLen, and it ends with Envelope; it is empty while the plane
+// holds the genesis. Every record carries the chain. Pending is a proposed directory that waits for
+// approvals, with the signature of the plane and each approval that arrived. The plane replaces
+// the value on a change and never mutates it in place.
+type ApproverState struct {
+	Envelope json.RawMessage   `json:"envelope"`
+	Version  approve.Version   `json:"version"`
+	Chain    []json.RawMessage `json:"chain,omitempty"`
+	Pending  json.RawMessage   `json:"pending,omitempty"`
+	// AdoptedAt is the time of the adoption of Envelope.
+	AdoptedAt time.Time `json:"adoptedAt,omitzero"`
+	// Prior is the directory before the first forced change, and is nil while no forced change
+	// stands. A restore of its payload puts it back. While it is set, Chain stays the chain of Prior,
+	// so a forced directory never enters the chain that records carry.
+	Prior *ApproverState `json:"prior,omitempty"`
 }
 
 // PendingRevoke is a revoke that waits for its revision. Source is mgmtapi.RevocationSourceAdmin or

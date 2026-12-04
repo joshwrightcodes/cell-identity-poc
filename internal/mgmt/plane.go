@@ -60,6 +60,9 @@ type Config struct {
 	// OnSpec is called with the newest signed spec envelope after each commit that signs a spec,
 	// and once after NewPlane. A failed save never calls it.
 	OnSpec func(envelope []byte)
+	// OnApprovers is called with the envelope of the held approver directory after each adoption and
+	// once after NewPlane while the plane holds a directory. It must not block.
+	OnApprovers func(envelope []byte)
 	// SpecPushState returns the time and the error of the last spec push to the host service. A nil
 	// func leaves both empty in the status.
 	SpecPushState func() (time.Time, string)
@@ -182,6 +185,9 @@ func NewPlane(cfg Config) (*Plane, error) {
 	if _, err := cfg.Meter.Int64ObservableGauge("mgmtd.spec.revision.lag", metric.WithInt64Callback(p.observeLag)); err != nil {
 		return nil, err
 	}
+	if _, err := cfg.Meter.Int64ObservableGauge("mgmtd.approvers.version", metric.WithInt64Callback(p.observeApprovers)); err != nil {
+		return nil, err
+	}
 	var gerr error
 	if p.cellsValid, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.cells.valid"); gerr != nil {
 		return nil, gerr
@@ -241,6 +247,7 @@ func NewPlane(cfg Config) (*Plane, error) {
 	p.ready.Store(true)
 	p.notifyRecords()
 	p.notifySpec()
+	p.notifyApprovers()
 	return p, nil
 }
 
@@ -396,6 +403,8 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 		return nil, err
 	}
 	p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch)
+	// The rotation signed the held directory again, so the pin source gets the new envelope.
+	p.notifyApprovers()
 	return p.PublicKey(), nil
 }
 

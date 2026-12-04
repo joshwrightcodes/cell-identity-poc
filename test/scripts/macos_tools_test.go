@@ -265,7 +265,7 @@ func TestGateReportsSleeps(t *testing.T) {
 			r.state("pmset-log", tc.log)
 			env := []string{"STUB_UNAME=" + tc.uname}
 			if tc.fail {
-				env = append(env, "STUB_FAIL_TESTS=M1")
+				env = append(env, "STUB_FAIL_TESTS=M1([^0-9]|$)")
 			}
 			_, errOut, code := r.run("gate.sh", env, tc.milestone)
 			if (code != 0) != tc.fail {

@@ -107,9 +107,11 @@ type GatewayStatus struct {
 
 // BundleSignResult is what mgmtd returns for a signed bundle set: the operation, the version, the
 // content and root digests, the attestation envelope and the cosign bundle that wraps it. Both are
-// public data.
+// public data. A set that waits for approvals has Pending true and an empty OpID. The cosign bundle holds
+// the signature of the management plane only.
 type BundleSignResult struct {
 	OpID           string          `json:"opId"`
+	Pending        bool            `json:"pending,omitempty"`
 	Version        bundle.Version  `json:"version"`
 	ContentSHA256  string          `json:"contentSHA256"`
 	RootDigest     string          `json:"rootDigest"`

@@ -38,8 +38,8 @@ func TestEnvdBundleFlags(t *testing.T) {
 	envd := envdContainer(t, objs)
 	args := get[[]any](t, envd, "args")
 	// The four flags of M9 follow the bundle flags (TestEnvdOperatorPin).
-	if len(args) != 23 {
-		t.Fatalf("envd has %d args, want 23: %v", len(args), args)
+	if len(args) != 24 {
+		t.Fatalf("envd has %d args, want 24: %v", len(args), args)
 	}
 	if got, want := fmt.Sprint(args[13:19]), fmt.Sprint([]string{
 		"--cluster=dev-cp",

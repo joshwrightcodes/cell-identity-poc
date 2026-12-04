@@ -83,3 +83,36 @@ mgmt_signing_next_pub() {
   fi
   printf '%s\n' "$next"
 }
+
+# mgmt_approvers_pin <env> <key>... sets MGMT_APPROVERS_PIN to the exact bytes of key directory.json of ConfigMap
+# mgmt-system/approvers in management, the approver directory envelope that mgmtd holds. A command substitution would drop
+# trailing newlines, so the caller reads the variable. The variable stays empty while the ConfigMap or the key is absent,
+# because mgmtd writes the ConfigMap only after `mise run approvers -- init`. The helper fails when the value is not one JSON
+# object, or when no signature of mgmtd verifies under one of the keys (the signing key and the staged key), so a writer of the
+# ConfigMap cannot hand a cell a directory that mgmtd did not sign.
+mgmt_approvers_pin() {
+  local env="$1" out pin
+  shift
+  MGMT_APPROVERS_PIN=""
+  if ! out="$(kubectl --context kind-management -n mgmt-system get configmap approvers --ignore-not-found -o json 2>/dev/null)"; then
+    printf 'error: ConfigMap mgmt-system/approvers could not be read. Run: mise run harness:status\n' >&2
+    return 1
+  fi
+  [[ -n "$out" ]] || return 0
+  pin="$(jq -j '.data["directory.json"] // ""' <<<"$out"; printf x)"
+  pin="${pin%x}"
+  [[ -n "$pin" ]] || return 0
+  if ! jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1 <<<"$pin"; then
+    printf 'error: key directory.json of mgmt-system/approvers is not one JSON object\n' >&2
+    return 1
+  fi
+  local keys=() k why
+  for k in "$@"; do keys+=(--mgmt-key "$k"); done
+  # approverctl prints one JSON error line on standard output, and the line holds no secret.
+  if ! why="$(cd "$MGMT_KEY_ROOT" && mise run approverctl -- directory verify --envelope /dev/stdin --env "$env" "${keys[@]}" 2>/dev/null <<<"$pin")"; then
+    why="$(jq -r '.error // "no answer"' <<<"$why" 2>/dev/null)" || why="no answer"
+    printf 'error: the pin in key directory.json of mgmt-system/approvers is refused for env %s with %s key(s) of mgmtd: %s. If the key changed, run: CELL=management LINK_ONLY=mgmt-api mise run cell:link\n' "$env" "$#" "$why" >&2
+    return 1
+  fi
+  MGMT_APPROVERS_PIN="$pin"
+}

@@ -7,7 +7,9 @@
 # proxy, so it needs no token. A cluster with role cell or cp gets its bundles and its root from
 # `bundlectl bootstrap`, which writes the result to build/<cluster>/root.json. A cluster with role open
 # (management) gets the same objects from oras and the Application files below, and no root.json.
-# A cluster with a signed bundle state refuses this script, unless BUNDLE_PUBLISH_UNSIGNED=1 (scripts/bundle.sh publishes there).
+# A cluster with a signed bundle state refuses this script, unless BUNDLE_PUBLISH_UNSIGNED=1 (scripts/bundle.sh publishes there). That break
+# glass also pauses the root guard of the engine, with the annotation cell.poc.internal/root-guard=paused on ConfigMap bundle-state. The next engine
+# write of the state ends the pause.
 # lib.sh defaults an unset CELL to dev-cell-1, so the caller's own value is read first. The break glass overwrites a signed root, and it must not
 # reach a cluster that the caller did not name.
 caller_cell="${CELL:-}"
@@ -27,6 +29,10 @@ if [[ "$role" != open ]]; then
   if [[ "$state_source" == signed ]]; then
     if [[ "${BUNDLE_PUBLISH_UNSIGNED:-}" == 1 ]]; then
       log "BUNDLE_PUBLISH_UNSIGNED=1: this publish puts an unsigned root over the signed state of $CELL_NAME. cell:verify fails until a signed publish: mise run bundle -- publish --target $CELL_NAME --wait"
+      # The root guard of the engine would put the signed root back over this publish. The annotation pauses it until the next engine write of the state.
+      k -n "$(bundle_state_ns "$role")" annotate configmap bundle-state cell.poc.internal/root-guard=paused --overwrite >/dev/null \
+        || die "could not pause the root guard of $CELL_NAME, so the guard would put the signed root back over this publish. Nothing was published"
+      log "paused the root guard of $CELL_NAME until the engine writes its state again"
     else
       die "the bundle state of $CELL_NAME has source: signed, and cell:publish would overwrite a signed root. Publish a signed set: mise run bundle -- publish --target $CELL_NAME --wait. Break glass: CELL=$CELL_NAME BUNDLE_PUBLISH_UNSIGNED=1 mise run cell:publish"
     fi

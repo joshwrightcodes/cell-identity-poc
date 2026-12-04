@@ -374,6 +374,17 @@ load_local_settings() {
   done
 }
 
+# require_approver reads POC_APPROVER from .envrc.local when it is unset, and exports it. It has no default: the approver of a gate
+# or of a repair is a choice of the owner. It stops the script with status 3 while the variable stays unset.
+require_approver() {
+  load_local_settings POC_APPROVER
+  if [[ -z "${POC_APPROVER:-}" ]]; then
+    printf 'error: POC_APPROVER names no approver, and a cell publish needs one. Add export POC_APPROVER=<approver ID> to .envrc.local, as in .envrc.local.example\n' >&2
+    exit 3
+  fi
+  export POC_APPROVER
+}
+
 # cluster_lock <cluster> takes the lock of one cluster for this process tree: cell:up, cell:link and cell:down
 # change a cluster, and two runs on one cluster must not overlap. The lock is the directory
 # build/locks/<cluster>.lock with the files pid and step. It lives outside build/<cluster>, because cell:down
@@ -1214,7 +1225,8 @@ check_plane_pods() {
 # with the field manager foo and updates them as argocd-agent (v0.10.0
 # internal/backend/kubernetes/appproject/kubernetes.go lines 88 and 123). Each one keeps the labels
 # of the copy in the cell, so it carries the harness label argocd-agent.
-# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub with the field manager
+# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub and ConfigMap mgmt-system/approvers (the approver directory that the
+# render pins into the cells) with the field manager
 # mgmtd, the harness label mgmt-api and the marker label poc.internal/made-by=mgmtd. A listed
 # object counts as a runtime object only when it carries the marker, so a person cannot add an
 # object of that name without it.
@@ -1226,7 +1238,10 @@ check_plane_pods() {
 # the check skips them, and prints no delete hint for them. The ConfigMap bundle-state is a runtime object too:
 # cell:up creates it with kubectl create and the marker poc.internal/made-by=bundle-bootstrap, and celld
 # updates it and changes the marker to celld. In dev-cp, the ConfigMap envd-system/bundle-state of envd follows the same rule,
-# with the field manager and marker envd.
+# with the field manager and marker envd. celld also writes ConfigMap cell-ops-system/approval-state (the held approver directory and
+# the floor) with the field manager celld, no harness label and the marker label poc.internal/made-by=celld. Only the harness lowers a floor (the engine never does), and
+# it writes under the field manager harness-floor, which the check accepts on approval-state as an Update that owns exactly f:data.f:floor.json.
+# A harness-floor entry that owns another field, such as directory.json, is flagged.
 # The fifth case: namespace cell-controller-system holds two ConfigMaps with two writers. envd writes cell-steps with the field
 # manager envd and the marker label poc.internal/made-by=envd, and the cell controller writes step-status with the field manager
 # cell-controller and the marker label poc.internal/made-by=cell-controller. Neither carries the harness label.
@@ -1243,14 +1258,15 @@ runtime_objects() {
     return
   fi
   if [[ "$1" == mgmt-api && "$2" == mgmt-system && "$3" == ConfigMap ]]; then
-    jq -cn '[{names: "^mgmt-signing-pub$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
+    jq -cn '[{names: "^(mgmt-signing-pub|approvers)$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
       {names: "^operator-pub$", managers: ["operator"], labels: []}]'
     return
   fi
   if [[ "$1" == cell-identity && "$2" == cell-ops-system && "$3" == ConfigMap ]]; then
     jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["celld", "kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
-      {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}}]'
+      {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}},
+      {names: "^approval-state$", managers: ["celld", "harness-floor"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}, fields: {"harness-floor": {"f:data": {"f:floor.json": {}}}}}]'
     return
   fi
   if [[ "$1" == envd && "$2" == envd-system && "$3" == ConfigMap ]]; then
@@ -1289,6 +1305,12 @@ check_harness_objects() {
           and (["StatefulSet", "Deployment"] | index($o.kind) != null) and .fieldsV1 == {"f:spec": {"f:replicas": {}}}) | not)
       | "\($o.kind)/\($name) has the field manager \(.manager) (\(.operation) \(.subresource // "object"))"' <<<"$1"
   }
+  # fields_ok is the one jq definition of the rule for the managed fields of a runtime object: every entry names a manager
+  # of the case, and a manager with a fields rule must be an Update of the object that owns exactly those fields.
+  local fields_ok='def fields_ok($o; $c): (($o.metadata.managedFields // []) | length) > 0
+    and all($o.metadata.managedFields[]; . as $f | $f.manager as $m | ($c.managers | index($m) != null)
+      and ((($c.fields // {})[$m]) as $want | $want == null or ($f.operation == "Update" and ($f.subresource // null) == null and $f.fieldsV1 == $want)));
+    '
   # The kinds are those that the bundle holds in any namespace, so a bundle that spans two namespaces (envd:
   # its Deployment in envd-system, its Role in spire-system) also finds a stray object of such a kind here.
   for kind in $(yq -N -r 'select(.kind != null and (.metadata.namespace // "") != "") | .kind' "$bundle" | sort -u); do
@@ -1298,13 +1320,12 @@ check_harness_objects() {
     runtime="$(runtime_objects "$comp" "$ns" "$kind" | jq -c 'if . == null then [] elif type == "array" then . else [.] end')" \
       || { echo "could not read the runtime objects of $kind in $ns"; return 1; }
     if [[ -n "$owned" ]]; then
-      got="$(jq -r --arg label "$HARNESS_LABEL" --argjson runtime "$runtime" '[.items[]
+      got="$(jq -r --arg label "$HARNESS_LABEL" --argjson runtime "$runtime" "$fields_ok"'[.items[]
         | select(. as $o | any($runtime[]; . as $c
             | (($o.metadata.labels[$label] // "") as $l | $l == "" or ($c.labels | index($l)) != null)
             and ($o.metadata.name | test($c.names))
             and (($c.marker // null) == null or $o.metadata.labels[$c.marker.key] == $c.marker.value)
-            and (($o.metadata.managedFields // []) | length) > 0
-            and all($o.metadata.managedFields[]; .manager as $m | $c.managers | index($m) != null)) | not)
+            and fields_ok($o; $c)) | not)
         | select((.metadata.labels[$label] // "") != ""
           or any(.metadata.managedFields[]?; .manager != "kube-controller-manager" and .manager != "pilot-discovery"))
         | .metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects in $ns"; return 1; }
@@ -1317,11 +1338,10 @@ check_harness_objects() {
       # A runtime object has no harness label, so the label list above never shows it. It must still carry the marker and
       # only the field managers of its writer.
       if [[ "$runtime" != "[]" ]]; then
-        stray="$(jq -r --argjson runtime "$runtime" '[.items[] | . as $o | select(any($runtime[]; . as $c | $o.metadata.name | test($c.names)))
+        stray="$(jq -r --argjson runtime "$runtime" "$fields_ok"'[.items[] | . as $o | select(any($runtime[]; . as $c | $o.metadata.name | test($c.names)))
           | select(any($runtime[]; . as $c | ($o.metadata.name | test($c.names))
             and ((($c.marker // null) == null) or $o.metadata.labels[$c.marker.key] == $c.marker.value)
-            and (($o.metadata.managedFields // []) | length) > 0
-            and all($o.metadata.managedFields[]; .manager as $m | $c.managers | index($m) != null)) | not)
+            and fields_ok($o; $c)) | not)
           | .metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects in $ns"; return 1; }
         [[ -z "$stray" ]] || problems+=("$ns has the runtime $kind objects '$stray' that a person or another manager wrote")
       fi
@@ -1381,6 +1401,22 @@ pem_der_sha256() {
     | sha256
 }
 
+# approval_state_recovery <cell> prints the steps that recover a cell with a bad or far behind ConfigMap approval-state. celld writes the
+# ConfigMap back from memory while it runs, so celld scales to 0 first, and the ConfigMap goes while no celld pod exists.
+approval_state_recovery() {
+  local c="$1"
+  printf 'Scale celld to 0 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 0. Wait until no celld pod is left with: mise x -- kubectl --context kind-%s -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s. Delete the state with: mise x -- kubectl --context kind-%s -n cell-ops-system delete configmap approval-state. The recovery drops the held floor. Then scale celld to 1 with: scripts/harness-replicas.sh %s cell-identity-system deployment/celld 1' "$c" "$c" "$c" "$c"
+}
+
+# gate_defaults <milestone> prints the default test pattern of gate.sh and the names of its budget and timeout variables, separated by
+# spaces. The names come from the bare milestone. The pattern selects the tests whose name holds the milestone and no digit after it, so M1
+# does not select M10 to M19 (gate.sh then replaces the pattern of the milestones that name their tests).
+gate_defaults() {
+  local bare
+  bare="$(echo "$1" | tr '[:lower:]' '[:upper:]')"
+  printf '%s %s %s\n' "${bare}([^0-9]|\$)" "GATE_${bare//-/_}_BUDGET_MINUTES" "GATE_${bare//-/_}_TEST_TIMEOUT_MINUTES"
+}
+
 # dependents_of <name> prints the commands that bring the copies of a change up to date, one command on each
 # line, in the order to run them. The name is a cluster that was rebuilt (management, dev-cp or a cell),
 # hostsvc for a restart of the host service, gateway-nodes for a gateway that holds old cell node addresses,
@@ -1412,6 +1448,8 @@ dependents_of() {
       echo "CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up"
       echo "CELL=management LINK_ONLY=mgmt-api mise run cell:link"
       echo "CELL=dev-cp mise run cell:up"
+      # A new mgmtd holds no approver directory, and each cell publish needs it. Restore it before a cell takes the pin again.
+      echo "mise run approvers -- restore"
       # A new mgmtd has no request. A request for a cell whose cluster exists skips the creation, and its bind proves the cell to the new plane.
       for cell in $live; do args+=" --cell $cell"; done
       if [[ -n "$args" ]]; then

@@ -414,6 +414,180 @@
           }
         },
         {
+          "uid": "poc-approval-refused",
+          "title": "Approval refused",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(sum by (k8s_cluster_name) (((bundle_approval_checks_total{outcome=\"refused\", k8s_cluster_name!=\"\"} unless bundle_approval_checks_total{outcome=\"refused\", k8s_cluster_name!=\"\"} offset 5m) or increase(bundle_approval_checks_total{outcome=\"refused\", k8s_cluster_name!=\"\"}[5m]))), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The applier in {{ $labels.k8s_cluster_name }} refused a set at the floor or approval check."
+          }
+        },
+        {
+          "uid": "poc-root-tag-restored",
+          "title": "Root tag restored",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(sum by (k8s_cluster_name) (((bundle_root_restores_total{outcome=\"restored\", k8s_cluster_name!=\"\"} unless bundle_root_restores_total{outcome=\"restored\", k8s_cluster_name!=\"\"} offset 5m) or increase(bundle_root_restores_total{outcome=\"restored\", k8s_cluster_name!=\"\"}[5m]))), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The root guard in {{ $labels.k8s_cluster_name }} moved the root tag back to the signed root."
+          }
+        },
+        {
+          "uid": "poc-approvers-lag",
+          "title": "Approvers behind mgmtd",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(scalar(max(last_over_time(mgmtd_approvers_version{k8s_cluster_name=\"management\"}[1m]))) - max by (platform_cell) (last_over_time(celld_approvers_version{platform_cell!=\"\"}[2m])), \"synthetic\", \"true\", \"platform_cell\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Cell {{ $labels.platform_cell }} holds an older approver directory than mgmtd for 10 minutes."
+          }
+        },
+        {
           "uid": "poc-tunnel-down",
           "title": "Kiali tunnel down",
           "condition": "C",

@@ -380,3 +380,123 @@ func (p *registryPublisher) settle(st *registryState, err error, log *slog.Logge
 		st.wait = maxPublishBackoff
 	}
 }
+
+// approversKey is the key of the directory envelope in the approvers ConfigMap.
+const approversKey = "directory.json"
+
+// PublishApprovers creates or repairs ConfigMap name in namespace so that its data holds key
+// directory.json with the envelope text and no other key. The ConfigMap carries the two shared
+// labels, and each write sets the field manager mgmtd. A ConfigMap that is already right is not
+// written.
+func PublishApprovers(ctx context.Context, c kubernetes.Interface, namespace, name string, envelope []byte) error {
+	if len(envelope) == 0 {
+		return errors.New("directory envelope is empty")
+	}
+	want := map[string]string{approversKey: string(envelope)}
+	cms := c.CoreV1().ConfigMaps(namespace)
+	cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = cms.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: copyMap(publishLabels)},
+			Data:       want,
+		}, metav1.CreateOptions{FieldManager: fieldManager})
+		if err != nil {
+			return fmt.Errorf("create ConfigMap %s/%s: %w", namespace, name, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get ConfigMap %s/%s: %w", namespace, name, err)
+	}
+	if maps.Equal(cm.Data, want) && len(cm.BinaryData) == 0 && hasLabels(cm.Labels) {
+		return nil
+	}
+	cm = cm.DeepCopy()
+	cm.Data, cm.BinaryData = want, nil
+	if cm.Labels == nil {
+		cm.Labels = map[string]string{}
+	}
+	for k, v := range publishLabels {
+		cm.Labels[k] = v
+	}
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{FieldManager: fieldManager}); err != nil {
+		return fmt.Errorf("update ConfigMap %s/%s: %w", namespace, name, err)
+	}
+	return nil
+}
+
+// approversPublisher keeps the newest directory envelope that the plane adopted. set never blocks,
+// so it can run in the callback of the plane. It writes nothing while the plane holds no directory.
+type approversPublisher struct {
+	mu       sync.Mutex
+	envelope []byte
+	wake     chan struct{}
+}
+
+func newApproversPublisher() *approversPublisher {
+	return &approversPublisher{wake: make(chan struct{}, 1)}
+}
+
+// set stores a copy of the envelope and wakes the publisher.
+func (p *approversPublisher) set(envelope []byte) {
+	p.mu.Lock()
+	p.envelope = slices.Clone(envelope)
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *approversPublisher) latest() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.envelope
+}
+
+// run writes the newest envelope until ctx ends, and writes it again after each resync interval, so
+// that a ConfigMap that someone changed is repaired. A failed write waits backoff, doubling up to
+// 30 s, with jitter. The log gets one line when the error changes and one when the write recovers.
+func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, namespace, name string, log *slog.Logger, backoff, resync time.Duration) {
+	wait, lastErr, published := backoff, "", false
+	for {
+		next := resync
+		if env := p.latest(); len(env) > 0 {
+			actx, cancel := context.WithTimeout(ctx, registryAttempt)
+			err := PublishApprovers(actx, c, namespace, name, env)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			switch {
+			case err == nil:
+				if lastErr != "" || !published {
+					log.Info("approvers_published", "namespace", namespace, "name", name)
+				}
+				lastErr, published, wait = "", true, backoff
+			default:
+				msg := err.Error()
+				if len(msg) > registryMaxError {
+					msg = msg[:registryMaxError]
+				}
+				if msg != lastErr {
+					log.Warn("approvers_publish_failed", "error", msg, "retry_in", wait.String())
+				}
+				lastErr = msg
+				next = wait + time.Duration(rand.Int64N(int64(wait)/4+1))
+				if wait *= 2; wait > maxPublishBackoff {
+					wait = maxPublishBackoff
+				}
+			}
+		}
+		timer := time.NewTimer(next)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-p.wake:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}

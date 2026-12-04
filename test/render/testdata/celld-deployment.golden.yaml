@@ -294,6 +294,8 @@ spec:
       annotations:
         poc.internal/trust-bundle-sha256: "a9b0e85b184525a44655bdca8f337af2ba419eb5b9dccf1dd99b8c2eecf9ae38"
         poc.internal/op-key-sha256: "b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142"
+        # celld reads the approver pin at start only, so a change of the pin restarts the pod.
+        poc.internal/approvers-pin-sha256: "absent"
         cell.poc.internal/config-checksum: 90422a3ae8aa56071729d70fd371e1d8a1e600fe2a7e8cd49e0a8c3ec9b6f770
     spec:
       serviceAccountName: celld
@@ -392,6 +394,9 @@ spec:
             - --bundle-store-token=/var/run/secrets/bundle-store/token
             - --bundle-health-timeout=5m
             - --bundle-refill-every=60s
+            - --root-guard-every=10s
+            - --approval-state-configmap=cell-ops-system/approval-state
+            - --approvers-pin=/run/celld/approvers/directory.json
           env:
             - name: POD_NAME
               valueFrom:
@@ -438,6 +443,9 @@ spec:
             - name: mgmt-op-key
               mountPath: /run/celld/op-key
               readOnly: true
+            - name: approvers-pin
+              mountPath: /run/celld/approvers
+              readOnly: true
             - name: celld-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
@@ -451,6 +459,11 @@ spec:
         - name: mgmt-op-key
           configMap:
             name: mgmt-op-key
+        # The render prints ConfigMap approvers-pin only while mgmtd holds a directory. celld starts without the file.
+        - name: approvers-pin
+          configMap:
+            name: approvers-pin
+            optional: true
         # The bundle store accepts this token only for the audience bundle-store, and only from the account celld.
         - name: bundle-store-token
           projected:

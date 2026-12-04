@@ -40,12 +40,13 @@ const (
 	TypeRefused = "refused"
 	TypePing    = "ping"
 	TypePong    = "pong"
+	TypeRecord  = "record"
 )
 
 var frameTypes = map[string]bool{
 	TypeHello: true, TypeWelcome: true, TypeClaim: true, TypeLease: true, TypeNone: true, TypeWork: true,
 	TypeResult: true, TypeStatus: true, TypeAck: true, TypeFinal: true, TypeRetry: true, TypeRefused: true,
-	TypePing: true, TypePong: true,
+	TypePing: true, TypePong: true, TypeRecord: true,
 }
 
 // The item kinds.

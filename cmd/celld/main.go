@@ -9,7 +9,12 @@
 // With --bundle-mirror, celld also applies signed bundle sets (operation kind bundle.apply): it reads
 // them from the mirror at --bundle-mirror, writes them to the store at --bundle-store with the
 // token in --bundle-store-token, and waits up to --bundle-health-timeout for health. All three
-// address flags go together.
+// address flags go together. --bundle-mirror also needs --approval-state-configmap, because a cell
+// applies a set only under the approval rules.
+//
+// With --approval-state-configmap <namespace>/<name>, celld keeps the approver directory and the floor
+// in that ConfigMap. --approvers-pin names the file of the render pin, which seeds the first
+// directory. Later directories come from the signed record of the cell.
 //
 // The bind loop and the stream run in their own goroutines and never stop the SVID watch. The
 // environment names the pod: POD_NAME, POD_UID, POD_NAMESPACE and SERVICE_ACCOUNT. Each *.pub file
@@ -50,6 +55,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approvestore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bind"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
@@ -73,6 +79,8 @@ const (
 	defaultBundleHealthTimeout = 5 * time.Minute
 	// defaultBundleRefillEvery is how often celld probes the in-cluster bundle store and refills it.
 	defaultBundleRefillEvery = time.Minute
+	// defaultRootGuardEvery is how often celld checks the root tag against the signed root.
+	defaultRootGuardEvery = 10 * time.Second
 	// bundleStateName names the ConfigMap of the bundle state in the operations namespace.
 	bundleStateName = "bundle-state"
 )
@@ -100,6 +108,8 @@ type deps struct {
 	dynamicClient func() (dynamic.Interface, error)
 	bindRun       func(ctx context.Context, cfg bind.Config) error
 	streamRun     func(ctx context.Context, cfg executor.StreamConfig) error
+	// newApplier builds the bundle applier. Nil takes newBundleApplier.
+	newApplier func(options, kubernetes.Interface, dynamic.Interface, *telemetry.T, bundleapply.Approvals) (*bundleapply.Applier, error)
 	// effectGrace is how long an effect may run after the first signal. Zero takes effectGrace.
 	effectGrace time.Duration
 }
@@ -111,12 +121,16 @@ type options struct {
 	bundleMirror, bundleStore, bundleStoreToken                          string
 	bundleHealthTimeout, bundleRefillEvery                               time.Duration
 	bundleRefillSet                                                      bool
+	rootGuardEvery                                                       time.Duration
+	rootGuardSet                                                         bool
+	approversPin                                                         string
+	approvalNS, approvalName                                             string
 	pod                                                                  struct{ name, uid, namespace, serviceAccount string }
 }
 
 func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options, error) {
 	var o options
-	var gatewayID string
+	var gatewayID, approvalState string
 	fs := flag.NewFlagSet("celld", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&o.cell, "cell", "", "name of this cell")
@@ -132,15 +146,34 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	fs.StringVar(&o.bundleStoreToken, "bundle-store-token", "", "file with the projected token for the bundle store")
 	fs.DurationVar(&o.bundleHealthTimeout, "bundle-health-timeout", defaultBundleHealthTimeout, "time that a new bundle set has to become healthy")
 	fs.DurationVar(&o.bundleRefillEvery, "bundle-refill-every", defaultBundleRefillEvery, "time between probes of the bundle store, which refills it after a loss; 0 turns the probe off")
+	fs.DurationVar(&o.rootGuardEvery, "root-guard-every", defaultRootGuardEvery, "time between checks of the root tag, which the guard moves back after a foreign sync; 0 turns the guard off")
+	fs.StringVar(&o.approversPin, "approvers-pin", "", "file with the approver directory envelope of the render pin; the file may be absent")
+	fs.StringVar(&approvalState, "approval-state-configmap", "", "ConfigMap that holds the approver directory and the floor, as <namespace>/<name>; turns on approver directories")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
 	if fs.NArg() > 0 {
 		return o, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	fs.Visit(func(f *flag.Flag) { o.bundleRefillSet = o.bundleRefillSet || f.Name == "bundle-refill-every" })
+	fs.Visit(func(f *flag.Flag) {
+		o.bundleRefillSet = o.bundleRefillSet || f.Name == "bundle-refill-every"
+		o.rootGuardSet = o.rootGuardSet || f.Name == "root-guard-every"
+	})
 	if err := checkBundleFlags(o); err != nil {
 		return o, err
+	}
+	if approvalState != "" {
+		ns, name, ok := strings.Cut(approvalState, "/")
+		if !ok || ns == "" || name == "" || strings.Contains(name, "/") {
+			return o, errors.New("--approval-state-configmap must be <namespace>/<name>")
+		}
+		o.approvalNS, o.approvalName = ns, name
+	}
+	if o.bundleMirror != "" && o.approvalName == "" {
+		return o, errors.New("--bundle-mirror needs --approval-state-configmap")
+	}
+	if o.approversPin != "" && o.approvalName == "" {
+		return o, errors.New("--approvers-pin needs --approval-state-configmap")
 	}
 	for _, f := range []struct{ name, value string }{
 		{"cell", o.cell}, {"env", o.env}, {"gateway", o.gateway}, {"gateway-bind", o.gatewayBind},
@@ -201,8 +234,8 @@ func loadOpKeys(dir string) ([]ed25519.PublicKey, error) {
 // checkBundleFlags makes sure that the bundle flags are all set or all unset, and that they hold values.
 func checkBundleFlags(o options) error {
 	if o.bundleMirror == "" {
-		if o.bundleStore != "" || o.bundleStoreToken != "" || o.bundleRefillSet {
-			return errors.New("--bundle-store, --bundle-store-token and --bundle-refill-every need --bundle-mirror")
+		if o.bundleStore != "" || o.bundleStoreToken != "" || o.bundleRefillSet || o.rootGuardSet {
+			return errors.New("--bundle-store, --bundle-store-token, --bundle-refill-every and --root-guard-every need --bundle-mirror")
 		}
 		return nil
 	}
@@ -214,6 +247,9 @@ func checkBundleFlags(o options) error {
 	}
 	if o.bundleRefillEvery < 0 {
 		return errors.New("--bundle-refill-every must not be negative")
+	}
+	if o.rootGuardEvery < 0 {
+		return errors.New("--root-guard-every must not be negative")
 	}
 	return nil
 }
@@ -253,16 +289,17 @@ func bundleKeys(dir string) func() ([]crypto.PublicKey, error) {
 
 // newBundleApplier builds the applier of bundle.apply: it reads from the mirror, writes to the
 // in-cluster store with the projected token, and keeps its state in the operations namespace.
-func newBundleApplier(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T) (*bundleapply.Applier, error) {
-	cfg, err := bundleConfig(o, kube, dyn, tel)
+func newBundleApplier(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T, approvals bundleapply.Approvals) (*bundleapply.Applier, error) {
+	cfg, err := bundleConfig(o, kube, dyn, tel, approvals)
 	if err != nil {
 		return nil, err
 	}
 	return bundleapply.New(cfg), nil
 }
 
-// bundleConfig returns the engine configuration that the flags give.
-func bundleConfig(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T) (bundleapply.Config, error) {
+// bundleConfig returns the engine configuration that the flags give. A nil approvals keeps the
+// rules of M8.
+func bundleConfig(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T, approvals bundleapply.Approvals) (bundleapply.Config, error) {
 	mirror, err := ocistore.New(ocistore.Client{Base: o.bundleMirror})
 	if err != nil {
 		return bundleapply.Config{}, fmt.Errorf("--bundle-mirror: %w", err)
@@ -276,6 +313,7 @@ func bundleConfig(o options, kube kubernetes.Interface, dyn dynamic.Interface, t
 		Mirror: mirror, Store: store, Dynamic: dyn, Client: kube,
 		Policy: bundle.DefaultPolicy(), Keys: bundleKeys(o.opKeyDir),
 		State:         &bundleapply.ConfigMapStore{Client: kube, Namespace: o.opsNamespace, Name: bundleStateName, MadeBy: "celld"},
+		Approvals:     approvals,
 		HealthTimeout: o.bundleHealthTimeout,
 		Log:           tel.Log, Tracer: tel.Tracer, Meter: tel.Meter,
 	}, nil
@@ -358,6 +396,11 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		Cell: opts.cell, Env: opts.env, Pod: opts.pod.name, PodUID: opts.pod.uid, Namespace: opts.opsNamespace,
 		Keys: keys, Client: kube, Log: tel.Log, Meter: tel.Meter,
 	}
+	var store *approvestore.Store
+	if opts.approvalName != "" {
+		store = &approvestore.Store{Client: kube, Namespace: opts.approvalNS, Name: opts.approvalName, Env: opts.env, Keys: keys}
+		execCfg.Approvals = store
+	}
 	var applier *bundleapply.Applier
 	if opts.bundleMirror != "" {
 		dyn, err := d.dynamicClient()
@@ -365,13 +408,25 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 			tel.Log.Error("celld failed", "error", err.Error())
 			return 1
 		}
-		if applier, err = newBundleApplier(opts, kube, dyn, tel); err != nil {
+		var approvals bundleapply.Approvals
+		if store != nil {
+			approvals = store
+		}
+		build := d.newApplier
+		if build == nil {
+			build = newBundleApplier
+		}
+		if applier, err = build(opts, kube, dyn, tel, approvals); err != nil {
 			tel.Log.Error("celld failed", "error", err.Error())
 			return 1
 		}
 		execCfg.Bundle = applier
 	}
 	exec := executor.New(execCfg)
+	if err := takePin(ctx, opts.approversPin, exec, tel.Log); err != nil {
+		tel.Log.Error("celld failed", "error", err.Error())
+		return 1
+	}
 	bundle := bind.FileBundle(opts.trustBundle, opts.gatewayID.TrustDomain())
 
 	bgCtx, stopBackground := context.WithCancel(ctx)
@@ -391,6 +446,9 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	}()
 	if applier != nil && opts.bundleRefillEvery > 0 {
 		background.Go(func() { applier.RunRefill(bgCtx, opts.bundleRefillEvery) })
+	}
+	if applier != nil && opts.rootGuardEvery > 0 {
+		background.Go(func() { applier.RunGuard(bgCtx, opts.rootGuardEvery) })
 	}
 	background.Add(2)
 	go func() {
@@ -428,6 +486,45 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	}
 	tel.Log.Info("stopped")
 	return 0
+}
+
+const pinTries = 5
+
+// pinWait is the gap between two reads of the approval state at the start.
+var pinWait = 2 * time.Second
+
+// takePin gives the directory of the render pin to the executor. A pin file that is absent or empty
+// is no pin: the mount is optional, and the render writes it only when mgmtd holds a directory. A
+// pin that the cell refuses is counted and logged, and celld starts without it. A state that does
+// not decode is logged, each set fails with an error and does not apply, and celld keeps running. A failed read of the approval
+// state is tried again, and then ends the start, because a cell that cannot read its state would
+// take a pin as its first directory.
+func takePin(ctx context.Context, path string, exec *executor.Executor, log *slog.Logger) error {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(strings.TrimSpace(string(raw))) == 0) {
+		log.Info("no approvers pin", "path", path)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("--approvers-pin: %w", err)
+	}
+	for i := 1; ; i++ {
+		err = exec.TakePin(ctx, []byte(strings.TrimSpace(string(raw))))
+		if err == nil {
+			return nil
+		}
+		if i == pinTries {
+			return fmt.Errorf("take the approvers pin: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pinWait):
+		}
+	}
 }
 
 // svidWatcher logs each new default X.509 SVID once, as "x509 svid updated", and counts it. The

@@ -5,8 +5,9 @@
 # The admin socket of mgmtd is a unix socket in the pod, so the command runs there. The binary prints
 # one JSON line. When mgmtd-0 is absent or not Ready, the script prints one JSON error line that
 # names the link command, and exits with status 1. A failed kubectl exec with no output also prints one JSON error line.
-# The commands step sign and bundle sign read JSON on standard input (the step, or the components of a set), so only these
-# commands run kubectl exec with -i. Another command would take the standard input of a shell loop that calls this script.
+# The commands step sign, bundle sign, bundle approve, bundle serve with --envelope, and approvers init, propose, approve and restore
+# read their input on standard input (JSON, a signature or an envelope), so only these commands run kubectl exec with -i. Another
+# command would take the standard input of a shell loop that calls this script.
 # mgmtd runs in management only. A caller can inherit another CELL (scripts/ops.sh exports dev-cp), so the script never takes it.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
@@ -29,7 +30,10 @@ case "${1:-}" in status | records | pubkey | keys) timeout=(--request-timeout=60
 # The output is captured, so a kubectl failure that prints nothing on standard output still ends with one JSON error line.
 rc=0
 stdin=()
-[[ "${2:-}" != sign || ( "${1:-}" != step && "${1:-}" != bundle ) ]] || stdin=(-i)
+case "${1:-}:${2:-}" in
+  step:sign | bundle:sign | bundle:approve | approvers:init | approvers:propose | approvers:approve | approvers:restore) stdin=(-i) ;;
+  bundle:serve) [[ " $* " != *" --envelope "* ]] || stdin=(-i) ;;
+esac
 out="$(kubectl --context "kind-$CELL_NAME" ${timeout[@]+"${timeout[@]}"} -n mgmt-system exec ${stdin[@]+"${stdin[@]}"} mgmtd-0 -c mgmtd -- /ko-app/mgmtd ctl "$@")" || rc=$?
 if ((rc != 0)) && [[ -z "$out" ]]; then
   json_fail mgmt "kubectl exec into mgmtd-0 failed with exit code $rc and printed no output. Run: mise run harness:status" "kubectl_exit:=$rc"

@@ -41,6 +41,12 @@ const (
 	ReasonInternal          = "internal"
 	// ReasonBundleOpen means a served bundle.apply of the target has no final result yet.
 	ReasonBundleOpen = "bundle_open"
+
+	// The reasons of the approver directory and the approvals.
+	ReasonApprovalMissing  = "approval_missing"
+	ReasonApproversExist   = "approvers_exist"
+	ReasonApproversInvalid = "approvers_invalid"
+	ReasonTooManyApprovals = "too_many_approvals"
 )
 
 // The values of ItemOutcome.Outcome. The reason of an item outcome reuses the detail reasons above.

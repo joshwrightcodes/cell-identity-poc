@@ -18,6 +18,11 @@
 #   - the plugin and celld images that `mise run images` built on this Mac, pinned by the digests
 #     in build/images.env. The agent config carries the SHA-256 of the plugin binary, so the agent
 #     checks the binary before it runs it.
+#   - the approver directory of mgmtd, from key directory.json of ConfigMap approvers in management. The render checks the
+#     signature of mgmtd and prints the bytes as ConfigMap approvers-pin. celld mounts it with optional: true.
+#     celld reads it only at start, so the pod template carries the SHA-256 of the bytes, and a new directory restarts the pod.
+#     The render prints the ConfigMap before the Deployment, so the first pod finds the file. Before mgmtd holds a directory,
+#     the render prints no ConfigMap, logs one line, and the checksum is absent.
 # components/lib/bundle-guard.sh adds the harness guard and the app limits of role cell, and components/lib/bundle-apps.sh
 # names the Applications that Role celld-argocd lets celld patch.
 # components/lib/spire-sidecar.sh adds the agent to the celld Deployment, with the M2 names of its
@@ -69,6 +74,18 @@ op_key="$(PUB="$op_pub" NEXT="$next_pub" SUM="$op_sum" yq -n '
   | .metadata.annotations["poc.internal/op-key-sha256"] = strenv(SUM)
   | .data["op.pub"] = strenv(PUB)
   | (select(strenv(NEXT) != "") | .data["op.next.pub"]) = strenv(NEXT)')"
+mgmt_approvers_pin "$POC_ENV" "$op_pub" ${next_pub:+"$next_pub"} || exit 1
+pin="$MGMT_APPROVERS_PIN"
+if [[ -n "$pin" ]]; then
+  pin_sum="$(printf '%s' "$pin" | sha256)"
+  # JSON keeps trailing newlines of the value, which a YAML block in a command substitution would drop.
+  pin_cm="$(jq -cn --arg pin "$pin" --arg sum "$pin_sum" '
+    {apiVersion: "v1", kind: "ConfigMap", metadata: {name: "approvers-pin", namespace: "cell-identity-system",
+      annotations: {"poc.internal/approvers-pin-sha256": $sum}}, data: {"directory.json": $pin}}')"
+else
+  pin_sum=absent pin_cm=""
+  printf 'cell-identity render: ConfigMap mgmt-system/approvers holds no directory, so celld gets no approver pin. The owner creates the first directory with: mise run approvers -- init\n' >&2
+fi
 [[ "$POC_ENV" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "POC_ENV '$POC_ENV' is not a short DNS label"
 
 api_ips="$(ipv4_list API_SERVER_IPS)" || exit 1
@@ -83,7 +100,7 @@ manifests="$(PEERS="$api_peers" PORT="$API_SERVER_PORT" APPS="$argo_apps" yq '
   | (select(.kind == "Role" and .metadata.name == "celld-argocd") | .rules[] | select(.resourceNames == "@ARGOCD_APPS@")
     | .resourceNames) = (env(APPS) | ... style="flow")
 ' "$here/manifests.yaml" \
-  | sed -e "s|@CELLD_IMAGE@|$celld_image|" -e "s|@TRUST_BUNDLE_SHA256@|$bundle_sum|" -e "s|@OP_KEY_SHA256@|$op_sum|" \
+  | sed -e "s|@CELLD_IMAGE@|$celld_image|" -e "s|@TRUST_BUNDLE_SHA256@|$bundle_sum|" -e "s|@OP_KEY_SHA256@|$op_sum|" -e "s|@APPROVERS_PIN_SHA256@|$pin_sum|" \
     -e "s|@CELL_NAME@|$CELL_NAME|" -e "s|@POC_ENV@|$POC_ENV|" \
     -e "s|@GATEWAY_STREAM@|$server_ip:30450|" -e "s|@GATEWAY_BIND@|$server_ip:30451|" -e "s|@GATEWAY_ADDRESS@|$server_ip|" \
     -e "s|@SPIRE_SERVER_ADDRESS@|$server_ip|" \
@@ -101,7 +118,14 @@ guards="$("$guard" cell)" || die "the bundle guard failed"
 
 # Every object carries the harness label, so cell:verify can find the objects of the component.
 {
-  yq 'select(.kind != "Deployment" or .metadata.name != "celld")' <<<"$manifests"
+  # The namespace comes first, then the pin, then the Deployment, so the first pod finds the pin file.
+  yq 'select(.kind == "Namespace" and .metadata.name == "cell-identity-system")' <<<"$manifests"
+  echo "---"
+  if [[ -n "$pin_cm" ]]; then
+    echo "$pin_cm"
+    echo "---"
+  fi
+  yq 'select((.kind != "Deployment" or .metadata.name != "celld") and (.kind != "Namespace" or .metadata.name != "cell-identity-system"))' <<<"$manifests"
   echo "---"
   echo "$celld"
   echo "---"

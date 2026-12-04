@@ -318,8 +318,9 @@ func m9StoreRefillLine(t *testing.T, since time.Time, rootDigest string) (time.T
 	return time.Time{}, "", false
 }
 
-// m9StoreAppView reports the sync status, the health and the comparison error of an Application, and the time of its last comparison.
-func m9StoreAppView(t *testing.T, name string) (sync, health, revision string, reconciled time.Time, compErr bool) {
+// m9StoreAppView reports the sync status, the health and the comparison error of an Application, the time of its last comparison, and whether
+// the refresh annotation is still on it. Argo CD removes that annotation when it has processed the refresh.
+func m9StoreAppView(t *testing.T, name string) (sync, health, revision string, reconciled time.Time, compErr, refreshPending bool) {
 	t.Helper()
 	app := m8Application(t, m9StoreCell, name)
 	st, _ := app["status"].(map[string]any)
@@ -331,7 +332,19 @@ func m9StoreAppView(t *testing.T, name string) (sync, health, revision string, r
 		}
 	}
 	reconciled, _ = time.Parse(time.RFC3339, m8Field(app, "status", "reconciledAt"))
-	return m8Field(app, "status", "sync", "status"), m8Field(app, "status", "health", "status"), m8Field(app, "status", "sync", "revision"), reconciled, compErr
+	_, refreshPending = m9StoreAnnotation(app, m9StoreRefreshAnnotation)
+	return m8Field(app, "status", "sync", "status"), m8Field(app, "status", "health", "status"), m8Field(app, "status", "sync", "revision"), reconciled, compErr, refreshPending
+}
+
+// m9StoreRefreshAnnotation is the annotation that asks Argo CD for a refresh.
+const m9StoreRefreshAnnotation = "argocd.argoproj.io/refresh"
+
+// m9StoreAnnotation reads one annotation of an object, and reports whether it is present.
+func m9StoreAnnotation(obj map[string]any, key string) (string, bool) {
+	meta, _ := obj["metadata"].(map[string]any)
+	ann, _ := meta["annotations"].(map[string]any)
+	v, ok := ann[key].(string)
+	return v, ok
 }
 
 // m9StoreWriteBreadcrumb records that the store of the cell may be lost, with the identity of the volume before the loss.
@@ -397,7 +410,7 @@ func m9StoreRestore(t *testing.T, cut func() *linkCut, wasGood []string) {
 	// An Application that Argo CD has not compared since the source came back shows its old status. A hard refresh asks for a comparison
 	// and syncs nothing.
 	for _, name := range wasGood {
-		if sync, health, _, _, _ := m9StoreAppView(t, name); sync == "Synced" && health == "Healthy" {
+		if sync, health, _, _, _, _ := m9StoreAppView(t, name); sync == "Synced" && health == "Healthy" {
 			continue
 		}
 		if out, err := kubectl(t, m9StoreCell, "", "-n", "argocd", "annotate", "application", name, "argocd.argoproj.io/refresh=hard", "--overwrite"); err != nil {
@@ -409,7 +422,7 @@ func m9StoreRestore(t *testing.T, cut func() *linkCut, wasGood []string) {
 	for {
 		last = last[:0]
 		for _, name := range wasGood {
-			if sync, health, _, _, _ := m9StoreAppView(t, name); sync != "Synced" || health != "Healthy" {
+			if sync, health, _, _, _, _ := m9StoreAppView(t, name); sync != "Synced" || health != "Healthy" {
 				last = append(last, fmt.Sprintf("%s is %s/%s", name, sync, health))
 			}
 		}
@@ -458,7 +471,7 @@ func TestM9StoreLostDuringCellIsland(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if sync, health, _, _, _ := m9StoreAppView(t, name); sync == "Synced" && health == "Healthy" {
+		if sync, health, _, _, _, _ := m9StoreAppView(t, name); sync == "Synced" && health == "Healthy" {
 			wasGood = append(wasGood, name)
 		}
 	}
@@ -515,17 +528,35 @@ func TestM9StoreLostDuringCellIsland(t *testing.T) {
 		addr, _ := m8ForwardStore(t, cell)
 		deadline := readyAt.Add(m9StoreRefillWait)
 		var seen string
+		var firstSeen, requestedAt time.Time
 		for {
 			refilledAt, line, found := m9StoreRefillLine(t, lostAt, st.Root.Digest)
+			if found && firstSeen.IsZero() {
+				firstSeen = time.Now()
+			}
 			missing := m9StoreMissing(t, addr, st.Root.Digest, st.Components)
-			sync, health, rev, reconciled, compErr := m9StoreAppView(t, "root")
-			seen = fmt.Sprintf("log found %v, the store lacks %v, root is %s/%s at %s (comparison error %v, compared %s)", found, missing, sync, health, rev, compErr, reconciled.Format(time.RFC3339))
+			sync, health, rev, reconciled, compErr, pending := m9StoreAppView(t, "root")
+			seen = fmt.Sprintf("log found %v, the store lacks %v, root is %s/%s at %s (comparison error %v, compared %s, refresh annotation pending %v)", found, missing, sync, health, rev, compErr, reconciled.Format(time.RFC3339), pending)
 			t.Log(seen)
 			// Synced inside the first 180 seconds is the old status and proves nothing. The comparison must follow the refill. reconciledAt has
 			// whole seconds and the log line has nanoseconds, so the log time is cut up to the next second before the comparison.
-			if found && len(missing) == 0 && sync == "Synced" && health == "Healthy" && rev == st.Root.Digest && !compErr && m9StoreComparedAfter(reconciled, refilledAt) {
-				t.Logf("celld logged store_refilled at %s: %s. Argo CD compared root at %s", refilledAt.Format(time.RFC3339Nano), line, reconciled.Format(time.RFC3339))
-				return
+			if found {
+				// celld asks for its hard refresh before it logs the line, so Argo CD can have no comparison after the line until the next
+				// reconcile period. After m9StoreRefreshWait the test asks for one itself and requires a comparison after that request.
+				accept, request := m9StoreRefreshDecision(time.Now(), refilledAt, firstSeen, requestedAt, reconciled, pending)
+				if request && len(missing) == 0 {
+					// The time is read before the annotation lands, on the clock of the node, the scale of the comparison time of Argo CD.
+					// A comparison that follows the request is never earlier than this time.
+					requestedAt = m9Now(t)
+					if out, err := kubectl(t, cell, "", "-n", "argocd", "annotate", "application", "root", "argocd.argoproj.io/refresh=hard", "--overwrite"); err != nil {
+						t.Fatalf("hard refresh of root: %v\n%s", err, out)
+					}
+					t.Logf("no comparison of root after the refill line within %s, so the test requested a hard refresh at %s", m9StoreRefreshWait, requestedAt.Format(time.RFC3339Nano))
+				}
+				if accept && len(missing) == 0 && sync == "Synced" && health == "Healthy" && rev == st.Root.Digest && !compErr {
+					t.Logf("celld logged store_refilled at %s: %s. Argo CD compared root at %s (refresh requested by the test: %v)", refilledAt.Format(time.RFC3339Nano), line, reconciled.Format(time.RFC3339), !requestedAt.IsZero())
+					return
+				}
 			}
 			if time.Now().After(deadline) {
 				t.Fatalf("waited %s after the new pod was Ready for the refill of %s: %s", m9StoreRefillWait, cell, seen)

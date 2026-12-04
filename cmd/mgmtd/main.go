@@ -3,7 +3,7 @@
 // sends up, publishes the signed records to the cell registries, and answers local commands on an
 // admin socket.
 //
-//	mgmtd serve --intent <file> --peer-bundle <file> --peer-trust-domain <td> --allow-id <id> --hostsvc-addr <host:port> --hostsvc-server-name <name> --hostsvc-pin <file> --public-configmap <ns>/<name> [--data-dir /var/lib/mgmtd] [--api-listen :8446] [--health-listen :8080] [--admin-socket /run/mgmtd/ctl/admin.sock] [--hostsvc-timeout 10s] [--check-every 15m] [--registry-namespaces <ns>,<ns>] [--operator-key-file <file>]
+//	mgmtd serve --intent <file> --peer-bundle <file> --peer-trust-domain <td> --allow-id <id> --hostsvc-addr <host:port> --hostsvc-server-name <name> --hostsvc-pin <file> --public-configmap <ns>/<name> [--data-dir /var/lib/mgmtd] [--api-listen :8446] [--health-listen :8080] [--admin-socket /run/mgmtd/ctl/admin.sock] [--hostsvc-timeout 10s] [--check-every 15m] [--registry-namespaces <ns>,<ns>] [--operator-key-file <file>] [--approvers-configmap <ns>/<name>]
 //	mgmtd reset-state [--data-dir /var/lib/mgmtd]
 //	mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key --stage|--commit|--emergency | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign
 //
@@ -184,6 +184,7 @@ type serveConfig struct {
 	checkEvery                           time.Duration
 	registryNamespaces                   []string
 	operatorKeyFile                      string
+	approversNamespace, approversName    string
 }
 
 func parseServe(args []string) (serveConfig, error) {
@@ -204,6 +205,7 @@ func parseServe(args []string) (serveConfig, error) {
 	every := fs.Duration("check-every", 15*time.Minute, "time between key checks of a bound cell")
 	regNS := fs.String("registry-namespaces", "", "namespaces that get ConfigMap cell-registry, separated by commas; empty publishes nothing")
 	opKeys := fs.String("operator-key-file", "", "file with the pinned operator public keys, one standard base64 key per line; empty adopts no local revocation")
+	apprCM := fs.String("approvers-configmap", "", "ConfigMap for the approver directory, as <namespace>/<name>; empty publishes nothing")
 	if err := parseFlags(fs, args); err != nil {
 		return serveConfig{}, err
 	}
@@ -240,7 +242,14 @@ func parseServe(args []string) (serveConfig, error) {
 	if err != nil {
 		return serveConfig{}, fmt.Errorf("--registry-namespaces: %w", err)
 	}
-	return serveConfig{intent: *intent, dataDir: *dataDir, apiListen: *apiListen, healthListen: *health, registryNamespaces: namespaces,
+	var apprNS, apprName string
+	if *apprCM != "" {
+		var ok bool
+		if apprNS, apprName, ok = strings.Cut(*apprCM, "/"); !ok || apprNS == "" || apprName == "" || strings.Contains(apprName, "/") {
+			return serveConfig{}, errors.New("--approvers-configmap must be <namespace>/<name>")
+		}
+	}
+	return serveConfig{approversNamespace: apprNS, approversName: apprName, intent: *intent, dataDir: *dataDir, apiListen: *apiListen, healthListen: *health, registryNamespaces: namespaces,
 		adminSocket: *sock, peerBundle: *bundle, peerTD: trust, allow: id, hostsvcAddr: *hAddr, hostsvcName: *hName,
 		hostsvcPin: *hPin, hostsvcTimeout: *hTimeout, cmNamespace: ns, cmName: cmName, checkEvery: *every, operatorKeyFile: *opKeys}, nil
 }
@@ -410,6 +419,11 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		registry = newRegistryPublisher()
 		pcfg.OnRecords = registry.set
 	}
+	var approvers *approversPublisher
+	if cfg.approversName != "" {
+		approvers = newApproversPublisher()
+		pcfg.OnApprovers = approvers.set
+	}
 	plane, err := mgmt.NewPlane(pcfg)
 	if err != nil {
 		return fmt.Errorf("start the plane: %w", err)
@@ -448,6 +462,11 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 	wg.Go(func() { _ = plane.RunChecks(ctx) })
 	wg.Go(func() { pusher.Run(ctx) })
 	wg.Go(func() { publisher.run(ctx, logger, time.Second, 5*time.Minute) })
+	if approvers != nil {
+		wg.Go(func() {
+			approvers.run(ctx, kube, cfg.approversNamespace, cfg.approversName, logger, registryBackoff, registryResync)
+		})
+	}
 	if registry != nil {
 		wg.Go(func() { registry.run(ctx, kube, cfg.registryNamespaces, logger, registryBackoff, registryResync) })
 	}

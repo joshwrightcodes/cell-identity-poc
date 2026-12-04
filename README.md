@@ -250,10 +250,16 @@ The table also covers a new root that no one planned. For a planned change of th
 
 | Rebuilt cluster | Then run | Reason |
 | --- | --- | --- |
-| `management` | `mise run hostsvc -- up --only management`, `CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up`, `CELL=management LINK_ONLY=mgmt-api mise run cell:link`, `CELL=dev-cp mise run cell:up`, `mise run portal -- request` and `mise run portal -- wait` for each live cell, `CELL=<cell> mise run cell:up` for each live cell, `CELL=management mise run cell:link` | The relay targets the node address of `management`. The uplinks and the cells hold its root, so each cell runs `cell:up` again. `dev-cp` reads the signing key of `mgmtd`, so `mgmt-api` links before it. A new `mgmtd` has no request, so run the portal request again. A request for a cell that exists skips its creation. |
+| `management` | `mise run hostsvc -- up --only management`, `CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up`, `CELL=management LINK_ONLY=mgmt-api mise run cell:link`, `CELL=dev-cp mise run cell:up`, `mise run approvers -- restore`, `mise run portal -- request` and `mise run portal -- wait` for each live cell, `CELL=<cell> mise run cell:up` for each live cell, `CELL=management mise run cell:link` | The relay targets the node address of `management`. The uplinks and the cells hold its root, so each cell runs `cell:up` again. `dev-cp` reads the signing key of `mgmtd`, so `mgmt-api` links before it. A new `mgmtd` has no request, so run the portal request again. A request for a cell that exists skips its creation. A new `mgmtd` also holds no approver directory, so `approvers -- restore` runs before each `cell:up` of a cell. |
 | `dev-cp` | `CELL=dev-cp mise run cell:up`, `CELL=management LINK_ONLY=mgmt-api mise run cell:link`, `cell:up` and `cell:restart` for each live cell, then `CELL=management mise run cell:link` | The cells and the link phase hold the node address of `dev-cp`. `mgmtd` admits `envd` by that address and by the root of `dev-cp`, so `mgmt-api` links before the cells. |
 | a cell | `CELL=<cell> mise run cell:down` while the cluster exists, `mise run portal -- recreate --cell <cell> --wait`, `CELL=management mise run cell:link` | A new cluster has a new node address and new keys. The step admits the address in `dev-cp`. The bind proves the new keys, and `mgmtd` publishes the record of the cell to the registries of the views. |
 | the host service restarts, or the root of `management` changes | `mise run hostsvc:serve -- restart` | The service makes a new TLS key at each start. It trusts only the root that it read at start. The command links `mgmt-api` again. Then it runs `CELL=dev-cp HARNESS_ONLY=cell-controller mise run cell:up` when `dev-cp` exists, so the cell controller gets the new pin. It refuses while a step runs a stage, unless you add `--force`. |
+
+After a rebuild of `management`, `mgmtd` holds no approver directory, and `harness:up` runs `mise run approvers -- restore` from `build/approvers/directory.json`.
+After a rebuild of a cell, `CELL=<cell> mise run cell:up` writes the pin of the current directory for the new cell.
+`cell:verify` fails when the pin does not parse, or when it is above the directory that `celld` holds.
+The pin may lag behind the directory of `mgmtd`, so the check of the `cell-identity` objects leaves out the data of ConfigMap `approvers-pin` and its digest annotation.
+It also leaves out the same annotation in the pod template of `celld`. It compares every other field of those objects, and every other object.
 
 A cluster that ran the M7 bundle store needs `mise run images`, then `CELL=<cluster> mise run cell:up`. The command replaces the old store probe and the old store policy, and deletes a store pod that never became Ready.
 
@@ -568,6 +574,7 @@ A cluster with a signed state takes bundles only from signed sets.
 The applier works in these steps:
 
 1. It checks the signature, the environment, the target, the expiry and the version.
+   A cell also checks the floor and one approval, as [Approvals in the cell](#approvals-in-the-cell) describes.
 2. It fetches each bundle from `registry-mirror` by digest, and checks every object against one policy.
 3. It pushes the bundles to the bundle store, and moves the tag `current` of the root.
 4. It waits for up to 5 minutes until each Application is Synced and Healthy at its digest.
@@ -1024,7 +1031,8 @@ The gate runs in phases:
 `GATE_M9_BUDGET_MINUTES` bounds the whole tier, and `GATE_M9_TEST_TIMEOUT_MINUTES` is the timeout of each `go test` invocation.
 A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
-`mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m15`, and stops at the first failure.
+`mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10` and `gate:m15`, and stops at the first failure.
+`GATE_FAST_BUDGET_MINUTES` is 525. This is 1.5 times one clean run, 20932 s on 2026-12-01, rounded up to 5 minutes.
 `mise run poc:gate -- slow` runs `gate:m9`, and `mise run poc:gate -- all` runs both. The estimate for a run of both tiers is about 10 hours.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
 
@@ -1064,6 +1072,185 @@ Do not run `cell:restart-mesh` in an island, because it deletes pods. Use it out
 `restore` removes the marker and restarts `dev-cp` and each live cell.
 Both need `dev-cp` connected to `management`. The switch to 1 hour settles in about 3 minutes, and the restore in under 5 minutes.
 Every other gate refuses while the marker exists.
+
+## Approvals in the cell
+
+A bundle set for a cell needs an approval from a person.
+`mgmtd` signs the set, and an approver signs the same bytes with a separate key.
+`celld` checks the approvals before it applies the set, so a compromised management plane cannot change a cell alone.
+
+- An approver has an ID and a role, `platform` or `app`.
+  A change to a platform component needs a platform approver. Any other change needs an approver of any role.
+  The class comes from the components that differ from the set that the cell applied last.
+  A component differs when its content, namespace, wave or list of ignored differences changes.
+- The author of a set never approves it. `POC_AUTHOR` names the author, and its default is `harness`.
+- The approver directory lists the approvers. It is a signed document with a version and the digest of the previous directory.
+  Each cell record carries it, and `celld` keeps the held directory in ConfigMap `cell-ops-system/approval-state`.
+- A directory change needs a signature of `mgmtd` and two approvers of the directory that the cell holds.
+  A change that adds, removes or re-keys a platform approver, or gives the platform role, needs a platform approver among the two.
+- Approvers also sign a floor for each target. The floor is a set version, and it rises when its set becomes healthy.
+  A rollback never goes below the floor.
+- A root guard in `celld` and `envd` reads the sync revision of the Application `root` every 10 seconds.
+  When Argo CD synced another root, the guard moves the tag `root:current` to the signed root and logs `root_tag_restored`.
+
+Only bundle sets for a cell need an approval.
+Sets for `dev-cp`, the steps of the host service and `demo.append` operations need none.
+A cell takes its first directory from a pin that `cell:up` writes, and it trusts that pin.
+
+### Approver keys
+
+The owner makes the approver keys once.
+Each seed lives in the secret manager, and it moves only through pipes. No file, shell variable or log line holds it.
+
+1. Set `POC_SECRET_READ_CMD`, `POC_SECRET_WRITE_CMD` and `POC_APPROVER_KEY` in `.envrc.local`.
+2. Create each approver. Use at least two approvers, and make two of them `platform`:
+   `mise run approver:create-key -- --id approver-a --role platform`
+3. Run `mise run harness:up`. It stops at the directory step while `mgmtd` holds no directory.
+4. Run `mise run approvers -- init`. It builds the first directory from `build/approvers/keys.env`, and each approver signs it.
+5. Set `POC_APPROVER` in `.envrc.local` to one approver ID. Gates and `bundle -- publish` sign with this approver.
+6. Run `mise run approver:check-key`. It prints `"match":true` when every seed fits `keys.env` and the directory.
+
+`build/approvers/` holds public data only.
+`mise run approver:rotate-key -- --id <id>` replaces one key. Add `--emergency` for a lost or leaked key.
+`mise run approvers -- init` refuses while `mgmtd` holds a directory.
+
+### Approve a set
+
+`mise run bundle -- publish --target dev-cell-1 --wait` signs the set, and then it approves the set as `POC_APPROVER`.
+Without `POC_APPROVER`, the task prints the approve command and exits 3. The set stays pending.
+An approver then runs these tasks:
+
+```sh
+mise run approve -- pending
+mise run approve -- show --target dev-cell-1
+mise run approve -- sign --target dev-cell-1 --as approver-b
+```
+
+- `approve -- pending` prints one JSON line for each cell, with the pending set or `pending:false`.
+- `approve -- show` prints what the approver signs: the target, the kind, the version, the author, the floor and the changed components.
+  It then lists the signatures that count as approvals under `approvals:`. It lists every other signature under `other signatures:`, for example the signature of `mgmtd`.
+- `approve -- sign` shows the set again and asks for a yes on a terminal. `--yes` skips the question.
+  It refuses the author. `--print-only` prints the signature and posts nothing.
+- `--expect-root` and `--expect-version` bind the approval to one set. The task then refuses any other pending set before it reads a seed.
+
+`mgmtd` holds a set until its approvals pass, and then it wraps the set in an operation.
+`bundle -- publish` signs each set of a cell with a floor that equals the version of the set.
+After a reset of the version mark, the floor stops the replay of an older approved set.
+
+### Change the directory
+
+```sh
+mise run approvers -- show
+mise run approvers -- propose --add approver-d:app:<public key>
+mise run approvers -- propose --remove approver-d
+mise run approvers -- propose --role approver-d:platform
+```
+
+`approvers -- show` prints the directory that `mgmtd` holds and any pending change.
+`propose` needs `POC_APPROVER` and one other approver with a key in `keys.env`. The removed approver never signs its own removal.
+`propose` refuses while a change is pending.
+`mise run approvers -- restore` writes the newest adopted directory to a `mgmtd` that lost its state.
+It reads `build/approvers/directory.json`. Without that file, a person can choose a live cell as the source.
+A forced directory keeps every cell behind. `gate:m10:repair` restores it.
+
+### Runbook: approvals
+
+Read the result first: `mise run mgmt -- bundle get --target <cell>`.
+The result holds an outcome, a reason and a detail. `celld` also logs `bundle refused`.
+
+| Reason, then detail | What it means | What to do |
+| --- | --- | --- |
+| `approval_missing`, `no_directory` | The cell holds no approver directory | Run `CELL=<cell> mise run cell:up`, which writes the pin. Then publish again |
+| `approval_missing`, `none` | The set has no approval that counts | Run `mise run approve -- sign --target <cell>` |
+| `approval_missing`, `signature` | An approval does not verify, or the envelope does not decode | Sign the set again. Do not edit the envelope |
+| `approval_missing`, `unknown_approver` | The approver is not in the directory that the cell holds | Check the directory with `mise run approvers -- show`. A new approver needs a directory change first |
+| `approval_missing`, `self` | The approver is the author of the set | Approve with another approver, or change `POC_AUTHOR` |
+| `approval_missing`, `role` | The changed components need a platform approver, and the approver has the role `app` | Approve with a `platform` approver |
+| `version_old`, `floor` | The set is below the floor that the cell holds | Publish again. `mgmtd` gives a version above the floor |
+| `payload_invalid`, `floor` | The floor of the statement is above the set version, or in another epoch | Sign the set again |
+| Outcome `rolled_back`, detail `floor` | The last good set is below the floor, so the rollback stopped | Publish a new set |
+
+A directory refusal does not appear in a result. `celld` counts it in `celld.approvers.refused` and logs `approvers_refused` with a detail and a source.
+The source is `record` or `pin`.
+
+| Detail | What it means | What to do |
+| --- | --- | --- |
+| `decode` | The directory or its envelope does not decode, or it breaks a shape rule | Read the log line. Restore the directory with `mise run approvers -- restore` |
+| `env` | The directory names another environment | Check the environment name in the directory |
+| `signers` | The change lacks the signature of `mgmtd`, or two approvers of the held directory | Propose the change again with two other approvers |
+| `version` | The directory is not the next version of the held one | Read `approvers -- show`, and propose again from the current version |
+| `previous` | The digest of the previous directory differs from the held one | Do the same as for `version` |
+| `conflict` | A directory repeats the held version with other content | Run `mise run approvers -- restore` |
+| `unpinned` | The cell holds no directory and has no pin | Run `CELL=<cell> mise run cell:up` |
+| `record` | The cell record does not verify, or it names another cell or environment | Run `CELL=<cell> mise run cell:up` |
+| `state` | The stored approval state does not decode | Recover the cell with the steps of the second case below. The next record or the pin gives a directory |
+
+A failed read or write of the approval state is not a refusal.
+The set fails with an error and retries. The log line names the read or the write.
+
+Four more cases:
+
+- A cell that lags shows in `harness:status` after 10 minutes. The Cells table of Cell health overview shows it too.
+  The cell applies the newer directory on its next record frame. Read the line `approvers_refused` in the log of `celld`.
+- A cell that is more than 8 directory changes behind cannot reach the current directory from a record frame.
+  Scale `celld` to 0 with `scripts/harness-replicas.sh <cell> cell-identity-system deployment/celld 0`, because a running `celld` writes the ConfigMap again from memory.
+  Wait until no `celld` pod is left.
+  Delete ConfigMap `cell-ops-system/approval-state`, which also drops the held floor.
+  Then scale `celld` to 1.
+  The cell then takes the current pin. A held cell refuses a pin that is two or more versions ahead.
+- A lost pin leaves a new cell with no directory. `CELL=<cell> mise run cell:up` writes the pin once more.
+  `celld` reads the pin only at start, so the render restarts the pod when the pin changes.
+- The guard moves a foreign root tag back to the signed root. The foreign root runs for up to one Argo CD poll and 10 seconds.
+  `celld` logs `root_tag_restored` with the fields `seen` and `want`.
+  `cell:publish` with `BUNDLE_PUBLISH_UNSIGNED=1` pauses the guard with the annotation `cell.poc.internal/root-guard=paused` on ConfigMap `bundle-state`.
+  The next write of the engine removes the annotation.
+
+#### What the approvals do not cover
+
+- A writer of ConfigMaps in `cell-ops-system` can lower the floor.
+  While `celld` runs, it takes a directory from that ConfigMap only as the next link of the held directory.
+  A writer can still replace the held directory while `celld` is down, because the cell then takes the ConfigMap on trust.
+- A floor that a writer lowers while `celld` is down leaves no signal. A write of the harness or of an administrator does the same.
+  The writer chooses the name of the field manager `harness-floor`, so the name is no control. The RBAC of the ConfigMap is the control.
+  A writer of ConfigMaps in `cell-ops-system` can also move the tag to an older signed root through the guard, with no `mgmtd` and no approval.
+  The guard restores only a root that the bundle mirror holds by digest, so the writer can choose among mirrored roots.
+- The guard cannot protect a bootstrap `good[0]`, because the mirror never holds it.
+- A compromised `mgmtd` can withhold the removal of an approver, because a removal needs `mgmtd`. A removal by two approvers alone waits for M11.
+- The recovery for a cell more than 8 changes behind takes the current pin on trust. It trusts `mgmtd`, as a first directory does.
+- After a reset of the version mark, only a signed floor stops the replay of an older approved set. `bundle -- publish` signs one for each set.
+- `approvers -- restore` with no cache reads the approval state of one cell. A writer of that ConfigMap can plant a directory there.
+- A `celld` image from before M10 cannot read the new fields of the state. Use it again only with a state that the old image wrote.
+- An earlier M10 image of `celld` cannot read the state either, once the new image writes `specs` or `floor`. It is no rollback target.
+- A state that an earlier image wrote has no spec digests. After the update of `celld`, the first set on each cell needs a platform approver.
+  `mgmtd` still serves an app-only set that an app approver signed, and the cell refuses it with the detail `role`.
+- The author comes from the caller of `mgmtd`, with no proof. An approval has no expiry.
+- The Sigstore bundle carries the signature of `mgmtd` only, so `cosign` checks no approval.
+
+### Gate of M10
+
+`mise run gate:m10` runs the end-to-end tests of this section. Build the images first with `mise run images`.
+It needs `POC_APPROVER` in `.envrc.local`, and it exits with status 3 without it.
+The task runs the repair checks of M6 to M10 and the image check of M8. Then it runs the tests whose names start with `TestM10`.
+Afterwards it scans the logs for a token.
+`GATE_M10_BUDGET_MINUTES` is 65, and `GATE_M10_TEST_TIMEOUT_MINUTES` is 130.
+The budget is 1.5 times the slower of two clean runs, 2514 s on 2026-12-01, rounded up to 5 minutes. The timeout is twice the budget.
+A Go timeout skips every cleanup, so run `gate:m10:repair` after a timeout.
+
+The gate makes these checks:
+
+1. `TestM10ApprovalRules` covers a set with no approval, a self-approval, the wrong role, an unknown approver and an approval of another item.
+2. `TestM10Floor` raises the floor and checks that a replay and a repair stay above it.
+3. `TestM10DirectoryChange` and `TestM10DirectoryFirstOnReconnect` change the directory, and check that the change applies before queued work.
+4. `TestM10RootTagMoved` moves the tag to a foreign root, and waits for the guard to put it back.
+5. `TestM10ApprovalRefusedAlert`, `TestM10RootTagRestoredAlert` and `TestM10ApproversLagAlert` make each new rule fire and clear.
+
+A floor rollback also fires the rule "Set not applied, or a rollback".
+
+`mise run gate:m10:repair` heals each cut, restores a forced directory, drops a pending one and adds each removed approver again.
+It closes the expired operations, restores a raised floor, removes a guard pause and deletes the namespaces `m10-*`.
+It publishes the hydrated set of each target in `build/gate/m10-targets`, and then waits for `harness:status`.
+`mise run gate:m10:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
+`mise run poc:gate -- fast` runs `gate:m10` after `gate:m8`, and before `gate:m15`.
 
 ## Refused keys, signing key rotation and lost state
 
@@ -1393,7 +1580,7 @@ Grafana blocks the user `admin` for 5 minutes after 5 failed logins, and the blo
 
 ### Dashboards and alert rules
 
-Grafana in `management` provisions eight dashboards and eight alert rules from files.
+Grafana in `management` provisions eight dashboards and eleven alert rules from files.
 The Go package `internal/dashboards` generates the files, and the bundle `observability-store` carries them into `lgtm-0`.
 The dashboards sit in the folder `Cell identity PoC`. The alert rules sit in the folder `Cell identity PoC alerts`.
 Each dashboard has a variable for the cluster, and most have a variable for the cell.
@@ -1403,14 +1590,14 @@ Each dashboard answers one question:
 
 | Dashboard | Question |
 | --- | --- |
-| Cell health overview | Is each cell valid, connected and in step with its spec? It shows the SVID life left, the gateway streams, the outbox, islands and revoked cells |
+| Cell health overview | Is each cell valid, connected and in step with its spec? It shows the SVID life left, the gateway streams, the outbox, islands and revoked cells. The table "Cells" has the columns "Approvers" and "Approvers lag" |
 | Islands and revocation | Which layer lost its upstream, and how long ago? It also shows the collector queue of `dev-cp`, the overlay entries and the streams that a revoke closed |
-| Argo CD and bundle sets | Does each cluster run the signed set? It shows the applications, the rollbacks of the last 48 hours, the sync time after a tag move and the store denials |
+| Argo CD and bundle sets | Does each cluster run the signed set? It shows the applications, the rollbacks of the last 48 hours, the sync time after a tag move, the store denials and the panel "Root tag restores" |
 | SPIFFE and SPIRE | Does attestation work? It shows attestations and refusals by reason, the agents of each cell, the agent bans and the key checks. It also shows the expiry of each trust anchor |
 | Telemetry pipeline | Does each sender reach the store? It shows the exports that the gateway accepted, the source tags that it overwrote and the seconds since the last export |
 | Mesh and Kiali | Does the mesh use mTLS and answer requests? It shows the request success, the Kiali tunnels and the shortest life of a proxy certificate |
 | Work and provisioning steps | Does the work queue move? It shows the queue depth, the claims, the throttled reports, the open steps and the stages of the last provision |
-| Refusals across the PoC | Which service refuses requests, and why? It shows the refusal counts by service and the latest refusal lines from Loki |
+| Refusals across the PoC | Which service refuses requests, and why? It shows the refusal counts by service, the panel "Approval refusals" and the latest refusal lines from Loki |
 
 The stat "Cells valid" counts the cells that are valid and not revoked.
 The panel "Rollbacks 48 h" covers 48 hours, because Prometheus keeps 48 hours.
@@ -1426,12 +1613,21 @@ The dashboards and rules read these series, which M15 added:
 - `mgmtd.cell.state` reports each cell as valid or not valid, and as revoked or not.
 - `cellctl.steps.open` and `cellctl.step.stage.duration` report the open steps and the time of each stage.
 
+M10 added four more series:
+
+- `bundle.approval.checks` counts the approval checks of the applier by outcome and refusal detail. The details include `floor`.
+- `bundle.root.restores` counts the restores of the root guard by outcome.
+- `celld.approvers.version` and `celld.approvers.refused` report the directory that a cell holds and the directory changes that it refused, by detail.
+- `mgmtd.approvers.version` reports the current directory.
+
+A rollback that stops at the floor ends as `rolled_back` with the detail `floor`. It also fires the rule "Set not applied, or a rollback".
+
 The export interval of the SPIRE server, `agent-ban`, the cell gateway and `mgmtd` is 15 seconds.
 The collector adds the scrape job `istio-agent`. It reads the certificate expiry of each `istio-proxy` on port 15020.
 The measured export of the `dev-cp` collector rose from about 11.0 MB per hour to about 12.1 MB per hour (measured 2026-11-26).
 That is about 26 MB more in 24 hours, against a margin of about 123 MB.
 
-The eight alert rules evaluate every 30 seconds, and none sends a notification:
+The eleven alert rules evaluate every 30 seconds, and none sends a notification:
 
 | Rule | Fires when | Severity |
 | --- | --- | --- |
@@ -1442,6 +1638,9 @@ The eight alert rules evaluate every 30 seconds, and none sends a notification:
 | Set not applied, or a rollback | A cluster has an application out of sync for 10 minutes, or it restored the last good set | warning |
 | Collector queue over 80% of its cap | An exporter queue holds more than 80% of its capacity, for 1 minute | warning |
 | Source tag overwritten | The telemetry gateway overwrote the source tag of a sender | critical |
+| Approval refused | An applier refused a set at the floor or approval check, in the last 5 minutes | warning |
+| Root tag restored | The root guard moved the root tag back to the signed root, in the last 5 minutes | warning |
+| Approvers behind mgmtd | A cell holds an older approver directory than `mgmtd` for 10 minutes | warning |
 | Kiali tunnel down | The Kiali tunnel of a cell is down for 5 minutes | warning |
 
 A rule with no data stays in the state OK.
@@ -1472,7 +1671,7 @@ A Go timeout skips every cleanup, so run `gate:m15:repair` after a timeout.
 
 The gate makes four checks:
 
-1. `TestM15Provisioned` checks that Grafana holds the eight dashboards and eight rules, and that they come from files.
+1. `TestM15Provisioned` checks that Grafana holds the eight dashboards and eleven rules, and that they come from files.
 2. `TestM15PanelsReturnData` runs every panel query on a fresh harness. A panel for an event can stay empty.
 3. `TestM15EventsShow` runs a revoke, a cut and a key rotation, and it waits for each to show on its dashboard.
 4. `TestM15AlertRulesFireAndClear` makes each rule fire and clear.
@@ -1489,7 +1688,7 @@ The panels and the variables exclude these series. They stay in Prometheus for 4
 It then finishes a rotation of the intermediate CA that stopped half way, and it deletes the namespaces `m15-*`.
 `mise run gate:m15:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
 Each run repeats the restart of `dev-cp` and each live cell, so a run takes several minutes.
-`mise run poc:gate -- fast` runs `gate:m15` after `gate:m8`.
+`mise run poc:gate -- fast` runs `gate:m10` and then `gate:m15`, after `gate:m8`.
 
 ## Collectors and uplinks
 

@@ -267,3 +267,9 @@ flows:
     Connected - mgmtd marks the cell revoked in a new revision; the plugin, the gateway, the agent ban and the cell-proxy servers
     enforce it. In an island - an operator signs a local overlay entry with the operator key; envd and the gateway hold the cell
     revoked; mgmtd adopts the entry on reconnect. (README)
+  approvals: >-
+    mgmtd signs a bundle set for a cell and holds it as pending. An approver shows the decoded set and signs the same bytes with a
+    key from the secret manager, and mgmtd serves the set once the policy passes. celld checks one approval, by the class of the
+    changed components, and a floor that approvers sign. It keeps the approver directory in ConfigMap approval-state, takes it
+    from a record frame, and applies a change before queued work on each reconnect. A root guard moves a foreign root:current
+    tag back to the signed root after Argo CD syncs it. (README)

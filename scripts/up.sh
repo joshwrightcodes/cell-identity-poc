@@ -5,7 +5,8 @@
 # store, or asks for secrets:connect in a second shell. Then apply the harness components and wait
 # for their rollouts (scripts/attest-wait.sh for cell-identity). UP_WAIT sets the bound of the Application wait in seconds (default 900).
 # A cluster whose bundle state has source signed takes the signed path: no bootstrap apply and no root apply, and scripts/bundle.sh
-# publish in place of scripts/publish.sh. After the harness apply, a cluster with a bundle role and no state gets the bootstrap state.
+# publish in place of scripts/publish.sh. In the signed path, cell-identity, which carries the approver pin, is applied and waited for
+# before the publish. After the harness apply, a cluster with a bundle role and no state gets the bootstrap state.
 # Last, run the link phase (scripts/link.sh), unless CELL_UP_SKIP_LINK=1.
 # The run takes the lock of the cluster (cluster_lock in scripts/lib.sh), and a step of the host service waits for it.
 # A cell has no cluster until a signed step creates it, so cell:up of an absent cell stops with cell_needs_step and the
@@ -77,6 +78,13 @@ CELL_UP_SKIP_LINK=1 CELL_UP_SKIP_LATE=1 "$ROOT/scripts/hydrate.sh"
 state_source="$(bundle_state_source)" || die "could not read the bundle state of $CELL_NAME, so cell:up cannot tell the bootstrap path from the signed path"
 if [[ "$state_source" == signed ]]; then
   log "the bundle state of $CELL_NAME has source signed: publishing a signed set, with no bootstrap apply"
+  # celld refuses a changed set while it holds no pin of the approver directory, and ConfigMap approvers-pin travels with cell-identity.
+  # So cell-identity goes first, and a cell that has no pin yet can accept the set that follows.
+  for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+    [[ "${entry%%:*}" == cell-identity ]] || continue
+    harness_apply cell-identity
+    wait_component cell-identity "${entry#*:}"
+  done
   log "running scripts/bundle.sh publish --target $CELL_NAME --wait"
   "$ROOT/scripts/bundle.sh" publish --target "$CELL_NAME" --wait
   # envd holds the harness plane policies of dev-cp, and the signed set no longer carries the rules that they replace. So a signed publish in

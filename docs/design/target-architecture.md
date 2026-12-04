@@ -735,9 +735,10 @@ SVID with the wrong ID, including one minted by the environment's own CA.
 
 Rows 16 and 40d in the PoC form:
 
-- The PoC has no approver signatures and no signed security floor. The management plane signs every set alone, so row 16 stays with the later increment that adds approvals.
-- M8 gives row 40d the version rule of row 14 only. A set below the mark gets `version_old`, and no floor binds a set above the mark. A writer of the state ConfigMap can lower the mark.
-- The attestation envelope can carry approver signatures later, and the engine then checks them locally.
+- M10 gives row 16 a PoC form for bundle sets of a cell. `celld` refuses a set with no approval from the directory that it holds, with `approval_missing`.
+- The PoC checks no approval on `dev-cp` sets, on the steps of the host service or on `demo.append` operations.
+- M10 gives row 40d a signed floor for each target. A set below the floor gets `version_old` with the detail `floor`. `bundle -- publish` signs a floor equal to the version of each set. A writer of ConfigMaps in `cell-ops-system` can lower the floor.
+- The attestation envelope carries the approver signatures, and `celld` checks them locally.
 
 Rows 28 and 37, and the two island rows of the survivability tests, in the PoC form:
 
@@ -899,6 +900,15 @@ this order, each with its own scope document:
 | `registry:3.1.2` answers the PUT of a manifest whose layer blob is gone with 400 `MANIFEST_BLOB_UNKNOWN` | M9 | Probe with a PUT of the config blob. Report first. Result 2026-11-24: a separate container of the mirror image took the config blob with 201. The manifest PUT then got 400 `MANIFEST_BLOB_UNKNOWN` with the digest of the missing layer |
 | The two island levels in parallel give each level its own result | M9 | Run them in sequence, for 3 hours 15 minutes more. Report first. Result 2026-11-24, two slow runs: both levels held in parallel, for 3 hours 5 minutes and 3 hours 15 minutes. Each level had its own result |
 | A full slow tier on AC power, with the lid open, under `caffeinate -ims` shows no gap above 2 minutes between samples | M9 | None. Report. Result 2026-11-24, two slow runs: `TestM9IslandsHold` took 199 samples in each run, with a longest gap of 60 seconds. The sleep report of each gate run showed no sleep |
+| Every record reader refuses an unknown record field, so readers roll before `mgmtd` signs `approvers` | M10 | None. Report the list. Result: it holds. `record.VerifyWithPayload` decodes with `DisallowUnknownFields`. The readers are envd, `cell-gateway`, the cluster JWT server and agent, the `cell-proxy` registry and `mgmtd`. Source read in Task 1 of M10. The gates of 2026-12-01 ran with no unknown-field refusal |
+| `HARNESS_ONLY=cell-identity CELL=<cell> mise run cell:up` rolls `celld` with no publish | M10 | Scale `celld` through its render. Report first. Result: it does, in `scripts/up.sh`. It exits before the bootstrap and the signed publish. It applies to `dev-cell-1` and `dev-cell-2` only. It rolled both cells in Task 15 of M10 |
+| Application `root` tracks tag `current`, its `status.sync.revision` holds the root digest, and the time until Argo CD syncs a moved tag with no refresh | M10 | None. Report. Result: the first two parts hold in all four clusters (Task 1 of M10). The time with no refresh was not measured. `TestM10RootTagMoved` asks for a hard refresh, and row 6 gives that time |
+| `ConfigMapStore.Write` drops annotations, so an engine write ends a guard pause | M10 | Drop the annotation in `Write`. Report. Result: it holds (`internal/bundleapply/state.go`). `TestM10RootTagMoved` shows the pause end and the unpause 5 s later. No fallback applies |
+| The time from a directory change at `mgmtd` to each cell at the new version | M10 | None. Report above 3 minutes. Result 2026-12-01: `DIRECTORY_SECONDS` was 42 s and 53 s in the two clean `gate:m10` runs, and 32 s in the fast tier. This is under the limit |
+| The time from a tag move with a hard refresh to `root_tag_restored`, and to `root` Synced at the signed root | M10 | None. Report above 60 s. Result 2026-12-01: `ROOT_RESTORE_SECONDS` was 40 s in `dev-cell-1` and 45 s in `dev-cp` in both clean `gate:m10` runs, and 35 s and 40 s in the fast tier. This is under the limit. The time to the `root_tag_restored` log line alone was not found |
+| The approver seed reads in `gate:m10`, `gate:m8` and one fast tier, and each prompt | M10 | None. Report. Result 2026-12-01: the approver key reads and the secret reads ran with no prompt in `gate:m10` (two runs), `gate:m8` and the fast tier |
+| `bundle -- cosign` and `bundle -- verify` pass for a set with approvals, with the envelope of `mgmtd` only in the Sigstore bundle | M10 | None. Report. Result 2026-12-01: `m10Cosign` ran after each served set in the clean `gate:m10` runs and passed. The Sigstore bundle holds the `mgmtd` signature only (`TestCosignBundleMgmtOnly`), so `cosign` never read a multi-signature envelope. That question stays not verified |
+| The `celld-argocd` Role lets `celld` read the status of `root` | M10 | Add `get` on `root`. Report. Result: it does. The Role grants `list` on `applications`, and `listApps` reads `status.sync.revision` from the list. No Role change was needed |
 
 ## Departures from the Kiln canon
 

@@ -437,8 +437,8 @@ func m8WantResult(t *testing.T, res *op.Result, outcome, reason, detail string) 
 	}
 }
 
-// m8WaitOp polls mgmtd until the operation has a final result, and returns it. It serves a set that was signed with --no-serve and
-// enqueued by hand, which bundle get does not show.
+// m8WaitOp polls mgmtd until the operation has a final result, and returns it. It serves an operation that is not the last set of the
+// target, for example a held set that m8ServeEnvelope offered after a newer set, which bundle get does not show.
 func m8WaitOp(t *testing.T, id string, d time.Duration) mgmt.OpView {
 	t.Helper()
 	end := time.Now().Add(d)

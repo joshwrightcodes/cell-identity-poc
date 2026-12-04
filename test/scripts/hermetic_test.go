@@ -34,6 +34,9 @@ func TestMain(m *testing.M) {
 	os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	code := m.Run()
 	os.RemoveAll(dir)
+	if approverctlPath != "" {
+		os.RemoveAll(filepath.Dir(approverctlPath))
+	}
 	os.Exit(code)
 }
 

@@ -42,7 +42,7 @@ func cpComps() []bundle.Component {
 
 func (r *rig) signBundle(target string, comps []bundle.Component, serve bool) mgmtapi.BundleSignResult {
 	r.t.Helper()
-	res, err := r.plane.SignBundle(r.t.Context(), target, comps, 0, serve)
+	res, err := r.plane.SignBundle(r.t.Context(), target, comps, 0, serve, "", false)
 	if err != nil {
 		r.t.Fatalf("SignBundle(%s): %v", target, err)
 	}
@@ -88,7 +88,7 @@ func TestSignBundleVersionRises(t *testing.T) {
 		t.Fatalf("the control plane took the counter of a cell: %+v", res.Version)
 	}
 	// A refused request does not move the counter.
-	if _, err := r.plane.SignBundle(t.Context(), cell1, nil, 0, false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+	if _, err := r.plane.SignBundle(t.Context(), cell1, nil, 0, false, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Fatalf("empty set: %v", err)
 	}
 	// The counter survives a restart and the epoch of a rotation comes first.
@@ -204,7 +204,7 @@ func TestSignBundleOneOpen(t *testing.T) {
 	r.signBundle(cell1, cellComps(), false)
 	r.signBundle(cell1, cellComps(), false)
 	first := r.signBundle(cell1, cellComps(), true)
-	if _, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), 0, true); ReasonOf(err) != mgmtapi.ReasonBundleOpen {
+	if _, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonBundleOpen {
 		t.Fatalf("second served set: %v", err)
 	}
 	// A set that is not served still signs while one is open.
@@ -212,7 +212,7 @@ func TestSignBundleOneOpen(t *testing.T) {
 	// Another target is not blocked.
 	r.signBundle(cell2, cellComps(), true)
 	r.signBundle(cpTarget, cpComps(), true)
-	if _, err := r.plane.SignBundle(t.Context(), cpTarget, cpComps(), 0, true); ReasonOf(err) != mgmtapi.ReasonBundleOpen {
+	if _, err := r.plane.SignBundle(t.Context(), cpTarget, cpComps(), 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonBundleOpen {
 		t.Fatalf("second served set for the control plane: %v", err)
 	}
 	// A final result frees the target.
@@ -238,7 +238,7 @@ func TestSignBundleRefusesGivenVersion(t *testing.T) {
 
 func TestSignBundleUnbound(t *testing.T) {
 	r := newRig(t)
-	_, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), 0, true)
+	_, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), 0, true, "", false)
 	if ReasonOf(err) != mgmtapi.ReasonNotBound {
 		t.Fatalf("unbound cell: %v", err)
 	}
@@ -252,7 +252,7 @@ func TestSignBundleUnbound(t *testing.T) {
 func TestSignBundleTarget(t *testing.T) {
 	r, _ := boundRig(t)
 	for _, target := range []string{"", "dev-cell-9", "management", "cp", "dev-cell-1/x"} {
-		if _, err := r.plane.SignBundle(t.Context(), target, cellComps(), 0, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+		if _, err := r.plane.SignBundle(t.Context(), target, cellComps(), 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 			t.Errorf("target %q: %v", target, err)
 		} else if _, d := reasonDetail(err); d != "target" {
 			t.Errorf("target %q: detail %q", target, d)
@@ -260,23 +260,23 @@ func TestSignBundleTarget(t *testing.T) {
 	}
 	// A catalog cell that no request holds is not a target.
 	r2 := newBareRig(t)
-	if _, err := r2.plane.SignBundle(t.Context(), cell1, cellComps(), 0, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+	if _, err := r2.plane.SignBundle(t.Context(), cell1, cellComps(), 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Errorf("cell with no request: %v", err)
 	}
 	// The role of the target decides the components.
 	spire := cpComps()
-	if _, err := r.plane.SignBundle(t.Context(), cell1, spire, 0, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+	if _, err := r.plane.SignBundle(t.Context(), cell1, spire, 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Errorf("a cell set with spire-server: %v", err)
 	} else if _, d := reasonDetail(err); d != "set" {
 		t.Errorf("detail %q", d)
 	}
-	if _, err := r.plane.SignBundle(t.Context(), cpTarget, cellComps(), 0, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+	if _, err := r.plane.SignBundle(t.Context(), cpTarget, cellComps(), 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Errorf("a control plane set with apps-sample: %v", err)
 	}
 	// A namespace that the class refuses.
 	bad := cellComps()
 	bad[1].Namespace = "kube-system"
-	if _, err := r.plane.SignBundle(t.Context(), cell1, bad, 0, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+	if _, err := r.plane.SignBundle(t.Context(), cell1, bad, 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Errorf("namespace: %v", err)
 	}
 	// A set that breaks a rule of the set.
@@ -285,14 +285,14 @@ func TestSignBundleTarget(t *testing.T) {
 		"digest":   {{Name: "argocd", Namespace: "argocd", Digest: "sha256:zz"}},
 		"none":     nil,
 	} {
-		if _, err := r.plane.SignBundle(t.Context(), cell1, comps, 0, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+		if _, err := r.plane.SignBundle(t.Context(), cell1, comps, 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 			t.Errorf("%s: %v", name, err)
 		} else if _, d := reasonDetail(err); d != "set" {
 			t.Errorf("%s: detail %q", name, d)
 		}
 	}
 	for _, ttl := range []time.Duration{-time.Second, time.Hour + time.Second} {
-		if _, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), ttl, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+		if _, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), ttl, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 			t.Errorf("ttl %v: %v", ttl, err)
 		}
 	}
@@ -340,7 +340,7 @@ func TestSignBundleOpSize(t *testing.T) {
 	for ; grown < len(comps); grown++ {
 		comps[grown].IgnoreDifferences = ignore
 		var err error
-		res, err = r.plane.SignBundle(t.Context(), cell1, comps, 0, false)
+		res, err = r.plane.SignBundle(t.Context(), cell1, comps, 0, false, "", false)
 		if ReasonOf(err) == mgmtapi.ReasonPayloadInvalid {
 			if _, d := reasonDetail(err); d != "too_large" {
 				t.Fatalf("detail %q", d)
@@ -356,7 +356,7 @@ func TestSignBundleOpSize(t *testing.T) {
 		t.Fatalf("the statement limit was never reached (%d entries)", grown)
 	}
 	// The last set that signed holds the largest statement: 32 components under 24 KiB of args.
-	res, err := r.plane.SignBundle(t.Context(), cell1, comps, 0, false)
+	res, err := r.plane.SignBundle(t.Context(), cell1, comps, 0, false, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,7 +676,7 @@ func TestIntentControlPlane(t *testing.T) {
 	r.intent.ControlPlane = "env-cp"
 	r.restart(nil)
 	r.signBundle("env-cp", cpComps(), true)
-	if _, err := r.plane.SignBundle(t.Context(), cpTarget, cpComps(), 0, true); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
+	if _, err := r.plane.SignBundle(t.Context(), cpTarget, cpComps(), 0, true, "", false); ReasonOf(err) != mgmtapi.ReasonPayloadInvalid {
 		t.Fatalf("the default name is not a target when the intent renames it: %v", err)
 	}
 }

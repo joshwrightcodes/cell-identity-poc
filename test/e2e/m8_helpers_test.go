@@ -132,9 +132,22 @@ func m8LastSet(t *testing.T, target string) bundle.Set {
 	return bundle.Set{Version: tb.Version, Components: tb.Components}
 }
 
-// m8Sign asks mgmtd to sign the components as the next set of the target. With serve false, the operation is signed and never
-// offered (--no-serve), so a test can enqueue the envelope itself.
-func m8Sign(t *testing.T, target string, comps []bundle.Component, serve bool) mgmtapi.BundleSignResult {
+// m8Author is the author that the M8 tests put on the cell sets that they sign. It is no approver.
+const m8Author = "gate-m8"
+
+// m8Approver returns the approver that signs the cell sets of the M8 and M9 tests: POC_APPROVER, the approver of the publish path.
+func m8Approver(t *testing.T) string {
+	t.Helper()
+	id := os.Getenv("POC_APPROVER")
+	if id == "" {
+		t.Fatal("POC_APPROVER is empty, so the test cannot approve the set of a cell. Add export POC_APPROVER=<approver ID> to .envrc.local")
+	}
+	return id
+}
+
+// m8SignPending asks mgmtd to sign the components as the next set of the target. A cell set carries the author m8Author and waits for
+// approvals, and the result has Pending true and no operation. A dev-cp set needs neither and carries its operation.
+func m8SignPending(t *testing.T, target string, comps []bundle.Component, extra ...string) mgmtapi.BundleSignResult {
 	t.Helper()
 	slices.SortFunc(comps, func(a, b bundle.Component) int { return strings.Compare(a.Name, b.Name) })
 	body, err := json.Marshal(comps)
@@ -142,16 +155,76 @@ func m8Sign(t *testing.T, target string, comps []bundle.Component, serve bool) m
 		t.Fatal(err)
 	}
 	args := []string{"run", "mgmt", "--", "bundle", "sign", "--target", target}
-	if !serve {
-		args = append(args, "--no-serve")
+	if target != cpClusterName {
+		args = append(args, "--author", m8Author)
 	}
-	out, err := m8Command(t, 2*time.Minute, string(body), args...)
+	out, err := m8Command(t, 2*time.Minute, string(body), append(args, extra...)...)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	var res mgmtapi.BundleSignResult
-	if err := json.Unmarshal([]byte(m8LastLine(out)), &res); err != nil || res.OpID == "" {
+	if err := json.Unmarshal([]byte(m8LastLine(out)), &res); err != nil || (res.OpID == "" && !res.Pending) {
 		t.Fatalf("mgmt -- bundle sign printed %q: %v", out, err)
+	}
+	return res
+}
+
+// m8Sign asks mgmtd to sign the components as the next set of the target and serves it. POC_APPROVER approves a cell set, which serves it,
+// and the result carries the operation. With serve false, only a dev-cp set is signed and never offered (--no-serve), so a test can
+// enqueue the envelope itself. A cell set that stays unserved goes through m8SignHeld.
+func m8Sign(t *testing.T, target string, comps []bundle.Component, serve bool) mgmtapi.BundleSignResult {
+	t.Helper()
+	if target == cpClusterName {
+		if serve {
+			return m8SignPending(t, target, comps)
+		}
+		return m8SignPending(t, target, comps, "--no-serve")
+	}
+	if !serve {
+		t.Fatalf("m8Sign signs a set of %s that mgmtd serves. Use m8SignHeld for a set that stays unserved", target)
+	}
+	id := m8Approver(t)
+	res := m8SignPending(t, target, comps)
+	if !res.Pending {
+		t.Fatalf("mgmtd signed the set of %s with no wait for approvals", target)
+	}
+	p := m10ApproveAs(t, target, id, res)
+	if !p.Served || p.OpID == "" {
+		t.Fatalf("the approval of the set of %s did not serve it: waiting %q", target, p.Waiting)
+	}
+	res.Pending, res.OpID = false, p.OpID
+	return res
+}
+
+// m8SignHeld signs the components as the next set of a cell and puts the approval of POC_APPROVER on its envelope, with no serve. The
+// result has no operation, and its envelope is one that a cell accepts. m8ServeEnvelope offers it. A later set replaces the pending set,
+// so the caller signs the sets one after the other.
+func m8SignHeld(t *testing.T, target string, comps []bundle.Component) mgmtapi.BundleSignResult {
+	t.Helper()
+	id := m8Approver(t)
+	res := m8SignPending(t, target, comps)
+	if !res.Pending {
+		t.Fatalf("mgmtd signed the set of %s with no wait for approvals", target)
+	}
+	sig, err := base64.StdEncoding.DecodeString(m10Signature(t, target, id, res))
+	if err != nil {
+		t.Fatalf("the approval signature of %s does not decode: %v", id, err)
+	}
+	env, err := record.AppendSignature(res.Envelope, bundle.PayloadType, record.Signature{KeyID: id, Sig: sig})
+	if err != nil {
+		t.Fatalf("add the approval of %s to the set of %s: %v", id, target, err)
+	}
+	res.Envelope = env
+	return res
+}
+
+// m8ServeEnvelope offers a held set to the cell through mgmtd, as a replay does, and returns the operation. The replay path checks no
+// approval at mgmtd, and it leaves the unapproved pending copy of the last signed set at mgmtd until the restore publish replaces it.
+func m8ServeEnvelope(t *testing.T, target string, held mgmtapi.BundleSignResult) mgmtapi.BundleSignResult {
+	t.Helper()
+	res := m10Serve(t, target, false, held.Envelope)
+	if res.Version != held.Version {
+		t.Fatalf("mgmtd served the version %+v of %s, want %+v", res.Version, target, held.Version)
 	}
 	return res
 }

@@ -310,6 +310,14 @@ run = "scripts/gate.sh m9"
 description = "Repair what a slow tier of gate:m9 left when it stopped early: heal every cut, wait until connected and until envd holds no local revocation entry, run revoke -- clean, un-revoke the test cells, repair the API server of a key rotation test, restore the SVID lifetime of dev-cp with a restart of each cluster, delete the namespaces m9-*, refill the bundle store of a cell that the store test left empty, and run harness:status. With --check, only list the traces, and fail with the repair command. Safe to run again"
 run = "scripts/gate-m9-repair.sh"
 
+[tasks."gate:m10"]
+description = "Run the M10 end-to-end tests: approvals for cell sets, the signed floor, directory changes and the root guard, plus the go test arguments after --. It needs POC_APPROVER in .envrc.local and exits with status 3 without it. It runs the repair checks of M6 to M10 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
+run = "scripts/gate.sh m10"
+
+[tasks."gate:m10:repair"]
+description = "Repair what a gate:m10 run left: heal every cut of the partition tool, restore a forced directory, drop a pending one (also one that a person started), add a removed approver again, close the expired operations, restore a raised floor, publish the hydrated set of each target in build/gate/m10-targets, remove a guard pause and delete the namespaces m10-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
+run = "scripts/gate-m10-repair.sh"
+
 [tasks."gate:m15"]
 description = "Run the M15 end-to-end tests: dashboards, alert rules and the checks of the observability store, plus the go test arguments after --. It runs the repair checks of M6 to M9 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
 run = "scripts/gate.sh m15"
@@ -323,7 +331,7 @@ description = "Switch the SVID lifetime of dev-cp for the slow tier, with the ar
 run = "scripts/svid-ttl.sh"
 
 [tasks."poc:gate"]
-description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m15, and stops at the first failure, slow runs gate:m9, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
+description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10 and gate:m15, and stops at the first failure, slow runs gate:m9, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
 run = "scripts/poc-gate.sh"
 
 [tasks.partition]
@@ -374,6 +382,30 @@ run = "go run ./cmd/pkigen"
 [tasks.operatorctl]
 description = "Run operatorctl, the operator key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, sign --env <e> --cell <c> --record <epoch>.<counter> or verify --keys <file>. The seed moves only through standard input and standard output. See cmd/operatorctl"
 run = "go run ./cmd/operatorctl"
+
+[tasks.approverctl]
+description = "Run approverctl, the approver key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, show --envelope <file> [--base <file>], sign --id <id> --envelope <file>, directory init|change|sign|assemble|verify. The seed moves only through standard input and standard output. See cmd/approverctl"
+run = "go run ./cmd/approverctl"
+
+[tasks."approver:create-key"]
+description = "Owner action: write a new approver key to the secret manager through POC_SECRET_WRITE_CMD, read it back, then write build/approvers/keys.env. Arguments after --: --id <id> --role <role>. See scripts/approver-key.sh"
+run = "scripts/approver-key.sh create"
+
+[tasks."approver:check-key"]
+description = "Read each approver key through POC_SECRET_READ_CMD and compare its public key with build/approvers/keys.env and the directory of mgmtd. Prints one JSON line with match"
+run = "scripts/approver-key.sh check"
+
+[tasks."approver:rotate-key"]
+description = "Rotate the key of one approver, with --id <id> [--emergency]: a new seed, a directory change that two other approvers sign, and keys.env. Refuses while mgmtd holds a pending directory"
+run = "scripts/approver-key.sh rotate"
+
+[tasks.approve]
+description = "Show and approve the signed set that mgmtd holds for a cell, with the arguments after --: show --target <cell>, sign --target <cell> [--as <id>] [--yes] [--print-only] (asks on a terminal unless --yes, refuses the author, posts the signature) or pending [--target <cell>]. See scripts/approve.sh"
+run = "scripts/approve.sh"
+
+[tasks.approvers]
+description = "Make, read and restore the approver directory of mgmtd, with the arguments after --: init (the genesis from build/approvers/keys.env), show, propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> (signed by POC_APPROVER and one other approver) or restore (from build/approvers/directory.json, else from a live cell). See scripts/approvers.sh"
+run = "scripts/approvers.sh"
 
 [tasks.revoke]
 description = "Revoke a cell with the operator key, with the arguments after --: local --cell <cell> (sign an entry for the record that envd holds and write it to envd-system/local-revocations), list (each entry with its envd state), reapply (write build/operator/revocations.log back) or clean (delete the stale and settled entries). Prints JSON lines. See scripts/revoke.sh"

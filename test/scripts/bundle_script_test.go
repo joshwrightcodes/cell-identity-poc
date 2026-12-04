@@ -75,9 +75,19 @@ case "$*" in
   "run mgmt -- bundle sign "*)
     cat >"$STUB_STATE/sign.stdin"
     [[ -z "${STUB_SIGN_FAIL:-}" ]] || fail "bundle_open"
-    jq -nc --arg op "$opid" --arg root "$root" '{opId: $op, version: {epoch: 1, counter: 3}, contentSHA256: "ee", rootDigest: $root,
+    # STUB_SIGN_PENDING answers as mgmtd does for a cell while it holds a directory: no operation ID and pending:true.
+    [[ -z "${STUB_SIGN_PENDING:-}" ]] || opid=""
+    # STUB_SIGN_NO_OPID answers with no operation ID and no pending flag, which mgmtd never does.
+    [[ -z "${STUB_SIGN_NO_OPID:-}" ]] || opid=""
+    jq -nc --arg op "$opid" --arg root "$root" --argjson pending "$([[ -n "${STUB_SIGN_PENDING:-}" ]] && echo true || echo false)" '{opId: $op, version: {epoch: 1, counter: 3}, contentSHA256: "ee", rootDigest: $root,
       envelope: {payloadType: "application/vnd.in-toto+json", payload: "e30=", signatures: []},
-      sigstoreBundle: {mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json", dsseEnvelope: {payload: "e30="}, marker: "public"}}' ;;
+      sigstoreBundle: {mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json", dsseEnvelope: {payload: "e30="}, marker: "public"}}
+      + (if $pending then {pending: true} else {} end)' ;;
+  "run mgmt -- bundle serve "*)
+    # STUB_SERVE_BUSY is the number of calls that fail with bundle_open before the set is served.
+    n=$(($(cat "$STUB_STATE/serve-count" 2>/dev/null || echo 0) + 1)); echo "$n" >"$STUB_STATE/serve-count"
+    if ((n <= ${STUB_SERVE_BUSY:-0})); then echo '{"level":"ERROR","msg":"mgmtd failed","error":"bundle_open"}'; exit 1; fi
+    echo '{"opId":"cccccccccccccccccccccccccccccccc","version":{"epoch":1,"counter":3},"rootDigest":"'"$root"'"}' ;;
   "run mgmt -- bundle cosign "*)
     jq -nc --arg op "$opid" --arg root "$root" '{opId: $op, version: {epoch: 1, counter: 3}, rootDigest: $root,
       envelope: {}, sigstoreBundle: {mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json", marker: "rotated"}}' ;;
@@ -105,6 +115,10 @@ case " $* " in
   *" annotate application "*) [[ -z "${STUB_ANNOTATE_FAIL:-}" ]] || { echo "error: annotate failed" >&2; exit 1; }; exit 0 ;;
   *" create -f - "*) cat >"$STUB_STATE/created.json"; exit 0 ;;
   *" apply "*" -f - "*) n=$(($(cat "$STUB_STATE/apply-count" 2>/dev/null || echo 0) + 1)); echo "$n" >"$STUB_STATE/apply-count"; cat >"$STUB_STATE/applied-$n.yaml"; exit 0 ;;
+  *" annotate configmap bundle-state "*) [[ -z "${STUB_PAUSE_FAIL:-}" ]] || { echo "error: annotate failed" >&2; exit 1; }; exit 0 ;;
+  *" get configmap approval-state "*)
+    [[ -z "${STUB_FLOOR_JSON:-}" ]] || printf '%s' "$STUB_FLOOR_JSON"
+    exit 0 ;;
   *" get configmap bundle-state "*)
     if [[ -n "${STUB_STATE_FAIL:-}" ]]; then echo "error: connection refused" >&2; exit 1; fi
     [[ -z "${STUB_STATE_JSON:-}" ]] || printf '%s' "$STUB_STATE_JSON"
@@ -248,7 +262,7 @@ func (r *bundleRoot) run(script string, env []string, args ...string) (string, s
 	cmd := exec.Command(filepath.Join(r.dir, "scripts", script), args...)
 	cmd.Env = append([]string{"PATH=" + filepath.Join(r.dir, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
 		"CELL=dev-cell-1", "POC_BUILD_ROOT=" + filepath.Join(r.dir, "build"), "STUB_LOG=" + r.log, "STUB_STATE=" + r.state,
-		"STUB_BUNDLES=" + filepath.Join(r.dir, "bundles"), "BUNDLE_WAIT_POLL=0.05", "BUNDLE_WAIT_SECONDS=20"}, append(r.extras, env...)...)
+		"STUB_BUNDLES=" + filepath.Join(r.dir, "bundles"), "BUNDLE_WAIT_POLL=0.05", "BUNDLE_WAIT_SECONDS=20", "POC_ENVRC_LOCAL=/dev/null"}, append(r.extras, env...)...)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err := cmd.Run()
@@ -302,7 +316,7 @@ func TestBundleAttachesSigstore(t *testing.T) {
 	order := []int{
 		callIndex(log, "run hostsvc -- facts --registry"),
 		callIndex(log, "run bundlectl -- push --target dev-cell-1 --registry 127.0.0.1:5001"),
-		callIndex(log, "run mgmt -- bundle sign --target dev-cell-1 | CELL=management"),
+		callIndex(log, "run mgmt -- bundle sign --target dev-cell-1 --author harness --raise-floor | CELL=management"),
 		callIndex(log, "run bundlectl -- push-root --role cell --target dev-cell-1", "--registry 127.0.0.1:5001"),
 		callIndex(log, "run bundlectl -- attach --target dev-cell-1 --digest "+stubRootSHA, "--registry 127.0.0.1:5001"),
 	}

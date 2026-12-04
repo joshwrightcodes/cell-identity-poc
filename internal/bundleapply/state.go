@@ -34,7 +34,10 @@ type Good struct {
 	ContentSHA256 string            `json:"contentSHA256"`
 	Root          Root              `json:"root"`
 	Components    map[string]string `json:"components"`
-	At            time.Time         `json:"at"`
+	// Specs maps each component name to its spec digest (approve.SpecDigest), which the class rule
+	// compares. A state written before spec digests has none, which counts as changed.
+	Specs map[string]string `json:"specs,omitempty"`
+	At    time.Time         `json:"at"`
 }
 
 // State is the durable state of an applier.
@@ -46,15 +49,20 @@ type State struct {
 	OpID          string         `json:"opId"`
 	State         string         `json:"state"`
 	// Failed is the detail of the failed health wait while State is rolling_back.
-	Failed     string            `json:"failed,omitempty"`
+	Failed string `json:"failed,omitempty"`
+	// Floor is the floor of the statement that the gate admitted. A resume raises the held floor to
+	// this value, never to the floor of the statement that it receives.
+	Floor      bundle.Version    `json:"floor,omitzero"`
 	Holder     string            `json:"holder"`
 	Until      time.Time         `json:"until"`
 	Root       Root              `json:"root"`
 	Components map[string]string `json:"components"`
-	Checked    []string          `json:"checked"`
-	CheckedBy  string            `json:"checkedBy"`
-	Good       []Good            `json:"good"`
-	Result     *op.Result        `json:"result,omitempty"`
+	// Specs is the spec digest of each component of Components, for the class rule.
+	Specs     map[string]string `json:"specs,omitempty"`
+	Checked   []string          `json:"checked"`
+	CheckedBy string            `json:"checkedBy"`
+	Good      []Good            `json:"good"`
+	Result    *op.Result        `json:"result,omitempty"`
 }
 
 // Store keeps the State.
@@ -71,6 +79,26 @@ type ConfigMapStore struct {
 }
 
 const stateKey = "state.json"
+
+// PauseAnnotation, with the value PauseValue, pauses the root guard. Every write of the state
+// builds a new ConfigMap object, so a write of the engine removes the pause.
+const (
+	PauseAnnotation = "cell.poc.internal/root-guard"
+	PauseValue      = "paused"
+)
+
+// Paused reports whether the state ConfigMap carries the pause annotation of the root guard. A
+// ConfigMap that does not exist is not paused.
+func (s *ConfigMapStore) Paused(ctx context.Context) (bool, error) {
+	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read bundle state: %w", err)
+	}
+	return cm.Annotations[PauseAnnotation] == PauseValue, nil
+}
 
 // Read returns the state and its resource version. A ConfigMap that does not exist gives the empty
 // state and an empty resource version.

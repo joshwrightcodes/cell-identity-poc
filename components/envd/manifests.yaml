@@ -124,6 +124,7 @@ spec:
             - --bundle-health-timeout=5m
             - --report-rate=5
             - --bundle-refill-every=60s
+            - --root-guard-every=10s
             # The operator keys and the input of the local revocations go together. envd reads the key file again on each
             # use.
             - --operator-key-file=/run/envd/operator-key/keys.pub

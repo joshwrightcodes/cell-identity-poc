@@ -31,6 +31,10 @@ type Cell struct {
 	Revoked  bool            `json:"revoked"`
 	Epoch    uint64          `json:"epoch"`
 	Counter  uint64          `json:"counter"`
+	// Approvers is a JSON array of the approver directory envelopes that follow the genesis, oldest
+	// first. It is the same in every record of an environment, and it is absent while the
+	// environment has no directory.
+	Approvers json.RawMessage `json:"approvers,omitempty"`
 }
 
 // Sign returns a DSSE envelope that holds the cell record signed with key.
@@ -65,6 +69,10 @@ func VerifyWithPayload(envelope []byte, keys []ed25519.PublicKey) (Cell, []byte,
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return Cell{}, nil, fmt.Errorf("%w record: trailing data after object", ErrDecode)
 	}
+	// A null field is an absent field, so a reader that tests len(c.Approvers) sees no directory.
+	if string(bytes.TrimSpace(c.Approvers)) == "null" {
+		c.Approvers = nil
+	}
 	if err := c.validate(); err != nil {
 		return Cell{}, nil, fmt.Errorf("%w record: %v", ErrDecode, err)
 	}
@@ -74,6 +82,9 @@ func VerifyWithPayload(envelope []byte, keys []ed25519.PublicKey) (Cell, []byte,
 func (c Cell) validate() error {
 	if c.Name == "" || c.Env == "" || c.Issuer == "" {
 		return errors.New("record needs a name, env and issuer")
+	}
+	if c.Approvers != nil && !bytes.HasPrefix(bytes.TrimSpace(c.Approvers), []byte("[")) {
+		return errors.New("record approvers must be a JSON array")
 	}
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`

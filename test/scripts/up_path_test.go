@@ -86,7 +86,7 @@ spec:
         - {name: store-proxy, image: proxy}
 EOF2
 `)
-	write("scripts/attest-wait.sh", "#!/usr/bin/env bash\ntrue\n")
+	write("scripts/attest-wait.sh", "#!/usr/bin/env bash\necho \"attest-wait $*\" >>\"$STUB_LOG\"\n")
 	write("scripts/publish.sh", `#!/usr/bin/env bash
 source "$(dirname "$0")/lib.sh"
 echo publish >>"$STUB_LOG"
@@ -126,7 +126,8 @@ func runUp(t *testing.T, root, logFile string, env ...string) (string, string) {
 
 // TestUpSignedPathSkipsBootstrapApply: in a cluster whose state has source signed, cell:up applies neither the bootstrap bundles
 // (namespaces, argocd, cell-system) nor the root Application, and it does not run publish.sh, which would overwrite a signed root.
-// It runs bundle.sh publish --target <cluster> --wait instead, and then applies the harness components. A bootstrap state, or no state,
+// It applies cell-identity, which carries the approver pin, and waits for it first. Then it runs bundle.sh publish --target <cluster> --wait
+// instead, and then applies the other harness components. A bootstrap state, or no state,
 // keeps the M6 order: the three applies, the root, publish.sh, and no bundle.sh.
 func TestUpSignedPathSkipsBootstrapApply(t *testing.T) {
 	t.Parallel()
@@ -146,8 +147,24 @@ func TestUpSignedPathSkipsBootstrapApply(t *testing.T) {
 		}
 		pub := callIndex(calls, "bundle.sh publish --target dev-cell-1 --wait")
 		harness := harnessApplyIndex(calls, "cell-identity")
-		if pub < 0 || harness < 0 || pub > harness {
-			t.Errorf("want bundle.sh publish before the harness apply (%d, %d):\n%s", pub, harness, calls)
+		if pub < 0 || harness < 0 || harness > pub {
+			t.Errorf("want the apply of cell-identity (the approver pin) before bundle.sh publish (%d, %d):\n%s", pub, harness, calls)
+		}
+		// The publish waits for the restarted celld, which holds the pin only after it is Ready.
+		if wait := callIndex(calls, "attest-wait dev-cell-1"); wait < harness || wait > pub {
+			t.Errorf("want attest-wait dev-cell-1 after the apply of cell-identity (%d) and before the publish (%d), got %d:\n%s", harness, pub, wait, calls)
+		}
+		applies, afterPublish := 0, 0
+		for i, l := range strings.Split(calls, "\n") {
+			if strings.Contains(l, "apply --server-side --force-conflicts -f ") && strings.Contains(l, "/build/dev-cell-1/bundles/cell-identity/manifests.yaml") {
+				applies++
+				if i > pub {
+					afterPublish++
+				}
+			}
+		}
+		if applies != 2 || afterPublish != 1 {
+			t.Errorf("cell-identity applied %d times, %d after the publish, want 2 and 1:\n%s", applies, afterPublish, calls)
 		}
 		if n := strings.Count(calls, "bundle.sh "); n != 1 {
 			t.Errorf("bundle.sh ran %d times, want once", n)

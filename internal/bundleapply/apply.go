@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/ocistore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
@@ -87,8 +88,11 @@ type Config struct {
 	Policy        bundle.Policy
 	// Keys returns the keys that sign attestations, read again for each apply. An error or an empty
 	// list makes Apply return an error, so the caller tries the operation again.
-	Keys                                                func() ([]crypto.PublicKey, error)
-	State                                               Store
+	Keys  func() ([]crypto.PublicKey, error)
+	State Store
+	// Approvals holds the approver directory and the floor. A nil value keeps the rules of M8, as
+	// envd needs: no approval check and no floor.
+	Approvals                                           Approvals
 	HealthTimeout, DegradedGrace, RollbackTimeout, Poll time.Duration
 	Now                                                 func() time.Time
 	Log                                                 *slog.Logger
@@ -112,6 +116,9 @@ type Applier struct {
 	// being logged at every tick.
 	refillMu  sync.Mutex
 	refillErr string
+	// guardMu guards the state of the root guard.
+	guardMu sync.Mutex
+	guard   guardState
 	// maxSetBytes limits the layer bytes that one apply reads from the mirror and holds.
 	maxSetBytes int
 }
@@ -190,7 +197,8 @@ func (a *Applier) Apply(ctx context.Context, opID, opTarget string, attestation 
 	return out, err
 }
 
-// Status reports the state of the applier.
+// Status reports the state of the applier. A failed read of the floor is an error, so the status never shows a zero floor for a floor that
+// it could not read.
 func (a *Applier) Status(ctx context.Context) (*op.BundleStatus, error) {
 	gen := a.tel.snap.generation()
 	st, _, err := a.cfg.State.Read(ctx)
@@ -198,7 +206,13 @@ func (a *Applier) Status(ctx context.Context) (*op.BundleStatus, error) {
 		return nil, err
 	}
 	a.tel.snap.observeRead(st, a.cfg.Now(), gen)
-	return &op.BundleStatus{Version: st.Version, RootDigest: st.Root.Digest, State: st.State, AllowSHA256: bundle.AllowSHA256()}, nil
+	out := &op.BundleStatus{Version: st.Version, RootDigest: st.Root.Digest, State: st.State, AllowSHA256: bundle.AllowSHA256()}
+	if a.cfg.Approvals != nil {
+		if out.Floor, err = a.cfg.Approvals.Floor(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // Recorded returns the final result that the state holds for the operation opID: the stored result,
@@ -275,6 +289,7 @@ func (a *Applier) keys() ([]crypto.PublicKey, error) {
 // run is one apply under the lock.
 type run struct {
 	opID    string
+	att     []byte
 	set     bundle.Set
 	st      bundle.Statement
 	content string
@@ -319,6 +334,8 @@ func (a *Applier) apply(ctx context.Context, opID, opTarget string, att []byte) 
 		return refused(op.ReasonSignatureInvalid, ""), nil
 	case errors.Is(err, bundle.ErrSubjects):
 		return refused(op.ReasonPayloadInvalid, "subjects"), nil
+	case errors.Is(err, bundle.ErrFloor):
+		return refused(op.ReasonPayloadInvalid, approve.DetailFloor), nil
 	case err != nil:
 		return refused(op.ReasonPayloadInvalid, "statement"), nil
 	case st.Predicate.Target != cfg.Target || st.Predicate.Target != opTarget:
@@ -326,7 +343,7 @@ func (a *Applier) apply(ctx context.Context, opID, opTarget string, att []byte) 
 	case st.Predicate.Env != cfg.Env:
 		return refused(op.ReasonEnvMismatch, ""), nil
 	}
-	r := &run{opID: opID, set: set, st: st, content: bundle.ContentSHA256(set), keySHA: signer(att, keys)}
+	r := &run{opID: opID, att: att, set: set, st: st, content: bundle.ContentSHA256(set), keySHA: signer(att, keys)}
 	trusted := map[string]bool{}
 	for _, k := range keys {
 		trusted[keySHA(k)] = true
@@ -363,8 +380,9 @@ func (a *Applier) apply(ctx context.Context, opID, opTarget string, att []byte) 
 func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (Outcome, bool, error) {
 	var out Outcome
 	var proceed, reset bool
+	var check *approvalCheck
 	err := a.update(ctx, func(s *State) error {
-		out, proceed, reset = Outcome{}, false, false
+		out, proceed, reset, check = Outcome{}, false, false, nil
 		r.rollingBack, r.failed = false, ""
 		now := a.cfg.Now()
 		if s.Holder != "" && s.Holder != a.cfg.Holder && now.Before(s.Until) {
@@ -384,6 +402,16 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 			r.rollingBack, r.failed = true, s.Failed
 		}
 		if !resume {
+			var err error
+			if out, check, err = a.gate(ctx, r, s); err != nil {
+				return err
+			}
+			if out != (Outcome{}) {
+				s.Result = a.result(r.opID, out)
+				return nil
+			}
+		}
+		if !resume {
 			switch cmp := r.set.Version.Compare(mark); {
 			case cmp < 0:
 				out = refused(op.ReasonVersionOld, "")
@@ -400,12 +428,21 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 			return nil
 		}
 		proceed = true
+		if !resume {
+			s.Floor = r.st.Predicate.Floor
+		}
 		s.Holder, s.Until = a.cfg.Holder, now.Add(a.lockTTL())
 		r.snap = *s
 		return nil
 	})
 	if err != nil {
 		return Outcome{}, false, err
+	}
+	if check != nil {
+		a.tel.recordApproval(ctx, check.outcome, check.detail)
+		if check.outcome == checkRefused {
+			a.log.Warn("bundle refused", "reason", out.Reason, "detail", check.detail, "author", r.st.Predicate.Author)
+		}
 	}
 	if proceed && reset {
 		a.log.Warn("bundle_version_reset", "target", a.cfg.Target, "key", r.snap.KeySHA256)
@@ -757,10 +794,12 @@ func (a *Applier) liveScopes() (cluster, namespaced []string) {
 func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 	cfg := a.cfg
 	var good map[string]string
+	var admitted bundle.Version
 	err := a.update(ctx, func(s *State) error {
 		if err := a.mine(s); err != nil {
 			return err
 		}
+		admitted = s.Floor
 		a.ensureGood(s)
 		good = nil
 		if len(s.Good) > 0 {
@@ -810,10 +849,13 @@ func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 	}
 	a.tel.recordSync(ctx, detail, cfg.Now().Sub(moved.since))
 	if detail == "" {
+		if err := a.raiseFloor(ctx, admitted); err != nil {
+			return Outcome{}, err
+		}
 		out := Outcome{Outcome: op.OutcomeApplied}
 		err = a.finish(ctx, r, out, func(s *State) {
 			s.State = stateHealthy
-			g := Good{Version: r.set.Version, ContentSHA256: r.content, Root: s.Root, Components: maps.Clone(s.Components), At: cfg.Now()}
+			g := Good{Version: r.set.Version, ContentSHA256: r.content, Root: s.Root, Components: maps.Clone(s.Components), Specs: maps.Clone(s.Specs), At: cfg.Now()}
 			s.Good = slices.DeleteFunc(s.Good, func(o Good) bool { return o.Root.Digest == g.Root.Digest })
 			s.Good = append([]Good{g}, s.Good...)
 			if len(s.Good) > maxGood {
@@ -830,7 +872,7 @@ func (a *Applier) deploy(ctx context.Context, r *run) (Outcome, error) {
 // that no signed set made, such as the bootstrap root.
 func (a *Applier) ensureGood(s *State) {
 	if s.State == stateHealthy && len(s.Good) == 0 && s.Root.Digest != "" {
-		s.Good = []Good{{Root: s.Root, Components: maps.Clone(s.Components), At: a.cfg.Now()}}
+		s.Good = []Good{{Root: s.Root, Components: maps.Clone(s.Components), Specs: maps.Clone(s.Specs), At: a.cfg.Now()}}
 	}
 }
 
@@ -898,7 +940,7 @@ func (a *Applier) tag(ctx context.Context, r *run, comps map[string]string) erro
 			return err
 		}
 		s.Root = Root{Digest: r.root.Digest, Manifest: r.root.Manifest}
-		s.Components = comps
+		s.Components, s.Specs = comps, approve.SpecDigests(r.set.Components)
 		s.Until = a.cfg.Now().Add(a.lockTTL())
 		return nil
 	})
@@ -1115,9 +1157,14 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 		good = &st.Good[0]
 	}
 	detail := failed
+	var floorErr error
+	var floor bundle.Version
 	switch {
 	case good == nil || sha256Digest(good.Root.Manifest) != good.Root.Digest:
 		detail = detailRollback
+	case a.belowFloor(rctx, good, &floor, &floorErr):
+		a.log.Warn("bundle rollback refused below the floor", "version", good.Version, "floor", floor)
+		detail = approve.DetailFloor
 	default:
 		before, err := listApps(rctx, cfg.Dynamic)
 		if err != nil {
@@ -1152,11 +1199,18 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 			detail = detailRollback
 		}
 	}
+	if floorErr != nil {
+		return Outcome{}, floorErr
+	}
 	out := Outcome{Outcome: op.OutcomeRolledBack, Reason: op.ReasonUnhealthy, Detail: detail}
 	err = a.finish(rctx, r, out, func(s *State) {
 		s.State, s.Failed = stateRolledBack, ""
+		if detail == approve.DetailFloor {
+			// good[0] was the only rollback target, so no later restore may take another root.
+			s.Good = nil
+		}
 		if moved {
-			s.Root, s.Components = good.Root, maps.Clone(good.Components)
+			s.Root, s.Components, s.Specs = good.Root, maps.Clone(good.Components), maps.Clone(good.Specs)
 		}
 		by := r.checkedBy
 		if r.rollingBack {
@@ -1164,6 +1218,9 @@ func (a *Applier) rollback(ctx context.Context, r *run, failed string) (_ Outcom
 		}
 		s.Checked, s.CheckedBy = a.boundChecked(s, by, nil), by
 	})
+	if err == nil && detail == approve.DetailFloor {
+		a.tel.recordApproval(rctx, checkRefused, approve.DetailFloor)
+	}
 	return out, err
 }
 

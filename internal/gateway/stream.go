@@ -115,7 +115,7 @@ type StreamHandler struct {
 	mux   *http.ServeMux
 	hints hintBook
 
-	// beforeClaim runs between the record check and the claim. Tests use it.
+	// beforeClaim runs between the revocation check and the claim. Tests use it.
 	beforeClaim func()
 
 	mu      sync.Mutex
@@ -390,6 +390,11 @@ func (h *StreamHandler) serve(w http.ResponseWriter, r *http.Request) {
 	if err := o.send(gwapi.Frame{Type: gwapi.TypeWelcome, Pod: claims.PodUID, Cap: h.cfg.ReplicaCap, Fence: op.Fence{Epoch: h.st.Epoch()}}); err != nil {
 		return
 	}
+	rs := &recordState{}
+	if err := h.syncRecord(ctx, cell, o, rs); err != nil {
+		h.log.WarnContext(ctx, "stream_failed", "cell", cell, "pod", claims.PodUID, "what", "record", "error", err.Error())
+		return
+	}
 	h.log.InfoContext(ctx, "stream_open", "cell", cell, "pod", claims.PodUID)
 	defer h.log.InfoContext(ctx, "stream_closed", "cell", cell, "pod", claims.PodUID)
 
@@ -397,7 +402,7 @@ func (h *StreamHandler) serve(w http.ResponseWriter, r *http.Request) {
 	if notAfter.Before(deadline) {
 		deadline = notAfter
 	}
-	h.loop(ctx, cell, me, o, frames, deadline, refuse)
+	h.loop(ctx, cell, me, o, frames, deadline, rs, refuse)
 }
 
 // peer returns the end of the client certificate when it names cell/<cell>/celld for the cell of
@@ -441,7 +446,7 @@ func (h *StreamHandler) readHello(ctx context.Context, frames <-chan frameResult
 	}
 }
 
-func (h *StreamHandler) loop(ctx context.Context, cell string, me *stream, o out, frames <-chan frameResult, deadline time.Time, refuse func(string, ...any)) {
+func (h *StreamHandler) loop(ctx context.Context, cell string, me *stream, o out, frames <-chan frameResult, deadline time.Time, rs *recordState, refuse func(string, ...any)) {
 	var notified <-chan struct{}
 	if h.cfg.Notifier != nil {
 		ch, unsub := h.cfg.Notifier.Subscribe(cell)
@@ -499,6 +504,10 @@ func (h *StreamHandler) loop(ctx context.Context, cell string, me *stream, o out
 				return
 			}
 			cursor = next
+			if err := h.syncRecord(ctx, cell, o, rs); err != nil {
+				fail("record", err)
+				return
+			}
 			if time.Since(lastWork) >= workEvery {
 				if err := work(); err != nil {
 					fail("work", err)
@@ -519,7 +528,7 @@ func (h *StreamHandler) loop(ctx context.Context, cell string, me *stream, o out
 				}
 			}
 			idle.Reset(h.cfg.FrameIdle)
-			if err := h.handle(ctx, cell, me, o, fr.f, refuse); err != nil {
+			if err := h.handle(ctx, cell, me, o, fr.f, rs, refuse); err != nil {
 				if !errors.Is(err, errEndStream) {
 					fail("frame", err)
 				}
@@ -531,7 +540,7 @@ func (h *StreamHandler) loop(ctx context.Context, cell string, me *stream, o out
 
 var errEndStream = errors.New("stream ends")
 
-func (h *StreamHandler) handle(ctx context.Context, cell string, me *stream, o out, f gwapi.Frame, refuse func(string, ...any)) error {
+func (h *StreamHandler) handle(ctx context.Context, cell string, me *stream, o out, f gwapi.Frame, rs *recordState, refuse func(string, ...any)) error {
 	switch f.Type {
 	case gwapi.TypePing:
 		return o.send(gwapi.Frame{Type: gwapi.TypePong})
@@ -555,6 +564,9 @@ func (h *StreamHandler) handle(ctx context.Context, cell string, me *stream, o o
 			return o.send(gwapi.Frame{Type: gwapi.TypeNone})
 		}
 		h.ins.claims.Add(ctx, 1, metric.WithAttributes(cellAttr(cell)))
+		if err := h.syncRecord(ctx, cell, o, rs); err != nil {
+			return err
+		}
 		return o.send(gwapi.Frame{Type: gwapi.TypeLease, LeaseID: l.ID, OpID: l.OpID, Envelope: json.RawMessage(l.Envelope), Fence: l.Fence, Until: l.Until})
 	case gwapi.TypeResult:
 		if f.Item == nil || f.Item.Kind != gwapi.KindResult || f.Item.Cell != cell {
@@ -588,6 +600,37 @@ func (h *StreamHandler) handle(ctx context.Context, cell string, me *stream, o o
 	}
 	h.log.InfoContext(ctx, "stream_frame_unexpected", "cell", cell, "pod", me.pod, "type", f.Type)
 	return errEndStream
+}
+
+// recordState is the digest of the record that the stream checked last.
+type recordState struct {
+	digest string
+}
+
+// syncRecord sends the record frame of cell when the record carries an approver directory and its
+// digest differs from the one that the stream checked last. A digest that changes with a revision
+// that falls or repeats, as after a key reset, sends too. A frame that would pass the frame limit
+// is skipped and logged, and the digest counts as checked. The record is read in full only when
+// its digest changes.
+func (h *StreamHandler) syncRecord(ctx context.Context, cell string, o out, rs *recordState) error {
+	d, found, err := h.st.recordDigest(ctx, cell)
+	if err != nil || !found || d == rs.digest {
+		return err
+	}
+	env, rev, d, ok, err := h.st.recordRead(ctx, cell)
+	if err != nil {
+		return err
+	}
+	rs.digest = d
+	if !ok {
+		return nil
+	}
+	err = o.send(gwapi.Frame{Type: gwapi.TypeRecord, Envelope: json.RawMessage(env)})
+	if errors.Is(err, gwapi.ErrFrameTooLarge) {
+		h.log.WarnContext(ctx, "record_frame_skipped", "cell", cell, "epoch", rev.Epoch, "counter", rev.Counter, "bytes", len(env), "limit", gwapi.MaxFrame)
+		return nil
+	}
+	return err
 }
 
 // cellGone reports whether the record of cell is revoked or missing now, or a signed local

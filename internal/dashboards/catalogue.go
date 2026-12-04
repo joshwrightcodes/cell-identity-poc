@@ -75,8 +75,10 @@ var Catalogue = []Metric{
 	own("agentban.agents", KindGauge, "{agent}", ClusterControlPlane),
 	own("agentban.bans", KindCounter, "", ClusterControlPlane),
 
+	own("bundle.approval.checks", KindCounter, "", ClusterCell),
 	own("bundle.apply.duration", KindHistogram, "s", cpAndCell...),
 	own("bundle.apply.outcomes", KindCounter, "", cpAndCell...),
+	own("bundle.root.restores", KindCounter, "", cpAndCell...),
 	own("bundle.set.applied", KindGauge, "s", cpAndCell...),
 	own("bundle.sync.delay", KindHistogram, "s", cpAndCell...),
 	own("bundle.rollback.terminate.failures", KindCounter, "", cpAndCell...),
@@ -103,6 +105,8 @@ var Catalogue = []Metric{
 
 	own("cluster_jwt.attestations", KindCounter, "{attestation}", ClusterControlPlane),
 
+	own("celld.approvers.refused", KindCounter, "", ClusterCell),
+	own("celld.approvers.version", KindGauge, "", ClusterCell),
 	own("celld.bind.attempts", KindCounter, "", ClusterCell),
 	own("celld.ops.results", KindCounter, "", ClusterCell),
 	own("celld.svid.lifetime", KindGauge, "s", ClusterCell),
@@ -133,6 +137,7 @@ var Catalogue = []Metric{
 	host("hostsvc.key.requests", KindCounter, ""),
 	host("hostsvc.steps", KindCounter, ""),
 
+	own("mgmtd.approvers.version", KindGauge, "", ClusterManagement),
 	own("mgmtd.bind.results", KindCounter, "", ClusterManagement),
 	own("mgmtd.cell.state", KindGauge, "{cell}", ClusterManagement),
 	own("mgmtd.cells.valid", KindGauge, "", ClusterManagement),

@@ -1,6 +1,7 @@
 package mgmt
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -27,6 +28,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/connlimit"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/lograte"
@@ -290,12 +292,20 @@ func NewAdminHandler(p *Plane, publish func(context.Context, ed25519.PublicKey) 
 	mux.HandleFunc("POST /bundles", h.bundleSign)
 	mux.HandleFunc("GET /bundles", h.bundleGet)
 	mux.HandleFunc("GET /bundles/cosign", h.bundleCosign)
+	mux.HandleFunc("GET /bundles/pending", h.bundlePending)
+	mux.HandleFunc("POST /bundles/approve", h.bundleApprove)
+	mux.HandleFunc("POST /bundles/serve", h.bundleServe)
 	mux.HandleFunc("POST /portal/request", h.portalRequest)
 	mux.HandleFunc("POST /portal/withdraw", h.portalWithdraw)
 	mux.HandleFunc("POST /portal/recreate", h.portalRecreate)
 	mux.HandleFunc("POST /portal/retry", h.portalRetry)
 	mux.HandleFunc("POST /portal/cancel", h.portalCancel)
 	mux.HandleFunc("POST /steps/sign", h.stepsSign)
+	mux.HandleFunc("GET /approvers", h.approversGet)
+	mux.HandleFunc("POST /approvers/init", h.approversInit)
+	mux.HandleFunc("POST /approvers/propose", h.approversPropose)
+	mux.HandleFunc("POST /approvers/approve/{id}", h.approversApprove)
+	mux.HandleFunc("POST /approvers/restore", h.approversRestore)
 	return cleanPathOnly(mux)
 }
 
@@ -338,7 +348,7 @@ func refusalStatus(status int, out map[string]any, err error) (int, map[string]a
 	if reason := ReasonOf(err); reason != "" {
 		out["reason"] = reason
 		switch reason {
-		case mgmtapi.ReasonConflict, mgmtapi.ReasonBundleOpen, mgmtapi.ReasonNotConnected, mgmtapi.ReasonNotRevoked,
+		case mgmtapi.ReasonConflict, mgmtapi.ReasonApproversExist, mgmtapi.ReasonBundleOpen, mgmtapi.ReasonNotConnected, mgmtapi.ReasonNotRevoked,
 			mgmtapi.ReasonOverlayHeld, mgmtapi.ReasonRestorePastRevocation:
 			status = http.StatusConflict
 		case mgmtapi.ReasonCellUnknown:
@@ -634,7 +644,7 @@ func (h *adminHandler) bundleSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, v := range q {
-		if !slices.Contains([]string{"target", "serve", "ttl"}, k) || len(v) != 1 {
+		if !slices.Contains([]string{"target", "serve", "ttl", "author", "raise_floor"}, k) || len(v) != 1 {
 			badRequest(w, "query_invalid")
 			return
 		}
@@ -646,6 +656,15 @@ func (h *adminHandler) bundleSign(w http.ResponseWriter, r *http.Request) {
 		serve = false
 	default:
 		badRequest(w, "serve must be 0 or 1")
+		return
+	}
+	raiseFloor := false
+	switch q.Get("raise_floor") {
+	case "", "0":
+	case "1":
+		raiseFloor = true
+	default:
+		badRequest(w, "raise_floor must be 0 or 1")
 		return
 	}
 	var ttl time.Duration
@@ -673,7 +692,69 @@ func (h *adminHandler) bundleSign(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, bad)
 		return
 	}
-	res, err := h.p.SignBundle(r.Context(), q.Get("target"), comps, ttl, serve)
+	res, err := h.p.SignBundle(r.Context(), q.Get("target"), comps, ttl, serve, q.Get("author"), raiseFloor)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// bundleApprove adds an approval to the pending set of the query target. The body is an
+// ApprovalRequest as strict JSON.
+func (h *adminHandler) bundleApprove(w http.ResponseWriter, r *http.Request) {
+	target, ok := bundleTarget(w, r)
+	if !ok {
+		return
+	}
+	body, bad := readBodyLimit(w, r, maxBundleBody)
+	var req mgmtapi.ApprovalRequest
+	if bad == "" && record.DecodeStrict(body, &req) != nil {
+		bad = "body_invalid"
+	}
+	if bad != "" {
+		badRequest(w, bad)
+		return
+	}
+	res, err := h.p.ApproveBundle(r.Context(), target, req.ID, req.Signature, req.NoCheck)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// bundleServe serves a set of the query target. The body is a ServeRequest as strict JSON, and an
+// empty body serves the pending set under the approval policy.
+func (h *adminHandler) bundleServe(w http.ResponseWriter, r *http.Request) {
+	target, ok := bundleTarget(w, r)
+	if !ok {
+		return
+	}
+	body, bad := readBodyLimit(w, r, maxBundleBody)
+	var req mgmtapi.ServeRequest
+	if bad == "" && len(bytes.TrimSpace(body)) > 0 && record.DecodeStrict(body, &req) != nil {
+		bad = "body_invalid"
+	}
+	if bad != "" {
+		badRequest(w, bad)
+		return
+	}
+	res, err := h.p.ServeBundle(r.Context(), target, req.Force, req.Envelope)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// bundlePending answers with the set of the query target that waits for approvals.
+func (h *adminHandler) bundlePending(w http.ResponseWriter, r *http.Request) {
+	target, ok := bundleTarget(w, r)
+	if !ok {
+		return
+	}
+	res, err := h.p.PendingBundle(target)
 	if err != nil {
 		adminError(w, err)
 		return
@@ -841,6 +922,105 @@ func (h *adminHandler) stepsSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, json.RawMessage(env))
+}
+
+// maxApproversBody bounds the body of an approvers route: a directory envelope of at most 8 KiB of
+// payload with its signatures, in base64.
+const maxApproversBody = 32 << 10
+
+// ReasonNoDirectory is the reason of GET /approvers while the plane holds no directory.
+const ReasonNoDirectory = "no_directory"
+
+func (h *adminHandler) approversGet(w http.ResponseWriter, _ *http.Request) {
+	view, ok := h.p.Approvers()
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": ReasonNoDirectory, "reason": ReasonNoDirectory})
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// approversBody reads the body of an approvers route. It writes the refusal and returns false when
+// the query holds a key outside allowed or the body is unreadable.
+func approversBody(w http.ResponseWriter, r *http.Request, allowed ...string) ([]byte, bool) {
+	for k, v := range r.URL.Query() {
+		if !slices.Contains(allowed, k) || len(v) != 1 {
+			badRequest(w, "query_invalid")
+			return nil, false
+		}
+	}
+	body, bad := readBodyLimit(w, r, maxApproversBody)
+	if bad != "" {
+		badRequest(w, bad)
+		return nil, false
+	}
+	return body, true
+}
+
+func (h *adminHandler) approversInit(w http.ResponseWriter, r *http.Request) {
+	body, ok := approversBody(w, r)
+	if !ok {
+		return
+	}
+	if err := h.p.InitApprovers(r.Context(), body); err != nil {
+		adminError(w, err)
+		return
+	}
+	view, _ := h.p.Approvers()
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (h *adminHandler) approversPropose(w http.ResponseWriter, r *http.Request) {
+	body, ok := approversBody(w, r, "force")
+	if !ok {
+		return
+	}
+	force := false
+	switch r.URL.Query().Get("force") {
+	case "", "0":
+	case "1":
+		force = true
+	default:
+		badRequest(w, "query_invalid")
+		return
+	}
+	var next approve.Directory
+	if err := record.DecodeStrict(body, &next); err != nil {
+		badRequest(w, "body_invalid")
+		return
+	}
+	view, err := h.p.ProposeApprovers(r.Context(), next, force)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (h *adminHandler) approversApprove(w http.ResponseWriter, r *http.Request) {
+	body, ok := approversBody(w, r)
+	if !ok {
+		return
+	}
+	view, err := h.p.ApproveDirectory(r.Context(), r.PathValue("id"), body)
+	if err != nil {
+		adminError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (h *adminHandler) approversRestore(w http.ResponseWriter, r *http.Request) {
+	body, ok := approversBody(w, r)
+	if !ok {
+		return
+	}
+	if err := h.p.RestoreApprovers(r.Context(), body); err != nil {
+		adminError(w, err)
+		return
+	}
+	view, _ := h.p.Approvers()
+	writeJSON(w, http.StatusOK, view)
 }
 
 // ---- TLS

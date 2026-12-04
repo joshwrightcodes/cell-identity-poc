@@ -1,7 +1,6 @@
 package revoke
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,13 +9,12 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyseed"
 )
 
 // SeedPrefix starts the one line that holds an operator seed. The token scan of the gate looks for it.
 const SeedPrefix = "OPERATOR-ED25519-SEED:"
-
-// maxSeedRead is the most bytes that ParseSeed reads.
-const maxSeedRead = 256
 
 // MaxKeys is the most operator public keys in force at once: the key, and the next key during a
 // rotation.
@@ -24,12 +22,7 @@ const MaxKeys = 2
 
 // FormatSeed returns the seed line of k without a line break: SeedPrefix and the standard base64 of
 // the 32-byte seed. It returns the empty string when k is not an Ed25519 private key.
-func FormatSeed(k ed25519.PrivateKey) string {
-	if len(k) != ed25519.PrivateKeySize {
-		return ""
-	}
-	return SeedPrefix + base64.StdEncoding.EncodeToString(k.Seed())
-}
+func FormatSeed(k ed25519.PrivateKey) string { return keyseed.Format(SeedPrefix, k) }
 
 // WriteSeed writes the seed line of k and one line break to w, from a buffer that it clears
 // afterwards. Its error text never holds seed bytes.
@@ -51,45 +44,15 @@ func WriteSeed(w io.Writer, k ed25519.PrivateKey) error {
 	return nil
 }
 
-// The errors of ParseSeed. Their text is fixed, so no error carries a byte of the input.
-var (
-	errSeedRead   = errors.New("operator seed: read failed")
-	errSeedLines  = errors.New("operator seed: input is not one line")
-	errSeedFormat = errors.New("operator seed: line has the wrong format")
-	errSeedLength = errors.New("operator seed: seed is not 32 bytes")
-)
-
 // ParseSeed reads one seed line from r, as FormatSeed writes it, with an optional "\n" or "\r\n"
 // at the end. It reads at most 256 bytes. Its error text never holds input bytes, and it clears its
 // copy of the input before it returns.
 func ParseSeed(r io.Reader) (ed25519.PrivateKey, error) {
-	buf := make([]byte, maxSeedRead)
-	defer clear(buf)
-	n, err := io.ReadFull(r, buf)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, errSeedRead
-	}
-	line := buf[:n]
-	if l, ok := bytes.CutSuffix(line, []byte("\n")); ok {
-		line = bytes.TrimSuffix(l, []byte("\r"))
-	}
-	if n == maxSeedRead || bytes.ContainsAny(line, "\r\n") {
-		return nil, errSeedLines
-	}
-	body, ok := bytes.CutPrefix(line, []byte(SeedPrefix))
-	if !ok || len(body) != base64.StdEncoding.EncodedLen(ed25519.SeedSize) {
-		return nil, errSeedFormat
-	}
-	seed := make([]byte, base64.StdEncoding.DecodedLen(len(body)))
-	defer clear(seed)
-	m, err := base64.StdEncoding.Strict().Decode(seed, body)
+	k, err := keyseed.Parse(SeedPrefix, r)
 	if err != nil {
-		return nil, errSeedFormat
+		return nil, fmt.Errorf("operator %w", err)
 	}
-	if m != ed25519.SeedSize {
-		return nil, errSeedLength
-	}
-	return ed25519.NewKeyFromSeed(seed[:m]), nil
+	return k, nil
 }
 
 // ParseKeys parses the pin of the operator keys: one or two lines, each the standard base64 of a

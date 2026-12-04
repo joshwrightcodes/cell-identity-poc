@@ -46,6 +46,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approvestore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bind"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
@@ -956,6 +957,7 @@ func bundleArgs(t *testing.T, extra ...string) []string {
 var bundleFlags = []string{
 	"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "bundle-store.cell-system.svc.cluster.local:5000",
 	"--bundle-store-token", "/var/run/secrets/bundle-store/token", "--bundle-health-timeout", "4m",
+	"--approval-state-configmap", "cell-ops-system/approval-state",
 }
 
 // celldStatus runs celld with args until the stream starts, and returns its first status.
@@ -1086,13 +1088,13 @@ func TestBundleFlagsReachTheEngineConfig(t *testing.T) {
 	tel := &telemetry.T{Log: slog.New(slog.DiscardHandler), Tracer: tracenoop.NewTracerProvider().Tracer("t"), Meter: noop.NewMeterProvider().Meter("t")}
 	build := func(o options) bundleapply.Config {
 		t.Helper()
-		cfg, err := bundleConfig(o, fake.NewClientset(), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), tel)
+		cfg, err := bundleConfig(o, fake.NewClientset(), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), tel, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return cfg
 	}
-	def := parse("--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t")
+	def := parse("--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t", "--approval-state-configmap", "cell-ops-system/approval-state")
 	if def.bundleHealthTimeout != 5*time.Minute || build(def).HealthTimeout != 5*time.Minute {
 		t.Errorf("default health timeout = %s, engine %s", def.bundleHealthTimeout, build(def).HealthTimeout)
 	}
@@ -1109,7 +1111,7 @@ func TestBundleFlagsReachTheEngineConfig(t *testing.T) {
 }
 
 func TestCelldRefillFlag(t *testing.T) {
-	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t"}
+	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t", "--approval-state-configmap", "cell-ops-system/approval-state"}
 	parse := func(extra ...string) (options, error) {
 		return parseOptions(bundleArgs(t, append(slices.Clone(mirror), extra...)...), testEnv)
 	}
@@ -1133,6 +1135,28 @@ func TestCelldRefillFlag(t *testing.T) {
 	}
 	if o, err := parseOptions(bundleArgs(t), testEnv); err != nil || o.bundleMirror != "" {
 		t.Fatalf("no bundle flags: %+v, %v", o, err)
+	}
+}
+
+func TestCelldRootGuardFlag(t *testing.T) {
+	mirror := []string{"--bundle-mirror", "10.0.0.5:5000", "--bundle-store", "s:5000", "--bundle-store-token", "/t", "--approval-state-configmap", "cell-ops-system/approval-state"}
+	parse := func(extra ...string) (options, error) {
+		return parseOptions(bundleArgs(t, append(slices.Clone(mirror), extra...)...), testEnv)
+	}
+	if o, err := parse(); err != nil || o.rootGuardEvery != 10*time.Second {
+		t.Fatalf("default = %s, %v", o.rootGuardEvery, err)
+	}
+	if o, err := parse("--root-guard-every", "30s"); err != nil || o.rootGuardEvery != 30*time.Second {
+		t.Fatalf("30s = %s, %v", o.rootGuardEvery, err)
+	}
+	if o, err := parse("--root-guard-every", "0s"); err != nil || o.rootGuardEvery != 0 {
+		t.Fatalf("0s = %s, %v", o.rootGuardEvery, err)
+	}
+	if _, err := parse("--root-guard-every", "-1s"); err == nil || !strings.Contains(err.Error(), "--root-guard-every") {
+		t.Fatalf("negative: %v", err)
+	}
+	if _, err := parseOptions(bundleArgs(t, "--root-guard-every", "30s"), testEnv); err == nil || !strings.Contains(err.Error(), "--bundle-mirror") {
+		t.Fatalf("without the mirror: %v", err)
 	}
 }
 
@@ -1228,5 +1252,75 @@ func TestSvidLifetime(t *testing.T) {
 	leaf := svid.Certificates[0]
 	if got, want := read(), leaf.NotAfter.Sub(leaf.NotBefore).Seconds(); got != want || got <= 0 {
 		t.Fatalf("lifetime %v, want %v", got, want)
+	}
+}
+
+func TestApprovalStoreReachesTheEngine(t *testing.T) {
+	for name, tc := range map[string]struct {
+		flags []string
+		want  bool
+	}{
+		"with the state flag": {bundleFlags, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var got bundleapply.Approvals
+			seen := false
+			d := testDeps(testTelemetry(discard()))
+			d.newApplier = func(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T, a bundleapply.Approvals) (*bundleapply.Applier, error) {
+				mu.Lock()
+				got, seen = a, true
+				mu.Unlock()
+				return newBundleApplier(o, kube, dyn, tel, a)
+			}
+			_, addr := serveWorkloadAPI(t)
+			t.Setenv("SPIFFE_ENDPOINT_SOCKET", addr)
+			ctx, cancel := context.WithCancel(t.Context())
+			out := &syncBuffer{}
+			done := make(chan int, 1)
+			go func() { done <- execute(ctx, bundleArgs(t, tc.flags...), out, d) }()
+			waitForLines(t, out, "watching the workload api", 1)
+			cancel()
+			<-done
+			mu.Lock()
+			defer mu.Unlock()
+			if !seen || (got != nil) != tc.want {
+				t.Fatalf("applier built %v with approvals %v, want approvals %v", seen, got, tc.want)
+			}
+		})
+	}
+}
+
+// A cell applies sets only with the approval state, because a cell with no directory must not
+// apply a set under the rules of M8.
+func TestCelldBundleNeedsTheApprovalState(t *testing.T) {
+	var flags []string
+	for i := 0; i < len(bundleFlags); i += 2 {
+		if bundleFlags[i] != "--approval-state-configmap" {
+			flags = append(flags, bundleFlags[i], bundleFlags[i+1])
+		}
+	}
+	if _, err := parseOptions(bundleArgs(t, flags...), testEnv); err == nil || !strings.Contains(err.Error(), "--approval-state-configmap") {
+		t.Fatalf("a bundle applier with no approval state: %v", err)
+	}
+	if _, err := parseOptions(validArgs(t), testEnv); err != nil {
+		t.Fatalf("a cell with no bundle applier needs no approval state: %v", err)
+	}
+}
+
+func TestApprovalStoreReachesTheEngineConfig(t *testing.T) {
+	o, err := parseOptions(bundleArgs(t, bundleFlags...), testEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tel := &telemetry.T{Log: slog.New(slog.DiscardHandler), Tracer: tracenoop.NewTracerProvider().Tracer("t"), Meter: noop.NewMeterProvider().Meter("t")}
+	kube := fake.NewClientset()
+	store := &approvestore.Store{Client: kube, Namespace: "cell-ops-system", Name: "approval-state"}
+	cfg, err := bundleConfig(o, kube, dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), tel, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Approvals != bundleapply.Approvals(store) {
+		t.Errorf("engine approvals = %v, want the store of the executor", cfg.Approvals)
 	}
 }

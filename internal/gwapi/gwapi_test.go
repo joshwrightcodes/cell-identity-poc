@@ -481,3 +481,18 @@ func TestSyncRequestNoRevocationKey(t *testing.T) {
 		t.Errorf("got %s", raw)
 	}
 }
+
+func TestFrameRecordType(t *testing.T) {
+	if TypeRecord != "record" {
+		t.Fatalf("TypeRecord = %q", TypeRecord)
+	}
+	var buf bytes.Buffer
+	in := Frame{Type: TypeRecord, Envelope: json.RawMessage(`{"payloadType":"x"}`)}
+	if err := Encode(&buf, in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := NewDecoder(&buf).Decode()
+	if err != nil || got.Type != TypeRecord || string(got.Envelope) != `{"payloadType":"x"}` {
+		t.Errorf("decode: %v %+v", err, got)
+	}
+}

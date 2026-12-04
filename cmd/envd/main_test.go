@@ -1110,6 +1110,28 @@ func TestEnvdRefillFlag(t *testing.T) {
 	}
 }
 
+func TestEnvdRootGuardFlag(t *testing.T) {
+	base := planeBase(t)
+	parse := func(extra ...string) (runConfig, error) {
+		return parseRun(append(append(slices.Clone(base), planeFlags()...), extra...))
+	}
+	if cfg, err := parse(); err != nil || cfg.rootGuardEvery != 10*time.Second {
+		t.Fatalf("default = %s, %v", cfg.rootGuardEvery, err)
+	}
+	if cfg, err := parse("--root-guard-every", "30s"); err != nil || cfg.rootGuardEvery != 30*time.Second {
+		t.Fatalf("30s = %s, %v", cfg.rootGuardEvery, err)
+	}
+	if cfg, err := parse("--root-guard-every", "0s"); err != nil || cfg.rootGuardEvery != 0 {
+		t.Fatalf("0s = %s, %v", cfg.rootGuardEvery, err)
+	}
+	if _, err := parse("--root-guard-every", "-1s"); err == nil || !strings.Contains(err.Error(), "--root-guard-every") {
+		t.Fatalf("negative: %v", err)
+	}
+	if _, err := parseRun(append(slices.Clone(base), "--root-guard-every", "30s")); err == nil || !strings.Contains(err.Error(), "--bundle-mirror") {
+		t.Fatalf("without the mirror: %v", err)
+	}
+}
+
 func TestEnvdReportRateFlag(t *testing.T) {
 	base := planeBase(t)
 	cfg, err := parseRun(base)

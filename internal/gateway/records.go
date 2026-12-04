@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -281,6 +282,60 @@ func (s *Store) Cell(ctx context.Context, name string) (record.Cell, bool, error
 		return record.Cell{}, false, fmt.Errorf("read record of %q: %w", name, err)
 	}
 	return c, found, nil
+}
+
+// RecordEnvelope returns the stored record envelope of the named cell and its revision. ok is
+// false for an unknown cell and for a record with no approver directory, where an absent
+// approvers field and a null one both count as no directory.
+func (s *Store) RecordEnvelope(ctx context.Context, cell string) (envelope []byte, rev spec.Revision, ok bool, err error) {
+	envelope, rev, _, ok, err = s.recordRead(ctx, cell)
+	return envelope, rev, ok, err
+}
+
+// recordDigest returns the digest of the stored record of cell, and found false for an unknown
+// cell. It reads one short column, so a stream can call it on every tick.
+func (s *Store) recordDigest(ctx context.Context, cell string) (digest string, found bool, err error) {
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRow(`SELECT digest FROM records WHERE name = ?`, cell).Scan(&digest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		found = err == nil
+		return err
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("read record digest of %q: %w", cell, err)
+	}
+	return digest, found, nil
+}
+
+// recordRead is RecordEnvelope with the digest of the record. The record is decoded after the
+// transaction ends.
+func (s *Store) recordRead(ctx context.Context, cell string) (envelope []byte, rev spec.Revision, digest string, ok bool, err error) {
+	var body []byte
+	var found bool
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRow(`SELECT envelope, cell, epoch, counter, digest FROM records WHERE name = ?`, cell).
+			Scan(&envelope, &body, &rev.Epoch, &rev.Counter, &digest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		found = err == nil
+		return err
+	})
+	if err == nil && found {
+		var c record.Cell
+		if err = json.Unmarshal(body, &c); err == nil {
+			ok = len(c.Approvers) > 0 && string(bytes.TrimSpace(c.Approvers)) != "null"
+		}
+	}
+	if err != nil {
+		return nil, spec.Revision{}, "", false, fmt.Errorf("read record envelope of %q: %w", cell, err)
+	}
+	if !ok {
+		return nil, rev, digest, false, nil
+	}
+	return envelope, rev, digest, true, nil
 }
 
 // SetCells replaces the cell information with cells. A cell whose nonce changes keeps the old

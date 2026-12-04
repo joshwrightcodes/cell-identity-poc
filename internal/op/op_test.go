@@ -424,3 +424,32 @@ func TestStatusNoBundleKey(t *testing.T) {
 		t.Errorf("bundle status %s", raw)
 	}
 }
+
+func TestStatusNoApproversKey(t *testing.T) {
+	raw, _ := json.Marshal(Status{Cell: "c", Pod: "p", At: t0})
+	if strings.Contains(string(raw), "approvers") {
+		t.Errorf("a status with no directory has an approvers key: %s", raw)
+	}
+	raw, _ = json.Marshal(Status{Cell: "c", Approvers: bundle.Version{Epoch: 1, Counter: 2}})
+	if !strings.Contains(string(raw), `"approvers":{"epoch":1,"counter":2}`) {
+		t.Errorf("status %s", raw)
+	}
+	var back Status
+	if err := json.Unmarshal(raw, &back); err != nil || back.Approvers.Counter != 2 {
+		t.Errorf("round trip: %v %+v", err, back)
+	}
+}
+
+func TestBundleStatusNoFloorKey(t *testing.T) {
+	raw, _ := json.Marshal(BundleStatus{State: "healthy"})
+	if strings.Contains(string(raw), "floor") {
+		t.Errorf("a bundle status with no floor has a floor key: %s", raw)
+	}
+	raw, _ = json.Marshal(BundleStatus{State: "healthy", Floor: bundle.Version{Epoch: 3, Counter: 4}})
+	if !strings.Contains(string(raw), `"floor":{"epoch":3,"counter":4}`) {
+		t.Errorf("bundle status %s", raw)
+	}
+	if ReasonApprovalMissing != "approval_missing" {
+		t.Error("ReasonApprovalMissing")
+	}
+}

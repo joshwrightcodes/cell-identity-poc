@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/clusterjwt"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
@@ -85,6 +86,7 @@ type cellRuntime struct {
 	lastHintDoneAt     time.Time
 	invalidSince       time.Time
 	bundle             *op.BundleStatus
+	approvers          bundle.Version
 }
 
 type liveState struct {
@@ -122,6 +124,7 @@ func (cs *CellStatus) fill(live cellRuntime, st *State, now time.Time) {
 		cs.Bundle = &tb
 	}
 	cs.BundleStatus = live.bundle
+	cs.Approvers = live.approvers
 	cs.LastStatusAt, cs.LastStatusPod = live.lastStatusAt, live.lastStatusPod
 	cs.Unreported, cs.OldestUnreportedAt, cs.Records = live.unreported, live.oldestUnreportedAt, live.records
 	cs.LastRefusal, cs.ForgedSeen = live.refusal, live.forgedTotal
@@ -384,6 +387,7 @@ func (p *Plane) reportStatus(it mgmtapi.ReportItem, claims clusterjwt.Claims, no
 	pod.name, pod.seq, pod.at = s.Pod, s.Seq, s.At
 	c.lastStatusAt, c.lastStatusPod = s.At, s.Pod
 	c.unreported, c.oldestUnreportedAt, c.records = s.Unreported, s.OldestUnreportedAt, s.Records
+	c.approvers = s.Approvers
 	c.bundle = nil
 	if s.Bundle != nil {
 		b := *s.Bundle

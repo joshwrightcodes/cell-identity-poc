@@ -15,6 +15,7 @@ var harnessUpHint = []string{
 	"CELL=management LINK_ONLY=mgmt-api mise run cell:link",
 	"CELL=dev-cp mise run cell:up",
 	"CELL=management LINK_ONLY=mgmt-api mise run cell:link",
+	"mise run approvers -- restore",
 	"mise run portal -- request --cell dev-cell-1 --cell dev-cell-2",
 	"mise run portal -- wait --cell dev-cell-1 --cell dev-cell-2",
 	"CELL=management mise run cell:link",
@@ -37,7 +38,7 @@ func hintLines(t *testing.T, errOut string) []string {
 
 // TestHarnessUpOrderM6: harness:up creates cells only through the portal. The host service creates management, dev-cp and rogue,
 // and the images follow. Then come the cell:up of management, the first link of mgmt-api, the cell:up of dev-cp, the second link
-// of mgmt-api, one portal request that names both cells, one portal wait, the full link of management, and the signed publish for both
+// of mgmt-api, the read of the approver directory, one portal request that names both cells, one portal wait, the full link of management, and the signed publish for both
 // cells (TestHarnessUpPublishesTargets). No cell gets cell:up.
 // The request runs on every call, even when both cells are requested already, because mgmtd answers alreadyRequested (ruling m6).
 func TestHarnessUpOrderM6(t *testing.T) {
@@ -54,6 +55,7 @@ func TestHarnessUpOrderM6(t *testing.T) {
 		"mise run cell:link | CELL=management LINK_ONLY=mgmt-api SKIP=",
 		"mise run cell:up | CELL=dev-cp LINK_ONLY= SKIP=",
 		"mise run cell:link | CELL=management LINK_ONLY=mgmt-api SKIP=",
+		"mise run mgmt -- approvers get | CELL=management LINK_ONLY= SKIP=",
 		"mise run portal -- request --cell dev-cell-1 --cell dev-cell-2 | CELL=dev-cell-1 LINK_ONLY= SKIP=",
 		"mise run portal -- wait --cell dev-cell-1 --cell dev-cell-2 | CELL=dev-cell-1 LINK_ONLY= SKIP=",
 		"mise run cell:link | CELL=management LINK_ONLY= SKIP=",
@@ -75,8 +77,8 @@ func TestHarnessUpOrderM6(t *testing.T) {
 		env  string
 		from int
 	}{
-		{"request fails", "STUB_FAIL_ARGS=run portal -- request", 4},
-		{"wait fails", "STUB_FAIL_ARGS=run portal -- wait", 5},
+		{"request fails", "STUB_FAIL_ARGS=run portal -- request", 5},
+		{"wait fails", "STUB_FAIL_ARGS=run portal -- wait", 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, calls := harnessRoot(t)

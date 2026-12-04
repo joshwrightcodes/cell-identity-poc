@@ -223,11 +223,12 @@ func (a *flakyAPI) List(ctx context.Context) ([]agentban.Agent, error) {
 	return a.recordAPI.List(ctx)
 }
 
+// health returns the status of /healthz, or 0 while the listener is not up yet.
 func health(t *testing.T, addr string) int {
 	t.Helper()
 	resp, err := http.Get("http://" + addr + "/healthz")
 	if err != nil {
-		t.Fatal(err)
+		return 0
 	}
 	resp.Body.Close()
 	return resp.StatusCode
