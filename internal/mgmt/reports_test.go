@@ -869,7 +869,7 @@ func TestBindItemsOfOneBatchAreBounded(t *testing.T) {
 	start := time.Now()
 	out := r.plane.Reports(t.Context(), mgmtapi.ReportBatch{Items: items}).Outcomes
 	if d := time.Since(start); d > 1900*time.Millisecond {
-		t.Fatalf("the batch took %v, want at most the budget plus one item deadline", d)
+		t.Fatalf("the batch took %v, want at most the budget of 1 s plus three item deadlines of 300 ms, with slack", d)
 	}
 	for i, it := range items[:8] {
 		want(t, out[i], mgmtapi.OutcomeRetry, mgmtapi.ReasonIssuerUnavailable, out[i].Detail)
