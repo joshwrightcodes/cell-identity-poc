@@ -20,7 +20,7 @@ const keysetsVerifyKubectl = `#!/usr/bin/env bash
 d="$STUB_DIR"
 show() { [[ -s "$d/$1" ]] && cat "$d/$1"; return 0; }
 case " $* " in
-  *" --context kind-management -n mgmt-system get configmap keysets "*) show mgmt-keysets.json ;;
+  *" --context kind-management -n mgmt-system get configmap keysets "*) [[ -s "$d/mgmt-keysets.fail" ]] && { echo "connection refused" >&2; exit 1; }; show mgmt-keysets.json ;;
   *" -n cell-ops-system get configmap keyset-state "*) show keyset-state.json ;;
   *" -n cell-identity-system get configmap keysets-pin "*) show keysets-pin.json ;;
   *" -n cell-identity-system get configmap mgmt-op-key "*) [[ -s "$d/op-key.json" ]] || { echo "not found" >&2; exit 1; }; cat "$d/op-key.json" ;;
@@ -301,16 +301,19 @@ func TestVerifyKeysetsPin(t *testing.T) {
 	})
 }
 
-// TestVerifyCellTrustBundles: each of the four spire-trust-bundle ConfigMaps holds exactly the roots of the held env-roots set, and a cell with
-// no held set passes only while its keysets-pin has no env-roots.json.
+// TestVerifyCellTrustBundles: each of the four spire-trust-bundle ConfigMaps holds exactly the roots of the held env-roots set. A cell with no
+// held set passes only while mgmtd publishes no env-roots set, and a failed read of mgmtd fails the check.
 func TestVerifyCellTrustBundles(t *testing.T) {
 	t.Parallel()
 	r := newKeysetsRig(t)
 	a, b, c := caPEM(t, 11), caPEM(t, 12), caPEM(t, 13)
 	held := keysetState(t, map[string]string{"env-roots": keysetEnvelope(t, "env-roots", "x509", derOf(t, a), derOf(t, b))})
+	envRoots := keysetEnvelope(t, "env-roots", "x509", derOf(t, a), derOf(t, b))
+	published := keysetsConfigMap(map[string]string{"env-roots.json": envRoots}, "")
+	pinned := keysetsConfigMap(map[string]string{"env-roots.json": envRoots}, "s1")
 	names := []string{"spire-trust-bundle-argocd-agent", "spire-trust-bundle-mesh-view", "spire-trust-bundle-otel-uplink", "spire-trust-bundle"}
 	bundles := func(over map[string]string) map[string]string {
-		m := map[string]string{"keyset-state.json": held}
+		m := map[string]string{"keyset-state.json": held, "mgmt-keysets.json": published, "keysets-pin.json": pinned, "mgmt-keysets.fail": ""}
 		for _, n := range names {
 			m["bundle-"+n+".crt"] = b + a
 		}
@@ -319,22 +322,26 @@ func TestVerifyCellTrustBundles(t *testing.T) {
 		}
 		return m
 	}
+	noHeld := map[string]string{"keyset-state.json": ""}
+	otherClass := keysetState(t, map[string]string{"mgmt-keys": keysetEnvelope(t, "mgmt-keys", "ed25519", "AAAA")})
 	r.rows(t, "check_cell_trust_bundles", []keysetsRow{
 		{name: "every bundle equals the held set, in any order", files: bundles(nil)},
-		{name: "no held set", files: bundles(map[string]string{"keyset-state.json": "", "bundle-spire-trust-bundle.crt": c})},
-		{name: "no held set and a pin with no env-roots", files: bundles(map[string]string{"keyset-state.json": "", "keysets-pin.json": keysetsConfigMap(map[string]string{"recovery.json": "{}", "mgmt-keys.json": "{}"}, "s1")})},
-		{name: "no held set and no pin ConfigMap", files: bundles(map[string]string{"keyset-state.json": "", "keysets-pin.json": ""})},
-		{name: "no env-roots in a held state and a pin with env-roots", files: bundles(map[string]string{"keyset-state.json": keysetState(t, map[string]string{"mgmt-keys": keysetEnvelope(t, "mgmt-keys", "ed25519", "AAAA")}),
-			"keysets-pin.json": keysetsConfigMap(map[string]string{"env-roots.json": keysetEnvelope(t, "env-roots", "x509", derOf(t, a))}, "s1")}),
-			want: []string{"keysets-pin holds env-roots.json", "holds no env-roots set", "did not take its pin", "Run: HARNESS_ONLY=cell-identity CELL=dev-cell-1 mise run cell:restart"}},
-		{name: "no keyset-state and a pin with env-roots", files: bundles(map[string]string{"keyset-state.json": "",
-			"keysets-pin.json": keysetsConfigMap(map[string]string{"env-roots.json": keysetEnvelope(t, "env-roots", "x509", derOf(t, a))}, "s1")}),
-			want: []string{"keysets-pin holds env-roots.json", "did not take its pin", "cell:restart"}},
-		{name: "a held set and a pin: the roots are compared", files: bundles(map[string]string{
-			"keysets-pin.json": keysetsConfigMap(map[string]string{"env-roots.json": keysetEnvelope(t, "env-roots", "x509", derOf(t, a), derOf(t, b))}, "s1")})},
-		{name: "a held set and a pin: a bundle differs", files: bundles(map[string]string{"bundle-spire-trust-bundle.crt": c,
-			"keysets-pin.json": keysetsConfigMap(map[string]string{"env-roots.json": keysetEnvelope(t, "env-roots", "x509", derOf(t, a), derOf(t, b))}, "s1")}),
-			want: []string{"ConfigMap cell-identity-system/spire-trust-bundle holds the roots"}},
+		{name: "no held set and mgmtd publishes none", files: bundles(map[string]string{"keyset-state.json": "", "mgmt-keysets.json": "", "keysets-pin.json": "", "bundle-spire-trust-bundle.crt": c})},
+		{name: "no held set, mgmtd publishes sets without env-roots", files: bundles(map[string]string{"keyset-state.json": "", "keysets-pin.json": "",
+			"mgmt-keysets.json": keysetsConfigMap(map[string]string{"recovery.json": keysetEnvelope(t, "recovery", "ed25519", "AAAA")}, "")})},
+		{name: "mgmtd publishes env-roots, no held set and no pin ConfigMap", files: bundles(map[string]string{"keyset-state.json": "", "keysets-pin.json": ""}),
+			want: []string{"mgmtd publishes an env-roots set", "holds none", "keysets-pin holds no env-roots.json", "Run: CELL=dev-cell-1 mise run cell:up"}},
+		{name: "mgmtd publishes env-roots, no held set and a pin without env-roots", files: bundles(map[string]string{"keyset-state.json": otherClass,
+			"keysets-pin.json": keysetsConfigMap(map[string]string{"recovery.json": "{}"}, "s1")}),
+			want: []string{"mgmtd publishes an env-roots set", "keysets-pin holds no env-roots.json", "Run: CELL=dev-cell-1 mise run cell:up"}},
+		{name: "mgmtd publishes env-roots, no held set and a pin with env-roots", files: bundles(noHeld),
+			want: []string{"mgmtd publishes an env-roots set", "keysets-pin holds env-roots.json", "Run: HARNESS_ONLY=cell-identity CELL=dev-cell-1 mise run cell:restart"}},
+		{name: "mgmtd publishes an env-roots set of another env", files: bundles(map[string]string{"keyset-state.json": "",
+			"mgmt-keysets.json": keysetsConfigMap(map[string]string{"env-roots.json": keysetEnvelope(t, "mgmt-keys", "x509", "AAAA")}, "")}),
+			want: []string{"no valid pin"}},
+		{name: "the read of mgmtd fails", files: bundles(map[string]string{"keyset-state.json": "", "mgmt-keysets.fail": "x"}),
+			want: []string{"could not read ConfigMap mgmt-system/keysets in management"}},
+		{name: "a held set and a failed read of mgmtd: the roots are compared", files: bundles(map[string]string{"mgmt-keysets.fail": "x"})},
 		{name: "one bundle holds only one root", files: bundles(map[string]string{"bundle-spire-trust-bundle-mesh-view.crt": a}),
 			want: []string{"ConfigMap mesh-view-system/spire-trust-bundle-mesh-view holds the roots", "Run: CELL=dev-cell-1 mise run cell:up"}},
 		{name: "one bundle holds a root that the set dropped", files: bundles(map[string]string{"bundle-spire-trust-bundle-argocd-agent.crt": a + b + c}),

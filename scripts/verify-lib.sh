@@ -514,19 +514,34 @@ check_keysets_pin() {
 }
 
 # check_cell_trust_bundles succeeds when each of the four ConfigMaps spire-trust-bundle* of the cell holds exactly the roots of the held
-# env-roots set. A cell that holds no such set passes while ConfigMap cell-identity-system/keysets-pin has no env-roots.json, and fails when
-# the pin has it, because celld reads its pins only at start and has not taken the pin. celld writes the four ConfigMaps from the held set.
+# env-roots set. A cell that holds no such set passes while mgmtd publishes no env-roots set (ConfigMap mgmt-system/keysets in management,
+# which check_keysets_pin reads too), and fails when mgmtd publishes one, because celld has not taken it: the render has not pinned it, or celld
+# reads its pins only at start and has not restarted. celld writes the four ConfigMaps from the held set.
 check_cell_trust_bundles() {
-  local fix="CELL=$CELL_NAME mise run cell:up" held pin want got target ns name problems=()
+  local fix="CELL=$CELL_NAME mise run cell:up" held pin want got target ns name errf rc problems=()
   held="$(held_keyset_keys env-roots)" || { echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
   if [[ -z "$held" ]]; then
+    mgmt_keysets_load || { echo "could not read ConfigMap mgmt-system/keysets in management, so the check cannot tell whether mgmtd publishes an env-roots set."; echo "Run: mise run harness:status"; return 1; }
+    errf="$(mktemp)" || return 1
+    rc=0
+    mgmt_keyset_pin env-roots "$POC_ENV" 2>"$errf" || rc=$?
+    if ((rc != 0)); then
+      echo "ConfigMap mgmt-system/keysets in management holds an env-roots set that is no valid pin: $(tr '\n' ' ' <"$errf")"
+      rm -f "$errf"
+      return 1
+    fi
+    rm -f "$errf"
+    [[ -n "$KEYSET_PIN" ]] || return 0
     pin="$(k -n cell-identity-system get configmap keysets-pin --ignore-not-found -o json)" \
       || { echo "could not read ConfigMap cell-identity-system/keysets-pin."; echo "Run: $fix"; return 1; }
-    [[ -n "$pin" ]] || return 0
-    [[ -n "$(jq -r '.data["env-roots.json"] // ""' <<<"$pin")" ]] || return 0
-    echo "ConfigMap cell-identity-system/keysets-pin holds env-roots.json, and keyset-state of $CELL_NAME holds no env-roots set, so celld did not take its pin."
-    echo "celld reads its pins only at start, and cell:up does not restart it while the pin checksum is unchanged."
-    echo "Run: HARNESS_ONLY=cell-identity CELL=$CELL_NAME mise run cell:restart"
+    echo "mgmtd publishes an env-roots set, and keyset-state of $CELL_NAME holds none, so celld did not take it."
+    if [[ -n "$pin" && -n "$(jq -r '.data["env-roots.json"] // ""' <<<"$pin")" ]]; then
+      echo "ConfigMap cell-identity-system/keysets-pin holds env-roots.json, and celld reads its pins only at start, so cell:up does not restart it."
+      echo "Run: HARNESS_ONLY=cell-identity CELL=$CELL_NAME mise run cell:restart"
+    else
+      echo "ConfigMap cell-identity-system/keysets-pin holds no env-roots.json, so the render has not pinned the set."
+      echo "Run: $fix"
+    fi
     return 1
   fi
   want="$(while IFS= read -r d; do printf '%s' "$d" | base64 -d | shasum -a 256 | cut -d' ' -f1; done <<<"$held" | sort)"
