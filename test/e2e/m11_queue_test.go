@@ -46,7 +46,7 @@ func TestM11QueueRestore(t *testing.T) {
 	m9RequireStart(t, m9Cell)
 	m9RequireNoEntries(t)
 	if gwStatus(t).Restoring {
-		t.Fatal("the gateway is in the restoring state before the test, so no envd sync was accepted since its last restore. Read syncedAt in: mise run gw -- status, and the envd log for sync_failed or sync_refused. If envd has no pod, run: mise run gate:m5:repair")
+		t.Fatal("the gateway is in the restoring state before the test, so no envd sync was accepted since its last restore. Read syncedAt in: mise run gw -- status, and the envd log for the line gateway sync failed or the gateway log for sync_refused. If envd has no pod, run: mise run gate:m5:repair")
 	}
 	m9RestoreCell(t, m9Cell, true)
 

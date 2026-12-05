@@ -171,6 +171,8 @@ traces() {
     [[ -n "$c" ]] || continue
     if recorded_hold "$c" "$sha"; then
       echo "mgmtd holds cluster keys for $c (key set $sha) that an M11 test recorded, and no approver released them"
+    elif [[ "$c" == dev-cell-1 ]]; then
+      echo "mgmtd holds cluster keys for $c (key set $sha) that the key rotation test makes. The repair drops them with the key check: $repair"
     else
       echo "mgmtd holds cluster keys for $c (key set $sha) that no M11 test recorded. The owner releases them with: mise run approve -- keys --cell $c"
     fi

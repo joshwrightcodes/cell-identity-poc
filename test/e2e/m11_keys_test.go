@@ -96,11 +96,19 @@ func TestM11ManyNewKeysNeedApprover(t *testing.T) {
 	const cell = rejectCell
 	m10Need(t)
 	const platform, app = "approver-b", "approver-c"
-	if roles, _ := m10KeyEntry(t, platform); !slices.Contains(strings.Split(roles, ","), "platform") {
-		t.Fatalf("keys.env gives %s the roles %q, want platform", platform, roles)
+	dir := m10View(t)
+	rolesOf := func(id string) []string {
+		i := slices.IndexFunc(dir.Approvers, func(a mgmtapi.ApproverView) bool { return a.ID == id })
+		if i < 0 {
+			t.Fatalf("the directory of mgmtd holds no approver %s. Read it with: mise run mgmt -- approvers get", id)
+		}
+		return dir.Approvers[i].Roles
 	}
-	if roles, _ := m10KeyEntry(t, app); slices.Contains(strings.Split(roles, ","), "platform") {
-		t.Fatalf("keys.env gives %s the roles %q, want no platform", app, roles)
+	if roles := rolesOf(platform); !slices.Contains(roles, "platform") {
+		t.Fatalf("the directory gives %s the roles %v, want platform", platform, roles)
+	}
+	if roles := rolesOf(app); slices.Contains(roles, "platform") {
+		t.Fatalf("the directory gives %s the roles %v, want no platform", app, roles)
 	}
 	if res := keyCheck(t, cell); res != "unchanged" && res != "rate_limited" {
 		t.Fatalf("the first key check of %s answered %q, want unchanged or rate_limited. %s", cell, res, repairHint)

@@ -1259,6 +1259,8 @@ func TestGateM11RepairCheck(t *testing.T) {
 		{"a rotation of the mgmtd key", "m11-mgmtkey exists", func(r *m9Rig) { r.write("build/gate/m11-mgmtkey", "mode=emergency") }},
 		{"held keys", "mgmtd holds cluster keys for dev-cell-2 (key set x) that no M11 test recorded. The owner releases them with: mise run approve -- keys --cell dev-cell-2",
 			func(r *m9Rig) { r.state("held", "dev-cell-2\n") }},
+		{"an unrecorded hold of dev-cell-1", "dev-cell-1 (key set x) that the key rotation test makes. The repair drops them with the key check: mise run gate:m11:repair",
+			func(r *m9Rig) { r.state("held", "dev-cell-1 x\n") }},
 		{"a recorded hold", "that an M11 test recorded", func(r *m9Rig) { r.state("held", "dev-cell-2 x\n"); r.write("build/gate/m11-held", "dev-cell-2 x\n") }},
 		{"a trace of the key rotation test", "gate-m2-repair.sh --check: the node names the test key", func(r *m9Rig) { r.state("m2-trace", "") }},
 		{"a namespace", "dev-cell-1 holds the test namespace m11-ab12cd", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m11-ab12cd\n") }},
