@@ -18,7 +18,7 @@ func orZero(count, all string) string { return count + " or 0 * " + all }
 
 // keySetsBehind counts the key set classes where a cell holds an older counter than mgmtd. A cell that is current reads 0.
 func keySetsBehind() string {
-	celld := fresh(S("celld_keysets_version", cellRe), freshSlow)
+	celld := "max by (platform_cell, class) (" + fresh(S("celld_keysets_version", cellRe), freshSlow) + ")"
 	mgmtd := "max by (class) (" + fresh(S("mgmtd_keysets_version", pinMgmt), freshFast) + ")"
 	return "count by (platform_cell) (" + celld + " < on(class) group_left() " + mgmtd + ") or 0 * max by (platform_cell) (" + celld + ")"
 }

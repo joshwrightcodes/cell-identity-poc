@@ -496,7 +496,7 @@
         },
         {
           "refId": "K",
-          "expr": "max by (cluster) (label_replace(count by (platform_cell) (last_over_time(celld_keysets_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m]) < on(class) group_left() max by (class) (last_over_time(mgmtd_keysets_version{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[1m]))) or 0 * max by (platform_cell) (last_over_time(celld_keysets_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m])), \"cluster\", \"$1\", \"platform_cell\", \"(.+)\"))",
+          "expr": "max by (cluster) (label_replace(count by (platform_cell) (max by (platform_cell, class) (last_over_time(celld_keysets_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m])) < on(class) group_left() max by (class) (last_over_time(mgmtd_keysets_version{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[1m]))) or 0 * max by (platform_cell) (max by (platform_cell, class) (last_over_time(celld_keysets_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m]))), \"cluster\", \"$1\", \"platform_cell\", \"(.+)\"))",
           "instant": true,
           "format": "table"
         },

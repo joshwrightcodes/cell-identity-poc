@@ -384,13 +384,13 @@ func TestQueueRestoreMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := openRestored(t, filepath.Join(dir, name), f.clk.Now, nil)
-	reader := metric.NewManualReader()
-	mp := metric.NewMeterProvider(metric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
-	if err := RegisterGauges(mp.Meter("test"), r, nil); err != nil {
-		t.Fatal(err)
-	}
-	collect := func() map[string]int64 {
+	collect := func(st *Store) map[string]int64 {
+		reader := metric.NewManualReader()
+		mp := metric.NewMeterProvider(metric.WithReader(reader))
+		defer func() { _ = mp.Shutdown(context.Background()) }()
+		if err := RegisterGauges(mp.Meter("test"), st, nil); err != nil {
+			t.Fatal(err)
+		}
 		var rm metricdata.ResourceMetrics
 		if err := reader.Collect(context.Background(), &rm); err != nil {
 			t.Fatal(err)
@@ -408,14 +408,25 @@ func TestQueueRestoreMetrics(t *testing.T) {
 		}
 		return got
 	}
-	got := collect()
+	got := collect(r)
 	if got["cellgw.queue.epoch"] != int64(r.Epoch()) || got["cellgw.queue.restores"] != 1 || got["cellgw.queue.restoring"] != 1 {
 		t.Fatalf("metrics %v, epoch %d", got, r.Epoch())
 	}
-	if _, ended, err := r.EndRestoring(context.Background()); err != nil || !ended {
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Open(context.Background(), r.path, nil, f.clk.Now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = again.Close() })
+	if got := collect(again); got["cellgw.queue.restoring"] != 1 || got["cellgw.queue.restores"] != 1 {
+		t.Fatalf("metrics after the restart %v", got)
+	}
+	if _, ended, err := again.EndRestoring(context.Background()); err != nil || !ended {
 		t.Fatalf("end restoring: %v %v", ended, err)
 	}
-	if got := collect(); got["cellgw.queue.restoring"] != 0 || got["cellgw.queue.restores"] != 1 {
+	if got := collect(again); got["cellgw.queue.restoring"] != 0 || got["cellgw.queue.restores"] != 1 {
 		t.Fatalf("metrics after the sync %v", got)
 	}
 }

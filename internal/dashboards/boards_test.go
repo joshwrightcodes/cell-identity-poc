@@ -592,7 +592,7 @@ func TestBoardsKeysetPanels(t *testing.T) {
 		{"poc-refusals", "Record frames refused", []string{"cellgw_record_frames_refused_total{", "sum by (cell)", " unless ", " offset "}},
 		{"poc-work", "Queue epoch", []string{"last_over_time(cellgw_queue_epoch{"}},
 		{"poc-work", "Queue restores", []string{"cellgw_queue_restores_total{", "last_over_time(cellgw_queue_restoring{", " unless ", " offset "}},
-		{"poc-cell-health", "Cells", []string{"last_over_time(celld_keysets_version{", "last_over_time(mgmtd_keysets_version{"}},
+		{"poc-cell-health", "Cells", []string{"max by (platform_cell, class) (last_over_time(celld_keysets_version{", "last_over_time(mgmtd_keysets_version{"}},
 	} {
 		e := exprs(panelByTitle(t, boardByUID(t, c.board), c.title))
 		for _, w := range c.want {
