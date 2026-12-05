@@ -32,9 +32,13 @@ done
 [[ -n "$from" ]] || fail read-args "usage: mise run gw:restore -- --from <name>. List the names with: mise run gw -- backups" "mise run gw -- backups"
 [[ "$from" =~ ^queue\.db\.backup-[0-9A-Za-z.-]+$ ]] || fail read-args "'$from' is not the name of a store backup. List the names with: mise run gw -- backups" "mise run gw -- backups"
 
-list="$("$ROOT/scripts/gw.sh" backups 2>/dev/null)" || list=""
-jq -e --arg n "$from" 'type == "array" and any(.[]; .name == $n)' >/dev/null 2>&1 <<<"$list" ||
-  fail check-name "gw -- backups does not list $from. Nothing moved" "mise run gw -- backups"
+if [[ "$(k -n "$ns" get pod cell-gateway-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; then
+  list="$("$ROOT/scripts/gw.sh" backups 2>/dev/null)" || list=""
+  jq -e --arg n "$from" 'type == "array" and any(.[]; .name == $n)' >/dev/null 2>&1 <<<"$list" ||
+    fail check-name "gw -- backups does not list $from. Nothing moved" "mise run gw -- backups"
+else
+  log "pod cell-gateway-0 is not Ready, so the Job checks the name of the backup"
+fi
 
 job="cell-gateway-restore-store-$(date +%s)"
 scale() { "$ROOT/scripts/harness-replicas.sh" "$CELL_NAME" "$ns" statefulset/cell-gateway "$1" >/dev/null; }
@@ -54,7 +58,23 @@ pod_gone() {
 pod_ready() { [[ "$(k -n "$ns" get pod cell-gateway-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; }
 
 down=0 job_created=0 restore_msg=""
+job_pods_gone() {
+  local out
+  out="$(k -n "$ns" get pod -l "job-name=$job" --ignore-not-found -o name 2>/dev/null)" || return 1
+  [[ -z "$out" ]]
+}
+# stop_job deletes the Job and waits until its pods are gone. On a timeout the workload stays at 0 and the script prints the commands for the hand work.
+stop_job() {
+  k -n "$ns" delete job "$job" --ignore-not-found --wait=true --cascade=foreground >/dev/null 2>&1 || true
+  if poll "$wait_seconds" job_pods_gone; then
+    job_created=0
+    return 0
+  fi
+  down=0 job_created=0
+  json_fail gw-restore "the pods of Job $job did not stop in ${wait_seconds}s, so cell-gateway stays at 0. Check with: kubectl --context kind-$CELL_NAME -n $ns get pod -l job-name=$job. When none is left, run: kubectl --context kind-$CELL_NAME -n $ns scale statefulset/cell-gateway --replicas=1" step=stop-job next="kubectl --context kind-$CELL_NAME -n $ns get pod -l job-name=$job"
+}
 restore() {
+  if ((job_created)); then stop_job; fi
   if scale 1; then
     down=0
     restore_msg="cell-gateway is scaled back to 1"
@@ -64,7 +84,7 @@ restore() {
 }
 cleanup() {
   trap - EXIT
-  if ((job_created)); then k -n "$ns" delete job "$job" --ignore-not-found >/dev/null 2>&1 || true; fi
+  if ((job_created)); then stop_job; fi
   if ((down)); then scale 1 || true; fi
 }
 trap cleanup EXIT
@@ -139,8 +159,6 @@ job_state() { k -n "$ns" get job "$job" -o jsonpath='{.status.succeeded}/{.statu
 end=$((SECONDS + wait_seconds))
 until [[ "$(job_state)" == 1/* || "$(job_state)" == */1 ]]; do
   if ((SECONDS >= end)); then
-    k -n "$ns" delete job "$job" --ignore-not-found >/dev/null 2>&1 || true
-    job_created=0
     restore
     fail run-job "the Job did not finish in ${wait_seconds}s. The files can be partly moved. $restore_msg" "mise run gw -- status"
   fi
@@ -148,8 +166,7 @@ until [[ "$(job_state)" == 1/* || "$(job_state)" == */1 ]]; do
 done
 result="$(k -n "$ns" logs "job/$job" 2>/dev/null | tail -n 1)"
 succeeded="$(job_state)"
-k -n "$ns" delete job "$job" --ignore-not-found >/dev/null 2>&1 || true
-job_created=0
+stop_job
 if [[ "$succeeded" != 1/* ]]; then
   restore
   fail run-job "the Job failed: ${result:-no output}. $restore_msg" "mise run gw -- status"

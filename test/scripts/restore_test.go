@@ -22,8 +22,19 @@ replicas() { cat "$STUB_DIR/replicas" 2>/dev/null || echo 1; }
 case "$*" in
   *"get statefulset @STS@"*) echo "registry.test/@CTR@@sha256:abc" ;;
   *"patch statefulset/@STS@"*) echo "$*" | sed -n 's/.*"replicas":\([0-9]*\).*/\1/p' >"$STUB_DIR/replicas" ;;
-  *"get pod @POD@ -o jsonpath"*) [[ "$(replicas)" == 1 ]] && echo True ;;
-  *"get pod @POD@"*) if [[ "$(replicas)" == 1 ]]; then echo pod/@POD@; fi ;;
+  *"get pod @POD@ -o jsonpath"*)
+    [[ -n "${STUB_NOT_READY:-}" && ! -e "$STUB_DIR/replicas" ]] && exit 0
+    [[ "$(replicas)" == 1 ]] && echo True ;;
+  *"get pod @POD@"*)
+    if [[ "$(replicas)" == 1 ]]; then echo pod/@POD@
+    else
+      n=$(cat "$STUB_DIR/lingered" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$STUB_DIR/lingered"
+      if ((n <= ${STUB_POD_LINGER:-0})); then echo pod/@POD@; fi
+    fi ;;
+  *"get pod -l job-name="*)
+    [[ -e "$STUB_DIR/jobdeleted" ]] || exit 0
+    n=$(cat "$STUB_DIR/jobpolls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$STUB_DIR/jobpolls"
+    if ((n <= ${STUB_JOBPOD_LINGER:-0})); then echo pod/job-pod; fi ;;
   *" exec "*"ctl backups"*) printf '%s\n' "$STUB_BACKUPS" ;;
   *"create -f -"*) cat >"$STUB_DIR/job.yaml"; [[ -z "${STUB_CREATE_FAIL:-}" ]] || { echo "denied" >&2; exit 1; } ;;
   *"get job "*)
@@ -31,7 +42,7 @@ case "$*" in
   *"logs job/"*)
     if [[ -n "${STUB_JOB_FAIL:-}" ]]; then echo '{"level":"ERROR","msg":"@CTR@ failed","error":"backup is not a usable copy"}'
     else echo '{"replaced":"@DIR@/@LIVE@.replaced-20261201T000000Z","restored":"@DIR@/@LIVE@","from":"@DIR@/'"$STUB_FROM"'"}'; fi ;;
-  *"delete job"*) ;;
+  *"delete job"*) touch "$STUB_DIR/jobdeleted" ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac
 `
@@ -98,9 +109,33 @@ func checkRestoreJob(t *testing.T, r backupRig, job, image, claim, container str
 	}
 }
 
+func lastIndexOf(calls []string, sub string) int {
+	for i := len(calls) - 1; i >= 0; i-- {
+		if strings.Contains(calls[i], sub) {
+			return i
+		}
+	}
+	return -1
+}
+
 func checkRestoreOrder(t *testing.T, calls []string) {
 	t.Helper()
 	list, down, create, del, up := indexOf(calls, "ctl backups"), indexOf(calls, `"replicas":0`), indexOf(calls, "create -f -"), indexOf(calls, "delete job"), indexOf(calls, `"replicas":1`)
+	podChecks, lastPodCheck := 0, -1
+	for i, c := range calls {
+		if strings.Contains(c, "get pod ") && strings.Contains(c, "--ignore-not-found") && !strings.Contains(c, "-l job-name=") {
+			podChecks, lastPodCheck = podChecks+1, i
+		}
+	}
+	if podChecks == 0 || lastPodCheck > create {
+		t.Fatalf("the Job was created at %d before the last check that the pod is gone at %d\n%s", create, lastPodCheck, strings.Join(calls, "\n"))
+	}
+	if lastJobPods := lastIndexOf(calls, "get pod -l job-name="); lastJobPods < del || lastJobPods > up {
+		t.Fatalf("scale 1 at %d is not after the last check that the Job pods are gone at %d (delete at %d)\n%s", up, lastJobPods, del, strings.Join(calls, "\n"))
+	}
+	if !strings.Contains(strings.Join(calls, "\n"), "delete job") || !strings.Contains(strings.Join(calls, "\n"), "--wait=true --cascade=foreground") {
+		t.Fatalf("the Job delete does not wait:\n%s", strings.Join(calls, "\n"))
+	}
 	if list < 0 || !(list < down && down < create && create < del && del < up) {
 		t.Fatalf("order: list at %d, scale 0 at %d, create at %d, delete at %d, scale 1 at %d\n%s", list, down, create, del, up, strings.Join(calls, "\n"))
 	}
@@ -166,6 +201,7 @@ func restoreUnknownName(t *testing.T, r backupRig, absent string) {
 		{"no name", "", "read-args"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			out, code, calls, job := r.run(t, tc.from)
 			lines := jsonLines(t, out)
 			if code != 1 || len(lines) != 1 || lines[0]["level"] != "ERROR" || lines[0]["step"] != tc.step {
@@ -198,6 +234,7 @@ func TestRestoreFailuresScaleBack(t *testing.T) {
 			{"job hangs", "STUB_JOB_HANG=1", "run-job"},
 		} {
 			t.Run(r.script+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
 				out, code, calls, _ := r.run(t, r.from, tc.env)
 				lines := jsonLines(t, out)
 				if code != 1 || len(lines) != 1 || lines[0]["step"] != tc.step {
@@ -287,6 +324,75 @@ func TestBackupListsNames(t *testing.T) {
 			b, _ := os.ReadFile(filepath.Join(dir, "calls"))
 			if !strings.Contains(string(b), "--request-timeout=60s") || !strings.Contains(string(b), "ctl backups") {
 				t.Errorf("calls %q lack the request timeout or ctl backups", b)
+			}
+		})
+	}
+}
+
+// The workload pod stays for 2 polls after the scale to 0, and the Job pod stays for 2 polls after the Job delete. The Job is created
+// after the first and the scale to 1 comes after the second.
+func TestRestoreWaitsForPods(t *testing.T) {
+	t.Parallel()
+	for _, r := range []backupRig{mgmtRestoreRig, gwRestoreRig} {
+		t.Run(r.script, func(t *testing.T) {
+			t.Parallel()
+			out, code, calls, _ := r.run(t, r.from, "STUB_POD_LINGER=2", "STUB_JOBPOD_LINGER=2", "MGMT_RESTORE_WAIT=30", "GW_RESTORE_WAIT=30")
+			if code != 0 {
+				t.Fatalf("exit %d, stdout %s", code, out)
+			}
+			checkRestoreOrder(t, calls)
+			n := 0
+			for _, c := range calls {
+				if strings.Contains(c, "get pod -l job-name=") {
+					n++
+				}
+			}
+			if n != 3 {
+				t.Fatalf("%d checks of the Job pods, want 3 (2 that find a pod and 1 that finds none)\n%s", n, strings.Join(calls, "\n"))
+			}
+		})
+	}
+}
+
+// A Job pod that does not stop leaves the workload at 0, and the script prints the commands for the hand work.
+func TestRestoreJobPodStuckKeepsWorkloadDown(t *testing.T) {
+	t.Parallel()
+	for _, r := range []backupRig{mgmtRestoreRig, gwRestoreRig} {
+		t.Run(r.script, func(t *testing.T) {
+			t.Parallel()
+			out, code, calls, _ := r.run(t, r.from, "STUB_JOBPOD_LINGER=1000", "STUB_JOB_HANG=1", "MGMT_RESTORE_WAIT=3", "GW_RESTORE_WAIT=3")
+			lines := jsonLines(t, out)
+			if code != 1 || len(lines) != 1 || lines[0]["step"] != "stop-job" || !strings.Contains(lines[0]["error"].(string), "--replicas=1") {
+				t.Fatalf("exit %d, stdout %q; want one error line at step stop-job with the scale command", code, out)
+			}
+			if indexOf(calls, `"replicas":1`) >= 0 {
+				t.Fatalf("the workload was scaled up while a Job pod runs:\n%s", strings.Join(calls, "\n"))
+			}
+		})
+	}
+}
+
+// With the pod not Ready, the script skips the exec check, and the Job refuses an unknown name. A valid name completes.
+func TestRestoreNotReadySkipsListing(t *testing.T) {
+	t.Parallel()
+	for _, r := range []backupRig{mgmtRestoreRig, gwRestoreRig} {
+		t.Run(r.script+" valid", func(t *testing.T) {
+			t.Parallel()
+			out, code, calls, _ := r.run(t, r.from, "STUB_NOT_READY=1")
+			if code != 0 || len(jsonLines(t, out)) != 1 || indexOf(calls, "ctl backups") >= 0 {
+				t.Fatalf("exit %d, stdout %q; want a completed restore with no exec\n%s", code, out, strings.Join(calls, "\n"))
+			}
+		})
+		t.Run(r.script+" unknown", func(t *testing.T) {
+			t.Parallel()
+			unknown := strings.Replace(r.from, "20261201", "20200101", 1)
+			out, code, calls, job := r.run(t, unknown, "STUB_NOT_READY=1", "STUB_JOB_FAIL=1")
+			lines := jsonLines(t, out)
+			if code != 1 || len(lines) != 1 || lines[0]["step"] != "run-job" || job == "" {
+				t.Fatalf("exit %d, stdout %q; want one error line at step run-job after the Job ran", code, out)
+			}
+			if up := indexOf(calls, `"replicas":1`); up < indexOf(calls, `"replicas":0`) || up < 0 {
+				t.Fatalf("the workload was not scaled back to 1:\n%s", strings.Join(calls, "\n"))
 			}
 		})
 	}
