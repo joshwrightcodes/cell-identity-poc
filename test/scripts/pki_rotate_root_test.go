@@ -52,6 +52,9 @@ st="$STUB_DIR/spire"
 store="$STUB_DIR/secrets"
 case " $* " in
   *" config get-contexts "*) echo kind-dev-cp ;;
+  *" get configmap spire-server "*)
+    [[ -z "${STUB_LIVE_FAIL:-}" && -n "${STUB_LIVE_TTL:-}" ]] || exit 1
+    printf 'server {\n  agent_ttl = "%s"\n}\n' "$STUB_LIVE_TTL" ;;
   *" localauthority x509 show "*)
     echo "spire-ski-check" >>"$STUB_DIR/calls"
     echo "{\"active\":{\"authority_id\":\"x\",\"upstream_authority_subject_key_id\":\"$(cat "$st/active-ski")\"}}" ;;

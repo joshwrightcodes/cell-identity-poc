@@ -23,8 +23,8 @@
 #           into build/pki/retired-roots.env with its end time. The renders run, and the script waits until each cell acknowledges the
 #           set. Unless --emergency, the step first waits until the lifetime of an SVID has passed since the switch (SWITCHED_AT in
 #           build/pki/root.env), because an SVID that the old root signed must expire before the cells drop that root. The lifetime is
-#           SPIRE_SVID_TTL of cells/dev-cp.env, which render.sh writes as default_x509_svid_ttl of the server. PKI_ROTATE_SVID_TTL (in
-#           seconds) overrides it. The step writes RETIRE_ACKED to root.env after the acknowledgements, so a run that stops earlier
+#           the larger of SPIRE_SVID_TTL (cells/dev-cp.env, or the slow-tier marker) and agent_ttl of the live server config.
+#           PKI_ROTATE_SVID_TTL (in seconds) overrides it. The step writes RETIRE_ACKED to root.env after the acknowledgements, so a run that stops earlier
 #           redoes the renders and the wait. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
 #           bundle until the root expires.
 #
@@ -125,15 +125,24 @@ state() {
   else echo fresh; fi
 }
 
-# svid_ttl_seconds sets SVID_TTL to the lifetime of the SVIDs of the SPIRE server in seconds. PKI_ROTATE_SVID_TTL (seconds) wins. Otherwise the
-# value is SPIRE_SVID_TTL of cells/dev-cp.env, which render.sh writes as default_x509_svid_ttl of the server and which cell:verify checks
-# against the live server. The live config is not read, because the server image has no shell to cat it.
+# svid_ttl_seconds sets SVID_TTL to the lifetime of the SVIDs of the SPIRE server in seconds. PKI_ROTATE_SVID_TTL (seconds) wins.
+# Otherwise it is the larger of SPIRE_SVID_TTL, which lib.sh takes from cells/dev-cp.env or from the slow-tier marker
+# build/gate/m9-svid-ttl, and agent_ttl of the live server config (svid_ttl_live). A render that did not reach the server leaves the two
+# apart, and the larger one is safe. When the live read fails, SPIRE_SVID_TTL alone counts.
 svid_ttl_seconds() {
-  local v="${PKI_ROTATE_SVID_TTL:-${SPIRE_SVID_TTL:-}}"
-  if [[ "$v" =~ ^[0-9]+$ ]]; then SVID_TTL="$v"
-  elif [[ "$v" =~ ^([0-9]+)([smh])$ ]]; then
-    case "${BASH_REMATCH[2]}" in s) SVID_TTL="${BASH_REMATCH[1]}" ;; m) SVID_TTL=$((BASH_REMATCH[1] * 60)) ;; h) SVID_TTL=$((BASH_REMATCH[1] * 3600)) ;; esac
-  else fail "the SVID lifetime '$v' is not a number of seconds or a number with s, m or h. Set SPIRE_SVID_TTL in cells/dev-cp.env"; fi
+  local v="${PKI_ROTATE_SVID_TTL:-}" file live live_s
+  if [[ -n "$v" ]]; then
+    [[ "$v" =~ ^[0-9]+$ ]] || fail "PKI_ROTATE_SVID_TTL takes a number of seconds"
+    SVID_TTL="$v"
+    return 0
+  fi
+  file="$(ttl_seconds "${SPIRE_SVID_TTL:-}")" || fail "the SVID lifetime '${SPIRE_SVID_TTL:-}' is not a number with s, m or h. Set SPIRE_SVID_TTL in cells/dev-cp.env"
+  SVID_TTL="$file"
+  if live="$(svid_ttl_live 2>/dev/null)" && live_s="$(ttl_seconds "$live")"; then
+    if ((live_s > SVID_TTL)); then SVID_TTL="$live_s"; fi
+  else
+    log "the live SVID lifetime of dev-cp could not be read, so the wait uses SPIRE_SVID_TTL (${SPIRE_SVID_TTL})"
+  fi
 }
 
 # harness_restart restarts the harness Deployments, and then clears the HARNESS_RESTART line of root.env.

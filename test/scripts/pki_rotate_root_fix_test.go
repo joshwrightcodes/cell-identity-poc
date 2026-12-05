@@ -140,7 +140,7 @@ func TestRotateRootRetireWaitsForSvidLifetime(t *testing.T) {
 		r := newRRRig(t)
 		r.runOK(nil, "--step", "add")
 		r.runOK(nil, "--step", "switch")
-		if out, _, code := r.runRoot([]string{"PKI_ROTATE_SVID_TTL=soon"}, "--step", "retire"); code != 1 || !strings.Contains(out, "SVID lifetime") {
+		if out, _, code := r.runRoot([]string{"PKI_ROTATE_SVID_TTL=soon"}, "--step", "retire"); code != 1 || !strings.Contains(out, "PKI_ROTATE_SVID_TTL") {
 			t.Errorf("exit %d, stdout %q; want a refusal", code, out)
 		}
 	})
@@ -174,4 +174,49 @@ func TestRotateRootFinishesHarnessRestart(t *testing.T) {
 	if envValue(r.pkiFile("root.env"), "HARNESS_RESTART") != "" {
 		t.Error("HARNESS_RESTART stays after the restart")
 	}
+}
+
+// TestRotateRootSvidLifetimeSources: with no override, the wait is the larger of SPIRE_SVID_TTL (here the slow-tier marker of the test's own
+// build root) and the live agent_ttl, and the rendered value alone when the live read fails.
+func TestRotateRootSvidLifetimeSources(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, marker string, env ...string) (errOut string, elapsed time.Duration) {
+		t.Helper()
+		r := newRRRig(t)
+		if err := os.MkdirAll(filepath.Join(r.build, "gate"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.build, "gate", "m9-svid-ttl"), []byte(marker+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r.runOK([]string{"PKI_ROTATE_SVID_TTL=1"}, "--step", "add")
+		r.runOK([]string{"PKI_ROTATE_SVID_TTL=1"}, "--step", "switch")
+		start := time.Now()
+		_, errOut, code := r.runRoot(append([]string{"PKI_ROTATE_SVID_TTL="}, env...), "--step", "retire")
+		if code != 0 {
+			t.Fatalf("exit %d, stderr %s", code, errOut)
+		}
+		return errOut, time.Since(start)
+	}
+	t.Run("the slow-tier marker raises the wait", func(t *testing.T) {
+		t.Parallel()
+		errOut, d := run(t, "5s", "STUB_LIVE_FAIL=1")
+		if d < 3*time.Second || !strings.Contains(errOut, "the old root stays") {
+			t.Errorf("waited %s, stderr %q; want about 5 s from the switch", d, errOut)
+		}
+	})
+	t.Run("a live value above the rendered one wins", func(t *testing.T) {
+		t.Parallel()
+		errOut, d := run(t, "1s", "STUB_LIVE_TTL=6s")
+		if d < 4*time.Second || strings.Contains(errOut, "could not be read") {
+			t.Errorf("waited %s, stderr %q; want about 6 s from the switch", d, errOut)
+		}
+	})
+	t.Run("a failed live read falls back", func(t *testing.T) {
+		t.Parallel()
+		errOut, d := run(t, "3s", "STUB_LIVE_FAIL=1")
+		if d < time.Second || !strings.Contains(errOut, "could not be read, so the wait uses SPIRE_SVID_TTL") {
+			t.Errorf("waited %s, stderr %q; want the fallback line and the rendered wait", d, errOut)
+		}
+	})
 }
