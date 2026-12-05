@@ -4,6 +4,8 @@ package atomicfile
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 )
 
 // WriteTemp writes data to a new temporary file in dir, syncs it and sets mode. The name starts
@@ -58,4 +60,23 @@ func Write(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return SyncDir(dir)
+}
+
+// RemoveStale removes the regular files in dir whose name starts with prefix and whose modification
+// time is more than age before now. It reports the number removed. A file that it cannot remove stays.
+func RemoveStale(dir, prefix string, now time.Time, age time.Duration) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > age && os.Remove(filepath.Join(dir, e.Name())) == nil {
+			n++
+		}
+	}
+	return n
 }

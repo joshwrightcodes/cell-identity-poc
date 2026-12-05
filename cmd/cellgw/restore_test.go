@@ -188,3 +188,28 @@ func TestRestoreCommand(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+// TestRestoreStoreRemovesStaleCopies: a copy that a killed restore left more than an hour before now goes, and a newer copy stays.
+func TestRestoreStoreRemovesStaleCopies(t *testing.T) {
+	d := newStoreDir(t)
+	stale, fresh := filepath.Join(d.dir, gateway.StoreFileName+".restore-111"), filepath.Join(d.dir, gateway.StoreFileName+".restore-222")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("half"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, at := range map[string]time.Time{stale: restoreAt.Add(-2 * time.Hour), fresh: restoreAt.Add(-time.Minute)} {
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := restoreStore(context.Background(), d.dir, d.backup, restoreAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("the stale copy stays: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("the newer copy is gone: %v", err)
+	}
+}

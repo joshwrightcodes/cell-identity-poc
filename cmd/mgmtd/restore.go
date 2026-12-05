@@ -24,6 +24,9 @@ const maxBackupBytes = 256 << 20
 // restoreStamp is the layout of the UTC time in the name of the moved live state.
 const restoreStamp = "20060102T150405Z"
 
+// staleRestoreCopy is the age after which a restore copy that no restore renamed is removed.
+const staleRestoreCopy = time.Hour
+
 // restoredFile reports what restore-state moved and what it copied.
 type restoredFile struct {
 	Replaced string `json:"replaced,omitempty"`
@@ -34,9 +37,10 @@ type restoredFile struct {
 // restoreState checks the backup name in dir, reads the backup without following a link, and
 // validates it as a state. It writes the copy to a temporary file in dir, moves the live state
 // file to <state file>.replaced-<UTC time>, and renames the copy into place. A failure before the
-// move leaves the live state where it is, and a failed rename puts it back. It deletes nothing
-// and never touches a key file: the signing key and the staged key stay as they are. A live state
-// that is absent is not an error, so a volume that lost its state can restore too.
+// move leaves the live state where it is, and a failed rename puts it back. It removes the copies
+// of an earlier restore that a kill left more than an hour before now. It deletes nothing else and
+// never touches a key file: the signing key and the staged key stay as they are. A live state that
+// is absent is not an error, so a volume that lost its state can restore too.
 func restoreState(dir, from string, now time.Time) (restoredFile, error) {
 	if !mgmt.BackupName(stateFileName, from) {
 		return restoredFile{}, fmt.Errorf("%q is not the name of a state backup", from)
@@ -56,6 +60,7 @@ func restoreState(dir, from string, now time.Time) (restoredFile, error) {
 	}
 	live := filepath.Join(dir, stateFileName)
 	aside := live + ".replaced-" + now.UTC().Format(restoreStamp)
+	atomicfile.RemoveStale(dir, stateFileName+".restore-", now, staleRestoreCopy)
 	tmp, err := atomicfile.WriteTemp(dir, stateFileName+".restore-", data, 0o600)
 	if err != nil {
 		return restoredFile{}, fmt.Errorf("write the copy of the backup: %w", err)

@@ -186,3 +186,22 @@ func TestRestoreStateFailedCopyKeepsLive(t *testing.T) {
 		}
 	}
 }
+
+// TestRestoreStateRemovesStaleCopies: a copy that a killed restore left more than an hour before now goes, and a newer copy stays.
+func TestRestoreStateRemovesStaleCopies(t *testing.T) {
+	d := newRestoreDir(t)
+	stale, fresh := filepath.Join(d.dir, "state.json.restore-111"), filepath.Join(d.dir, "state.json.restore-222")
+	for _, p := range []string{stale, fresh} {
+		must(t, os.WriteFile(p, []byte("half"), 0o600))
+	}
+	must(t, os.Chtimes(stale, restoreAt.Add(-2*time.Hour), restoreAt.Add(-2*time.Hour)))
+	must(t, os.Chtimes(fresh, restoreAt.Add(-time.Minute), restoreAt.Add(-time.Minute)))
+	_, err := restoreState(d.dir, backupName, restoreAt)
+	must(t, err)
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("the stale copy stays: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("the newer copy is gone: %v", err)
+	}
+}
