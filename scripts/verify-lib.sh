@@ -514,11 +514,21 @@ check_keysets_pin() {
 }
 
 # check_cell_trust_bundles succeeds when each of the four ConfigMaps spire-trust-bundle* of the cell holds exactly the roots of the held
-# env-roots set, and succeeds with no check while the cell holds no such set. celld writes the four ConfigMaps from the held set.
+# env-roots set. A cell that holds no such set passes while ConfigMap cell-identity-system/keysets-pin has no env-roots.json, and fails when
+# the pin has it, because celld reads its pins only at start and has not taken the pin. celld writes the four ConfigMaps from the held set.
 check_cell_trust_bundles() {
-  local fix="CELL=$CELL_NAME mise run cell:up" held want got target ns name problems=()
+  local fix="CELL=$CELL_NAME mise run cell:up" held pin want got target ns name problems=()
   held="$(held_keyset_keys env-roots)" || { echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
-  [[ -n "$held" ]] || return 0
+  if [[ -z "$held" ]]; then
+    pin="$(k -n cell-identity-system get configmap keysets-pin --ignore-not-found -o json)" \
+      || { echo "could not read ConfigMap cell-identity-system/keysets-pin."; echo "Run: $fix"; return 1; }
+    [[ -n "$pin" ]] || return 0
+    [[ -n "$(jq -r '.data["env-roots.json"] // ""' <<<"$pin")" ]] || return 0
+    echo "ConfigMap cell-identity-system/keysets-pin holds env-roots.json, and keyset-state of $CELL_NAME holds no env-roots set, so celld did not take its pin."
+    echo "celld reads its pins only at start, and cell:up does not restart it while the pin checksum is unchanged."
+    echo "Run: HARNESS_ONLY=cell-identity CELL=$CELL_NAME mise run cell:restart"
+    return 1
+  fi
   want="$(while IFS= read -r d; do printf '%s' "$d" | base64 -d | shasum -a 256 | cut -d' ' -f1; done <<<"$held" | sort)"
   for target in argocd/spire-trust-bundle-argocd-agent mesh-view-system/spire-trust-bundle-mesh-view \
     observability-system/spire-trust-bundle-otel-uplink cell-identity-system/spire-trust-bundle; do
