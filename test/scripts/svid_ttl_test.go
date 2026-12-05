@@ -246,6 +246,7 @@ case "$1 $2" in
   "run pki:rotate-intermediate") [[ "${CELL:-}" == dev-cp && ! -e "$d/rotate-fail" ]] || exit 1 ;;
   "run revoke") [[ "$4" == clean ]] || exit 2; : >"$d/inputs" ;;
   "run gate:"*)
+    echo "env $2 ROOT=${GATE_M11_ROOT:-} MGMTKEY=${GATE_M11_MGMTKEY:-} RESTORE=${GATE_M11_RESTORE:-}" >>"$d/calls"
     echo $(($(cat "$d/now") + ${STUB_GATE_SECONDS:-0})) >"$d/now"
     [[ " ${STUB_FAIL_GATES:-} " != *" $2 "* ]] || exit 1 ;;
   *) echo "unexpected mise call: $*" >&2; exit 2 ;;

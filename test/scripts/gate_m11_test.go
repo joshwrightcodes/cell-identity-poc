@@ -259,6 +259,12 @@ func TestPocGateSlowIncludesM11(t *testing.T) {
 	if got := gates(r.calls()); strings.Join(got, " ") != "gate:m9 gate:m11" {
 		t.Errorf("slow gates %v, want gate:m9 and then gate:m11", got)
 	}
+	calls := r.calls()
+	for gate, want := range map[string]string{"gate:m9": "ROOT= MGMTKEY= RESTORE=", "gate:m11": "ROOT=1 MGMTKEY=1 RESTORE=1"} {
+		if !strings.Contains(calls, "env "+gate+" "+want+"\n") {
+			t.Errorf("the slow tier ran %s without %q:\n%s", gate, want, calls)
+		}
+	}
 	r = newM9Rig(t)
 	_, errOut, code := r.run("poc-gate.sh", []string{"STUB_FAIL_GATES=gate:m9"}, "slow")
 	if got := gates(r.calls()); code == 0 || indexOf(got, "gate:m11") >= 0 || !strings.Contains(errOut, "gate:m9") {
