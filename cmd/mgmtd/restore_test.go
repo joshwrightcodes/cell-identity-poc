@@ -196,8 +196,11 @@ func TestRestoreStateRemovesStaleCopies(t *testing.T) {
 	}
 	must(t, os.Chtimes(stale, restoreAt.Add(-2*time.Hour), restoreAt.Add(-2*time.Hour)))
 	must(t, os.Chtimes(fresh, restoreAt.Add(-time.Minute), restoreAt.Add(-time.Minute)))
-	_, err := restoreState(d.dir, backupName, restoreAt)
+	res, err := restoreState(d.dir, backupName, restoreAt)
 	must(t, err)
+	if res.RemovedCopies != 1 {
+		t.Errorf("RemovedCopies = %d, want 1", res.RemovedCopies)
+	}
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Errorf("the stale copy stays: %v", err)
 	}

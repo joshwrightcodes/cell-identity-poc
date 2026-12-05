@@ -32,6 +32,8 @@ type restoredFile struct {
 	Replaced string `json:"replaced,omitempty"`
 	Restored string `json:"restored"`
 	From     string `json:"from"`
+	// RemovedCopies counts the copies of an earlier restore that this restore removed.
+	RemovedCopies int `json:"removedCopies,omitempty"`
 }
 
 // restoreState checks the backup name in dir, reads the backup without following a link, and
@@ -60,12 +62,12 @@ func restoreState(dir, from string, now time.Time) (restoredFile, error) {
 	}
 	live := filepath.Join(dir, stateFileName)
 	aside := live + ".replaced-" + now.UTC().Format(restoreStamp)
-	atomicfile.RemoveStale(dir, stateFileName+".restore-", now, staleRestoreCopy)
+	removed := atomicfile.RemoveStale(dir, stateFileName+".restore-", now, staleRestoreCopy)
 	tmp, err := atomicfile.WriteTemp(dir, stateFileName+".restore-", data, 0o600)
 	if err != nil {
 		return restoredFile{}, fmt.Errorf("write the copy of the backup: %w", err)
 	}
-	out := restoredFile{Restored: live, From: src}
+	out := restoredFile{Restored: live, From: src, RemovedCopies: removed}
 	moved := false
 	if _, err := os.Lstat(live); err == nil {
 		if _, err := os.Lstat(aside); err == nil {

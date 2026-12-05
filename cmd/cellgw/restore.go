@@ -33,6 +33,8 @@ type restoredFile struct {
 	Replaced string `json:"replaced,omitempty"`
 	Restored string `json:"restored"`
 	From     string `json:"from"`
+	// RemovedCopies counts the copies of an earlier restore that this restore removed.
+	RemovedCopies int `json:"removedCopies,omitempty"`
 }
 
 // restoreStore checks the backup name in dir, copies the backup to a temporary file in dir without
@@ -51,7 +53,7 @@ func restoreStore(ctx context.Context, dir, from string, now time.Time) (restore
 		return restoredFile{}, fmt.Errorf("data directory %s is not a directory", dir)
 	}
 	src := filepath.Join(dir, from)
-	atomicfile.RemoveStale(dir, gateway.StoreFileName+".restore-", now, staleRestoreCopy)
+	removed := atomicfile.RemoveStale(dir, gateway.StoreFileName+".restore-", now, staleRestoreCopy)
 	tmp, err := copyBackup(src, dir)
 	if err != nil {
 		return restoredFile{}, err
@@ -62,7 +64,7 @@ func restoreStore(ctx context.Context, dir, from string, now time.Time) (restore
 	}
 	live := filepath.Join(dir, gateway.StoreFileName)
 	aside := live + ".replaced-" + now.UTC().Format(restoreStamp)
-	out := restoredFile{Restored: live, From: src}
+	out := restoredFile{Restored: live, From: src, RemovedCopies: removed}
 	paths := [][2]string{{live, aside}}
 	for _, suf := range sideSuffixes {
 		paths = append(paths, [2]string{live + suf, aside + suf})

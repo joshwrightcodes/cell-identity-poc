@@ -203,8 +203,12 @@ func TestRestoreStoreRemovesStaleCopies(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := restoreStore(context.Background(), d.dir, d.backup, restoreAt); err != nil {
+	res, err := restoreStore(context.Background(), d.dir, d.backup, restoreAt)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if res.RemovedCopies != 1 {
+		t.Errorf("RemovedCopies = %d, want 1", res.RemovedCopies)
 	}
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Errorf("the stale copy stays: %v", err)
