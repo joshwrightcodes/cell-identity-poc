@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,6 +36,7 @@ func TestTrustBundleBytesEqualCelld(t *testing.T) {
 				_, der := freshRoot(t, "dev.env.poc.internal")
 				ders = append(ders, der)
 			}
+			slices.SortFunc(ders, func(a, b []byte) int { return strings.Compare(rootID(a), rootID(b)) })
 			state, held := heldRoots(t, ders...)
 			var sets map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(strings.TrimPrefix(state, "STUB_KEYSET_STATE=")), &sets); err != nil {
@@ -53,8 +55,7 @@ func TestTrustBundleBytesEqualCelld(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				sum := sha256.Sum256(der)
-				set.Keys[i].ID = hex.EncodeToString(sum[:])[:16]
+				set.Keys[i].ID = rootID(der)
 			}
 			_, priv, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
@@ -85,6 +86,12 @@ func TestTrustBundleBytesEqualCelld(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rootID is the key ID that a key set holds for a root: the first 16 hex digits of the SHA-256 of its DER.
+func rootID(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])[:16]
 }
 
 func checkBundleBytes(t *testing.T, component, configMap, namespace, deployment, state, held string, roots []*x509.Certificate) {
