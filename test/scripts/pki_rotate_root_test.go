@@ -414,6 +414,11 @@ func TestRotateRootStepOrder(t *testing.T) {
 		t.Errorf("versions %v, want add 1.2 and retire 1.3", v)
 	}
 	ev := r.events()
+	for _, e := range ev {
+		if strings.HasPrefix(e, "render dev-cell-") {
+			t.Errorf("the rotation rendered a cell (%q): %v", e, ev)
+		}
+	}
 	// Each milestone must come after the one before it.
 	milestones := []string{"propose", "sign", "write dev-cp/spire-server/root-cert", "spire-restart", "render dev-cp cell:up", "render management cell:link",
 		"write dev-cp/spire-server/intermediate-key", "write dev-cp/spire-server/intermediate-cert", "spire-restart", "spire-ski-check", "harness-restart",
