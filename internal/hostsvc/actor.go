@@ -2,6 +2,7 @@ package hostsvc
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -297,8 +298,13 @@ func (a *Actor) Statuses() []mgmtapi.StepStatus {
 // the journal only as follows. The same envelope returns the status, and a failed step whose
 // RetryAt has passed queues again at its failed stage. The same step under a higher key epoch
 // replaces the envelope of a queued, running or failed step and keeps its stage, attempts, RetryAt
-// and group. A lower epoch returns the status. Other content, or another envelope under the same
-// epoch, is ErrConflict.
+// and group. A lower epoch returns the status. Other content is ErrConflict.
+//
+// Another envelope of the same step under the same epoch is a re-sign at a key rotation. When the
+// newest spec was signed by a key that the verifier still trusts, the journal envelope takes the new
+// bytes if they verify under that key and the journal bytes do not. If the journal bytes verify, it
+// is ErrConflict. If neither verifies, or the signer of the spec left the trusted keys, it is
+// ErrSpecBehind, because the spec has not caught up. Without a spec it is ErrConflict.
 func (a *Actor) Submit(envelope []byte, s step.Step) (mgmtapi.StepStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -351,8 +357,13 @@ func (a *Actor) resubmitLocked(e JournalEntry, envelope []byte, sha string, s st
 		return e.Status, nil
 	}
 	old, _, err := decodeStep(e.Envelope)
-	if err != nil || !step.SameExceptEpoch(old, s) || s.KeyEpoch == e.KeyEpoch {
+	if err != nil || !step.SameExceptEpoch(old, s) {
 		return mgmtapi.StepStatus{}, ErrConflict
+	}
+	if s.KeyEpoch == e.KeyEpoch {
+		if err := a.sameEpochSwapOK(e, envelope); err != nil {
+			return mgmtapi.StepStatus{}, err
+		}
 	}
 	if s.KeyEpoch < e.KeyEpoch || e.Final() {
 		return e.Status, nil
@@ -364,6 +375,26 @@ func (a *Actor) resubmitLocked(e JournalEntry, envelope []byte, sha string, s st
 	a.cfg.Log.Info("step_resigned", "step", s.ID, "cell", s.Cell, "key_epoch", s.KeyEpoch)
 	a.signal()
 	return e2.Status, nil
+}
+
+// sameEpochSwapOK returns nil when envelope may replace the journal envelope of e at the same key
+// epoch, and ErrConflict or ErrSpecBehind otherwise.
+func (a *Actor) sameEpochSwapOK(e JournalEntry, envelope []byte) error {
+	k, has := a.cfg.Spec.SignerKey(a.cfg.Verifier.Keys())
+	switch {
+	case !has:
+		return ErrConflict
+	case k == nil:
+		return ErrSpecBehind
+	}
+	pin := []ed25519.PublicKey{k}
+	if _, _, err := step.Verify([]byte(e.Envelope), pin); err == nil {
+		return ErrConflict
+	}
+	if _, _, err := step.Verify(envelope, pin); err != nil {
+		return ErrSpecBehind
+	}
+	return nil
 }
 
 // Door answers a PUT that the spec index refuses because the index holds another digest for the
@@ -643,6 +674,13 @@ func (a *Actor) preCheck(ctx context.Context, rs *runState, stg Stage) bool {
 			if !isRefusal(err) {
 				a.transient(rs.id, stg.Name, err)
 				return false
+			}
+			if se := (*step.Error)(nil); errors.As(err, &se) && se.Detail == step.DetailSignatureInvalid &&
+				derr == nil && a.cfg.Spec.Index(e.Status.Cell, rs.id, sha) == IndexMatch {
+				if !a.holdForResign(ctx, rs, e, stg, &lastBeat) {
+					return false
+				}
+				continue
 			}
 			d := detailOrFailed(err)
 			a.update(rs.id, func(e *JournalEntry) { a.setFinal(e, stg.Name, d) })

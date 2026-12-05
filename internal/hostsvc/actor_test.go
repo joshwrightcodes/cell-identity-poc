@@ -610,16 +610,21 @@ func TestActorRechecksBeforeRun(t *testing.T) {
 			t.Errorf("status %+v, stages run %v, want cancelled and none", st, ae.stagesRun())
 		}
 	})
-	t.Run("signature_in_queue", func(t *testing.T) {
+	t.Run("signature_in_queue_holds", func(t *testing.T) {
 		ae := newActorEnv(t, nil)
 		s, env := ae.indexed("dev-cell-1", nil)
 		ae.submit(s, env)
 		newPub, _ := newKey(t)
 		ae.setKeys(newPub)
 		ae.start()
+		waitUntil(t, "the hold", 5*time.Second, func() bool { return strings.Contains(ae.logs.String(), "step_resign_wait") })
+		if st := ae.status(s.ID); st.State != mgmtapi.StepQueued || len(ae.stagesRun()) != 0 {
+			t.Fatalf("while held: %+v, stages run %v, want queued and none", st, ae.stagesRun())
+		}
+		ae.clock.Advance(10*time.Minute + time.Second)
 		st := ae.waitState(s.ID, mgmtapi.StepFailedFinal)
-		if st.Detail != step.DetailSignatureInvalid || len(ae.stagesRun()) != 0 {
-			t.Errorf("status %+v, stages run %v, want signature_invalid and none", st, ae.stagesRun())
+		if st.Detail != step.DetailStepUnindexed {
+			t.Errorf("status %+v, want step_unindexed after the hold", st)
 		}
 	})
 }

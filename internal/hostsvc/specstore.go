@@ -216,6 +216,22 @@ func (s *SpecStore) signerTrusted(keys []ed25519.PublicKey) bool {
 	return slices.ContainsFunc(keys, func(k ed25519.PublicKey) bool { return keySHA(k) == s.signer })
 }
 
+// SignerKey returns the key that signed the newest spec, when keys still holds it. has tells
+// whether the store holds a spec at all.
+func (s *SpecStore) SignerKey(keys []ed25519.PublicKey) (key ed25519.PublicKey, has bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cur == nil {
+		return nil, false
+	}
+	for _, k := range keys {
+		if keySHA(k) == s.signer {
+			return k, true
+		}
+	}
+	return nil, true
+}
+
 func (s *SpecStore) noteSeen(sp spec.Spec) {
 	for _, e := range sp.Steps {
 		if !slices.Contains(s.seen, e.StepID) {

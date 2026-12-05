@@ -149,6 +149,8 @@ func (h *stepHandler) put(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrConflict):
 		h.refuse(w, r, http.StatusForbidden, "", step.DetailStepConflict, nil, "step", id, "cell", cell)
+	case errors.Is(err, ErrSpecBehind):
+		h.refuse(w, r, http.StatusServiceUnavailable, retryAfterBehind, step.DetailSpecBehind, nil, "step", id, "cell", cell)
 	case errors.Is(err, ErrQueueFull):
 		h.refuse(w, r, http.StatusServiceUnavailable, retryAfterBusy, step.DetailQueueFull, nil, "step", id, "cell", cell)
 	case errors.Is(err, ErrJournalCorrupt):
