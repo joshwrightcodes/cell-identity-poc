@@ -37,7 +37,8 @@ var (
 	ErrConflict = errors.New("step conflicts with the journal")
 	// ErrNotFound means a cancel matched no open step.
 	ErrNotFound = errors.New("no open step matches")
-	// ErrSpecBehind means a re-signed envelope arrived before the spec that indexes it.
+	// ErrSpecBehind means a re-signed envelope arrived before the newest spec caught up with it. The
+	// spec does not index the new digest yet, or its signer is not the signer of the new envelope.
 	ErrSpecBehind = errors.New("spec does not index the step yet")
 )
 
@@ -298,13 +299,15 @@ func (a *Actor) Statuses() []mgmtapi.StepStatus {
 // the journal only as follows. The same envelope returns the status, and a failed step whose
 // RetryAt has passed queues again at its failed stage. The same step under a higher key epoch
 // replaces the envelope of a queued, running or failed step and keeps its stage, attempts, RetryAt
-// and group. A lower epoch returns the status. Other content is ErrConflict.
+// and group. A lower epoch returns the status. A final step returns its status. Other content is
+// ErrConflict.
 //
 // Another envelope of the same step under the same epoch is a re-sign at a key rotation. When the
 // newest spec was signed by a key that the verifier still trusts, the journal envelope takes the new
-// bytes if they verify under that key and the journal bytes do not. If the journal bytes verify, it
-// is ErrConflict. If neither verifies, or the signer of the spec left the trusted keys, it is
-// ErrSpecBehind, because the spec has not caught up. Without a spec it is ErrConflict.
+// bytes if they verify under that key and the journal bytes do not. If both verify under that key, it
+// is ErrConflict. If the new bytes do not verify under that key, or the signer of the spec left the
+// trusted keys, it is ErrSpecBehind, because the spec has not caught up. Without a spec it is
+// ErrConflict.
 func (a *Actor) Submit(envelope []byte, s step.Step) (mgmtapi.StepStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -360,13 +363,13 @@ func (a *Actor) resubmitLocked(e JournalEntry, envelope []byte, sha string, s st
 	if err != nil || !step.SameExceptEpoch(old, s) {
 		return mgmtapi.StepStatus{}, ErrConflict
 	}
+	if s.KeyEpoch < e.KeyEpoch || e.Final() {
+		return e.Status, nil
+	}
 	if s.KeyEpoch == e.KeyEpoch {
 		if err := a.sameEpochSwapOK(e, envelope); err != nil {
 			return mgmtapi.StepStatus{}, err
 		}
-	}
-	if s.KeyEpoch < e.KeyEpoch || e.Final() {
-		return e.Status, nil
 	}
 	e2, _ := a.updateLocked(s.ID, func(e *JournalEntry) {
 		e.EnvelopeSHA256, e.KeyEpoch, e.Envelope = sha, s.KeyEpoch, string(envelope)
@@ -388,11 +391,15 @@ func (a *Actor) sameEpochSwapOK(e JournalEntry, envelope []byte) error {
 		return ErrSpecBehind
 	}
 	pin := []ed25519.PublicKey{k}
-	if _, _, err := step.Verify([]byte(e.Envelope), pin); err == nil {
-		return ErrConflict
-	}
+	_, _, storedErr := step.Verify([]byte(e.Envelope), pin)
 	if _, _, err := step.Verify(envelope, pin); err != nil {
+		if _, _, err := step.Verify(envelope, a.cfg.Verifier.Keys()); err != nil {
+			return ErrConflict
+		}
 		return ErrSpecBehind
+	}
+	if storedErr == nil {
+		return ErrConflict
 	}
 	return nil
 }
@@ -665,7 +672,7 @@ func (a *Actor) preCheck(ctx context.Context, rs *runState, stg Stage) bool {
 		}
 		_, sha, derr := decodeStep(e.Envelope)
 		if derr == nil && a.cfg.Spec.Index(e.Status.Cell, rs.id, sha) == IndexResign {
-			if !a.holdForResign(ctx, rs, e, stg, &lastBeat) {
+			if !a.holdForResign(ctx, rs, e, stg, &lastBeat, step.DetailStepUnindexed) {
 				return false
 			}
 			continue
@@ -677,7 +684,7 @@ func (a *Actor) preCheck(ctx context.Context, rs *runState, stg Stage) bool {
 			}
 			if se := (*step.Error)(nil); errors.As(err, &se) && se.Detail == step.DetailSignatureInvalid &&
 				derr == nil && a.cfg.Spec.Index(e.Status.Cell, rs.id, sha) == IndexMatch {
-				if !a.holdForResign(ctx, rs, e, stg, &lastBeat) {
+				if !a.holdForResign(ctx, rs, e, stg, &lastBeat, step.DetailSignatureInvalid) {
 					return false
 				}
 				continue
@@ -739,8 +746,10 @@ func (a *Actor) checkClosed(e JournalEntry) error {
 }
 
 // holdForResign waits for the re-signed envelope of a step that the newest spec indexes with
-// another digest. It returns true when the envelope changed, and false when the step ended.
-func (a *Actor) holdForResign(ctx context.Context, rs *runState, e JournalEntry, stg Stage, lastBeat *time.Time) bool {
+// another digest, or with this digest when the journal envelope no longer verifies. It returns true
+// when the envelope changed, and false when the step ended. After resignHold the step ends with
+// endDetail.
+func (a *Actor) holdForResign(ctx context.Context, rs *runState, e JournalEntry, stg Stage, lastBeat *time.Time, endDetail string) bool {
 	now := a.now()
 	if e.ResignSince.IsZero() {
 		e, _ = a.update(rs.id, func(x *JournalEntry) { x.ResignSince = now; x.HeartbeatAt = now })
@@ -748,8 +757,8 @@ func (a *Actor) holdForResign(ctx context.Context, rs *runState, e JournalEntry,
 		*lastBeat = now
 	}
 	if !now.Before(e.ResignSince.Add(resignHold)) {
-		a.update(rs.id, func(x *JournalEntry) { a.setFinal(x, stg.Name, step.DetailStepUnindexed) })
-		a.cfg.Log.Warn("step_run_refused", "step", rs.id, "cell", e.Status.Cell, "stage", stg.Name, "detail", step.DetailStepUnindexed)
+		a.update(rs.id, func(x *JournalEntry) { a.setFinal(x, stg.Name, endDetail) })
+		a.cfg.Log.Warn("step_run_refused", "step", rs.id, "cell", e.Status.Cell, "stage", stg.Name, "detail", endDetail)
 		return false
 	}
 	if now.Sub(*lastBeat) >= a.cfg.Heartbeat {

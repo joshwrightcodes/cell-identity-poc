@@ -623,8 +623,23 @@ func TestActorRechecksBeforeRun(t *testing.T) {
 		}
 		ae.clock.Advance(10*time.Minute + time.Second)
 		st := ae.waitState(s.ID, mgmtapi.StepFailedFinal)
-		if st.Detail != step.DetailStepUnindexed {
-			t.Errorf("status %+v, want step_unindexed after the hold", st)
+		if st.Detail != step.DetailSignatureInvalid {
+			t.Errorf("status %+v, want signature_invalid after the hold", st)
+		}
+	})
+	t.Run("signature_in_queue_without_spec_is_final", func(t *testing.T) {
+		ae := newActorEnv(t, nil)
+		s, env := ae.indexed("dev-cell-1", nil)
+		ae.submit(s, env)
+		if _, err := ae.spec.Reset(ae.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		newPub, _ := newKey(t)
+		ae.setKeys(newPub)
+		ae.start()
+		st := ae.waitState(s.ID, mgmtapi.StepFailedFinal)
+		if st.Detail != step.DetailSignatureInvalid || len(ae.stagesRun()) != 0 || strings.Contains(ae.logs.String(), "step_resign_wait") {
+			t.Errorf("status %+v, stages run %v, want signature_invalid at once with no hold", st, ae.stagesRun())
 		}
 	})
 }
