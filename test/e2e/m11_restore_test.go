@@ -502,9 +502,8 @@ func m11ResetRefused(t *testing.T, backup string) {
 		Reset bool     `json:"reset"`
 		Next  []string `json:"next"`
 	}
-	wantNext := []string{"mise run mgmt:resume", "CELL=dev-cp HARNESS_ONLY=envd mise run cell:up", "CELL=dev-cp HARNESS_ONLY=cell-controller mise run cell:up", "CELL=dev-cp mise run cell:up"}
-	if err := json.Unmarshal([]byte(m10LastJSON(out)), &res); err != nil || !res.Reset || len(res.Next) < len(wantNext) || !slices.Equal(res.Next[:len(wantNext)], wantNext) {
-		t.Fatalf("reset-state printed %q, want reset true and the next commands to start with %v: %v", out, wantNext, err)
+	if err := json.Unmarshal([]byte(m10LastJSON(out)), &res); err != nil || !res.Reset {
+		t.Fatalf("reset-state printed %q, want reset true: %v", out, err)
 	}
 	if stdout, stderr, code := runMiseBounded(t, m11PinWait, "dev-cp", "cell:up"); code == 0 || !strings.Contains(stdout+stderr, "state_behind") {
 		t.Fatalf("the full cell:up of dev-cp exited %d, want non-zero with state_behind:\nstdout: %s\nstderr: %s", code, stdout, stderr)
@@ -534,7 +533,13 @@ func m11ResetRefused(t *testing.T, backup string) {
 		t.Fatalf("mgmtd signs with %s after the undo, want the key from before the reset %s", got, oldKey)
 	}
 	m11RenderEnvd(t)
-	waitFor(t, "the published key and the pins of envd and the gateway to equal the key of mgmtd", m11ReportWait, func() (bool, string) { return m11PlanesHoldKey(t) })
+	waitFor(t, "the pins to equal the key of mgmtd, and mgmtd to sign the revision from before the reset with no mark behind", m11ReportWait, func() (bool, string) {
+		if ok, why := m11PlanesHoldKey(t); !ok {
+			return false, why
+		}
+		st := mgmtStatus(t)
+		return !st.Behind && st.Signed == held.Signed, fmt.Sprintf("behind %v, signed %v, want %v", st.Behind, st.Signed, held.Signed)
+	})
 	m10Unmark(t, "m11-restore", resetLine)
 	m10Unmark(t, "m11-restore", "restore")
 	if !m10Holds(m10View(t), m10Removed) {

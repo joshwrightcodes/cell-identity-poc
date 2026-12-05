@@ -1758,8 +1758,11 @@ It also refuses when the reset state does not name that key.
 It moves the live `state.json`, `ed25519.key` and `ed25519.next.key` to `<name>.replaced-<UTC time>`, and moves the reset files back.
 It refuses when a target name exists, puts back what moved when a rename fails, and deletes nothing.
 Files named `ed25519.next.key.stale-<unix time>` stay as they are.
-The old state is the state from before the reset, so `mgmt:resume` is not needed.
+It also refuses when the held `mgmt-keys` set of the reset state does not name that key, and when a source is not a regular file.
+After a stop between its renames, run the same command again: it goes on when the live `state.json` already is the state of that key.
+The old state is the state from before the reset, so the undo needs no `mgmt:resume`.
 After the undo, run `CELL=dev-cp HARNESS_ONLY=envd mise run cell:up` when envd pins the new key.
+Run the full `CELL=dev-cp mise run cell:up` when the gateway pins the new key.
 
 ## Central Argo CD view
 

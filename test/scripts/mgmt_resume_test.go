@@ -104,7 +104,7 @@ func TestResumeOrder(t *testing.T) {
 		}
 		calls := r.calls()
 		bump := indexOfCall(calls, "mise run epoch -- bump", 0)
-		if early := indexOfCall(calls, "mgmt keysets restore", 0); early >= 0 && early < bump {
+		if early := indexOfCall(calls, "mise run keysets -- restore", 0); early >= 0 && early < bump {
 			t.Errorf("a keysets restore at %d comes before the bump at %d though mgmtd holds a recovery set\n%s", early, bump, strings.Join(calls, "\n"))
 		}
 	})

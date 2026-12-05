@@ -1046,6 +1046,20 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Errorf("want the undo, one HARNESS_ONLY=envd cell:up of dev-cp and the resume in this order, and no full cell:up (%v):\n%s", order, calls)
 		}
 	})
+	t.Run("a rerun after a completed undo renders envd when the planes pin another key", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z KEY1\n")
+		r.state("plane-key", "RESETKEY\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 {
+			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
+		}
+		calls := r.calls()
+		envd, resume := callAt(calls, "mise run cell:up", "cell=dev-cp", "only=envd"), callAt(calls, "mise run mgmt:resume")
+		if strings.Contains(calls, "mgmt:restore-state") || envd < 0 || resume < envd || strings.Count(calls, "mise run cell:up") != 1 {
+			t.Errorf("want no undo, one envd-only render before the resume (%d, %d) and no full cell:up:\n%s", envd, resume, calls)
+		}
+	})
 	t.Run("a reset line renders dev-cp in full after the resume when the gateway pins another key", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)

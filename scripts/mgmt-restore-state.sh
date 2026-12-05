@@ -6,10 +6,10 @@
 #   3. Run a one-shot Job with the mgmtd image. Its command mgmtd restore-state moves state.json to state.json.replaced-<UTC time>
 #      and copies the backup to state.json. It deletes nothing and moves no key file.
 #   4. Delete the Job, scale mgmtd to 1 and wait until mgmtd-0 is Ready.
+# After --from, a restored mgmtd starts behind and signs nothing until: mise run mgmt:resume.
 # mise run mgmt:restore-state -- --undo-reset <base64 public key> undoes one reset-state. Step 1 is skipped. The Job command mgmtd restore-state --undo-reset finds the one
 # ed25519.key.reset-<time> with that public key, moves the live state.json, ed25519.key and ed25519.next.key to <name>.replaced-<UTC time>, and moves the reset files back.
 # It deletes nothing. The state and the key are the ones from before the reset, so mgmtd does not start behind because of the restore and the answer lists no next command.
-# A restored mgmtd starts behind and signs nothing until: mise run mgmt:resume.
 # The script prints one JSON line with the moved files and the next command. A failure prints one JSON error line on standard output.
 # After a failure and after an interrupt, the script scales mgmtd back to 1. MGMT_RESTORE_WAIT bounds each wait in seconds (default 180).
 export CELL=management

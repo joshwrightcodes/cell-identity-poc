@@ -270,18 +270,18 @@ if [[ -e "$restore_marker" ]]; then
   if [[ -n "$reset_line" ]]; then
     read -r _ reset_backup reset_key _ <<<"$reset_line"
     [[ "$reset_backup" =~ ^state\.json\.backup-[0-9A-Za-z.-]+$ ]] || die "build/gate/m11-restore names '$reset_backup', which is no state backup. Fix the file"
-    live_key="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed. When mgmtd is down after a reset-state, bring it up with: mise run gate:m4:repair, then run: $repair again"
+    live_key="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed. When mgmtd is down after a reset-state, bring it up with: mise run gate:m4:repair"
     if [[ -n "$reset_key" && "$reset_key" == "$live_key" ]]; then
       log "mgmtd signs with the key that the marker recorded before the reset, so no reset took place and the script keeps the state"
     else
       [[ -n "$reset_key" ]] || die "build/gate/m11-restore holds no public key, so the undo of the reset cannot find the key from before it. The owner puts the files back on the volume of mgmtd, or adds the key to the line"
       log "the marker build/gate/m11-restore names a reset, so mgmtd takes back the state and the key from before it"
-      mise run mgmt:restore-state -- --undo-reset "$reset_key" || die "mise run mgmt:restore-state -- --undo-reset failed. The script restores no backup, because a backup with the new key leaves the plane blocked. The owner checks the files ed25519.key.reset-<time> and state.json.reset-<time> on the volume of mgmtd (the backup is $reset_backup), then runs: $repair again"
-      undone=1
-      if ! planes_hold_key; then
-        log "envd or the gateway does not pin the key of mgmtd, so envd renders again"
-        CELL=dev-cp HARNESS_ONLY=envd mise run cell:up || die "CELL=dev-cp HARNESS_ONLY=envd mise run cell:up failed"
-      fi
+      mise run mgmt:restore-state -- --undo-reset "$reset_key" || die "mise run mgmt:restore-state -- --undo-reset failed. The script restores no backup, because a backup with the new key leaves the plane blocked. The owner checks the files ed25519.key.reset-<time> and state.json.reset-<time> on the volume of mgmtd (the backup is $reset_backup)"
+    fi
+    undone=1
+    if ! planes_hold_key; then
+      log "envd or the gateway does not pin the key of mgmtd, so envd renders again"
+      CELL=dev-cp HARNESS_ONLY=envd mise run cell:up || die "CELL=dev-cp HARNESS_ONLY=envd mise run cell:up failed"
     fi
   fi
   log "the marker build/gate/m11-restore exists, so mgmtd resumes"
@@ -291,7 +291,7 @@ if [[ -e "$restore_marker" ]]; then
   if jq -ne --argjson h "${host_status:-null}" --argjson m "${mgmt_status:-null}" '($h.spec_revision | type) == "object" and ($m.signed | type) == "object"
     and [$h.spec_revision.epoch, $h.spec_revision.counter] > [$m.signed.epoch, $m.signed.counter]' >/dev/null 2>&1; then
     log "the host service holds a spec revision above the one that mgmtd signed, so its stored spec moves aside"
-    mise run hostsvc:serve -- spec --reset || die "mise run hostsvc:serve -- spec --reset failed. Wait until no step runs a stage, then run: $repair again"
+    mise run hostsvc:serve -- spec --reset || die "mise run hostsvc:serve -- spec --reset failed. Wait until no step runs a stage"
   fi
   if ((undone)) && ! gateway_holds_key; then
     log "the gateway of dev-cp does not pin the key of mgmtd, so dev-cp renders in full"
