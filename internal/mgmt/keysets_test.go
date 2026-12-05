@@ -1087,20 +1087,49 @@ func TestServeKeysetLowerEndsChain(t *testing.T) {
 	r := boundKsRig(t)
 	k := r.initKeysets(t)
 	k.quorumChain(t, 2)
-	if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); got[len(got)-1] != ver(1, 2) {
-		t.Fatalf("chain %v", got)
-	}
-	if err := r.plane.ServeKeyset(t.Context(), keyset.ClassMgmtKeys, k.genM); err != nil {
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	lower, err := keyset.Sign(mgmtSet(ver(1, 1), "", other.Public().(ed25519.PublicKey)), approve.KeyIDMgmt, r.plane.key)
+	if err != nil {
 		t.Fatal(err)
 	}
-	got := r.chainOfClass(cell1, keyset.ClassMgmtKeys)
-	if len(got) == 0 || got[len(got)-1] != ver(1, 1) {
-		t.Fatalf("the chain with a lower forced set %v, want it to end at 1.1", got)
+	higher, err := keyset.Sign(mgmtSet(ver(1, 3), strings.Repeat("c", 64), other.Public().(ed25519.PublicKey)), approve.KeyIDMgmt, r.plane.key)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, v := range got {
-		if v.Compare(ver(1, 1)) > 0 {
-			t.Fatalf("the chain holds %v above the forced set: %v", v, got)
+	// chain returns the envelopes of the class in the record of cell1, in record order.
+	chain := func() [][]byte {
+		var out [][]byte
+		for _, e := range r.verifyRecord(cell1).KeySets {
+			if h, _, err := keyset.Parse(e); err == nil && h.Set.Class == keyset.ClassMgmtKeys {
+				out = append(out, []byte(e))
+			}
 		}
+		return out
+	}
+	r.ackAll(map[string]bundle.Version{keyset.ClassMgmtKeys: ver(1, 2), keyset.ClassRecovery: ver(1, 1)})
+	r.resign()
+	if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(2)) {
+		t.Fatalf("chain before the serve %v, want [1.2]", got)
+	}
+	if err := r.plane.ServeKeyset(t.Context(), keyset.ClassMgmtKeys, lower); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(1)) {
+		t.Fatalf("chain with a lower forced set %v, want only [1.1]", got)
+	}
+	if got := chain(); len(got) != 1 || !bytes.Equal(got[0], lower) {
+		t.Fatal("the one envelope of the chain is not the forced one")
+	}
+	// A cell that lags keeps the held links below a higher forced set.
+	r.ack(cell1, map[string]bundle.Version{keyset.ClassMgmtKeys: ver(1, 1)})
+	if err := r.plane.ServeKeyset(t.Context(), keyset.ClassMgmtKeys, higher); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); !slices.Equal(got, versions(2, 3)) {
+		t.Fatalf("chain with a higher forced set %v, want [1.2 1.3]", got)
+	}
+	if got := chain(); !bytes.Equal(got[len(got)-1], higher) {
+		t.Fatal("the last envelope of the chain is not the forced one")
 	}
 }
 

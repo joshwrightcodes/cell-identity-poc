@@ -4,7 +4,11 @@ package e2e
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -42,8 +46,9 @@ recovery_seed_sign "$(rk_value "$2" NAME)" --id "recovery-$2" --envelope "$3" --
 // m11Cells are the cells that hold key sets.
 var m11Cells = []string{"dev-cell-1", "dev-cell-2"}
 
-// m11LastServe is the time of the last forced serve.
-var m11LastServe time.Time
+// m11LastServe is the time of the last forced serve, and m11LastRefusal the time at which a wait saw the last refusal line. celld logs one
+// refusal for each class and detail in a minute, counted from the line that it logged, so a serve waits for the gap after the later of them.
+var m11LastServe, m11LastRefusal time.Time
 
 // m11Sig is one signature of a recovery key over the payload of a set.
 type m11Sig struct{ ID, Sig string }
@@ -121,7 +126,8 @@ func m11Line(t *testing.T, s keyset.Set) []byte {
 }
 
 // m11Next returns the set that follows the held envelope with the same keys: the next counter and the digest of the held payload. A cell that
-// adopts it changes no key, so a wrongly adopted set leaves the trust of the class as it is.
+// adopts it changes no key, so a wrongly adopted set leaves the trust of the class as it is. An env-roots set drops the roots that have expired,
+// as keysetctl build does, because mgmtd refuses a new set that holds one.
 func m11Next(t *testing.T, held json.RawMessage) keyset.Set {
 	t.Helper()
 	h, _, err := keyset.Parse(held)
@@ -131,8 +137,25 @@ func m11Next(t *testing.T, held json.RawMessage) keyset.Set {
 	next := h.Set
 	next.Version.Counter++
 	next.PreviousSHA256 = h.PayloadSHA256
-	next.Keys = slices.Clone(h.Set.Keys)
+	next.Keys = slices.DeleteFunc(slices.Clone(h.Set.Keys), func(k keyset.Key) bool {
+		if h.Set.Class != keyset.ClassEnvRoots {
+			return false
+		}
+		der, err := base64.StdEncoding.DecodeString(k.Data)
+		if err != nil {
+			return false
+		}
+		cert, err := x509.ParseCertificate(der)
+		return err == nil && !time.Now().Before(cert.NotAfter)
+	})
 	return next
+}
+
+// m11Digest returns the SHA-256 in hex of the payload of the set, which is the digest that a holder records for it.
+func m11Digest(t *testing.T, s keyset.Set) string {
+	t.Helper()
+	sum := sha256.Sum256(bytes.TrimSuffix(m11Line(t, s), []byte("\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 // m11Post gives mgmtd the signature of a recovery key over the pending set of the class.
@@ -170,7 +193,9 @@ func m11Sign(t *testing.T, index int, envelope []byte, s keyset.Set) m11Sig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", "-c", m11SignScript, "_", root, fmt.Sprint(index),
+	ctx, cancel := context.WithTimeout(context.Background(), m10Bound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-c", m11SignScript, "_", root, fmt.Sprint(index),
 		m11File(t, "sign.env", envelope), m11File(t, "sign.expect", m11Line(t, s)))
 	cmd.Dir = root
 	var stdout, stderr bytes.Buffer
@@ -202,20 +227,26 @@ func m11Assemble(t *testing.T, s keyset.Set, sigs ...m11Sig) json.RawMessage {
 	return json.RawMessage(m10LastJSON(out))
 }
 
-// m11Serve records the class in build/gate/m11-served, and then has mgmtd put the envelope into every record with no check. It keeps
-// m11ServeGap between two serves.
+// m11Serve records the class in build/gate/m11-served, and then has mgmtd put the envelope into every record with no check, through
+// keysets -- serve. It waits until m11ServeGap has passed since the later of the last serve and the last refusal that a wait saw. It returns the
+// time on the clock scale of the nodes, taken before the serve, for the filter of the log lines.
 func m11Serve(t *testing.T, class string, envelope []byte) time.Time {
 	t.Helper()
-	if wait := m11ServeGap - time.Since(m11LastServe); wait > 0 {
+	last := m11LastServe
+	if m11LastRefusal.After(last) {
+		last = m11LastRefusal
+	}
+	if wait := m11ServeGap - time.Since(last); wait > 0 {
 		time.Sleep(wait)
 	}
 	m10Mark(t, "m11-served", class)
-	out, err := m8Command(t, m10Bound, string(envelope), "run", "mgmt", "--", "keysets", "serve", "--class", class, "--force")
+	since := m9Now(t)
+	out, err := m8Command(t, m10Bound, "", "run", "keysets", "--", "serve", "--class", class, "--envelope", m11File(t, "serve.env", envelope))
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	m11LastServe = time.Now()
-	return m11LastServe
+	return since
 }
 
 // m11Unserve puts the held envelope of the class back with mgmt -- keysets restore, which ends a forced envelope and a pending set. It removes
@@ -235,14 +266,14 @@ func m11Unserve(t *testing.T, class string) {
 	m10Unmark(t, "m11-served", class)
 }
 
-// m11CellSets returns the version of each class that the cell holds in its ConfigMap keyset-state.
-func m11CellSets(t *testing.T, cell string) map[string]keyset.Version {
+// m11CellHeld returns the key set of each class that the cell holds in its ConfigMap keyset-state.
+func m11CellHeld(t *testing.T, cell string) map[string]keyset.Held {
 	t.Helper()
 	out, err := kubectl(t, cell, "", "-n", m11OpsNamespace, "get", "configmap", m11KeysetState, "--ignore-not-found", "-o", `jsonpath={.data.keysets\.json}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sets := map[string]keyset.Version{}
+	sets := map[string]keyset.Held{}
 	if strings.TrimSpace(out) == "" {
 		return sets
 	}
@@ -262,6 +293,16 @@ func m11CellSets(t *testing.T, cell string) map[string]keyset.Version {
 		if err != nil {
 			t.Fatalf("the %s set of %s is no key set: %v", class, cell, err)
 		}
+		sets[class] = h
+	}
+	return sets
+}
+
+// m11CellSets returns the version of each class that the cell holds.
+func m11CellSets(t *testing.T, cell string) map[string]keyset.Version {
+	t.Helper()
+	sets := map[string]keyset.Version{}
+	for class, h := range m11CellHeld(t, cell) {
 		sets[class] = h.Set.Version
 	}
 	return sets
@@ -289,8 +330,9 @@ func m11WaitVersion(t *testing.T, class string, want keyset.Version, within time
 	})
 }
 
-// m11CelldLines returns the celld log lines of the cell from the time on that carry the message and, when not empty, the class and the detail.
-func m11CelldLines(t *testing.T, cell string, since time.Time, msg, class, detail string) []logLine {
+// m11CelldLines returns the celld log lines of the cell from the time on that carry the message and, when not empty, the class, the detail and
+// a text in the error. The time is on the clock scale of the nodes (m9Now).
+func m11CelldLines(t *testing.T, cell string, since time.Time, msg, class, detail, text string) []logLine {
 	t.Helper()
 	logs, err := m9ptCelldLog(t, cell, since.Add(-time.Second))
 	if err != nil {
@@ -298,25 +340,28 @@ func m11CelldLines(t *testing.T, cell string, since time.Time, msg, class, detai
 		return nil
 	}
 	return matching(logs, func(l logLine) bool {
-		return l.str("msg") == msg && (class == "" || l.str("class") == class) && (detail == "" || l.str("detail") == detail) && !lineTime(l).Before(since)
+		return l.str("msg") == msg && (class == "" || l.str("class") == class) && (detail == "" || l.str("detail") == detail) &&
+			strings.Contains(l.str("error"), text) && !lineTime(l).Before(since)
 	})
 }
 
-// m11Refusals returns the lines keyset_refused of celld in the cell from the time on, for the class and the detail.
-func m11Refusals(t *testing.T, cell string, since time.Time, class, detail string) []logLine {
+// m11Refusals returns the lines keyset_refused of celld in the cell from the time on, for the class, the detail and the text in the error.
+func m11Refusals(t *testing.T, cell string, since time.Time, class, detail, text string) []logLine {
 	t.Helper()
-	return m11CelldLines(t, cell, since, "keyset_refused", class, detail)
+	return m11CelldLines(t, cell, since, "keyset_refused", class, detail, text)
 }
 
-// m11WaitRefusal waits until celld of each cell logs keyset_refused with the class and the detail after the time.
-func m11WaitRefusal(t *testing.T, since time.Time, class, detail string, within time.Duration) {
+// m11WaitRefusal waits until celld of each cell logs keyset_refused with the class, the detail and the text in the error after the time, and
+// records when it saw the lines.
+func m11WaitRefusal(t *testing.T, since time.Time, class, detail, text string, within time.Duration) {
 	t.Helper()
 	for _, cell := range m11Cells {
-		waitFor(t, cell+" to log keyset_refused "+detail+" for the "+class+" set", within, func() (bool, string) {
-			n := len(m11Refusals(t, cell, since, class, detail))
+		waitFor(t, cell+" to log keyset_refused "+detail+" ("+text+") for the "+class+" set", within, func() (bool, string) {
+			n := len(m11Refusals(t, cell, since, class, detail, text))
 			return n > 0, fmt.Sprintf("%d lines", n)
 		})
 	}
+	m11LastRefusal = time.Now()
 }
 
 // m11WantSets fails the test when a cell holds another version of a class than before.
