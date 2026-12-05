@@ -476,6 +476,21 @@ func TestSpecStoreEpochNeedsStatement(t *testing.T) {
 			t.Fatalf("the current key: %q", got)
 		}
 	})
+	t.Run("current_pin_with_no_signature_sets_no_floor", func(t *testing.T) {
+		unsigned := r.envelope(r.set(keyset.Version{Epoch: 9, Counter: 1}, hostGenesisSHA(t, r), false), recoverySigner{"recovery-1", other.keys[0]})
+		dir := r.writeDir(r.genesis())
+		r.writeCurrent(dir, unsigned)
+		e := newStepEnv(t)
+		e.spec = openIn(t, e, dir)
+		for _, epoch := range []uint64{3, 9} {
+			if got := putDetail(t, e.spec, signSpecProof(t, e.priv, epoch, 1, nil)); got != step.DetailEpochUnproven {
+				t.Fatalf("epoch %d with no statement under an unsigned current pin: %q", epoch, got)
+			}
+		}
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 2, 1, r.statement("dev", 2, three...))); got != "" {
+			t.Fatalf("a proven epoch 2: %q", got)
+		}
+	})
 	t.Run("broken_pin_refuses_only_a_rise", func(t *testing.T) {
 		e := newStepEnv(t)
 		e.spec = openIn(t, e, r.writeDir([]byte("{")))
