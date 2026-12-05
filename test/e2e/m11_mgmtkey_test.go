@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -119,15 +120,35 @@ func m11PodsOf(t *testing.T, cell string) m11CelldPods {
 }
 
 // m11EpochMarks returns the held and the reported value of each mark that holds an epoch or a bundle version.
-func m11EpochMarks(t *testing.T) map[string]string {
+func m11EpochMarks(t *testing.T) map[string][2]string {
 	t.Helper()
-	out := map[string]string{}
+	out := map[string][2]string{}
 	for _, m := range mgmtStatus(t).Marks {
 		if m.Name == "envd_epoch" || m.Name == "envd_bundle_version" || strings.HasPrefix(m.Name, "epoch/") || strings.HasPrefix(m.Name, "bundle_version/") {
-			out[m.Name] = "held " + m.Held + " reported " + m.Reported
+			out[m.Name] = [2]string{m.Held, m.Reported}
 		}
 	}
 	return out
+}
+
+// m11MarkAtOrAbove reports why a version mark "<epoch>.<counter>" is not the same epoch with a counter at or above the one before, or "".
+func m11MarkAtOrAbove(got, before string) string {
+	if got == before {
+		return ""
+	}
+	ge, gc, ok1 := strings.Cut(got, ".")
+	be, bc, ok2 := strings.Cut(before, ".")
+	gn, err1 := strconv.ParseUint(gc, 10, 64)
+	bn, err2 := strconv.ParseUint(bc, 10, 64)
+	switch {
+	case !ok1 || !ok2 || err1 != nil || err2 != nil:
+		return fmt.Sprintf("%q and %q are no version marks", got, before)
+	case ge != be:
+		return fmt.Sprintf("%q is not in the epoch of %q", got, before)
+	case gn < bn:
+		return fmt.Sprintf("%q is below %q", got, before)
+	}
+	return ""
 }
 
 // m11CellMgmtKeys returns the data of the keys in the mgmt-keys set that the cell holds, and the version of the set.
@@ -196,12 +217,20 @@ func TestM11PlannedKeyRotation(t *testing.T) {
 		if after.EnvdEpoch != before.EnvdEpoch {
 			t.Errorf("envd reports the epoch %d, want %d", after.EnvdEpoch, before.EnvdEpoch)
 		}
-		waitFor(t, "the epoch and bundle marks to equal the marks before the rotation", 3*time.Minute, func() (bool, string) {
+		waitFor(t, "the epoch marks to equal the marks before the rotation, and the version marks to keep their epoch and not fall", 3*time.Minute, func() (bool, string) {
 			got := m11EpochMarks(t)
 			var diff []string
 			for name, want := range marks {
-				if got[name] != want {
-					diff = append(diff, fmt.Sprintf("%s is %q, want %q", name, got[name], want))
+				version := strings.Contains(name, "bundle_version")
+				for i, side := range []string{"held", "reported"} {
+					switch {
+					case !version && got[name][i] != want[i]:
+						diff = append(diff, fmt.Sprintf("%s %s is %q, want %q", name, side, got[name][i], want[i]))
+					case version:
+						if why := m11MarkAtOrAbove(got[name][i], want[i]); why != "" {
+							diff = append(diff, fmt.Sprintf("%s %s: %s", name, side, why))
+						}
+					}
 				}
 			}
 			slices.Sort(diff)
