@@ -413,15 +413,19 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 
 	t.Run("island_cell_on_heal", func(t *testing.T) {
 		seen := map[string]m11CelldEvent{}
-		var adopted, result *m11CelldEvent
+		var adopted, result, refused *m11CelldEvent
 		waitFor(t, "celld of "+islandCell+" to log keyset_adopted for mgmt-keys "+m10Version(want)+" and the result of "+id+" (the adopting celld pod may have been replaced before its log was read)", 15*time.Minute, func() (bool, string) {
 			m11CelldEvents(t, islandCell, since, seen)
-			adopted, result = nil, nil
+			adopted, result, refused = nil, nil, nil
 			for _, e := range seen {
 				switch {
 				case e.Line.str("msg") == "keyset_adopted" && e.Line.str("class") == "mgmt-keys" && e.Line["counter"] == float64(want.Counter) && e.Line["epoch"] == float64(want.Epoch):
 					if adopted == nil || e.At.Before(adopted.At) {
 						adopted = &e
+					}
+				case e.Line.str("msg") == "operation result" && (e.Line.str("op_id") == id || e.Line.str("peeked_id") == id) && e.Line.str("outcome") == "refused":
+					if refused == nil || e.At.Before(refused.At) {
+						refused = &e
 					}
 				case e.Line.str("msg") == "operation result" && e.Line.str("op_id") == id && e.Line.str("outcome") == "applied":
 					if result == nil || e.At.Before(result.At) {
@@ -431,6 +435,10 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 			}
 			return adopted != nil && result != nil, fmt.Sprintf("%d celld lines, adopted %v, result %v", len(seen), adopted != nil, result != nil)
 		})
+		if refused != nil {
+			t.Errorf("celld of %s refused the queued operation %s at %s (pod %s, reason %s), want no refusal before it adopts the set",
+				islandCell, id, refused.At.Format(time.RFC3339Nano), refused.Pod, refused.Line.str("reason"))
+		}
 		if !adopted.At.Before(result.At) {
 			t.Errorf("celld logged keyset_adopted at %s (pod %s) and the result of %s at %s (pod %s), want the set first",
 				adopted.At.Format(time.RFC3339Nano), adopted.Pod, id, result.At.Format(time.RFC3339Nano), result.Pod)
