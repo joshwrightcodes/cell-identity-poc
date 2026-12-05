@@ -195,7 +195,7 @@ cmd_propose() {
   done
   read_view
   if [[ "$(printf '%s' "$VIEW" | jq -r '(.pending // null) | if . == null then "none" else "pending" end')" == pending ]]; then
-    step "the directory is still pending after both approvals"
+    step "the directory is still pending after the signatures"
   fi
   # The cache takes only the directory that the approvers signed in this run. A payload that differs from the proposal is not cached.
   [[ "$(printf '%s' "$VIEW" | jq -r '.envelope.payload | @base64d')" == "$(cat "$WORK/change.json")" ]] \

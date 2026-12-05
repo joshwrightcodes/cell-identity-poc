@@ -404,7 +404,7 @@ description = "Run keysetctl, the key set and recovery key tool of this Mac, wit
 run = "go run ./cmd/keysetctl"
 
 [tasks.keysets]
-description = "Make, read, restore and serve the key sets of mgmtd, with the arguments after --: init (the genesis of recovery, mgmt-keys and env-roots, with the recovery seeds in pipes), show [--write], restore (from build/keysets, else from a live cell, link by link), mgmt-key (put the key of mgmtd into the mgmt-keys set with the recovery quorum) or serve --class <c> --envelope <file>. See scripts/keysets.sh"
+description = "Make, read, restore and serve the key sets of mgmtd, with the arguments after --: init (the genesis of recovery, mgmt-keys and env-roots, with the recovery seeds in pipes), show [--write], approve [--as <id>] [--yes] (a platform approver signs the pending mgmt-keys set of a planned change), restore (from build/keysets, else from a live cell, link by link), mgmt-key (put the key of mgmtd into the mgmt-keys set with the recovery quorum) or serve --class <c> --envelope <file>. See scripts/keysets.sh"
 run = "scripts/keysets.sh"
 
 [tasks.epoch]

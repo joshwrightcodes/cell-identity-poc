@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
@@ -36,7 +37,9 @@ import (
 // The test binary plays mgmtd for the key set, epoch and resume scripts. The stub mise runs it with KEYSETS_FAKE_MGMT=1 and the
 // arguments of mgmt. It keeps its state in $STUB_DIR/mgmt: key (the 32-byte seed of the key of mgmtd), held-<class>.env,
 // pending-<class>.env, epoch (a number), epoch-statement.env, epoch-pending.env, reported-epoch, behind (the count of status calls
-// that still answer behind:true) and no-reports (the count of epoch proposals that wait for the first reports).
+// that still answer behind:true), no-reports (the count of epoch proposals that wait for the first reports), floor-mark (the epoch of a
+// bundle version that status shows), hidden-floor (an epoch floor that no status mark shows) and floor-at-sign (a hidden floor that
+// appears at the first epoch signature).
 func init() {
 	if os.Getenv("KEYSETS_FAKE_MGMT") == "1" {
 		os.Exit(fakeKS(os.Args[1:], os.Stdin, os.Stdout))
@@ -79,10 +82,20 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		return h, err == nil
 	}
 	trust := func() keyset.Trust {
+		var t keyset.Trust
 		if h, ok := held(keyset.ClassRecovery); ok {
-			return keyset.Trust{Recovery: &h}
+			t.Recovery = &h
 		}
-		return keyset.Trust{}
+		if b, err := os.ReadFile(filepath.Join(dir, "held-directory.env")); err == nil {
+			if d, _, err := approve.ParseDirectory(b); err == nil {
+				t.Directory = &d
+			}
+		}
+		return t
+	}
+	planned := func(class string) bool {
+		b, _ := os.ReadFile(filepath.Join(dir, "mode-"+class))
+		return string(b) == "planned"
 	}
 	put := func(prefix, class string, env []byte) {
 		_ = os.WriteFile(filepath.Join(dir, prefix+class+".env"), env, 0o644)
@@ -104,6 +117,12 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 					v.Pending = map[string]json.RawMessage{}
 				}
 				v.Pending[class] = p
+				if class == keyset.ClassEnvRoots || class == keyset.ClassMgmtKeys && !planned(class) {
+					if v.QuorumOnly == nil {
+						v.QuorumOnly = map[string]bool{}
+					}
+					v.QuorumOnly[class] = true
+				}
 			}
 		}
 		if b, err := os.ReadFile(filepath.Join(dir, "epoch-statement.env")); err == nil {
@@ -112,6 +131,11 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		b, _ := json.Marshal(v)
 		fmt.Fprintf(out, "%s\n", b)
 		return 0
+	}
+	// epochFloor models Plane.epochFloor: the record epoch (at least 1), the held epoch, the reported epoch, the version marks and
+	// floors that no status mark shows.
+	epochFloor := func() int {
+		return max(1, ksNumber(dir, "epoch"), ksNumber(dir, "reported-epoch"), ksNumber(dir, "floor-mark"), ksNumber(dir, "hidden-floor"))
 	}
 	epochView := func() int {
 		v := mgmtapi.EpochView{Epoch: uint64(ksNumber(dir, "epoch"))}
@@ -143,7 +167,12 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		}
 		e := strconv.Itoa(ksNumber(dir, "epoch"))
 		r := strconv.Itoa(ksNumber(dir, "reported-epoch"))
-		b, _ := json.Marshal(mgmtapi.MarksView{Behind: behind, Marks: []mgmtapi.Mark{{Name: "envd_epoch", Held: e, Reported: r}, {Name: "epoch/dev-cell-1", Held: e, Reported: r}}})
+		marks := []mgmtapi.Mark{{Name: "first_report", Held: "1.0", Reported: "1.0"}, {Name: "envd_epoch", Held: e, Reported: r}, {Name: "epoch/dev-cell-1", Held: e, Reported: r}}
+		if fm := ksNumber(dir, "floor-mark"); fm > 0 {
+			v := strconv.Itoa(fm) + ".3"
+			marks = append(marks, mgmtapi.Mark{Name: "bundle/dev-cell-1", Held: v, Reported: v})
+		}
+		b, _ := json.Marshal(mgmtapi.MarksView{Behind: behind, Marks: marks})
 		var m map[string]any
 		_ = json.Unmarshal(b, &m)
 		o, _ := json.Marshal(m)
@@ -153,6 +182,12 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		fmt.Fprintf(out, "{\"restored\":true}\n")
 		return 0
 	case "keysets get":
+		if n := ksNumber(dir, "gets") + 1; true {
+			ksSetNumber(dir, "gets", n)
+			if swap, err := os.ReadFile(filepath.Join(dir, "swap-pending.env")); err == nil && n >= 2 {
+				put("pending-", keyset.ClassMgmtKeys, swap)
+			}
+		}
 		return view()
 	case "keysets init":
 		for _, class := range ksClasses {
@@ -236,6 +271,11 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		if err != nil {
 			return fakeKeysetsFail(out, "keyset_invalid shape")
 		}
+		mode := "quorum"
+		if slices.Contains(args[4:], "--planned") {
+			mode = "planned"
+		}
+		_ = os.WriteFile(filepath.Join(dir, "mode-"+next.Class), []byte(mode), 0o644)
 		put("pending-", next.Class, env)
 		return view()
 	case "keysets sign":
@@ -251,12 +291,21 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		raw, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(body)))
 		pbody, psigs, _ := record.Signatures(pending, keyset.PayloadType)
 		keys := keyset.RecoveryKeys(trustRecovery(trust()))
+		mode := keyset.Quorum
+		if planned(class) && class == keyset.ClassMgmtKeys {
+			mode = keyset.Planned
+			if d := trust().Directory; d != nil {
+				for _, a := range d.Directory.Approvers {
+					keys[a.ID] = a.PublicKey
+				}
+			}
+		}
 		if k, ok := keys[id]; derr != nil || !ok || !record.VerifySignature(keyset.PayloadType, pbody, record.Signature{KeyID: id, Sig: raw}, k) {
 			return fakeKeysetsFail(out, "signature_invalid")
 		}
 		var kept []record.Signature
 		for _, s := range psigs {
-			if s.KeyID != "mgmtd" && s.KeyID != id {
+			if (s.KeyID != "mgmtd" || mode == keyset.Planned) && s.KeyID != id {
 				kept = append(kept, s)
 			}
 		}
@@ -264,7 +313,7 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		if err != nil {
 			return fakeKeysetsFail(out, "too_many_signatures")
 		}
-		if _, changed, err := keyset.Adopt(&cur, merged, recoveryEnv, trust(), keyset.Quorum); err == nil && changed {
+		if _, changed, err := keyset.Adopt(&cur, merged, recoveryEnv, trust(), mode); err == nil && changed {
 			put("held-", class, merged)
 			_ = os.Remove(filepath.Join(dir, "pending-"+class+".env"))
 		} else {
@@ -285,7 +334,7 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		if _, ok := held(keyset.ClassRecovery); !ok {
 			return fakeKeysetsFail(out, "keyset_invalid no_set")
 		}
-		if n <= uint64(max(ksNumber(dir, "epoch"), ksNumber(dir, "reported-epoch"))) {
+		if n <= uint64(epochFloor()) {
 			return fakeKeysetsFail(out, "epoch_unproven: lower")
 		}
 		if os.Getenv("STUB_EPOCH_SWAP") != "" {
@@ -305,6 +354,9 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 			return fakeKeysetsFail(out, "unexpected mgmt call")
 		}
 		id := args[3]
+		if v := ksNumber(dir, "floor-at-sign"); v > 0 {
+			ksSetNumber(dir, "hidden-floor", v)
+		}
 		pending, err := os.ReadFile(filepath.Join(dir, "epoch-pending.env"))
 		if err != nil {
 			return fakeKeysetsFail(out, "conflict no_pending")
@@ -331,6 +383,10 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		}
 		var st keyset.Statement
 		_ = json.Unmarshal(pbody, &st)
+		if st.Epoch <= uint64(epochFloor()) {
+			_ = os.WriteFile(filepath.Join(dir, "epoch-pending.env"), merged, 0o644)
+			return fakeKeysetsFail(out, "epoch_unproven: lower")
+		}
 		_ = os.WriteFile(filepath.Join(dir, "epoch-statement.env"), merged, 0o644)
 		_ = os.Remove(filepath.Join(dir, "epoch-pending.env"))
 		ksSetNumber(dir, "epoch", int(st.Epoch))
@@ -367,6 +423,7 @@ case "$task" in
     fi
     exec "$STUB_SCRIPTS/epoch.sh" "$@" ;;
   approvers) printf '{"restored":true}\n' ;;
+  approverctl) exec "$STUB_APPROVERCTL" "$@" ;;
   *) echo "unexpected mise task: $task" >&2; exit 2 ;;
 esac
 `
@@ -407,7 +464,7 @@ func newKsRig(t *testing.T) *ksRig {
 func (r *ksRig) run(script string, env []string, args ...string) (stdout, stderr string, code int) {
 	r.t.Helper()
 	cmd := exec.Command("bash", append([]string{filepath.Join(r.scripts, script)}, args...)...)
-	cmd.Env = r.env(append([]string{"STUB_SCRIPTS=" + r.scripts, "POC_RESUME_POLL=0"}, env...)...)
+	cmd.Env = r.env(append([]string{"STUB_SCRIPTS=" + r.scripts, "STUB_APPROVERCTL=" + approverctlBinary(r.t), "POC_RESUME_POLL=0"}, env...)...)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errBuf
 	if err := cmd.Run(); err != nil {
@@ -852,14 +909,143 @@ func TestScriptsKeepSeedsInPipes(t *testing.T) {
 	}
 }
 
-// TestKeysetsApproveRefusesWithoutPending: approve fails before any seed read when mgmtd holds no pending mgmt-keys set.
+// installApprovers makes two platform approvers: the seeds in the secret manager, build/approvers/keys.env, and the directory that the
+// fake mgmtd holds.
+func (r *ksRig) installApprovers() []apKey {
+	r.t.Helper()
+	var d approve.Directory
+	d.Env, d.Version = recoveryEnv, approve.Version{Epoch: 1, Counter: 1}
+	var keys []apKey
+	var b strings.Builder
+	for _, id := range []string{"approver-a", "approver-b"} {
+		_, k := apGen(r.t)
+		ak := apKey{id: id, roles: []string{"platform"}, key: k, name: "poc/approver/" + id + "/20260101T000000Z"}
+		keys = append(keys, ak)
+		d.Approvers = append(d.Approvers, approve.Approver{ID: id, Roles: ak.roles, PublicKey: k.Public().(ed25519.PublicKey)})
+		if err := os.WriteFile(filepath.Join(r.stub, "secrets", strings.ReplaceAll(ak.name, "/", "_")), []byte(apSeedLine(k)), 0o600); err != nil {
+			r.t.Fatal(err)
+		}
+		v := strings.ToUpper(strings.ReplaceAll(id, "-", "_"))
+		fmt.Fprintf(&b, "APPROVER_%s_NAME=%s\nAPPROVER_%s_SHA256=%s\nAPPROVER_%s_PUB=%s\nAPPROVER_%s_ROLES=platform\n", v, ak.name, v, ak.sha(), v, ak.pub(), v)
+	}
+	env, err := approve.SignDirectory(d, approve.KeyIDMgmt, r.mgmt)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for _, ak := range keys {
+		if env, err = record.AddSignature(env, approve.DirectoryPayloadType, ak.id, ak.key); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	r.putMgmt("held-directory.env", env)
+	if err := os.MkdirAll(filepath.Join(r.build, "approvers"), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.build, "approvers", "keys.env"), []byte(b.String()), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+	return keys
+}
+
+// pendingMgmtKeys writes a pending mgmt-keys set that adds a second key to the held one, signed by mgmtd, in the given mode.
+func (r *ksRig) pendingMgmtKeys(mode string) []byte {
+	r.t.Helper()
+	held := r.heldClass(keyset.ClassMgmtKeys)
+	next := held.Set
+	next.Version.Counter++
+	next.PreviousSHA256 = held.PayloadSHA256
+	pub, _ := apGen(r.t)
+	next.Keys = append(slices.Clone(held.Set.Keys), keyset.Key{ID: keyset.MgmtKeyID(pub), Kind: keyset.KindEd25519, Data: base64.StdEncoding.EncodeToString(pub)})
+	slices.SortFunc(next.Keys, func(a, b keyset.Key) int { return strings.Compare(a.ID, b.ID) })
+	env, err := keyset.Sign(next, "mgmtd", r.mgmt)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.putMgmt("pending-mgmt-keys.env", env)
+	r.putMgmt("mode-mgmt-keys", []byte(mode))
+	return env
+}
+
+// TestKeysetsApproveRefusesWithoutPending: approve fails before any seed read when mgmtd holds no pending mgmt-keys set, and when the
+// pending set is an emergency change that only the recovery quorum adopts.
 func TestKeysetsApproveRefusesWithoutPending(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, mode, want string
+	}{
+		{"no pending set", "", "no pending mgmt-keys set"},
+		{"an emergency set", "quorum", "emergency change"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newKsRig(t)
+			r.holdGenesis(ksRoot(t))
+			r.installApprovers()
+			if tc.mode != "" {
+				r.pendingMgmtKeys(tc.mode)
+			}
+			out, errOut, code := r.run("keysets.sh", nil, "approve", "--as", "approver-a", "--yes")
+			if code != 1 || len(r.seedReads()) != 0 {
+				t.Fatalf("approve: exit %d, %s, %s, reads %v", code, out, errOut, r.seedReads())
+			}
+			if res := oneJSON(t, out); !strings.Contains(res["error"].(string), tc.want) {
+				t.Errorf("approve printed %v, want %q", res, tc.want)
+			}
+		})
+	}
+}
+
+// TestKeysetsApproveRefusesSwappedSet: a pending set that changes between the show and the second fetch is refused before any seed read.
+func TestKeysetsApproveRefusesSwappedSet(t *testing.T) {
 	t.Parallel()
 	r := newKsRig(t)
 	r.holdGenesis(ksRoot(t))
-	out, errOut, code := r.run("keysets.sh", []string{"POC_APPROVER=alice"}, "approve", "--yes")
+	r.installApprovers()
+	swap := r.pendingMgmtKeys("planned")
+	r.pendingMgmtKeys("planned")
+	r.putMgmt("swap-pending.env", swap)
+	out, errOut, code := r.run("keysets.sh", nil, "approve", "--as", "approver-a", "--yes")
 	if code != 1 || len(r.seedReads()) != 0 {
 		t.Fatalf("approve: exit %d, %s, %s, reads %v", code, out, errOut, r.seedReads())
 	}
-	oneJSON(t, out)
+	if res := oneJSON(t, out); !strings.Contains(res["error"].(string), "changed after it was shown") {
+		t.Errorf("approve printed %v", res)
+	}
+	if got := callsWith(r.calls(), "mgmt keysets sign"); len(got) != 0 {
+		t.Errorf("signatures reached mgmtd: %v", got)
+	}
+}
+
+// TestKeysetsApproveSignsPlannedSet: two platform approvers sign the pending set. The first signature leaves it pending, the second
+// makes mgmtd adopt it, and each seed is read once through approverctl keyset sign with --expect.
+func TestKeysetsApproveSignsPlannedSet(t *testing.T) {
+	t.Parallel()
+	r := newKsRig(t)
+	r.holdGenesis(ksRoot(t))
+	keys := r.installApprovers()
+	r.pendingMgmtKeys("planned")
+	for i, ak := range keys {
+		out, errOut, code := r.run("keysets.sh", nil, "approve", "--as", ak.id, "--yes")
+		if code != 0 {
+			t.Fatalf("approve as %s: exit %d\nstdout %s\nstderr %s", ak.id, code, out, errOut)
+		}
+		if i == 0 {
+			if _, err := os.Stat(r.mgmtPath("pending-mgmt-keys.env")); err != nil || r.heldClass(keyset.ClassMgmtKeys).Set.Version.Counter != 1 {
+				t.Fatal("the first signature adopted the set")
+			}
+		}
+	}
+	if got := r.heldClass(keyset.ClassMgmtKeys); got.Set.Version.Counter != 2 {
+		t.Fatalf("mgmtd holds mgmt-keys version %d, want 2", got.Set.Version.Counter)
+	}
+	if _, err := os.Stat(r.mgmtPath("pending-mgmt-keys.env")); err == nil {
+		t.Error("the pending set stays after the adoption")
+	}
+	want := []string{keys[0].name, keys[1].name}
+	if got := r.seedReads(); !slices.Equal(got, want) {
+		t.Errorf("seed reads %v, want %v", got, want)
+	}
+	if got := callsWith(r.calls(), "mise run approverctl -- keyset sign "); len(got) != 2 || !strings.Contains(got[0], "--expect") {
+		t.Errorf("approverctl calls %v, want two with --expect", got)
+	}
 }

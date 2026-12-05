@@ -8,8 +8,10 @@
 #       Raise the epoch with the recovery quorum. The script proposes the statement of the next epoch to mgmtd and builds the same
 #       statement itself with keysetctl epoch build (env, epoch, and the time that mgmtd put into its proposal). Each signer signs
 #       only a payload that equals that build output (keysetctl sign --expect), so a mgmtd that holds another statement gets no
-#       signature. Each signer reads its seed in its own pipe. The signers are exactly three distinct indices, from --signers, else
-#       POC_RECOVERY_SIGNERS, else 1,2,3. mgmtd answers quorum for the first two signatures, and the script reads the count from
+#       signature. A pending statement of an earlier run is replaced by the new proposal. A proposal below the floor of mgmtd is made
+#       again one epoch higher, three attempts at most. Each signer reads its seed in its own pipe. The signers are exactly three
+#       distinct indices, from --signers, else POC_RECOVERY_SIGNERS, else 1,2,3. mgmtd answers quorum for the first two signatures,
+#       and the script reads the count from
 #       mgmt -- epoch get. The script refuses fewer or more than three signers before any seed read.
 #
 # Settings in .envrc.local, as in .envrc.local.example: POC_SECRET_READ_CMD and POC_RECOVERY_SIGNERS. The seeds move only through
@@ -57,14 +59,19 @@ cmd_bump() {
   pick_signers "$list"
   read_state
   [[ -n "$(printf '%s' "$VIEW" | jq -r '.classes.recovery.envelope // empty | tostring')" ]] || fail "mgmtd holds no recovery set. Make the key sets with: mise run keysets -- init"
-  [[ "$(printf '%s' "$EPOCH" | jq -r '(.pending // null) | if . == null then "none" else "pending" end')" == none ]] \
-    || fail "mgmtd holds a pending epoch statement. Look at: mise run epoch -- show"
   make_work
   local proposed at n="$NEXT"
-  proposed="$(mise run mgmt -- epoch propose --epoch "$n")" || {
-    [[ "$proposed" != *lower* ]] || fail "the epoch $n is below the floor that mgmtd holds. Look at: mise run epoch -- show"
+  local attempt=0
+  while :; do
+    attempt=$((attempt + 1))
+    proposed="$(mise run mgmt -- epoch propose --epoch "$n")" && break
+    if [[ "$proposed" == *lower* ]]; then
+      ((attempt < 3)) || fail "mgmtd refused the epoch $n and the two epochs before it as below its floor. Look at: mise run epoch -- show"
+      n=$((n + 1))
+      continue
+    fi
     fail "mgmtd refused the proposal of the epoch $n: $(printf '%s' "$proposed" | jq -r '.error // empty' 2>/dev/null || true)"
-  }
+  done
   printf '%s' "$proposed" | jq -ec '.pending' >"$WORK/pending.env" || fail "mgmtd holds no pending statement after the proposal"
   at="$(jq -er '.payload | @base64d | fromjson | .issuedAt' "$WORK/pending.env")" || fail "the pending statement has no time"
   mise run keysetctl -- epoch build --env "$POC_ENV" --epoch "$n" --issued-at "$at" >"$WORK/statement.json" || fail "keysetctl could not build the statement"

@@ -201,6 +201,8 @@ type KeysetsView struct {
 	Epoch     uint64                     `json:"epoch"`
 	Statement json.RawMessage            `json:"statement,omitempty"`
 	Pending   map[string]json.RawMessage `json:"pending,omitempty"`
+	// QuorumOnly is true for a pending class that only three recovery signatures adopt, so an approver signature counts for nothing.
+	QuorumOnly map[string]bool `json:"quorumOnly,omitempty"`
 }
 
 // EpochView is the answer of the epoch admin calls. Pending holds the proposed statement while it

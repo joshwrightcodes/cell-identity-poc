@@ -3,19 +3,10 @@
 # the cache build/keysets and the work directory of one run. No helper reads or holds a seed. Every seed read goes through
 # scripts/recovery-seed.sh. The caller defines fail <message>, which prints one JSON error line and exits.
 
+source "$ROOT/scripts/script-lib.sh"
+
 rk_keys_env="$BUILD_ROOT/recovery/keys.env"
 ks_cache="$BUILD_ROOT/keysets"
-
-b64_valid() { [[ "$1" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]]; }
-
-# need_settings <name>... reads .envrc.local when a setting is unset, then fails when one stays unset.
-need_settings() {
-  local name
-  load_local_settings "$@"
-  for name in "$@"; do
-    [[ -n "${!name:-}" ]] || fail "$name is not set. Copy it from .envrc.local.example to .envrc.local and complete it. direnv loads .envrc.local after you run direnv allow, and this script reads it when a setting is unset"
-  done
-}
 
 # rk_value <index> <field> prints one value of build/recovery/keys.env, or nothing. The file holds public data.
 rk_value() {
@@ -77,18 +68,9 @@ cache_put() {
     >"$ks_cache/$class.chain.json.new" && mv "$ks_cache/$class.chain.json.new" "$ks_cache/$class.chain.json"
 }
 
-# make_work sets WORK to a new directory under build/keysets and removes it when the script ends. It holds public data only.
-make_work() {
-  mkdir -p "$ks_cache" || fail "could not create $ks_cache"
-  WORK="$ks_cache/work.$$"
-  rm -rf "$WORK"
-  mkdir "$WORK" || fail "could not create $WORK"
-  trap 'rm -rf "$WORK"' EXIT
-}
-
 # epoch_floor <status json> <keysets json> prints the highest epoch that mgmtd holds or that a component reported: the epoch of the
-# held statement, the epoch of envd and the epoch of each bound cell.
+# held statement and the epoch part of every held and reported mark (revision, bundle, directory, key set and epoch marks).
 epoch_floor() {
   jq -nr --argjson s "$1" --argjson k "$2" \
-    '[($k.epoch // 0), ($s.marks // [] | .[] | select(.name == "envd_epoch" or (.name | startswith("epoch/"))) | (.reported | tonumber? // 0))] | max'
+    '[($k.epoch // 0), ($s.marks // [] | .[] | (.held, .reported) | tostring | split(".")[0] | tonumber? // 0)] | max'
 }

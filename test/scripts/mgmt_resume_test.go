@@ -108,8 +108,8 @@ func TestResumeOrder(t *testing.T) {
 		if got := len(callsWith(r.calls(), "mgmt epoch propose")); got != 3 {
 			t.Errorf("%d proposals, want 3: two wait for the reports", got)
 		}
-		if r.heldEpoch() != 1 {
-			t.Errorf("mgmtd holds the epoch %d, want 1", r.heldEpoch())
+		if r.heldEpoch() != 2 {
+			t.Errorf("mgmtd holds the epoch %d, want 2", r.heldEpoch())
 		}
 	})
 }

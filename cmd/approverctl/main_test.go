@@ -518,6 +518,7 @@ func TestApproverctlShowListsOnlyCountedApprovals(t *testing.T) {
 // TestKeysetAndKeyChangeSignNeedExpect: keyset sign and keychange sign sign only the payload bytes that the expect file holds, refuse a
 // call with no --expect before they read a seed, and keychange sign refuses a statement that mgmtd would not list.
 func TestKeysetAndKeyChangeSignNeedExpect(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	a := newApprover(t, dir, "approver-a")
 	_, recKey, _ := ed25519.GenerateKey(rand.Reader)

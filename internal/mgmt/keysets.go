@@ -285,6 +285,12 @@ func (p *Plane) Keysets() mgmtapi.KeysetsView {
 				view.Pending = map[string]json.RawMessage{}
 			}
 			view.Pending[class] = slices.Clone(pend)
+			if quorumOnly(class, st.KeySets[class]) {
+				if view.QuorumOnly == nil {
+					view.QuorumOnly = map[string]bool{}
+				}
+				view.QuorumOnly[class] = true
+			}
 		}
 	}
 	tr := st.trust()

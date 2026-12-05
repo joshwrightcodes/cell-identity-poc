@@ -37,6 +37,7 @@ source "$(dirname "$0")/lib.sh"
 source "$ROOT/scripts/recovery-seed.sh"
 source "$ROOT/scripts/keysets-lib.sh"
 source "$ROOT/scripts/approver-seed.sh"
+source "$ROOT/scripts/approver-lib.sh"
 cd "$ROOT"
 
 classes=(recovery mgmt-keys env-roots)
@@ -255,7 +256,8 @@ cmd_mgmt_key() {
       change=(--add "$mgmt_pub")
     fi
     mise run keysetctl -- build --class mgmt-keys --from "$WORK/held.env" "${change[@]}" >"$WORK/change.json" || fail "keysetctl could not build the mgmt-keys change"
-    answer="$(mise run mgmt -- keysets propose --class mgmt-keys --emergency <"$WORK/change.json")"       || fail "mgmtd refused the mgmt-keys proposal: $(printf '%s' "$answer" | jq -r '.error // empty' 2>/dev/null || true)"
+    answer="$(mise run mgmt -- keysets propose --class mgmt-keys --emergency <"$WORK/change.json")" \
+      || fail "mgmtd refused the mgmt-keys proposal: $(printf '%s' "$answer" | jq -r '.error // empty' 2>/dev/null || true)"
     for signer in "${SIGNERS[@]}"; do
       keysets_view || fail "mgmtd did not answer. A pending mgmt-keys set can stay. Look at: mise run keysets -- show"
       pending="$(printf '%s' "$VIEW" | jq -c '.pending["mgmt-keys"] // empty')"
@@ -288,16 +290,20 @@ cmd_approve() {
   load_local_settings POC_APPROVER
   [[ -n "$as" ]] || as="${POC_APPROVER:-}"
   [[ -n "$as" ]] || fail "approve needs --as <id>, or POC_APPROVER in .envrc.local"
-  [[ "$as" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || fail "the approver '$as' is not a valid ID"
+  id_valid "$as" || fail "the approver '$as' is not a valid ID"
   need_settings POC_SECRET_READ_CMD
-  name="$(sed -n "s/^APPROVER_$(printf '%s' "$as" | tr 'a-z-' 'A-Z_')_NAME=//p" "$BUILD_ROOT/approvers/keys.env" 2>/dev/null | head -n 1)" || true
+  name="$(env_value "$as" NAME)"
   [[ -n "$name" ]] || fail "build/approvers/keys.env holds no key of $as"
   keysets_view || fail "mgmtd did not answer. Run: mise run harness:status"
   before="$(printf '%s' "$VIEW" | jq -c '.pending["mgmt-keys"] // empty')"
   [[ -n "$before" ]] || fail "mgmtd holds no pending mgmt-keys set"
+  [[ "$(printf '%s' "$VIEW" | jq -r '.quorumOnly["mgmt-keys"] // false')" != true ]] \
+    || fail "the pending mgmt-keys set is an emergency change that only three recovery signatures adopt, so an approver signature counts for nothing. Nothing was signed"
   make_work
   printf '%s\n' "$before" >"$WORK/shown.env"
-  mise run keysetctl -- show --envelope "$WORK/shown.env" >&2 || fail "keysetctl could not show the pending set"
+  printf '%s' "$VIEW" | jq -c '.classes["mgmt-keys"].envelope' >"$WORK/held.env"
+  echo "mode:      planned (two platform approvers and mgmtd)" >&2
+  mise run keysetctl -- show --envelope "$WORK/shown.env" --held "$WORK/held.env" >&2 || fail "keysetctl could not show the pending set"
   if ((!yes)); then
     [[ -t 0 ]] || fail "no terminal to ask for a yes, so nothing was signed. Run it again with --yes"
     read -r -p "Approve this mgmt-keys set as $as? [y/N] " reply >&2 || reply=""
