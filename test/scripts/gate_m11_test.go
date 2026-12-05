@@ -282,6 +282,7 @@ func TestPocGateSlowIncludesM11(t *testing.T) {
 //   - images-keep-overlay: mise run images leaves the overlay line in build/images.env. Without it the run writes a file with no overlay line.
 //   - cellup-fail: mise run cell:up fails for the cell that the file names, or for every cell when the file is empty.
 //   - status.json: the answer of mgmt -- status. plane-key: the key that the planes hold (KEY1 when absent, which equals mgmt -- pubkey); the step planes removes it, unless planes-noop exists. mgmtkey-fail: mgmt -- rotate-signing-key fails.
+//   - gw.json: the answer of gw -- status (both cells connected by default). publish-fail-<cell>: mise run bundle -- publish --target <cell> fails.
 //   - <name>-fail: the call fails, for images, resume, restore-state, restore, rotate and approve. restore-keeps-forced: a restore leaves forced in place.
 const m11Mise = `#!/usr/bin/env bash
 d="$STUB_DIR"
@@ -326,6 +327,11 @@ case "$1 $2 $3" in
       *) echo "unexpected mgmt call: $*" >&2; exit 2 ;;
     esac ;;
   "run hostsvc:serve --") ;;
+  "run gw --") cat "$d/gw.json" 2>/dev/null || echo '{"streams":{"dev-cell-1":1,"dev-cell-2":1}}' ;;
+  "run bundle --")
+    target=""; args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[i]}" == --target ]] && target="${args[i+1]}"; done
+    [[ ! -e "$d/publish-fail-$target" ]] || { echo '{"error":"the set did not apply"}'; exit 1; } ;;
   "run approve --")
     [[ ! -e "$d/approve-fail" ]] || { echo '{"error":"refused"}'; exit 1; }
     cell="" expect="" args=("$@")
@@ -745,7 +751,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 			r := newRepairM11Rig(t)
 			r.write("build/gate/m11-mgmtkey", tc.mode)
 			r.m11MgmtKeys(1, tc.pending, tc.quorum, tc.staged)
-			_, errOut, code := r.run("gate-m11-repair.sh", nil)
+			_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
 			calls := r.calls()
 			if code != 0 || strings.Count(calls, "rotate-signing-key") != 1 || !strings.Contains(calls, tc.want) || strings.Contains(calls, "--step") || r.exists("build/gate/m11-mgmtkey") {
 				t.Errorf("%s: exit %d, stderr %s, calls %s; want one run of rotate-signing-key (%q) and no marker", tc.name, code, errOut, calls, tc.want)
@@ -795,13 +801,67 @@ func TestGateM11RepairSteps(t *testing.T) {
 			r.write("build/gate/m11-mgmtkey", mode)
 			r.m11MgmtKeys(1, false, false, false)
 			r.state("plane-key", "KEY0\n")
-			_, errOut, code := r.run("gate-m11-repair.sh", nil)
+			_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
 			calls := r.calls()
 			sync := callAt(calls, "mise run hostsvc:serve -- sync")
 			planes := callAt(calls, "rotate-signing-key --step planes")
 			if code != 0 || sync < 0 || planes < sync || strings.Count(calls, "rotate-signing-key") != 1 || r.exists("build/gate/m11-mgmtkey") {
 				t.Errorf("%s: exit %d, stderr %s, calls %s; want sync and planes and no marker", mode, code, errOut, calls)
 			}
+		}
+	})
+	t.Run("an emergency rotation that finished publishes each connected cell again", func(t *testing.T) {
+		t.Parallel()
+		publish := func(cell string) string {
+			return "mise run bundle -- publish --target " + cell + " --wait approver=approver-a"
+		}
+		for name, tc := range map[string]struct {
+			setup      func(r *m9Rig)
+			published  []string
+			absent     []string
+			wantCode   int
+			wantLeft   []string
+			wantMarker bool
+		}{
+			"both cells connected": {func(r *m9Rig) {}, []string{"dev-cell-1", "dev-cell-2"}, nil, 0, nil, false},
+			"a cell in an island stays in left": {func(r *m9Rig) { r.state("gw.json", `{"streams":{"dev-cell-1":1,"dev-cell-2":0}}`) },
+				[]string{"dev-cell-1"}, []string{"dev-cell-2"}, 1, []string{"dev-cell-2 is in an island", "mise run bundle -- publish --target dev-cell-2 --wait"}, true},
+			"a failed publish stays in left": {func(r *m9Rig) { r.state("publish-fail-dev-cell-1", "") },
+				[]string{"dev-cell-1", "dev-cell-2"}, nil, 1, []string{"the publish of dev-cell-1 failed"}, true},
+		} {
+			r := newRepairM11Rig(t)
+			r.write("build/gate/m11-mgmtkey", "mode=emergency")
+			r.m11MgmtKeys(1, false, false, false)
+			tc.setup(r)
+			_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+			calls := r.calls()
+			for _, c := range tc.published {
+				if !strings.Contains(calls, publish(c)) {
+					t.Errorf("%s: no publish of %s:\n%s", name, c, calls)
+				}
+			}
+			for _, c := range tc.absent {
+				if strings.Contains(calls, "publish --target "+c) {
+					t.Errorf("%s: a publish of the island cell %s:\n%s", name, c, calls)
+				}
+			}
+			for _, w := range tc.wantLeft {
+				if !strings.Contains(errOut, w) {
+					t.Errorf("%s: stderr lacks %q:\n%s", name, w, errOut)
+				}
+			}
+			if code != tc.wantCode || r.exists("build/gate/m11-mgmtkey") != tc.wantMarker {
+				t.Errorf("%s: exit %d, marker %v, want exit %d, marker %v\n%s", name, code, r.exists("build/gate/m11-mgmtkey"), tc.wantCode, tc.wantMarker, errOut)
+			}
+		}
+	})
+	t.Run("a planned rotation publishes no cell", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-mgmtkey", "mode=planned")
+		r.m11MgmtKeys(1, false, false, false)
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(r.calls(), "bundle --") {
+			t.Errorf("exit %d, stderr %s, calls %s; want no publish", code, errOut, r.calls())
 		}
 	})
 	t.Run("planes that stay on the old key keep the marker", func(t *testing.T) {
@@ -822,7 +882,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 			r := newRepairM11Rig(t)
 			r.write("build/gate/m11-mgmtkey", mode)
 			r.m11MgmtKeys(1, false, false, false)
-			_, errOut, code := r.run("gate-m11-repair.sh", nil)
+			_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
 			if code != 0 || strings.Contains(r.calls(), "rotate-signing-key") || strings.Count(r.calls(), "mise run hostsvc:serve -- sync") != 1 || r.exists("build/gate/m11-mgmtkey") {
 				t.Errorf("%s: exit %d, stderr %s, calls %s; want no rotation, one sync and no marker", mode, code, errOut, r.calls())
 			}

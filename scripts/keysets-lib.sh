@@ -75,3 +75,24 @@ epoch_floor() {
   jq -nr --argjson s "$1" --argjson k "$2" \
     '[($k.epoch // 0), ($s.marks // [] | .[] | (.held, .reported) | tostring | split(".")[0] | tonumber? // 0)] | max'
 }
+
+# mgmt_key_history prints what build/keysets/mgmt-keys.chain.json says about the keys that left the mgmt-keys set, one line for each key:
+# "planned<TAB><key>" for a key that a planned link dropped (a link signed by mgmtd and by no recovery key), and "removed<TAB><key><TAB><version>"
+# for a key that a quorum link dropped. A removed key is never planned. The file is a local cache of public data, and the helper reads the
+# links as the other helpers of this file do, with no check of a signature. Without the file it prints nothing. It fails when the file is no chain.
+mgmt_key_history() {
+  local chain="$ks_cache/mgmt-keys.chain.json"
+  [[ -s "$chain" ]] || return 0
+  jq -r 'def body: .payload | @base64d | fromjson;
+    def planned: ([.signatures[]?.keyid] | index("mgmtd")) != null and ([.signatures[]?.keyid | select(startswith("recovery-"))] | length == 0);
+    . as $c
+    | reduce range(1; length) as $i ({planned: [], removed: []};
+        ($c[$i - 1] | body | [.keys[].data]) as $before
+        | ($c[$i] | body) as $now
+        | ($before - [$now.keys[].data]) as $drop
+        | if ($c[$i] | planned) then .planned += $drop
+          else .removed += [$drop[] | {key: ., version: ($now.version | "\(.epoch).\(.counter)")}] end)
+    | (.removed | map(.key)) as $gone
+    | (.planned | unique | map(select(. as $k | $gone | index($k) | not))[] | "planned\t\(.)"),
+      (.removed[] | "removed\t\(.key)\t\(.version)")' "$chain"
+}

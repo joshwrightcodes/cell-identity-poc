@@ -51,7 +51,9 @@
 # sets CLUSTER_LOCK_WAIT=900 for each cell command, so that it waits for the lock of the stage.
 #
 # The script prints one JSON line on standard output: the SHA-256 fingerprints of the old and the new key (of the public key, in
-# hex), the new epoch and the run time in seconds. A failure prints one JSON error line on standard output instead, with the failed
+# hex), the new epoch and the run time in seconds. After --emergency it adds the field republish: one mise run bundle -- publish --target <cell> --wait
+# for each live cell, because the removed key signed the roots of the cells. bundle -- verify refuses such a root until the owner reviews the cell
+# and publishes. The script publishes nothing. A failure prints one JSON error line on standard output instead, with the failed
 # step, rotated (true once the commit or the emergency rotation went through), the fingerprints and the commands that are left. The
 # same commands go to standard error as text. Run them in order.
 # MGMT_ROTATE_KEY_WAIT bounds each wait in seconds (default 180). Only public key material leaves mgmtd.
@@ -523,6 +525,17 @@ if [[ "$mode" == step && "$one_step" == stage ]]; then
 elif [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes || "$one_step" == retire ) ]]; then
   jq -nc --arg key "$old_fp" --arg step "$one_step" --argjson seconds "$secs" '{rotated: false, step: $step, key_sha256: $key, seconds: $seconds}'
 else
-  jq -nc --arg old "$old_fp" --arg new "$new_fp" --argjson epoch "$epoch" --argjson seconds "$secs" \
-    '{rotated: true, old_key_sha256: $old, new_key_sha256: $new, epoch: $epoch, seconds: $seconds}'
+  republish="[]"
+  if [[ "$mode" == emergency ]]; then
+    if ! live="$(live_cells 2>/dev/null)"; then live="$(catalog_cells)" || live=""; fi
+    republish="$(while IFS= read -r c; do
+      [[ -z "$c" ]] || printf 'mise run bundle -- publish --target %s --wait\n' "$c"
+    done <<<"$live" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+    if [[ "$republish" != "[]" ]]; then
+      log "the removed key signed the roots of the cells. After a review of what each cell runs, republish:"
+      jq -r '.[]' <<<"$republish" | sed 's/^/  /' >&2
+    fi
+  fi
+  jq -nc --arg old "$old_fp" --arg new "$new_fp" --argjson epoch "$epoch" --argjson seconds "$secs" --argjson republish "$republish" \
+    '{rotated: true, old_key_sha256: $old, new_key_sha256: $new, epoch: $epoch, seconds: $seconds} + (if $republish == [] then {} else {republish: $republish} end)'
 fi

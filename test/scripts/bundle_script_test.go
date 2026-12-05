@@ -46,13 +46,22 @@ case "$*" in
     printf '{"name":"registry-mirror","address":"172.18.0.7","port":5000,"host":"%s"}\n' "${STUB_MIRROR_HOST:-127.0.0.1:5001}" ;;
   "run mgmt -- pubkey")
     echo '{"spec.pub":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="}' ;;
+  "run mgmt -- keysets get")
+    # STUB_KEYSETS_GET is the answer. Without it the call fails.
+    [[ -n "${STUB_KEYSETS_GET:-}" ]] || exit 1
+    printf '%s\n' "$STUB_KEYSETS_GET" ;;
   "run bundlectl -- pubkey-pem")
-    cat >/dev/null; printf -- '-----BEGIN PUBLIC KEY-----\nstub\n-----END PUBLIC KEY-----\n' ;;
+    printf -- '-----BEGIN PUBLIC KEY-----\nstub %s\n-----END PUBLIC KEY-----\n' "$(cat)" ;;
   "x -- cosign verify-attestation "*)
     # cosign runs with an empty DOCKER_CONFIG and the flags of the spike. STUB_COSIGN_FAIL fails it. STUB_COSIGN_SUBJECTS holds the hex digests that the statement names.
     [[ -d "${DOCKER_CONFIG:-}" && -z "$(ls -A "$DOCKER_CONFIG")" ]] || { echo "cosign needs an empty DOCKER_CONFIG" >&2; exit 3; }
     [[ "$*" == *" --insecure-ignore-tlog=true "* && "$*" == *" --allow-http-registry "* ]] || { echo "cosign flags" >&2; exit 4; }
     [[ -z "${STUB_COSIGN_FAIL:-}" ]] || { echo "Error: no matching signatures" >&2; exit 1; }
+    # STUB_COSIGN_ONLY names the one key (as base64) that verifies. Any other key fails.
+    if [[ -n "${STUB_COSIGN_ONLY:-}" ]]; then
+      keyfile="$(sed -n 's/.*--key \([^ ]*\) .*/\1/p' <<<"$*")"
+      grep -qF -- "$STUB_COSIGN_ONLY" "$keyfile" || { echo "Error: no matching signatures" >&2; exit 1; }
+    fi
     # One envelope for each version of STUB_COSIGN_VERSIONS (a JSON array, oldest first), as cosign prints one for each attestation of the root. A null
     # version gives a statement with no version. The default is the single version 1/2.
     versions="${STUB_COSIGN_VERSIONS:-[${STUB_COSIGN_VERSION:-{\"epoch\":1,\"counter\":2\}}]}"
@@ -1532,4 +1541,115 @@ func TestBundlePublishFreshnessInputs(t *testing.T) {
 			t.Errorf("err %v, stderr %q, want a refusal that names components/argocd", err, errOut)
 		}
 	})
+}
+
+const stubCurrentKey = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+
+func stubKey(c byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{c}, 32)) }
+
+// chainLink makes one link of build/keysets/mgmt-keys.chain.json: a payload with the keys and the version, and signatures with the given keyids.
+func chainLink(t *testing.T, counter int, keyids []string, keys ...string) json.RawMessage {
+	t.Helper()
+	var ks []map[string]string
+	for _, k := range keys {
+		ks = append(ks, map[string]string{"id": "x", "kind": "ed25519", "data": k})
+	}
+	payload, err := json.Marshal(map[string]any{"class": "mgmt-keys", "version": map[string]int{"epoch": 2, "counter": counter}, "keys": ks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sigs []map[string]string
+	for _, id := range keyids {
+		sigs = append(sigs, map[string]string{"keyid": id, "sig": "x"})
+	}
+	b, err := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": sigs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestBundleVerifyKeys: verify accepts a root that the current key, a key of the held mgmt-keys set, or a key that a planned link retired signed. A root
+// that only a key signed which a quorum link removed fails with the publish command, even when a planned link retired that key earlier. With no chain
+// file, only the current and held keys count. A call that the current key satisfies reads no key set and no chain.
+func TestBundleVerifyKeys(t *testing.T) {
+	t.Parallel()
+	held, planned, removed, other := stubKey(2), stubKey(3), stubKey(4), stubKey(5)
+	planner := []string{"mgmtd", "approver-a", "approver-b"}
+	quorum := []string{"recovery-1", "recovery-2", "recovery-3"}
+	plannedChain := func(t *testing.T) []json.RawMessage {
+		return []json.RawMessage{chainLink(t, 1, quorum, planned), chainLink(t, 2, planner, planned, held), chainLink(t, 3, planner, held)}
+	}
+	heldView := func(t *testing.T, keys ...string) string {
+		l := chainLink(t, 9, planner, keys...)
+		var env map[string]any
+		_ = json.Unmarshal(l, &env)
+		b, _ := json.Marshal(map[string]any{"classes": map[string]any{"mgmt-keys": map[string]any{"envelope": env}}})
+		return string(b)
+	}
+	for _, tc := range []struct {
+		name  string
+		only  string
+		view  func(t *testing.T) string
+		chain func(t *testing.T) []json.RawMessage
+		want  string
+		keyss bool
+	}{
+		{name: "current_key", only: stubCurrentKey},
+		{name: "held_key", only: held, view: func(t *testing.T) string { return heldView(t, stubCurrentKey, held) }, keyss: true},
+		{name: "planned_retired_key", only: planned, chain: plannedChain, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
+		{name: "quorum_removed_key_refused", only: removed, want: "signed only by the key",
+			chain: func(t *testing.T) []json.RawMessage {
+				return []json.RawMessage{chainLink(t, 1, quorum, removed, held), chainLink(t, 2, quorum, held)}
+			}, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
+		{name: "removed_after_planned_retire_refused", only: removed, want: "signed only by the key",
+			chain: func(t *testing.T) []json.RawMessage {
+				return []json.RawMessage{chainLink(t, 1, quorum, removed), chainLink(t, 2, planner, removed, held), chainLink(t, 3, planner, held),
+					chainLink(t, 4, planner, held, removed), chainLink(t, 5, quorum, other)}
+			}, view: func(t *testing.T) string { return heldView(t, other) }, keyss: true},
+		{name: "no_chain_current_and_held_only", only: planned, want: "does not verify the root", view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
+		{name: "an_unknown_key_fails", only: other, want: "does not verify the root", chain: plannedChain, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newBundleRoot(t, "dev-cell-1")
+			f := newRepairFixture(t, r)
+			state := `{"source":"signed","state":"healthy","version":{"epoch":1,"counter":2},"root":{"digest":"` + f.root + `"},"good":[]}`
+			env := []string{"STUB_STATE_JSON=" + state, "STUB_COSIGN_SUBJECTS=" + f.subjects, "STUB_COSIGN_ONLY=" + tc.only}
+			if tc.view != nil {
+				env = append(env, "STUB_KEYSETS_GET="+tc.view(t))
+			}
+			if tc.chain != nil {
+				b, _ := json.Marshal(tc.chain(t))
+				if err := os.MkdirAll(filepath.Join(r.dir, "build", "keysets"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(r.dir, "build", "keysets", "mgmt-keys.chain.json"), b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, errOut, log, err := r.run("bundle.sh", env, "verify", "--target", "dev-cell-1")
+			if tc.want == "" {
+				if err != nil || !strings.Contains(out, `"root":"`+f.root+`"`) {
+					t.Fatalf("err %v, stdout %q, stderr %q, want a verified root\n%s", err, out, errOut, log)
+				}
+				if got := callIndex(log, "run mgmt -- keysets get") >= 0; got != tc.keyss {
+					t.Errorf("keysets get called = %v, want %v\n%s", got, tc.keyss, log)
+				}
+				return
+			}
+			if err == nil || out != "" || !strings.Contains(errOut, tc.want) {
+				t.Fatalf("err %v, stdout %q, stderr %q, want a failure with no output that names %q", err, out, errOut, tc.want)
+			}
+			command := "mise run bundle -- publish --target dev-cell-1 --wait"
+			if strings.Contains(errOut, command) != (tc.want == "signed only by the key") {
+				t.Errorf("stderr %q: the publish command must appear exactly when the quorum removed the key", errOut)
+			}
+			for _, bad := range []string{"mgmt -- bundle cosign", "bundle sign", "attach"} {
+				if strings.Contains(log, bad) {
+					t.Errorf("verify re-signed or attached something (%q):\n%s", bad, log)
+				}
+			}
+		})
+	}
 }

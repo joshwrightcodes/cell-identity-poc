@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -179,6 +180,60 @@ func TestRotateSigningKeyEmergencyQuorum(t *testing.T) {
 	}
 	if _, err := os.Stat(r.mgmtPath("pending-mgmt-keys.env")); err == nil {
 		t.Error("the quorum set stays pending")
+	}
+}
+
+// TestRotateSigningKeyEmergencyRepublish: after an emergency rotation, the result lists one publish command for each live cell, because the removed key signed
+// their roots. The run publishes nothing (the stub of mise refuses a bundle task). A planned rotation prints no such field.
+func TestRotateSigningKeyEmergencyRepublish(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		args []string
+		env  []string
+		want []string
+	}{
+		"emergency": {[]string{"--emergency"}, []string{"POC_RECOVERY_SIGNERS=2,4,5"},
+			[]string{"mise run bundle -- publish --target dev-cell-1 --wait", "mise run bundle -- publish --target dev-cell-2 --wait"}},
+		"planned": {[]string{"--yes", "--approvers", "approver-a,approver-b"}, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRSRig(t)
+			for n, body := range map[string]string{
+				"kind":   "#!/usr/bin/env bash\nprintf 'dev-cell-1\\ndev-cell-2\\nmanagement\\n'\n",
+				"docker": "#!/usr/bin/env bash\necho 172.18.0.5\n",
+			} {
+				if err := os.WriteFile(filepath.Join(r.bin, n), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.installApprovers()
+			r.putMgmt("cells", []byte("dev-cell-1 dev-cell-2\n"))
+			r.putMgmt("ack-delay", []byte("2"))
+			out, errOut, code := r.runRotate(tc.env, tc.args...)
+			if code != 0 {
+				t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+			}
+			var res struct {
+				Republish []string `json:"republish"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &res); err != nil {
+				t.Fatalf("result %q: %v", out, err)
+			}
+			if !slices.Equal(res.Republish, tc.want) {
+				t.Errorf("republish %v, want %v", res.Republish, tc.want)
+			}
+			for _, c := range tc.want {
+				if !strings.Contains(errOut, c) {
+					t.Errorf("stderr lacks %q:\n%s", c, errOut)
+				}
+			}
+			for _, e := range r.eventLines() {
+				if strings.Contains(e, "bundle") {
+					t.Errorf("event %q: the run publishes nothing", e)
+				}
+			}
+		})
 	}
 }
 

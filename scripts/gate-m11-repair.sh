@@ -25,6 +25,8 @@
 #      marker with a pending set and no staged key, or an emergency marker with a planned stage, is an owner action: the script names the command, keeps the marker and ends
 #      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync. After each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
 #      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. It removes the marker only when all three equal the key.
+#      After an emergency rotation that finished (the planes hold the key), it publishes each live cell again with mise run bundle -- publish --target <cell> --wait as POC_APPROVER,
+#      because the removed key signed the roots of the cells and bundle -- verify refuses such a root. A cell in an island, and a publish that fails, go to the left items and keep the marker.
 #      The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
 #      build/gate/m11-held has a line "<cell> <key-sha256>" that names the cell and the jwksSHA256 of the hold (a test writes the line before it makes the
@@ -41,7 +43,7 @@
 # Usage: gate-m11-repair.sh [--check]
 #   --check lists each trace, and exits 1 when it finds one. It changes nothing.
 # GATE_M11_WAIT bounds the wait for the namespaces in seconds (default 180) and GATE_M11_POLL the seconds between two reads (default 5).
-# Step 6 needs POC_APPROVER (from the environment or .envrc.local, with no default) when it approves a recorded hold. The script then stops with status 3.
+# Step 5b after an emergency rotation (a publish of each connected cell) and step 6 need POC_APPROVER (from the environment or .envrc.local, with no default) when they approve a set or a recorded hold. The script then stops with status 3.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
 
@@ -380,7 +382,24 @@ if [[ -e "$mgmtkey_marker" ]]; then
       mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
       planes_hold_key || die "the planes still do not hold the key that mgmtd signs with"
     fi
-    rm -f "$mgmtkey_marker"
+    if [[ "$mode" == mode=emergency ]]; then
+      cells="$(live_cells)" || die "the live cells are unknown, so the roots of the cells cannot be published again"
+      islands="$(island_cells)" || die "the status of the gateway is unreadable, so the cells in an island are unknown"
+      for c in $cells; do
+        if grep -qx -- "$c" <<<"$islands"; then
+          mgmtkey_left=1
+          left+=("$c is in an island, and its root stays signed by the removed key. After it reconnects, run: mise run bundle -- publish --target $c --wait")
+          continue
+        fi
+        require_approver
+        log "the removed key signed the root of $c, so the repair publishes it again as $POC_APPROVER"
+        if ! mise run bundle -- publish --target "$c" --wait; then
+          mgmtkey_left=1
+          left+=("the publish of $c failed. Run: mise run bundle -- publish --target $c --wait")
+        fi
+      done
+    fi
+    if [[ -z "$mgmtkey_left" ]]; then rm -f "$mgmtkey_marker"; fi
   fi
 fi
 

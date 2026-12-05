@@ -854,16 +854,18 @@ check_cell_controller_address() {
 bundle_allow_json() { printf '%s\n' "${BUNDLE_ALLOW_JSON:-$ROOT/internal/bundle/allow.json}"; }
 
 # check_signed_root succeeds when cosign verifies, on this Mac and offline, that mgmtd signed the root that the bundle state of the cluster records
-# (mise run bundle -- verify). A bootstrap state has no signed root.
+# (mise run bundle -- verify): with the current key of mgmtd, a held key or a key that a planned set retired. A bootstrap state has no signed root.
 check_signed_root() {
   local out reason
   if ! out="$(cd "$ROOT" && mise run bundle -- verify --target "$CELL_NAME" 2>&1)"; then
     reason="$(grep '^error:' <<<"$out" | tail -n 1 || true)"
     reason="${reason:-$(tail -n 1 <<<"$out")}"
     printf '%s\n' "$reason"
-    # A new set fixes a bootstrap state or a missing state. A root that fails cosign says its own command (after a key rotation, bundle -- cosign), a set that was signed but never attached needs bundle -- cosign too, and a
-    # mirror or mgmtd that does not answer needs the harness first: a publish needs both.
-    if [[ "$reason" == *"bootstrap root"* || "$reason" == *"no bundle state"* || "$reason" == *"no root digest"* ]]; then
+    # A new set fixes a bootstrap state, a missing state, or a root that only a removed key signed (an owner action after a review). A root that fails cosign
+    # says its own command, a set that was signed but never attached needs bundle -- cosign, and a mirror or mgmtd that does not answer needs the harness first.
+    if [[ "$reason" == *"that the quorum removed"* ]]; then
+      echo "Run: mise run bundle -- publish --target $CELL_NAME --wait"
+    elif [[ "$reason" == *"bootstrap root"* || "$reason" == *"no bundle state"* || "$reason" == *"no root digest"* ]]; then
       echo "Run: mise run bundle -- publish --target $CELL_NAME --wait"
     elif [[ "$reason" == *"no signed statement"* ]]; then
       echo "Run: mise run bundle -- cosign --target $CELL_NAME"
