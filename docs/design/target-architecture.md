@@ -746,7 +746,7 @@ Row 40a in the PoC form:
 - `celld` refuses a key set with `keyset_refused` and one detail. `version` means a lower or skipped version, and `signers` means signatures that the matrix does not accept. `previous` means a broken chain, and `conflict` means a second payload at one version. `epoch` means an epoch with no statement. It counts each refusal in `celld.keysets.refused`.
 - A recovery quorum needs three distinct keys. Two signatures, and one key that signs twice, fail with `signers`. `TestM11KeysetRules` checks each case in both cells.
 - A cell in an island holds the old roots. After the heal, it applies the key sets of the record before its first claim. `TestM11RootRotationIsland` checks the order in the log of `celld`.
-- An epoch statement with fewer than three signatures does not change the epoch. envd reports `epoch_unproven` with the detail `missing` or `quorum`.
+- An epoch statement with fewer than three signatures does not change the epoch. envd reports `epoch_unproven` with the detail `missing` or `quorum`. The host service refuses the spec with `epoch_unproven` too.
 
 Rows 16 and 40d in the PoC form:
 

@@ -281,7 +281,7 @@ flows:
     That status is the acknowledgement. mgmtd refuses the next change of a class until each live cell acknowledges. A quorum of three
     of the five recovery keys signs root changes, emergency key removals and epoch bumps. Each signature reads one seed in its own
     pipe. A planned change of the mgmtd key needs two platform approvers. A cell in an island applies the sets of its record before
-    its first claim after the heal. Only an epoch statement with three recovery signatures raises the epoch. mgmtd signs nothing
+    its first claim after the heal. Only an epoch statement with three recovery signatures raises the epoch. envd, celld and the host service refuse a higher epoch without it. mgmtd signs nothing
     while a mark that envd, the gateway or a cell reports is above its state. (README "Key sets and recovery")
   backup_and_restore: >-
     mgmtd and the cell gateway copy their stores onto their own volumes. Each store keeps the newest three copies. A restore renames the live

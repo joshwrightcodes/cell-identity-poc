@@ -1408,6 +1408,10 @@ The revocations that envd holds merge into `mgmtd` at the epoch bump. A restore 
 `--signers a,b,c` or `POC_RECOVERY_SIGNERS` names the three signers.
 After a restore, envd refuses the old spec with `revision_old`, and a spec at a higher epoch with `epoch_unproven`.
 The detail is `missing` for a spec with no statement, and `quorum` for a statement with fewer than three signatures.
+The host service refuses a spec at a higher epoch with `epoch_unproven` in the same way, and logs `spec_denied`.
+`mise run hostsvc:serve -- sync` gives it the recovery set, which is public data.
+A host service that took a forced epoch before this rule keeps that revision after the bump.
+When its revision is above the one that `mgmtd` signed, run `mise run hostsvc:serve -- spec --reset`. The command moves `spec.json` aside and refuses while a step runs a stage.
 A restored `mgmtd` stays refused until the quorum bumps the epoch.
 
 A restored gateway gets a new store ID, so each lease of the copy fails with `lease_other_store`.
@@ -1723,7 +1727,7 @@ The command prints one `cell:up` for each cell that `dev-cp` lists in `SPIRE_AGE
 Each cell holds the old signing key in ConfigMap `mgmt-op-key` until its `cell:up`, and until then `celld` refuses every new operation as `signature_invalid`.
 
 The fresh state starts with a new signing key.
-The `dev-cp` render pins that key. envd and `celld` keep their marks across the new key. The plugin, the gateway and the views start new marks.
+The `dev-cp` render pins that key. envd, `celld` and the host service refuse a spec at a higher epoch that has no recovery statement. envd and `celld` keep their marks across the new key. The plugin, the gateway and the views start new marks.
 When key sets exist, `mgmtd` stays behind, because the cells and envd report marks above its empty state.
 Run `mise run mgmt:resume` after the render of `dev-cp`, because the epoch calls need a report from envd. When a command stops with `state_behind`, run `mgmt:resume` and then that command a second time. [Back up and restore](#back-up-and-restore) describes the steps.
 `dev-cp` then applies the records of the new key, and no rotation is needed.
@@ -2169,6 +2173,7 @@ The journal of the host service and its step logs hold times from the clock of t
 | A cell is neither requested nor live | `mise run gate:m6:repair` while the marker `build/gate/m6-provision` exists, else `mise run portal -- request --cell <cell> --wait` |
 | The admit lists of `dev-cp` differ from the live cells | `CELL=dev-cp mise run cell:up` |
 | The host service has no `dev-root.crt`, trusts other keys than `mgmtd` holds, or knows an older spec revision for more than 2 minutes | `mise run hostsvc:serve -- sync`, or the `mgmt-api` link |
+| The host service knows a spec revision above the one that `mgmtd` signed | `mise run hostsvc:serve -- spec --reset` |
 | The journal of the host service does not parse | `mise run hostsvc:serve -- steps --reset` |
 
 A live cell that is not bound gets the problem `is not bound` with `CELL=<cell> mise run cell:up`. While a stage of that cell runs, the problem names the stage and says to wait, because `cell:up` would compete for the cluster lock. An absent cell never gets it, because `cell:up` refuses an absent cell.
