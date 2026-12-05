@@ -783,14 +783,18 @@ func TestEnqueueOlderPinnedEnvelopeLoses(t *testing.T) {
 	ctx := context.Background()
 	e1 := f.opEnv(opID(1), cell1, 1)
 	e2 := f.opEnv(opID(1), cell1, 2)
-	f.s.Enqueue(ctx, cell1, e1)
+	if _, _, err := f.s.Enqueue(ctx, cell1, e1); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := f.s.Enqueue(ctx, cell1, e2); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := f.s.Enqueue(ctx, cell1, e1); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
 		t.Fatalf("older envelope of the pinned key: %v", err)
 	}
-	f.s.Enqueue(ctx, cell1, e2)
+	if _, _, err := f.s.Enqueue(ctx, cell1, e2); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := f.s.Enqueue(ctx, cell1, f.opEnv(opID(1), cell1, 2)); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
 		t.Fatalf("same epoch, same key, other bytes: %v", err)
 	}
@@ -800,8 +804,13 @@ func TestEnqueueDoneRowStaysDone(t *testing.T) {
 	f := newRotFixture(t)
 	ctx := context.Background()
 	oldEnv := f.opEnv(opID(1), cell1, 1)
-	f.s.Enqueue(ctx, cell1, oldEnv)
-	l, _ := f.s.Claim(ctx, cell1, "pod")
+	if _, _, err := f.s.Enqueue(ctx, cell1, oldEnv); err != nil {
+		t.Fatal(err)
+	}
+	l, err := f.s.Claim(ctx, cell1, "pod")
+	if err != nil || l == nil {
+		t.Fatalf("claim %+v, %v", l, err)
+	}
 	if _, err := f.s.CompleteWithItem(ctx, cell1, l.ID, resultItem(cell1, l.OpID), l.Fence); err != nil {
 		t.Fatal(err)
 	}
@@ -837,9 +846,33 @@ func TestEnqueueWithoutPinSwapsNothing(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	e1 := f.opEnv(opID(1), cell1, 1)
-	f.s.Enqueue(ctx, cell1, e1)
+	if _, _, err := f.s.Enqueue(ctx, cell1, e1); err != nil {
+		t.Fatal(err)
+	}
 	f.s.SetPin(nil)
 	if _, _, err := f.s.Enqueue(ctx, cell1, f.opEnv(opID(1), cell1, 2)); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
 		t.Fatalf("no pin: %v", err)
+	}
+}
+
+func TestEnqueueSwapOfExpiredLeaseClaimsAtOnce(t *testing.T) {
+	f := newRotFixture(t)
+	ctx := context.Background()
+	oldEnv := f.opEnv(opID(1), cell1, 1)
+	if _, _, err := f.s.Enqueue(ctx, cell1, oldEnv); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := f.s.Claim(ctx, cell1, "pod"); err != nil || l == nil {
+		t.Fatalf("claim %+v, %v", l, err)
+	}
+	f.clk.Advance(61 * time.Second)
+	newEnv := f.signAs(oldEnv, f.newPriv, f.newPub, 1)
+	f.s.SetPin([]ed25519.PublicKey{f.newPub})
+	if _, _, err := f.s.Enqueue(ctx, cell1, newEnv); err != nil {
+		t.Fatal(err)
+	}
+	l, err := f.s.Claim(ctx, cell1, "pod-b")
+	if err != nil || l == nil || !bytes.Equal(l.Envelope, newEnv) {
+		t.Fatalf("claim %+v, %v: want the swapped envelope at once", l, err)
 	}
 }

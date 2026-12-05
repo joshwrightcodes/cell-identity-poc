@@ -83,7 +83,8 @@ type envdHandler struct {
 // of each request. POST SyncPath applies the spec and the records, enqueues each operation, takes
 // the cell nonces when the list is not empty, and answers the oldest outbox items with the status.
 // An empty operation list or cell list is no information: it never withdraws anything. POST AckPath
-// stores the outcomes of the management plane.
+// stores the outcomes of the management plane. It also sets the store pin to keys, which Store.Enqueue
+// needs to swap a queue row.
 func NewEnvdHandler(st *Store, keys []ed25519.PublicKey, envd spiffeid.ID, streams func() map[string]int,
 	lastRefusals func() map[string]mgmtapi.BindRefusal, log *slog.Logger, opts ...EnvdOption) http.Handler {
 	if log == nil {

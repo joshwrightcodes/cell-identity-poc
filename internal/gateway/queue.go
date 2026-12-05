@@ -36,8 +36,8 @@ type Lease struct {
 // pinned keys of the store, and either the stored envelope does not verify under them or the new
 // key epoch is higher. A key rotation re-signs at the same key epoch, so the first case replaces an
 // envelope of the previous key. The swap keeps the lease and the fence and sets the claim count to
-// 0. Every other case of different bytes gives gwapi.ErrEnvelopeConflict. Without pinned keys no
-// row swaps. added is true only for a new row. The subscribers of cell get a signal when the queue
+// 0. A forged hold of the old row stays until it ends. Every other case of different bytes gives
+// gwapi.ErrEnvelopeConflict. Without pinned keys no row swaps. added is true only for a new row. The subscribers of cell get a signal when the queue
 // changes.
 //
 // A done row never takes a new envelope. It meets a re-signed envelope after a key rotation when its
@@ -73,7 +73,7 @@ func (s *Store) EnqueueReplay(ctx context.Context, cell string, envelope []byte)
 		if _, err := tx.Exec(`DELETE FROM queue WHERE cell = ? AND op_id = ?`, cell, id); err != nil {
 			return err
 		}
-		_, _, err := enqueue(tx, s.pinned(), cell, id, keyEpoch, envelope)
+		_, _, err := enqueue(tx, nil, cell, id, keyEpoch, envelope)
 		return err
 	})
 	if err == nil {
