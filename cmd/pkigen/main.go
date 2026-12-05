@@ -6,6 +6,7 @@
 //	pkigen key < bundle
 //	pkigen trust-bundle [--trust-domain <td>] < PEM certificates
 //	pkigen info < one PEM certificate
+//	pkigen verify < a root certificate, then a certificate that it signed
 //
 // root prints a bundle for a new self-signed root CA. intermediate reads a root bundle on stdin and
 // prints a bundle for a new intermediate CA that the root signs. A bundle is two PEM blocks in this
@@ -16,7 +17,8 @@
 // when the input holds anything else, or when a certificate is not a CA, is not valid now, or has a
 // URI SAN other than spiffe://<td>. info reads one certificate on stdin and prints one JSON object
 // with its subject key ID, as lowercase hex like SPIRE prints it, and its NotAfter in RFC 3339.
-// NotBefore is one minute before the current time. intermediate refuses a root whose URI SAN is not
+// NotBefore is one minute before the current time. verify reads two PEM certificates on stdin, the root first. It checks that the second
+// certificate is valid now and that the root signed it, and prints {"verified":true}. A failure prints the usual error line. intermediate refuses a root whose URI SAN is not
 // spiffe://<td> for the --trust-domain value.
 //
 // Keys exist only in memory and on stdout. On failure the command prints one JSON error line on
@@ -70,10 +72,10 @@ func execute(args []string, stdin io.Reader, stdout io.Writer, now func() time.T
 
 func run(args []string, stdin io.Reader, stdout io.Writer, now func() time.Time) error {
 	if len(args) == 0 {
-		return errors.New("usage: pkigen root|intermediate|cert|key|trust-bundle|info [--trust-domain <td>] [--days <n>]")
+		return errors.New("usage: pkigen root|intermediate|cert|key|trust-bundle|info|verify [--trust-domain <td>] [--days <n>]")
 	}
 	cmd := args[0]
-	defaultDays := map[string]int{"root": 365, "intermediate": 30, "cert": 0, "key": 0, "trust-bundle": 0, "info": 0}
+	defaultDays := map[string]int{"root": 365, "intermediate": 30, "cert": 0, "key": 0, "trust-bundle": 0, "info": 0, "verify": 0}
 	days, known := defaultDays[cmd]
 	if !known {
 		return fmt.Errorf("unknown command %q", cmd)
@@ -125,6 +127,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer, now func() time.Time)
 		return checkTrustBundle(stdin, stdout, td, now())
 	case "info":
 		return certInfo(stdin, stdout)
+	case "verify":
+		return verifyChain(stdin, stdout, now())
 	case "cert":
 		_, cert, err := readBundle(stdin)
 		if err != nil {
@@ -219,6 +223,45 @@ func certInfo(r io.Reader, w io.Writer) error {
 		SubjectKeyID string `json:"subject_key_id"`
 		NotAfter     string `json:"not_after"`
 	}{hex.EncodeToString(cert.SubjectKeyId), cert.NotAfter.UTC().Format(time.RFC3339)})
+}
+
+// verifyChain reads a root certificate and then a certificate on r. It succeeds when the root signed the certificate and the
+// certificate is valid at now.
+func verifyChain(r io.Reader, w io.Writer, now time.Time) error {
+	data, err := readInput(r, "stdin")
+	if err != nil {
+		return err
+	}
+	var certs []*x509.Certificate
+	for {
+		var block *pem.Block
+		block, data = pem.Decode(data)
+		if block == nil {
+			break
+		}
+		if block.Type != certBlock {
+			return errors.New("stdin must hold CERTIFICATE blocks only")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("a CERTIFICATE block does not parse: %w", err)
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) != 2 || len(bytes.TrimSpace(data)) != 0 {
+		return errors.New("stdin must hold exactly two CERTIFICATE blocks: the root, then the certificate")
+	}
+	root, cert := certs[0], certs[1]
+	if !root.IsCA {
+		return errors.New("the first certificate is not a CA")
+	}
+	if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+		return errors.New("the second certificate is not valid now")
+	}
+	if err := cert.CheckSignatureFrom(root); err != nil {
+		return errors.New("the root did not sign the second certificate")
+	}
+	return json.NewEncoder(w).Encode(map[string]bool{"verified": true})
 }
 
 // readInput reads all of r, up to maxInput bytes. what names the input in the errors.

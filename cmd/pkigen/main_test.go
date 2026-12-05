@@ -382,3 +382,31 @@ func TestInfoPrintsSubjectKeyIDAndExpiry(t *testing.T) {
 		}
 	}
 }
+
+// verify succeeds only when the first certificate signed the second, and prints no key.
+func TestVerifyChecksTheSignature(t *testing.T) {
+	root := runOK(t, []string{"root"}, "")
+	other := runOK(t, []string{"root"}, "")
+	inter := runOK(t, []string{"intermediate", "--days", "30"}, root)
+	chain := certOnly(t, root) + certOnly(t, inter)
+	if out := runOK(t, []string{"verify"}, chain); strings.TrimSpace(out) != `{"verified":true}` {
+		t.Fatalf("verify printed %q", out)
+	}
+	for name, tc := range map[string]struct{ in, want string }{
+		"another root":    {certOnly(t, other) + certOnly(t, inter), "did not sign"},
+		"reversed":        {certOnly(t, inter) + certOnly(t, root), "did not sign"},
+		"one certificate": {certOnly(t, root), "exactly two"},
+		"three":           {chain + certOnly(t, root), "exactly two"},
+		"a bundle":        {inter + certOnly(t, root), "CERTIFICATE blocks only"},
+		"empty":           {"", "exactly two"},
+	} {
+		if msg := runFail(t, []string{"verify"}, tc.in); !strings.Contains(msg, tc.want) {
+			t.Errorf("%s: error %q, want %q", name, msg, tc.want)
+		}
+	}
+	late := func() time.Time { return testNow.AddDate(2, 0, 0) }
+	var out bytes.Buffer
+	if code := execute([]string{"verify"}, strings.NewReader(chain), &out, late); code == 0 || !strings.Contains(out.String(), "not valid now") {
+		t.Fatalf("an expired certificate: exit %d, %s", code, out.String())
+	}
+}

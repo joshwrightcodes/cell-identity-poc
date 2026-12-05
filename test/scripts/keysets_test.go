@@ -111,7 +111,7 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 			for _, k := range h.Set.Keys {
 				ids = append(ids, k.ID)
 			}
-			v.Classes[class] = mgmtapi.KeysetView{Version: bundle.Version{Epoch: h.Set.Version.Epoch, Counter: h.Set.Version.Counter}, Envelope: h.Envelope, Keys: ids, Acked: []string{}, Unacked: []string{}}
+			v.Classes[class] = mgmtapi.KeysetView{Version: bundle.Version{Epoch: h.Set.Version.Epoch, Counter: h.Set.Version.Counter}, Envelope: h.Envelope, Keys: ids, Acked: []string{}, Unacked: unackedOf(dir, class)}
 			if p, err := os.ReadFile(filepath.Join(dir, "pending-"+class+".env")); err == nil {
 				if v.Pending == nil {
 					v.Pending = map[string]json.RawMessage{}
@@ -175,6 +175,7 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		b, _ := json.Marshal(mgmtapi.MarksView{Behind: behind, Marks: marks})
 		var m map[string]any
 		_ = json.Unmarshal(b, &m)
+		m["signed"] = map[string]any{"epoch": max(1, ksNumber(dir, "epoch")), "counter": 1}
 		o, _ := json.Marshal(m)
 		fmt.Fprintf(out, "%s\n", o)
 		return 0
@@ -184,6 +185,14 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 	case "keysets get":
 		n := ksNumber(dir, "gets") + 1
 		ksSetNumber(dir, "gets", n)
+		if left := ksNumber(dir, "ack-gets"); left > 0 {
+			ksSetNumber(dir, "ack-gets", left-1)
+			if left == 1 {
+				for _, class := range ksClasses {
+					_ = os.Remove(filepath.Join(dir, "unacked-"+class+".txt"))
+				}
+			}
+		}
 		if swap, err := os.ReadFile(filepath.Join(dir, "swap-pending.env")); err == nil && n >= 2 {
 			put("pending-", keyset.ClassMgmtKeys, swap)
 		}
@@ -266,6 +275,9 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		if !ok || next.Version.Counter != cur.Set.Version.Counter+1 || next.PreviousSHA256 != cur.PayloadSHA256 {
 			return fakeKeysetsFail(out, "keyset_invalid version")
 		}
+		if names := unackedOf(dir, next.Class); len(names) > 0 && !slices.Contains(args[4:], "--emergency") {
+			return fakeKeysetsFail(out, "not_acknowledged "+strings.Join(names, ","))
+		}
 		env, err := keyset.Sign(next, "mgmtd", mgmtKey)
 		if err != nil {
 			return fakeKeysetsFail(out, "keyset_invalid shape")
@@ -315,10 +327,22 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		if _, changed, err := keyset.Adopt(&cur, merged, recoveryEnv, trust(), mode); err == nil && changed {
 			put("held-", class, merged)
 			_ = os.Remove(filepath.Join(dir, "pending-"+class+".env"))
+			fakeAdopted(dir, class, merged)
 		} else {
 			put("pending-", class, merged)
 		}
 		return view()
+	case "rotate-key --stage", "rotate-key --commit", "rotate-key --emergency", "rotate-key":
+		return fakeRotateKey(dir, out, args[1:], held, mgmtKey, put)
+	case "configmap next", "configmap spec", "configmap":
+		if len(args) == 2 && args[1] == "next" {
+			if b, err := os.ReadFile(filepath.Join(dir, "next-key")); err == nil {
+				fmt.Fprint(out, base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(b).Public().(ed25519.PublicKey)))
+			}
+			return 0
+		}
+		fmt.Fprint(out, base64.StdEncoding.EncodeToString(mgmtKey.Public().(ed25519.PublicKey)))
+		return 0
 	case "epoch get":
 		return epochView()
 	case "epoch propose":
@@ -854,7 +878,7 @@ func TestScriptsKeepSeedsInPipes(t *testing.T) {
 	rootLine := regexp.MustCompile(`^\s*bash -c "\$POC_SECRET_READ_CMD" _ "\$root_name" \| pem_to_b64 >"\$WORK/roots.b64" \|\| fail "the read of the remote key \$root_name failed"$`)
 	settingsLine := regexp.MustCompile(`^\s*(load_local_settings|need_settings) |^\s*for name in`)
 	seedVerb := regexp.MustCompile(`keysetctl\s+--\s+(sign|pop|genesis|pub|keygen)\b`)
-	for _, f := range []string{"keysets.sh", "epoch.sh", "mgmt-resume.sh", "keysets-lib.sh", "recovery-seed.sh", "approvers.sh", "approve.sh", "script-lib.sh", "approver-lib.sh"} {
+	for _, f := range []string{"keysets.sh", "epoch.sh", "mgmt-resume.sh", "keysets-lib.sh", "recovery-seed.sh", "approvers.sh", "approve.sh", "script-lib.sh", "approver-lib.sh", "rotation-lib.sh"} {
 		b, err := os.ReadFile(filepath.Join("../../scripts", f))
 		if err != nil {
 			t.Fatal(err)

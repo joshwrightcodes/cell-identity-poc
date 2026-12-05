@@ -22,6 +22,25 @@
 #   8. The script waits until celld of each cluster has finished its rollout. Then cell:verify runs for management and for dev-cp.
 # Between the commit and the second cell pass, cell:verify of each cell fails, because mgmt-op-key holds an old key that is neither
 # the live key nor a staged key. CELL=<cell> mise run cell:up repairs that.
+# When mgmtd holds a mgmt-keys key set, the cells take the new key through the key set, so no step runs a cell pass and cell:verify has
+# no step. The steps then run in this order, and the commands that a person runs are the ones in the error line:
+#   1. stage:   as above. mgmtd also proposes the planned set that holds the old and the new key. The script waits for next.pub, runs the
+#               two syncs of step 2, and then each of two platform approvers signs the set (mise run keysets -- approve --as <id>), which
+#               makes mgmtd adopt it. The approvers are --approvers a,b, or POC_ROTATE_APPROVERS in .envrc.local. --yes passes --yes to
+#               each approve, which skips the question on the terminal. The script checks that the pending set holds exactly the old and
+#               the new key before it asks for a signature.
+#   2. acks:    the script waits until each cell acknowledged that set (mise run keysets -- show). mgmtd refuses the commit before that.
+#   3. commit, publish, sync and planes as above. The commit makes mgmtd propose the retire set with the new key alone, signed by the
+#      new key. The planes step renders the new key into envd, the cell controller, the cell gateway and the link components.
+#   4. retire:  the two approvers sign the retire set, and the script waits until each cell acknowledged it. The old key then signs
+#               nothing that a cell accepts.
+# With --emergency and a held set, mgmtd stages a new key and proposes the quorum set that holds it alone. The script checks that
+# set, and three recovery signers (POC_RECOVERY_SIGNERS) sign exactly the payload that it checked, each in its own seed pipe. mgmtd
+# switches the key when it adopts the set. The script waits for no acknowledgement, and a cell in an island applies the set before its
+# first claim when it reconnects. The steps are emergency, quorum, publish, hostsvc-sync-new and the planes. An answer with no spec.pub
+# is the pending set, not a failure. With a plane that signs nothing (reason signing_key_not_in_set) the script stops and names
+# mise run mgmt:resume.
+# --step stage|commit|planes|retire runs one step when a set is held, and --step cells is refused then.
 # --emergency makes a new key at once and skips the stage and the first cell pass: rotate-key --emergency, the wait, the sync, the
 # planes, the cell pass and the verify. A staged key moves aside, and the sync removes next.pub from the host service. A cell that refuses an operation meanwhile keeps it queued until the cell
 # rolls.
@@ -38,6 +57,11 @@
 # MGMT_ROTATE_KEY_WAIT bounds each wait in seconds (default 180). Only public key material leaves mgmtd.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
+source "$ROOT/scripts/recovery-seed.sh"
+source "$ROOT/scripts/keysets-lib.sh"
+source "$ROOT/scripts/rotation-lib.sh"
+
+fail() { json_fail mgmt-rotate-key "$@"; }
 
 wait_seconds="${MGMT_ROTATE_KEY_WAIT:-180}"
 [[ "$wait_seconds" =~ ^[0-9]+$ ]] || die "MGMT_ROTATE_KEY_WAIT takes a number of seconds"
@@ -45,6 +69,17 @@ wait_seconds="${MGMT_ROTATE_KEY_WAIT:-180}"
 mode=default
 one_step=""
 force=0
+yes=0
+approvers_arg=""
+rest=()
+while (($#)); do
+  case "$1" in
+    --yes) yes=1; shift ;;
+    --approvers) approvers_arg="${2:-}"; [[ -n "$approvers_arg" ]] || die "--approvers takes two approver IDs, as a comma list"; shift 2 ;;
+    *) rest+=("$1"); shift ;;
+  esac
+done
+set -- ${rest[@]+"${rest[@]}"}
 args=("$@")
 if ((${#args[@]} > 0)) && [[ "${args[${#args[@]}-1]}" == --force ]]; then
   force=1
@@ -63,10 +98,10 @@ case "${1:-}" in
   --step)
     mode=step
     one_step="${2:-}"
-    case "$one_step" in stage | cells | commit | planes) ;; *) die "--step takes stage, cells, commit or planes" ;; esac
+    case "$one_step" in stage | cells | commit | planes | retire) ;; *) die "--step takes stage, cells, commit, planes or retire" ;; esac
     (($# == 2)) || die "--step takes one name"
     ;;
-  *) die "usage: mgmt-rotate-key.sh [--emergency | --step stage|cells|commit|planes] [--force]" ;;
+  *) die "usage: mgmt-rotate-key.sh [--emergency | --step stage|cells|commit|planes|retire] [--force] [--yes] [--approvers a,b]" ;;
 esac
 cd "$ROOT"
 started=$SECONDS
@@ -88,17 +123,53 @@ fi
 
 fingerprint() { printf '%s' "$1" | base64 -d | shasum -a 256 | cut -d' ' -f1; }
 
-# The live cells run celld, so each needs both cell passes. A cell that does not exist gets no pass, and its next cell:up pins the live key.
-live="$(live_cells)" || json_fail mgmt-rotate-key "kind does not answer, so the live cells are unknown"
+# A plane that holds a mgmt-keys set gives the key to the cells through the set, and the run has no cell pass.
+set_mode=0
+keysets_view || json_fail mgmt-rotate-key "mgmtd did not answer the read of its key sets, so the run cannot tell how the cells take the key. Run: mise run harness:status"
+if [[ -n "$(printf '%s' "$VIEW" | jq -r '.classes["mgmt-keys"].envelope // empty | tostring')" ]]; then set_mode=1; fi
 cells=()
-while IFS= read -r c; do
-  [[ -z "$c" ]] || cells+=("$c")
-done <<<"$live"
+if ((set_mode)); then
+  [[ "$mode" != step || "$one_step" != cells ]] \
+    || json_fail mgmt-rotate-key "mgmtd holds a mgmt-keys set, so the cells take the key through the set and no cell pass exists. Run: mise run mgmt -- rotate-signing-key"
+else
+  [[ "$mode" != step || "$one_step" != retire ]] \
+    || json_fail mgmt-rotate-key "mgmtd holds no mgmt-keys set, so no retire step exists. Run: mise run mgmt -- rotate-signing-key"
+  # The live cells run celld, so each needs both cell passes. A cell that does not exist gets no pass, and its next cell:up pins the live key.
+  live="$(live_cells)" || json_fail mgmt-rotate-key "kind does not answer, so the live cells are unknown"
+  while IFS= read -r c; do
+    [[ -z "$c" ]] || cells+=("$c")
+  done <<<"$live"
+fi
+approvers=()
+need_approvers() {
+  local list="${approvers_arg:-${POC_ROTATE_APPROVERS:-}}" id
+  if [[ -z "$list" ]]; then
+    load_local_settings POC_ROTATE_APPROVERS
+    list="${POC_ROTATE_APPROVERS:-}"
+  fi
+  [[ -n "$list" ]] || fail "a planned rotation needs two platform approvers. Give --approvers <id>,<id>, or set POC_ROTATE_APPROVERS in .envrc.local"
+  [[ "$list" =~ ^[^,]+,[^,]+$ ]] || fail "the approvers are exactly two IDs as a comma list"
+  IFS=, read -ra approvers < <(printf '%s\n' "$list")
+  [[ "${approvers[0]}" != "${approvers[1]}" ]] || fail "the two approvers must differ"
+  for id in "${approvers[@]}"; do
+    id_valid "$id" || fail "the approver '$id' is not a valid ID"
+    grep -q "^APPROVER_$(printf '%s' "$id" | tr 'a-z-' 'A-Z_')_NAME=" "$BUILD_ROOT/approvers/keys.env" 2>/dev/null \
+      || fail "build/approvers/keys.env holds no key of $id. Check it with: mise run approver:check-key"
+  done
+}
+if ((set_mode)); then
+  make_work
+  if [[ "$mode" == default || ( "$mode" == step && ( "$one_step" == stage || "$one_step" == retire ) ) ]]; then need_approvers; fi
+  if [[ "$mode" == emergency ]]; then
+    need_settings POC_SECRET_READ_CMD
+    pick_signers
+  fi
+fi
 
 before="$(mise run mgmt -- pubkey)" || json_fail mgmt-rotate-key "could not read the current public key of mgmtd"
 old_pub="$(jq -er '."spec.pub"' <<<"$before")" || json_fail mgmt-rotate-key "mgmtd ctl pubkey printed no spec.pub: $before"
 old_fp="$(fingerprint "$old_pub")"
-new_pub="" new_fp="" next_pub="" epoch=0 rotated_flag=false STEP_REASON=""
+new_pub="" new_fp="" next_pub="" epoch=0 rotated_flag=false STEP_REASON="" PENDING_VERSION=""
 
 # The steps of the run: a name, the command that a person runs by hand, and the function that runs it.
 names=() cmds=() funcs=()
@@ -144,6 +215,52 @@ wait_cmd() {
   printf 'mise x -- kubectl --context kind-management -n mgmt-system get configmap mgmt-signing-pub -o jsonpath={.data.%s}' "$1"
 }
 
+# add_approvals <staged|retire> adds the two approver signatures of the pending set and the wait for the acknowledgements.
+add_approvals() {
+  local id
+  for id in "${approvers[@]}"; do add "approve-$1-$id" "mise run keysets -- approve --as $id" "do_approve $id $1"; done
+  add "acks-$1" "mise run keysets -- show" "wait_set_acks $1"
+}
+
+if ((set_mode)); then
+  case "$mode" in
+    default)
+      add stage "mise run mgmt -- rotate-key --stage" do_stage
+      add next-published "$(wait_cmd 'next\.pub')" wait_next
+      add_staged_sync
+      add_approvals staged
+      add commit "mise run mgmt -- rotate-key --commit" "do_rotate --commit"
+      add publish "$(wait_cmd 'spec\.pub')" wait_new
+      add hostsvc-sync-new "mise run hostsvc:serve -- sync" hostsvc_sync
+      add_planes
+      add_approvals retire
+      ;;
+    emergency)
+      add emergency "mise run mgmt -- rotate-signing-key --emergency" do_emergency_set
+      add quorum "mise run keysets -- show" do_quorum
+      add publish "$(wait_cmd 'spec\.pub')" wait_new
+      add hostsvc-sync-new "mise run hostsvc:serve -- sync" hostsvc_sync
+      add_planes
+      ;;
+    step)
+      case "$one_step" in
+        stage)
+          add stage "mise run mgmt -- rotate-key --stage" do_stage
+          add next-published "$(wait_cmd 'next\.pub')" wait_next
+          add_staged_sync
+          add_approvals staged
+          ;;
+        commit)
+          add commit "mise run mgmt -- rotate-key --commit" "do_rotate --commit"
+          add publish "$(wait_cmd 'spec\.pub')" wait_new
+          add hostsvc-sync-new "mise run hostsvc:serve -- sync" hostsvc_sync
+          ;;
+        planes) add_planes ;;
+        retire) add_approvals retire ;;
+      esac
+      ;;
+  esac
+else
 case "$mode" in
   default)
     add stage "mise run mgmt -- rotate-key --stage" do_stage
@@ -184,6 +301,7 @@ case "$mode" in
     esac
     ;;
 esac
+fi
 
 # stop <index> <reason> reports a failure: the commands that are left as text on standard error, and one JSON error line on standard
 # output with the failed step and the fingerprints. It exits with status 1.
@@ -269,6 +387,87 @@ do_rotate() {
   log "mgmtd signs with a new key at epoch $epoch"
 }
 
+# check_pending <staged|retire> checks the pending mgmt-keys set before a person signs it, and sets PENDING_VERSION. A staged set holds
+# exactly the old and the staged key. A retire set holds exactly the key that signs now. Each links to the held set. The checks stop a
+# set that mgmtd did not propose in this run from getting a signature.
+check_pending() {
+  local pend want got held_sha prev
+  keysets_view || { STEP_REASON="mgmtd did not answer the read of its key sets. Run: mise run harness:status"; return 1; }
+  pend="$(printf '%s' "$VIEW" | jq -c '.pending["mgmt-keys"] // empty')"
+  [[ -n "$pend" ]] || { STEP_REASON="mgmtd holds no pending mgmt-keys set"; return 1; }
+  if [[ "$1" == staged ]]; then
+    [[ -n "$next_pub" ]] || { STEP_REASON="no staged key is known, so the pending set cannot be checked"; return 1; }
+    want="$(printf '%s\n%s\n' "$old_pub" "$next_pub" | sort)"
+  else
+    want="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || { STEP_REASON="could not read the current public key of mgmtd"; return 1; }
+  fi
+  got="$(printf '%s' "$pend" | jq -r '.payload | @base64d | fromjson | .keys[].data' | sort)"
+  [[ "$got" == "$(printf '%s\n' "$want" | sort)" ]] \
+    || { STEP_REASON="the pending mgmt-keys set does not hold the keys of this step, so nothing was signed. Look at: mise run keysets -- show"; return 1; }
+  held_sha="$(printf '%s' "$VIEW" | jq -j '.classes["mgmt-keys"].envelope.payload | @base64d' | shasum -a 256 | cut -d' ' -f1)"
+  prev="$(printf '%s' "$pend" | jq -r '.payload | @base64d | fromjson | .previousSHA256')"
+  [[ "$prev" == "$held_sha" ]] || { STEP_REASON="the pending mgmt-keys set does not link to the held set, so nothing was signed"; return 1; }
+  [[ "$(printf '%s' "$VIEW" | jq -r '.quorumOnly["mgmt-keys"] // false')" != true ]] \
+    || { STEP_REASON="the pending mgmt-keys set needs the recovery quorum, and an approver signature counts for nothing"; return 1; }
+  PENDING_VERSION="$(printf '%s' "$pend" | jq -r '.payload | @base64d | fromjson | .version | "\(.epoch).\(.counter)"')"
+}
+
+# do_approve <approver> <staged|retire> signs the pending set as one approver, through keys of the approver only.
+do_approve() {
+  local flags=()
+  check_pending "$2" || return 1
+  if ((yes)); then flags+=(--yes); fi
+  mise run keysets -- approve --as "$1" ${flags[@]+"${flags[@]}"} >&2 || { STEP_REASON="the approval of $1 failed. Look at: mise run keysets -- show"; return 1; }
+}
+
+# wait_set_acks <staged|retire> waits until mgmtd adopted the set that the approvers signed, and each cell acknowledged it.
+wait_set_acks() {
+  [[ -n "$PENDING_VERSION" ]] || { STEP_REASON="no set version is known, so the wait has nothing to wait for"; return 1; }
+  WAIT_REASON=""
+  wait_acks mgmt-keys "$PENDING_VERSION" "$wait_seconds" || { STEP_REASON="the cells did not acknowledge the $1 mgmt-keys set $PENDING_VERSION: $WAIT_REASON"; return 1; }
+  log "each cell acknowledged the $1 mgmt-keys set $PENDING_VERSION"
+}
+
+# do_emergency_set stages a new key and has mgmtd propose the quorum set that holds it alone. The answer has next.pub and no spec.pub,
+# because the key switches when mgmtd adopts the set.
+do_emergency_set() {
+  local out
+  if ! out="$(mise run mgmt -- rotate-key --emergency)"; then
+    case "$(error_of "$out")" in
+      *signing_key_not_in_set*) STEP_REASON="the held mgmt-keys set does not hold the signing key of mgmtd, so mgmtd signs nothing. Run: mise run mgmt:resume" ;;
+      *) STEP_REASON="mgmtd ctl rotate-key --emergency failed: ${out:-no output}" ;;
+    esac
+    return 1
+  fi
+  next_pub="$(jq -er '."next.pub"' <<<"$out")" || { STEP_REASON="mgmtd ctl rotate-key --emergency printed no next.pub: $out"; return 1; }
+  new_pub="$next_pub"
+  new_fp="$(fingerprint "$new_pub")"
+  log "mgmtd proposed the quorum set that holds the new key with the SHA-256 $new_fp"
+}
+
+# do_quorum checks the pending quorum set, then has three recovery signers sign exactly the payload that it checked. mgmtd switches the
+# key when it adopts the set.
+do_quorum() {
+  local pend got held_sha prev now
+  keysets_view || { STEP_REASON="mgmtd did not answer the read of its key sets. Run: mise run harness:status"; return 1; }
+  pend="$(printf '%s' "$VIEW" | jq -c '.pending["mgmt-keys"] // empty')"
+  [[ -n "$pend" ]] || { STEP_REASON="mgmtd holds no pending mgmt-keys set"; return 1; }
+  got="$(printf '%s' "$pend" | jq -r '.payload | @base64d | fromjson | .keys[].data')"
+  [[ "$got" == "$new_pub" ]] || { STEP_REASON="the pending mgmt-keys set does not hold the new key alone, so nothing was signed. Look at: mise run keysets -- show"; return 1; }
+  held_sha="$(printf '%s' "$VIEW" | jq -j '.classes["mgmt-keys"].envelope.payload | @base64d' | shasum -a 256 | cut -d' ' -f1)"
+  prev="$(printf '%s' "$pend" | jq -r '.payload | @base64d | fromjson | .previousSHA256')"
+  [[ "$prev" == "$held_sha" ]] || { STEP_REASON="the pending mgmt-keys set does not link to the held set, so nothing was signed"; return 1; }
+  [[ "$(printf '%s' "$VIEW" | jq -r '.quorumOnly["mgmt-keys"] // false')" == true ]] \
+    || { STEP_REASON="the pending mgmt-keys set is not a quorum set, so nothing was signed"; return 1; }
+  printf '%s' "$pend" | jq -j '.payload | @base64d' >"$WORK/expect-mgmt.json"
+  quorum_sign mgmt-keys "$WORK/expect-mgmt.json"
+  now="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || { STEP_REASON="could not read the public key of mgmtd after the signatures"; return 1; }
+  [[ "$now" == "$new_pub" ]] || { STEP_REASON="mgmtd does not sign with the new key after three signatures. Look at: mise run keysets -- show"; return 1; }
+  epoch="$(mise run mgmt -- status | jq -er '.signed.epoch')" || epoch=0
+  rotated_flag=true
+  log "the quorum adopted the new key at epoch $epoch"
+}
+
 # A run of the commit step alone has no stage step before it: read the staged key, so that the commit can check it. The key must hash
 # to stagedKey of mgmtd, as the cell render requires, or the commit stops before it changes anything.
 if [[ "$mode" == step && "$one_step" == commit ]]; then
@@ -280,7 +479,7 @@ if [[ "$mode" == step && "$one_step" == commit ]]; then
   new_fp="$(fingerprint "$next_pub")"
 fi
 # A run of the cells or the planes step alone changes no key.
-if [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes ) ]]; then
+if [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes || "$one_step" == retire ) ]]; then
   new_fp="$old_fp"
 fi
 
@@ -297,7 +496,7 @@ if [[ "$mode" == step && "$one_step" == stage ]]; then
   stage_epoch="$(mise run mgmt -- status | jq -er '.signed.epoch')" || json_fail mgmt-rotate-key "the key is staged, but the epoch could not be read from mise run mgmt -- status" staged:=true
   jq -nc --arg old "$old_fp" --arg new "$new_fp" --argjson epoch "$stage_epoch" --argjson seconds "$secs" \
     '{rotated: false, staged: true, old_key_sha256: $old, new_key_sha256: $new, epoch: $epoch, seconds: $seconds}'
-elif [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes ) ]]; then
+elif [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes || "$one_step" == retire ) ]]; then
   jq -nc --arg key "$old_fp" --arg step "$one_step" --argjson seconds "$secs" '{rotated: false, step: $step, key_sha256: $key, seconds: $seconds}'
 else
   jq -nc --arg old "$old_fp" --arg new "$new_fp" --argjson epoch "$epoch" --argjson seconds "$secs" \

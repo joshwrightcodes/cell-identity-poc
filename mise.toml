@@ -167,6 +167,11 @@ description = "Owner only, because it reads the root CA key: sign a new intermed
 env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
 run = "scripts/pki-rotate-intermediate.sh"
 
+[tasks."pki:rotate-root"]
+description = "Owner only: add a new dev-cp root CA to the env-roots set with the recovery quorum, check that the cells trust it, sign the intermediate from it, and retire the old root, with --step add|switch|retire and --emergency"
+env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
+run = "scripts/pki-rotate-root.sh"
+
 [tasks.hostsvc]
 description = "Run the host service: up, down or facts (facts --cluster <name>, or facts --registry for the address of the registry mirror), with the arguments after --"
 run = "go run ./cmd/hostsvc"

@@ -3,7 +3,11 @@ package scripts
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"os/exec"
@@ -44,9 +48,15 @@ func pkigen(t *testing.T) string {
 	return pkigenPath
 }
 
-// rotateMise answers "mise run pki -- <args>" with the real pkigen.
+// rotateMise answers "mise run pki -- <args>" with the real pkigen, and "mise run mgmt -- keysets get" with the file keysets-view of
+// the rig directory, or with a view that holds no key set.
 const rotateMise = `#!/usr/bin/env bash
 set -euo pipefail
+if [[ "$*" == "run mgmt -- keysets get" ]]; then
+  echo "mgmt keysets get" >>"$STUB_DIR/mise.log"
+  [[ -f "$STUB_DIR/keysets-view" ]] && cat "$STUB_DIR/keysets-view" || echo '{"classes":{}}'
+  exit 0
+fi
 [[ "$1 $2 $3" == "run pki --" ]] || { echo "unexpected mise call: $*" >&2; exit 2; }
 shift 3
 exec "$STUB_PKIGEN" "$@"
@@ -62,6 +72,7 @@ echo "$*" >>"$STUB_DIR/kubectl.log"
 case " $* " in
   *" config get-contexts "*) echo kind-dev-cp ;;
   *" localauthority x509 show "*)
+    echo "ski-check" >>"$STUB_DIR/order.log"
     ski=old
     if [[ -z "${STUB_OLD_AUTHORITY:-}" ]]; then
       ski="$("$STUB_PKIGEN" info <"$STUB_DIR/written-dev-cp_spire-server_intermediate-cert" | jq -r .subject_key_id)"
@@ -80,7 +91,13 @@ case " $* " in
   *" get externalsecret spire-upstream -o json "*)
     echo "{\"status\":{\"refreshTime\":\"$(date -u -v+5S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+5 seconds' +%Y-%m-%dT%H:%M:%SZ)\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}" ;;
   *" get pods -l app.kubernetes.io/name=spire-server -o jsonpath="*) echo old-uid ;;
-  *" delete pods "*) [[ -z "${STUB_RESTART_FAIL:-}" ]] || exit 1; echo deleted ;;
+  *" delete pods "*)
+    [[ -z "${STUB_RESTART_FAIL:-}" ]] || exit 1
+    case " $* " in
+      *" app.kubernetes.io/name=spire-server "*) echo "server-restart" >>"$STUB_DIR/order.log" ;;
+      *) echo "harness-restart marker=$([[ -e "$STUB_DIR/build/pki/intermediate-rotating" ]] && echo yes || echo no)" >>"$STUB_DIR/order.log" ;;
+    esac
+    echo deleted ;;
   *" get pods -l app.kubernetes.io/name=spire-server -o json "*)
     echo '{"items":[{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
   *" get deployments,statefulsets -l cell.poc.internal/harness=cell-controller -o name "*) echo deployment.apps/cell-controller ;;
@@ -181,12 +198,20 @@ func runRotateWith(t *testing.T, setup func(dir string), env ...string) rotateRe
 		t.Fatal(err)
 	}
 	// dev-cp runs the harness components otel-uplink, cell-controller, envd and cell-gateway, and cell:restart restarts their workloads too.
+	// A rig with the file no-bundles stands for a worktree that never rendered the harness.
+	noBundles := false
+	if _, err := os.Stat(filepath.Join(dir, "no-bundles")); err == nil {
+		noBundles = true
+	}
 	for name, ns := range map[string]string{"otel-uplink": "observability-system", "cell-controller": "cell-controller-system", "envd": "envd-system", "cell-gateway": "gateway-system"} {
 		kind := "Deployment"
 		if name == "cell-gateway" {
 			kind = "StatefulSet"
 		}
 		bundle := filepath.Join(dir, "build", "dev-cp", "bundles", name)
+		if noBundles {
+			continue
+		}
 		if err := os.MkdirAll(bundle, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -380,7 +405,7 @@ func TestRotateIntermediateKeepsRootInPipes(t *testing.T) {
 			t.Errorf("line %d reads the secret manager outside the two certificate reads: %s", i+1, line)
 		}
 		for _, m := range hereString.FindAllStringSubmatch(code, -1) {
-			if m[1] != "trusted" && m[1] != "info" {
+			if m[1] != "trusted" && m[1] != "info" && m[1] != "held" {
 				t.Errorf("line %d has a here-string of $%s: %s", i+1, m[1], line)
 			}
 		}
@@ -478,4 +503,170 @@ func TestRotateIntermediateMarker(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rootCertOf returns the standard base64 DER of the first certificate in the PEM text.
+func rootCertOf(t *testing.T, pemText string) string {
+	t.Helper()
+	i := strings.Index(pemText, "-----BEGIN CERTIFICATE-----")
+	if i < 0 {
+		t.Fatal("no certificate in the PEM text")
+	}
+	b, _ := pem.Decode([]byte(pemText[i:]))
+	return base64.StdEncoding.EncodeToString(b.Bytes)
+}
+
+// viewHolding returns a key set view whose env-roots set holds the given roots (standard base64 DER).
+func viewHolding(t *testing.T, roots ...string) string {
+	t.Helper()
+	var keys []map[string]string
+	for _, r := range roots {
+		keys = append(keys, map[string]string{"id": "x", "kind": "x509", "data": r})
+	}
+	payload, err := json.Marshal(map[string]any{"class": "env-roots", "keys": keys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := json.Marshal(map[string]any{"classes": map[string]any{"env-roots": map[string]any{"envelope": map[string]any{"payload": base64.StdEncoding.EncodeToString(payload)}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(view)
+}
+
+// TestRotateIntermediateRefusesRetiredRoot: the script refuses a root that build/pki/retired-roots.env names, and a root that the held
+// env-roots set lacks, before it reads a root key or writes a remote key. A root in the held set goes through.
+func TestRotateIntermediateRefusesRetiredRoot(t *testing.T) {
+	t.Parallel()
+	otherRoot, err := exec.Command(pkigen(t), "root").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := exec.Command(pkigen(t), "cert")
+	other.Stdin = bytes.NewReader(otherRoot)
+	otherPEM, err := other.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(dir, name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(dir string)
+		ok    bool
+		want  string
+	}{
+		{"root in another set", func(dir string) { put(dir, "keysets-view", viewHolding(t, rootCertOf(t, string(otherPEM)))) }, false, "is not in the env-roots set that mgmtd holds"},
+		{"retired root", func(dir string) {
+			b, _ := os.ReadFile(filepath.Join(dir, "root-cert"))
+			der, _ := base64.StdEncoding.DecodeString(rootCertOf(t, string(b)))
+			sum := sha256.Sum256(der)
+			put(dir, "build/pki/retired-roots.env", "ROOT_SHA256="+hex.EncodeToString(sum[:])+" NOT_AFTER=2027-01-01T00:00:00Z RETIRED_AT=2026-12-01T00:00:00Z\n")
+		}, false, "is retired"},
+		{"root in the held set", func(dir string) {
+			b, _ := os.ReadFile(filepath.Join(dir, "root-cert"))
+			put(dir, "keysets-view", viewHolding(t, rootCertOf(t, string(otherPEM)), rootCertOf(t, string(b))))
+		}, true, "chains to the new intermediate"},
+		{"no set held", func(string) {}, true, "chains to the new intermediate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := runRotateWith(t, tc.setup)
+			if tc.ok != (r.err == nil) || !strings.Contains(r.out, tc.want) {
+				t.Fatalf("rotation error %v, want success %v and %q:\n%s", r.err, tc.ok, tc.want, r.out)
+			}
+			reads, _ := os.ReadFile(filepath.Join(r.dir, "reads.log"))
+			if tc.ok {
+				return
+			}
+			if strings.Contains(string(reads), "/key") {
+				t.Errorf("a refused root still read a key:\n%s", reads)
+			}
+			if _, err := os.Stat(filepath.Join(r.dir, "writes.log")); err == nil {
+				t.Error("a refused root still wrote a remote key")
+			}
+			if _, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating")); err == nil {
+				t.Error("a refused root left the marker")
+			}
+		})
+	}
+}
+
+// TestRotateIntermediateChecksBeforeHarnessRestart: the restart of the SPIRE server comes first, then the check of the active authority,
+// then the removal of the marker, and only then the restart of the harness Deployments. A harness restart that fails exits 1 after the
+// check, names the command, and says that it belongs in the worktree that rendered the harness. An old authority stops the run before
+// any harness restart.
+func TestRotateIntermediateChecksBeforeHarnessRestart(t *testing.T) {
+	t.Parallel()
+	order := func(t *testing.T, r rotateResult) []string {
+		t.Helper()
+		b, _ := os.ReadFile(filepath.Join(r.dir, "order.log"))
+		return strings.Fields(strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", " "))
+	}
+	t.Run("order", func(t *testing.T) {
+		t.Parallel()
+		r := runRotate(t)
+		if r.err != nil {
+			t.Fatalf("rotation failed: %v\n%s", r.err, r.out)
+		}
+		got := order(t, r)
+		if len(got) < 4 || got[0] != "server-restart" || got[1] != "ski-check" {
+			t.Fatalf("order %v, want the server restart, then the check", got)
+		}
+		for _, e := range got[2:] {
+			if e != "harness-restart" && e != "marker=no" && e != "ski-check" {
+				t.Errorf("unexpected entry %q in %v", e, got)
+			}
+			if e == "marker=yes" {
+				t.Errorf("a harness Deployment restarted while the marker existed: %v", got)
+			}
+		}
+		if !strings.Contains(strings.Join(got, " "), "harness-restart marker=no") {
+			t.Errorf("order %v, want a harness restart after the marker went", got)
+		}
+	})
+	t.Run("harness restart fails", func(t *testing.T) {
+		t.Parallel()
+		r := runRotateWith(t, func(dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "no-bundles"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if r.err == nil {
+			t.Fatalf("the rotation succeeded without the bundles:\n%s", r.out)
+		}
+		for _, want := range []string{"chains to the new intermediate", "CELL=dev-cp mise run cell:restart", "worktree that rendered the harness"} {
+			if !strings.Contains(r.out, want) {
+				t.Errorf("output lacks %q:\n%s", want, r.out)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating")); err == nil {
+			t.Error("the marker stays although the check passed")
+		}
+		if got := order(t, r); len(got) != 2 || got[0] != "server-restart" || got[1] != "ski-check" {
+			t.Errorf("order %v, want the server restart and the check only", got)
+		}
+	})
+	t.Run("old authority", func(t *testing.T) {
+		t.Parallel()
+		r := runRotateWith(t, nil, "STUB_OLD_AUTHORITY=1")
+		if r.err == nil || !strings.Contains(r.out, "has the upstream authority 'old'") {
+			t.Fatalf("error %v:\n%s", r.err, r.out)
+		}
+		for _, e := range order(t, r) {
+			if e == "harness-restart" {
+				t.Errorf("a harness Deployment restarted after a failed check")
+			}
+		}
+		if _, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating")); err != nil {
+			t.Error("the marker went although the check failed")
+		}
+	})
 }

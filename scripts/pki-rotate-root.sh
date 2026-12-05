@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# Replace the root CA of the SPIRE server of dev-cp with a new one: mise run pki:rotate-root [-- --step add|switch|retire] [--emergency].
+# The recovery quorum signs each change of the env-roots key set. The script reads no root CA key. It makes the new root in memory,
+# and uses it in the same process.
+#
+#   add     Make a new root and a staged intermediate CA that it signs. The new root feeds four writes in one process: the key and the
+#           certificate of the root at <POC_ROOT_CA_ITEM>/root-<UTC yyyymmddThhmmssZ>, and the key and the certificate of the staged
+#           intermediate at <cluster>/spire-server/next-intermediate-key and next-intermediate-cert. Each write is a branch of one fan-out,
+#           and the exit status of each branch counts. A failure after a write prints the names that exist, so that the owner can delete
+#           them. The script reads nothing back from <POC_ROOT_CA_ITEM>. build/pki/root-next.env then names the new root. Next, the
+#           quorum signs an env-roots set with both roots, and <cluster>/spire-server/root-cert takes both certificates. secrets:connect
+#           syncs the Secret, the SPIRE server restarts, and the script checks that the bundle of the server holds the new root. Last, the
+#           renders of dev-cp and of the management copies run, and the script waits until each cell acknowledges the set.
+#   switch  Check that the staged certificate chains to the new root, before any write. Copy the staged key and then the staged
+#           certificate into intermediate-key and intermediate-cert, with one read and one write for each field. secrets:connect syncs
+#           the Secret, and the script checks it. The SPIRE server restarts. The script then checks that the subject key ID of
+#           .active.upstream_authority_subject_key_id of spire-server localauthority x509 show equals the one of the staged certificate.
+#           A mismatch stops the step with exit status 1 and keeps build/pki/root-next.env, because the disk upstream authority keeps its
+#           cached CA when a reload fails. After the check, build/pki/root-next.env becomes build/pki/root.env, and the harness
+#           Deployments restart. That last restart reads build/dev-cp/bundles, so it belongs in the worktree that rendered the harness.
+#   retire  The quorum signs an env-roots set with the new root alone, and root-cert takes the new certificate alone. The old root goes
+#           into build/pki/retired-roots.env with its end time. The renders run, and the script waits until each cell acknowledges the
+#           set. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its bundle until the root expires.
+#
+# With no --step the script runs the three steps in order. Each step reads the held env-roots set, build/pki/root.env,
+# build/pki/root-next.env and the active authority, and skips what they show as done. A run that stops goes on from its step when it
+# runs again. --emergency makes each proposal an emergency change, which skips the change gate of mgmtd, and skips each wait for
+# acknowledgements. A cell in an island trusts the old root until it reconnects.
+# The script prints one JSON line on standard output: the digests of the old and the new root, the versions of the env-roots set after
+# each step and the seconds of each step. A failure prints one JSON error line with the commands that are left.
+#
+# Settings in .envrc.local, as in .envrc.local.example: POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD, POC_RECOVERY_SIGNERS, POC_ROOT_CA (only
+# while build/pki/root.env is absent) and POC_ROOT_CA_ITEM (default: the item of the active root). PKI_ROOT_DAYS (default 365) and
+# PKI_INTERMEDIATE_DAYS (default 30) set the validity. PKI_ROTATE_CHECK_WAIT (default 120) bounds the checks of the Secret, the
+# bundle and the authority in seconds, and PKI_ROTATE_ACK_WAIT (default 300) the wait for acknowledgements.
+# Root bundles, keys and seeds move only through pipes and fifos. No shell variable, here-string, heredoc, file, trace or log line holds
+# one. The fifos in build/work carry the bytes of the new root between processes and hold none.
+export CELL=dev-cp
+source "$(dirname "$0")/lib.sh"
+source "$ROOT/scripts/recovery-seed.sh"
+source "$ROOT/scripts/keysets-lib.sh"
+source "$ROOT/scripts/rotation-lib.sh"
+cd "$ROOT"
+
+step=all
+emergency=0
+while (($#)); do
+  case "$1" in
+    --step)
+      step="${2:-}"
+      shift 2 || { echo "error: --step takes add, switch or retire" >&2; exit 2; }
+      case "$step" in add | switch | retire) ;; *) echo "error: --step takes add, switch or retire" >&2; exit 2 ;; esac
+      ;;
+    --emergency) emergency=1; shift ;;
+    *) echo "usage: pki-rotate-root.sh [--step add|switch|retire] [--emergency]" >&2; exit 2 ;;
+  esac
+done
+steps=(add switch retire)
+[[ "$step" == all ]] || steps=("$step")
+
+CUR=""
+fail() {
+  local left=() s on=0 extra="" cmds=""
+  if ((emergency)); then extra=" --emergency"; fi
+  for s in "${steps[@]}"; do
+    [[ "$s" != "$CUR" ]] || on=1
+    if ((on)); then left+=("mise run pki:rotate-root -- --step $s$extra"); fi
+  done
+  printf 'error: %s\n' "$*" >&2
+  if ((${#left[@]} > 0)); then
+    printf 'Commands that are left, in order:\n' >&2
+    printf '  %s\n' "${left[@]}" >&2
+    cmds="$(printf '%s\n' "${left[@]}")"
+  fi
+  jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg error "$*" --arg step "$CUR" --arg cmds "$cmds" \
+    '{time: $time, level: "ERROR", msg: "pki-rotate-root failed", error: $error, step: $step, remaining: ($cmds | split("\n") | map(select(length > 0)))}'
+  exit 1
+}
+
+need_settings POC_SECRET_READ_CMD POC_SECRET_WRITE_CMD
+load_local_settings POC_ROOT_CA POC_ROOT_CA_ITEM POC_RECOVERY_SIGNERS
+: "${SPIRE_TRUST_DOMAIN:?}"
+root_days="${PKI_ROOT_DAYS:-365}"
+inter_days="${PKI_INTERMEDIATE_DAYS:-30}"
+check_wait="${PKI_ROTATE_CHECK_WAIT:-120}"
+ack_wait="${PKI_ROTATE_ACK_WAIT:-300}"
+for n in "$root_days" "$inter_days" "$check_wait" "$ack_wait"; do
+  [[ "$n" =~ ^[1-9][0-9]*$ ]] || fail "PKI_ROOT_DAYS, PKI_INTERMEDIATE_DAYS, PKI_ROTATE_CHECK_WAIT and PKI_ROTATE_ACK_WAIT take whole numbers above 0"
+done
+
+pki_dir="$BUILD_ROOT/pki"
+root_env="$pki_dir/root.env"
+next_env="$pki_dir/root-next.env"
+retired_env="$pki_dir/retired-roots.env"
+marker="$pki_dir/intermediate-rotating"
+legacy_marker="$BUILD_ROOT/gate/m15-intermediate-rotated"
+trusted_name="$(secret_name "$CELL_NAME" spire-server root-cert)"
+inter_key_name="$(secret_name "$CELL_NAME" spire-server intermediate-key)"
+inter_cert_name="$(secret_name "$CELL_NAME" spire-server intermediate-cert)"
+next_key_name="$(secret_name "$CELL_NAME" spire-server next-intermediate-key)"
+next_cert_name="$(secret_name "$CELL_NAME" spire-server next-intermediate-cert)"
+
+pki() { (cd "$ROOT" && mise run pki -- "$@"); }
+read_secret() { bash -c "$POC_SECRET_READ_CMD" _ "$1"; }
+propose_flags=()
+if ((emergency)); then propose_flags=(--emergency); fi
+SECS=() VERSIONS=() SKIPPED=()
+OLD_SHA="" NEW_SHA=""
+
+# state prints fresh, staged or switched: nothing is under way, a new root is staged and not switched, or the switch ran and the old
+# root is not retired.
+state() {
+  local old
+  [[ ! -f "$next_env" ]] || { echo staged; return; }
+  old="$(env_field "$root_env" OLD_ROOT_SHA256)"
+  if [[ -n "$old" ]] && ! retired_root "$old"; then echo switched; else echo fresh; fi
+}
+
+# load_view reads the key sets of mgmtd into VIEW and checks that it holds an env-roots set.
+load_view() {
+  keysets_view || fail "mgmtd did not answer. Run: mise run harness:status"
+  [[ -n "$(held_roots "$VIEW")" ]] || fail "mgmtd holds no env-roots set. Make the key sets with: mise run keysets -- init"
+}
+
+# held_has <base64 DER> succeeds when the held env-roots set holds the root.
+held_has() {
+  local roots
+  roots="$(held_roots "$VIEW")"
+  grep -qxF "$1" <<<"$roots"
+}
+
+# find_held <hex SHA-256> prints the base64 DER of the held root with that digest, or nothing.
+find_held() {
+  local r
+  while IFS= read -r r; do
+    if [[ -n "$r" && "$(der_sha256 "$r")" == "$1" ]]; then printf '%s\n' "$r"; fi
+  done < <(held_roots "$VIEW")
+}
+
+# write_roots_cert <base64 DER>... writes the certificates as PEM text to root-cert, and fails when the write fails.
+write_roots_cert() {
+  local b
+  { for b in "$@"; do b64_to_pem "$b"; done; } | bash -c "$POC_SECRET_WRITE_CMD" _ "$trusted_name" \
+    || fail "POC_SECRET_WRITE_CMD failed for $trusted_name. Run the step again"
+}
+
+# sync_root_cert <base64 DER>... makes root-cert hold exactly the roots, and does nothing when it holds them already.
+sync_root_cert() {
+  local have want
+  have="$(read_secret "$trusted_name" | pem_bodies | sort)" || fail "POC_SECRET_READ_CMD failed for $trusted_name"
+  want="$(printf '%s\n' "$@" | sort)"
+  if [[ "$have" == "$want" ]]; then
+    log "$trusted_name holds the roots already"
+    return 0
+  fi
+  write_roots_cert "$@"
+  log "wrote $# certificates to $trusted_name"
+}
+
+# check_secret <key of Secret spire-upstream> <expected sorted base64 bodies> waits until the Secret holds exactly them.
+check_secret() {
+  local key="$1" want="$2" end=$((SECONDS + check_wait)) got
+  until got="$(k -n spire-system get secret spire-upstream -o "jsonpath={.data.$key}" 2>/dev/null | base64 -d | pem_bodies | sort)" && [[ "$got" == "$want" ]]; do
+    ((SECONDS < end)) || fail "Secret spire-system/spire-upstream does not hold the new $key, so the restart would keep the old one. Run: CELL=$CELL_NAME mise run secrets:connect"
+    sleep "${ROTATE_POLL:-3}"
+  done
+  log "Secret spire-system/spire-upstream holds the new $key"
+}
+
+server() {
+  k -n spire-system exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server "$@" -socketPath /run/spire/sockets/api.sock
+}
+
+restart_server() {
+  RESTART_SCOPE=server "$ROOT/scripts/restart.sh" || fail "the restart of the SPIRE server failed. Run: CELL=$CELL_NAME mise run cell:restart"
+}
+
+# renders gives the new roots to the dev-cp renders and to the management copies.
+renders() {
+  CELL=dev-cp mise run cell:up >&2 || fail "CELL=dev-cp mise run cell:up failed. Run it, then run the step again"
+  CELL=management mise run cell:link >&2 || fail "CELL=management mise run cell:link failed. Run it, then run the step again"
+}
+
+# await_acks <epoch.counter> waits for the cells to acknowledge the env-roots set, unless the run is an emergency.
+await_acks() {
+  if ((emergency)); then
+    log "emergency run: no wait for acknowledgements. A cell in an island trusts the old root until it reconnects"
+    return 0
+  fi
+  WAIT_REASON=""
+  wait_acks env-roots "$1" "$ack_wait" || fail "the cells did not acknowledge the env-roots set $1: $WAIT_REASON. Look at: mise run keysets -- show"
+  log "each cell acknowledged the env-roots set $1"
+}
+
+# propose_roots <change file> proposes the change, and has the quorum sign it. It leaves the adopted set in VIEW.
+propose_roots() {
+  local answer
+  answer="$(mise run mgmt -- keysets propose --class env-roots ${propose_flags[@]+"${propose_flags[@]}"} <"$1")" \
+    || fail "mgmtd refused the env-roots proposal: $(error_of "$answer")"
+  quorum_sign env-roots "$1"
+}
+
+# build_change <--add b64 | --remove id> builds the next env-roots set from the held one into $WORK/change.json.
+build_change() {
+  printf '%s' "$VIEW" | jq -c '.classes["env-roots"].envelope' >"$WORK/held.env" || fail "mgmtd holds no env-roots envelope"
+  mise run keysetctl -- build --class env-roots --from "$WORK/held.env" "$@" >"$WORK/change.json" || fail "keysetctl could not build the env-roots change"
+}
+
+# key_id_of <base64 DER> prints the ID of the root in the held set.
+key_id_of() {
+  printf '%s' "$VIEW" | jq -r --arg d "$1" '.classes["env-roots"].envelope.payload | @base64d | fromjson | .keys[] | select(.data == $d) | .id'
+}
+
+write_env() {
+  mkdir -p "$pki_dir" || fail "could not create $pki_dir"
+  printf '%s\n' "${@:2}" >"$1.new" && mv "$1.new" "$1" || fail "could not write $1"
+}
+
+# create_root makes the new root and the staged intermediate in one fan-out. The root bundle goes from pkigen through tee into fifos, and
+# each branch reads one fifo. The branches are the four writes, and the exit status of each one is checked. It sets NEW_B64 and
+# NEXT_SKI, and leaves the public certificates in $WORK.
+create_root() {
+  local stamp item section d="$WORK/fan" b pid
+  local pids=() ok=() bad=() written=()
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  item="${POC_ROOT_CA_ITEM:-}"
+  if [[ -z "$item" ]]; then
+    item="$(pki_active_root)" || fail "no active root CA. Set POC_ROOT_CA or POC_ROOT_CA_ITEM in .envrc.local"
+    item="${item%%/*}"
+  fi
+  section="root-$stamp"
+  NEW_ROOT_CA="$item/$section"
+  local root_key_name root_cert_name
+  root_key_name="$(secret_name "$item" "$section" key)"
+  root_cert_name="$(secret_name "$item" "$section" cert)"
+  local targets=("$root_key_name" "$root_cert_name" "$next_key_name" "$next_cert_name")
+  mkdir "$d" && mkfifo "$d/rk" "$d/rc" "$d/ri" "$d/ik" "$d/ic" || fail "could not make the fifos in $WORK"
+  ( set -o pipefail; pki key <"$d/rk" | bash -c "$POC_SECRET_WRITE_CMD" _ "$root_key_name" ) & pids+=($!)
+  ( set -o pipefail; pki cert <"$d/rc" | tee "$WORK/root.crt" | bash -c "$POC_SECRET_WRITE_CMD" _ "$root_cert_name" ) & pids+=($!)
+  ( set -o pipefail; pki key <"$d/ik" | bash -c "$POC_SECRET_WRITE_CMD" _ "$next_key_name" ) & pids+=($!)
+  ( set -o pipefail; pki cert <"$d/ic" | tee "$WORK/next.crt" | bash -c "$POC_SECRET_WRITE_CMD" _ "$next_cert_name" ) & pids+=($!)
+  ( set -o pipefail; pki intermediate --trust-domain "$SPIRE_TRUST_DOMAIN" --days "$inter_days" <"$d/ri" | tee "$d/ik" >"$d/ic" ) & pids+=($!)
+  local gen=0
+  pki root --trust-domain "$SPIRE_TRUST_DOMAIN" --days "$root_days" | tee "$d/rk" "$d/rc" >"$d/ri" || gen=$?
+  local i=0
+  for pid in "${pids[@]}"; do
+    if wait "$pid"; then ok+=("$i"); else bad+=("$i"); fi
+    i=$((i + 1))
+  done
+  for b in "${ok[@]+"${ok[@]}"}"; do
+    if ((b < 4)); then written+=("${targets[b]}"); fi
+  done
+  if ((gen != 0 || ${#bad[@]} > 0)); then
+    local msg="the fan-out of the new root failed (pkigen exit $gen, failed branches: ${bad[*]:-none})."
+    if ((${#written[@]} > 0)); then
+      msg="$msg These remote keys hold a value, and the owner can delete them: ${written[*]}. Another name of the four can hold a partial value."
+    fi
+    fail "$msg Run the step again. It makes a new root"
+  fi
+  [[ -s "$WORK/root.crt" && -s "$WORK/next.crt" ]] || fail "the fan-out made no certificate"
+  NEW_B64="$(pem_bodies <"$WORK/root.crt")"
+  NEXT_SKI="$(pki info <"$WORK/next.crt" | jq -r '.subject_key_id')" || fail "pkigen could not read the staged certificate"
+  { cat "$WORK/root.crt" "$WORK/next.crt"; } | pki verify >/dev/null || fail "the staged intermediate does not chain to the new root. The new names above hold a value, and the owner can delete them"
+  NEW_SHA="$(der_sha256 "$NEW_B64")"
+  log "wrote the new root to $root_key_name and $root_cert_name, and a staged intermediate with subject key ID $NEXT_SKI to $next_key_name and $next_cert_name"
+}
+
+step_add() {
+  local st old_b64 old_not_after
+  st="$(state)"
+  if [[ "$st" == switched ]]; then SKIPPED+=(add); log "the root is switched already, so the step add is done"; return 0; fi
+  load_view
+  if [[ "$st" == fresh ]]; then
+    local roots
+    roots="$(held_roots "$VIEW")"
+    [[ "$(printf '%s\n' "$roots" | wc -l | tr -d ' ')" == 1 ]] \
+      || fail "the env-roots set holds more than one root, and no root is staged. Retire the extra root, or restore build/pki/root-next.env"
+    old_b64="$roots"
+    OLD_SHA="$(der_sha256 "$old_b64")"
+    if [[ -f "$root_env" ]]; then
+      [[ "$(env_field "$root_env" ROOT_SHA256)" == "$OLD_SHA" ]] \
+        || fail "build/pki/root.env names a root other than the one that the env-roots set holds. Check build/pki/root.env"
+    fi
+    old_not_after="$(b64_to_pem "$old_b64" | pki info | jq -r '.not_after')" || fail "pkigen could not read the held root"
+    create_root
+    write_env "$next_env" "ROOT_CA=$NEW_ROOT_CA" "ROOT_SHA256=$NEW_SHA" "ROOT_CERT_B64=$NEW_B64" "OLD_ROOT_SHA256=$OLD_SHA" \
+      "OLD_ROOT_NOT_AFTER=$old_not_after" "NEXT_INTERMEDIATE_SKI=$NEXT_SKI"
+  else
+    NEW_B64="$(env_field "$next_env" ROOT_CERT_B64)"
+    NEW_SHA="$(env_field "$next_env" ROOT_SHA256)"
+    OLD_SHA="$(env_field "$next_env" OLD_ROOT_SHA256)"
+    [[ -n "$NEW_B64" && -n "$NEW_SHA" ]] || fail "build/pki/root-next.env is incomplete. Delete it and run the step again, which makes a new root"
+    log "build/pki/root-next.env names the staged root $NEW_SHA, so the step goes on"
+  fi
+  if held_has "$NEW_B64"; then
+    log "the env-roots set holds the new root already"
+  else
+    build_change --add "$NEW_B64"
+    propose_roots "$WORK/change.json"
+    held_has "$NEW_B64" || fail "mgmtd does not hold the new root after the signatures. Look at: mise run keysets -- show"
+  fi
+  VERSIONS+=("add=$(set_version env-roots)")
+  load_roots
+  sync_root_cert "${ROOTS[@]}"
+  "$ROOT/scripts/secrets-connect.sh" || fail "secrets:connect failed. Run: CELL=$CELL_NAME mise run secrets:connect, then run the step again"
+  check_secret root-cert "$(printf '%s\n' "${ROOTS[@]}" | sort)"
+  if bundle_has "$NEW_B64"; then
+    log "the SPIRE server holds the new root in its bundle already, so it does not restart"
+  else
+    restart_server
+    local end=$((SECONDS + check_wait))
+    until bundle_has "$NEW_B64"; do
+      ((SECONDS < end)) || fail "the bundle of the SPIRE server lacks the new root after the restart, and the disk upstream authority keeps its cached CA when a reload fails. Read the server log: mise x -- kubectl --context kind-$CELL_NAME -n spire-system logs spire-server-0 -c spire-server"
+      sleep "${ROTATE_POLL:-3}"
+    done
+    log "the bundle of the SPIRE server holds the new root"
+  fi
+  renders
+  await_acks "$(set_version env-roots)"
+}
+
+# bundle_has <base64 DER> succeeds when the bundle of the SPIRE server holds the root.
+bundle_has() {
+  local bodies
+  bodies="$(server bundle show -format pem 2>/dev/null | pem_bodies)" || return 1
+  grep -qxF "$1" <<<"$bodies"
+}
+
+# load_roots sets ROOTS to the roots of the held set, in order.
+load_roots() {
+  ROOTS=()
+  local r
+  while IFS= read -r r; do
+    if [[ -n "$r" ]]; then ROOTS+=("$r"); fi
+  done < <(held_roots "$VIEW")
+}
+
+# active_ski prints the subject key ID of the upstream authority of the active X.509 authority.
+active_ski() {
+  server localauthority x509 show -output json | jq -r '.active.upstream_authority_subject_key_id // ""'
+}
+
+step_switch() {
+  local st staged staged_ski have end got
+  st="$(state)"
+  if [[ "$st" == switched ]]; then SKIPPED+=(switch); log "the root is switched already"; return 0; fi
+  if [[ "$st" == fresh ]]; then
+    [[ -f "$root_env" ]] || fail "no root is staged. Run: mise run pki:rotate-root -- --step add"
+    SKIPPED+=(switch)
+    log "no root is staged, so there is nothing to switch"
+    return 0
+  fi
+  NEW_B64="$(env_field "$next_env" ROOT_CERT_B64)"
+  NEW_SHA="$(env_field "$next_env" ROOT_SHA256)"
+  OLD_SHA="$(env_field "$next_env" OLD_ROOT_SHA256)"
+  NEXT_SKI="$(env_field "$next_env" NEXT_INTERMEDIATE_SKI)"
+  [[ -n "$NEW_B64" && -n "$NEXT_SKI" ]] || fail "build/pki/root-next.env is incomplete. Delete it, and run: mise run pki:rotate-root -- --step add"
+  staged="$(read_secret "$next_cert_name" | pem_bodies)" || fail "POC_SECRET_READ_CMD failed for $next_cert_name"
+  [[ -n "$staged" ]] || fail "$next_cert_name holds no certificate"
+  [[ "$(printf '%s\n' "$staged" | wc -l | tr -d ' ')" == 1 ]] || fail "$next_cert_name holds more than one certificate"
+  { b64_to_pem "$NEW_B64"; b64_to_pem "$staged"; } | pki verify >/dev/null \
+    || fail "the staged certificate at $next_cert_name does not chain to the new root $NEW_SHA, so nothing was written"
+  staged_ski="$(b64_to_pem "$staged" | pki info | jq -r '.subject_key_id')" || fail "pkigen could not read the staged certificate"
+  [[ "$staged_ski" == "$NEXT_SKI" ]] || fail "the staged certificate at $next_cert_name has the subject key ID $staged_ski, and build/pki/root-next.env names $NEXT_SKI, so nothing was written"
+  if [[ "$(active_ski 2>/dev/null || true)" == "$staged_ski" ]]; then
+    log "the active authority chains to the staged intermediate $staged_ski already, so the copies and the restart are done"
+  else
+    have="$(read_secret "$inter_cert_name" 2>/dev/null | pem_bodies | head -n 1)" || have=""
+    if [[ "$have" == "$staged" ]]; then
+      log "$inter_cert_name holds the staged certificate already"
+    else
+      mkdir -p "$pki_dir"
+      date -u '+%Y-%m-%dT%H:%M:%SZ' >"$marker"
+      read_secret "$next_key_name" | bash -c "$POC_SECRET_WRITE_CMD" _ "$inter_key_name" \
+        || fail "the copy of $next_key_name to $inter_key_name failed. The marker $marker stays. Run the step again"
+      read_secret "$next_cert_name" | bash -c "$POC_SECRET_WRITE_CMD" _ "$inter_cert_name" \
+        || fail "the copy of $next_cert_name to $inter_cert_name failed. The key is new and the certificate is old, and the marker stays. Run the step again"
+      log "copied the staged intermediate to $inter_key_name and $inter_cert_name"
+    fi
+    "$ROOT/scripts/secrets-connect.sh" || fail "secrets:connect failed. Run: CELL=$CELL_NAME mise run secrets:connect, then run the step again"
+    check_secret intermediate-cert "$staged"
+    restart_server
+    end=$((SECONDS + check_wait))
+    until got="$(active_ski 2>/dev/null)" && [[ "$got" == "$staged_ski" ]]; do
+      ((SECONDS < end)) || fail "the active X.509 authority of the SPIRE server has the upstream authority '${got:-unknown}', and the staged intermediate is $staged_ski. build/pki/root-next.env stays. Read the server log: mise x -- kubectl --context kind-$CELL_NAME -n spire-system logs spire-server-0 -c spire-server"
+      sleep "${ROTATE_POLL:-3}"
+    done
+    log "the active X.509 authority of the SPIRE server chains to the new intermediate $staged_ski"
+  fi
+  mv "$next_env" "$root_env" || fail "could not move $next_env to $root_env"
+  rm -f "$marker" "$legacy_marker"
+  RESTART_SCOPE=harness "$ROOT/scripts/restart.sh" \
+    || fail "the root switched and the SPIRE server chains to the new intermediate, but the restart of the harness Deployments failed. Run it in the worktree that rendered the harness, because it reads build/$CELL_NAME/bundles: CELL=$CELL_NAME mise run cell:restart"
+}
+
+step_retire() {
+  local st old_id old_b64 not_after
+  st="$(state)"
+  if [[ "$st" == staged ]]; then fail "a new root is staged and not switched. Run: mise run pki:rotate-root -- --step switch"; fi
+  if [[ "$st" == fresh ]]; then SKIPPED+=(retire); log "no root waits for its retirement"; return 0; fi
+  load_view
+  OLD_SHA="$(env_field "$root_env" OLD_ROOT_SHA256)"
+  NEW_SHA="$(env_field "$root_env" ROOT_SHA256)"
+  not_after="$(env_field "$root_env" OLD_ROOT_NOT_AFTER)"
+  old_b64="$(find_held "$OLD_SHA")"
+  if [[ -n "$old_b64" ]]; then
+    old_id="$(key_id_of "$old_b64")"
+    build_change --remove "$old_id"
+    propose_roots "$WORK/change.json"
+    [[ -z "$(find_held "$OLD_SHA")" ]] \
+      || fail "mgmtd still holds the old root after the signatures. Look at: mise run keysets -- show"
+  else
+    log "the env-roots set holds no old root already"
+  fi
+  VERSIONS+=("retire=$(set_version env-roots)")
+  load_roots
+  sync_root_cert "${ROOTS[@]}"
+  if ! retired_root "$OLD_SHA"; then
+    mkdir -p "$pki_dir"
+    printf 'ROOT_SHA256=%s NOT_AFTER=%s RETIRED_AT=%s\n' "$OLD_SHA" "${not_after:-unknown}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$retired_env"
+  fi
+  renders
+  await_acks "$(set_version env-roots)"
+}
+
+make_work
+if [[ "$step" != switch ]]; then pick_signers; fi
+for s in "${steps[@]}"; do
+  CUR="$s"
+  begun=$SECONDS
+  "step_$s"
+  SECS+=("$s=$((SECONDS - begun))")
+done
+CUR=""
+
+# The old and the new digest come from the files, because a step that was skipped did not set them.
+old_sha="${OLD_SHA:-$(env_field "$root_env" OLD_ROOT_SHA256)}"
+new_sha="${NEW_SHA:-$(env_field "$root_env" ROOT_SHA256)}"
+join_json() { printf '%s\n' "$@" | jq -Rn '[inputs | select(length > 0) | split("=") | {(.[0]): .[1]}] | add // {}'; }
+jq -nc --arg old "$old_sha" --arg new "$new_sha" --argjson versions "$(join_json ${VERSIONS[@]+"${VERSIONS[@]}"})" \
+  --argjson seconds "$(join_json ${SECS[@]+"${SECS[@]}"})" --arg skipped "${SKIPPED[*]:-}" --argjson emergency "$emergency" \
+  '{old_root_sha256: $old, new_root_sha256: $new, env_roots: $versions, seconds: $seconds, skipped: ($skipped | split(" ") | map(select(length > 0))), emergency: ($emergency == 1)}'
