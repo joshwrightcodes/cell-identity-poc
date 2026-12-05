@@ -358,6 +358,16 @@ description = "Break-glass: start the cell gateway with an empty store. Set its 
 env = { CELL = "dev-cp" }
 run = "scripts/gw-reset.sh"
 
+[tasks."gw:restore"]
+description = "Restore the queue store of the cell gateway from a backup on its volume. Argument after --: --from <name>, a name that gw -- backups lists. It sets the replicas to 0, runs a Job that moves queue.db aside and copies the backup in place, sets the replicas to 1, and prints one JSON line. The gateway answers restoring until the next sync of envd"
+env = { CELL = "dev-cp" }
+run = "scripts/gw-restore.sh"
+
+[tasks."mgmt:restore-state"]
+description = "Restore the state of mgmtd from a backup on its volume. Argument after --: --from <name>, a name that mgmt -- backups lists. It sets the replicas to 0, runs a Job that moves state.json aside and copies the backup in place, sets the replicas to 1, and prints one JSON line. Then run mgmt:resume"
+env = { CELL = "management" }
+run = "scripts/mgmt-restore-state.sh"
+
 [tasks."mgmt:rotate-ca"]
 description = "Replace the CA of the SPIRE server in CELL (default management) with a new root: prepare, refresh every peer copy, activate, revoke the old root, refresh again"
 env = { CELL = "{{get_env(name='CELL', default='management')}}" }

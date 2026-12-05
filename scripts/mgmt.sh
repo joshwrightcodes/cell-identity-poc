@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Run mgmtd ctl in the pod mgmtd-0 of management: mise run mgmt -- status|records|pubkey|keys|keycheck|revoke|unrevoke|restore|rotate-key|keysets|epoch|backup|backups.
+# The commands backup and backups copy state.json to state.json.backup-<UTC time> on the volume of mgmtd and list the copies. mise run mgmt:restore-state restores one.
 # The command reset-state runs scripts/mgmt-reset-state.sh: it moves a lost or invalid state aside and restarts mgmtd with a new key.
 # The command rotate-signing-key [--emergency | --step <name>] runs scripts/mgmt-rotate-key.sh: the overlap rotation, the render of the new key and the verify of both clusters.
 # The admin socket of mgmtd is a unix socket in the pod, so the command runs there. The binary prints
@@ -27,7 +28,7 @@ ready="$(k -n mgmt-system get pod mgmtd-0 -o jsonpath='{.status.conditions[?(@.t
 [[ "$ready" == True ]] || json_fail mgmt "pod mgmtd-0 is absent or not Ready. Run: CELL=management LINK_ONLY=mgmt-api mise run cell:link"
 # The reads that harness:status and the tests make carry a request timeout, so a pod that hangs cannot stall them.
 timeout=()
-case "${1:-}" in status | records | pubkey | keys | keysets | epoch) timeout=(--request-timeout=60s) ;; esac
+case "${1:-}" in status | records | pubkey | keys | keysets | epoch | backups) timeout=(--request-timeout=60s) ;; esac
 # The output is captured, so a kubectl failure that prints nothing on standard output still ends with one JSON error line.
 rc=0
 stdin=()
