@@ -263,10 +263,12 @@ if [[ -e "$root_marker" ]]; then
   if root_in_flight; then
     log "the marker build/gate/m11-root exists and a root rotation is in flight, so it goes on ($mode)"
     rc=0
-    CELL=dev-cp mise run pki:rotate-root ${args[@]+"${args[@]}"} || rc=$?
+    rotate_out="$(CELL=dev-cp mise run pki:rotate-root ${args[@]+"${args[@]}"})" || rc=$?
+    [[ -z "$rotate_out" ]] || printf '%s\n' "$rotate_out"
     if ((rc == 4)); then
       root_left=1
-      left+=("the retire step of the root rotation waits for a cell to acknowledge the retire set. Run the repair again when the cells are connected, or: mise run pki:rotate-root -- --step retire")
+      waiting_cells="$(printf '%s\n' "$rotate_out" | jq -Rrn '[inputs | fromjson? | select(.msg == "pki-rotate-root waits for acknowledgements") | .unacked[]?] | unique | join(",")' 2>/dev/null)" || waiting_cells=""
+      left+=("the retire step of the root rotation waits for ${waiting_cells:-a cell} to acknowledge the retire set. Run the repair again when the cells are connected, or: mise run pki:rotate-root -- --step retire")
     elif ((rc != 0)); then
       die "mise run pki:rotate-root failed"
     fi
@@ -334,6 +336,10 @@ if ((${#left[@]} > 0)); then
   [[ -z "$held_left" ]] || what+=("held cluster keys")
   [[ -z "$forced_left" ]] || what+=("forced key set classes")
   [[ -z "$root_left" ]] || what+=("a retire that waits for the acknowledgement of a cell")
-  die "the repair left $(printf '%s\n' "${what[@]}" | paste -sd' ' - | sed 's/ forced/ and forced/')"
+  joined=""
+  for i in "${!what[@]}"; do
+    if ((i == 0)); then joined="${what[i]}"; elif ((i == ${#what[@]} - 1)); then joined="$joined and ${what[i]}"; else joined="$joined, ${what[i]}"; fi
+  done
+  die "the repair left $joined"
 fi
 log "every trace of a run of gate:m11 is repaired"

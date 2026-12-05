@@ -26,17 +26,19 @@
 #           the larger of SPIRE_SVID_TTL (cells/dev-cp.env, or the slow-tier marker) and agent_ttl of the live server config.
 #           PKI_ROTATE_SVID_TTL (in seconds) overrides it. The step writes RETIRE_ACKED to root.env after the acknowledgements, so a run that stops earlier
 #           redoes the renders and the wait. The step writes RETIRE_SET (the version of the set) to root.env after the renders. When
-#           the wait for acknowledgements times out, the step exits with status 4, writes no RETIRE_ACKED and prints one JSON line with the
-#           cells that did not acknowledge, the version and the resume command. This is the state of a cell in an island, and it is no failure of
-#           the rotation. The same command later only waits for the acknowledgements, with no new signature or render, and then writes
-#           RETIRE_ACKED. Any other failure exits with status 1. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
+#           the wait for acknowledgements times out, mgmtd holds the retire set and every cell that did not acknowledge has no stream at
+#           the gateway, the step exits with status 4, writes no RETIRE_ACKED and prints one JSON line with the cells, the version and
+#           the resume command. Those cells are cut off, and they keep the old root until they reconnect. The same command later only
+#           waits for the acknowledgements, with no new signature or render, and then writes
+#           RETIRE_ACKED. When mgmtd lacks the retire set or holds the old root, the rerun redoes the step from the proposal. A cell
+#           with a stream that did not acknowledge, and any other failure, exit with status 1. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
 #           bundle until the root expires.
 #
 # With no --step the script runs the three steps in order. Each step reads the held env-roots set, build/pki/root.env,
 # build/pki/root-next.env and the active authority, and skips what they show as done. A run that stops goes on from its step when it
 # runs again. --emergency makes each proposal an emergency change, which skips the change gate of mgmtd, and skips each wait for
 # acknowledgements. A cell in an island trusts the old root until it reconnects.
-# Exit status: 0 done, 1 failure, 2 usage, 4 retire waits for the acknowledgement of a cell (resume with the same command).
+# Exit status: 0 done, 1 failure, 2 usage, 4 retire waits for the acknowledgement of a cell that is cut off (resume with the same command).
 # The script prints one JSON line on standard output: the digests of the old and the new root, the versions of the env-roots set after
 # each step and the seconds of each step. A failure prints one JSON error line with the commands that are left.
 #
@@ -233,10 +235,18 @@ await_acks() {
   log "each cell acknowledged the env-roots set $1"
 }
 
-# retire_wait <epoch.counter> waits for the acknowledgements of the retire set. On a timeout with a reachable mgmtd it prints one JSON line
-# with the cells that did not acknowledge, the version and the resume command, and exits with status 4.
+# held_at_least <epoch.counter> succeeds when mgmtd holds env-roots at or above the version.
+held_at_least() {
+  local got
+  got="$(printf '%s' "$VIEW" | jq -r '.classes["env-roots"].version // empty | .epoch * 1000000000 + .counter')"
+  [[ -n "$got" ]] && ((got >= ${1%%.*} * 1000000000 + ${1#*.}))
+}
+
+# retire_wait <epoch.counter> waits for the acknowledgements of the retire set. On a timeout it exits with status 4 only when mgmtd holds
+# the set and each cell that did not acknowledge has no stream at the gateway. It then prints one JSON line with the cells, the version and
+# the resume command. Every other timeout fails with status 1.
 retire_wait() {
-  local unacked names
+  local unacked names gw connected
   if ((emergency)); then await_acks "$1"; return 0; fi
   WAIT_REASON=""
   if wait_acks env-roots "$1" "$ack_wait"; then
@@ -245,7 +255,12 @@ retire_wait() {
   fi
   keysets_view || fail "the cells did not acknowledge the env-roots set $1: $WAIT_REASON"
   unacked="$(printf '%s' "$VIEW" | jq -c '(.classes["env-roots"].unacked // [])')"
+  held_at_least "$1" || fail "mgmtd holds env-roots at $(set_version env-roots), below the awaited set $1. Look at: mise run keysets -- show"
   [[ "$unacked" != "[]" ]] || fail "the cells did not acknowledge the env-roots set $1: $WAIT_REASON. Look at: mise run keysets -- show"
+  gw="$(mise run gw -- status 2>/dev/null)" || fail "the cells ($(printf '%s' "$unacked" | jq -r 'join(",")')) did not acknowledge the env-roots set $1, and the gateway did not answer. Look at: mise run keysets -- show"
+  connected="$(printf '%s' "$gw" | jq -r --argjson u "$unacked" '. as $g | [$u[] | select(($g.streams[.] // 0) >= 1)] | join(",")')" \
+    || fail "the cells ($(printf '%s' "$unacked" | jq -r 'join(",")')) did not acknowledge the env-roots set $1, and the status of the gateway is not readable. Look at: mise run keysets -- show"
+  [[ -z "$connected" ]] || fail "the connected cells ($connected) did not acknowledge the env-roots set $1. Look at: mise run keysets -- show"
   names="$(printf '%s' "$unacked" | jq -r 'join(",")')"
   printf 'warning: the retire step waits for the cells that did not acknowledge the env-roots set %s: %s\n' "$1" "$names" >&2
   jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg version "$1" --argjson unacked "$unacked" \
@@ -487,11 +502,16 @@ step_retire() {
   OLD_SHA="$(env_field "$root_env" OLD_ROOT_SHA256)"
   NEW_SHA="$(env_field "$root_env" ROOT_SHA256)"
   waiting="$(env_field "$root_env" RETIRE_SET)"
+  if [[ -n "$waiting" ]] && { [[ -n "$(find_held "$OLD_SHA")" ]] || ! held_at_least "$waiting"; }; then
+    log "mgmtd does not hold the retire set $waiting, or holds the old root again, so the step goes on from the proposal"
+    { grep -v '^RETIRE_SET=' "$root_env" || true; } >"$root_env.new" && mv "$root_env.new" "$root_env" || fail "could not update $root_env"
+    waiting=""
+  fi
   if [[ -n "$waiting" ]]; then
     log "the retire set $waiting is held and rendered, so the step only waits for the acknowledgements"
     VERSIONS+=("retire=$waiting")
     retire_wait "$waiting"
-    printf 'RETIRE_ACKED=%s\n' "$waiting" >>"$root_env"
+    if ((emergency)); then printf 'RETIRE_ACKED=emergency-%s\n' "$waiting" >>"$root_env"; else printf 'RETIRE_ACKED=%s\n' "$waiting" >>"$root_env"; fi
     return 0
   fi
   not_after="$(env_field "$root_env" OLD_ROOT_NOT_AFTER)"

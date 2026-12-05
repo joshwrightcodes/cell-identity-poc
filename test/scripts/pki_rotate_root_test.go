@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -34,6 +35,9 @@ case "$task" in
   keysetctl) exec "$STUB_KEYSETCTL" "$@" ;;
   mgmt) KEYSETS_FAKE_MGMT=1 exec "$STUB_TESTBIN" "$@" ;;
   pki) exec "$STUB_PKIGEN" "$@" ;;
+  gw)
+    [[ -z "${STUB_GW_FAIL:-}" ]] || { echo '{"error":"gateway down"}'; exit 1; }
+    if [[ -n "${STUB_GW_STATUS:-}" ]]; then printf '%s\n' "$STUB_GW_STATUS"; else echo '{"streams":{"dev-cell-1":1}}'; fi ;;
   cell:up|cell:link)
     echo "render ${CELL:-} $task" >>"$STUB_DIR/calls"
     [[ -z "${STUB_RENDER_FAIL:-}" ]] || exit 1 ;;
@@ -923,6 +927,106 @@ func TestRotateRootRetireWaitsForIsland(t *testing.T) {
 		}
 		if n := len(callsWith(r.calls(), "render ")); n != renders {
 			t.Errorf("%d renders after the resume, want the %d before", n, renders)
+		}
+	})
+	t.Run("a connected cell that did not acknowledge exits 1", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-1 dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		out, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1", `STUB_GW_STATUS={"streams":{"dev-cell-1":0,"dev-cell-2":2}}`}, "--step", "retire")
+		if code != 1 || strings.Contains(out, "waits for acknowledgements") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want status 1 and no waiting line", code, out, errOut)
+		}
+		if !strings.Contains(errOut, "dev-cell-2") || strings.Contains(errOut, "(dev-cell-1") || !strings.Contains(errOut, "mise run keysets -- show") {
+			t.Errorf("stderr %q, want the connected cell dev-cell-2 only and the keysets show command", errOut)
+		}
+		if got := envValue(r.pkiFile("root.env"), "RETIRE_ACKED"); got != "" {
+			t.Errorf("RETIRE_ACKED is %q, want none", got)
+		}
+	})
+	t.Run("a gateway that does not answer exits 1", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		if _, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1", "STUB_GW_FAIL=1"}, "--step", "retire"); code != 1 || !strings.Contains(errOut, "dev-cell-2") {
+			t.Errorf("exit %d, stderr %q, want status 1 and the cell", code, errOut)
+		}
+	})
+	t.Run("an empty unacked list at the second read exits 1", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		env := []string{"PKI_ROTATE_ACK_WAIT=1", "ROTATE_POLL=1.5"}
+		if _, errOut, code := r.runRoot(env, "--step", "retire"); code != 4 {
+			t.Fatalf("exit %d, stderr %q, want status 4", code, errOut)
+		}
+		gets := func() int {
+			b, err := os.ReadFile(r.mgmtPath("gets"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+			return n
+		}
+		before := gets()
+		if _, errOut, code := r.runRoot(env, "--step", "retire"); code != 4 {
+			t.Fatalf("exit %d, stderr %q, want status 4 for the resume", code, errOut)
+		}
+		reads := gets() - before
+		r.putMgmt("ack-gets", []byte(strconv.Itoa(reads)))
+		out, errOut, code := r.runRoot(env, "--step", "retire")
+		if code != 1 || strings.Contains(out, "waits for acknowledgements") || !strings.Contains(errOut, "mise run keysets -- show") {
+			t.Errorf("exit %d, stdout %q, stderr %q; want status 1, no waiting line and the keysets show command", code, out, errOut)
+		}
+	})
+	t.Run("a held set below the awaited one redoes the step", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		if _, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "retire"); code != 4 {
+			t.Fatalf("exit %d, stderr %q, want status 4", code, errOut)
+		}
+		root := r.pkiFile("root.env")
+		if err := os.WriteFile(filepath.Join(r.build, "pki", "root.env"), []byte(strings.ReplaceAll(root, "RETIRE_SET=1.3", "RETIRE_SET=1.9")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		renders := len(callsWith(r.calls(), "render "))
+		_, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "retire")
+		if code != 4 {
+			t.Fatalf("exit %d, stderr %q, want status 4 after the redo", code, errOut)
+		}
+		if n := len(callsWith(r.calls(), "render ")); n <= renders {
+			t.Errorf("%d renders, want more than the %d before: the step must redo the renders", n, renders)
+		}
+		if got := envValue(r.pkiFile("root.env"), "RETIRE_SET"); got != "1.3" {
+			t.Errorf("RETIRE_SET is %q after the redo, want 1.3", got)
+		}
+	})
+	t.Run("an emergency rerun keeps the emergency prefix", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		if _, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "retire"); code != 4 {
+			t.Fatalf("exit %d, stderr %q, want status 4", code, errOut)
+		}
+		r.runOK(nil, "--step", "retire", "--emergency")
+		if got := envValue(r.pkiFile("root.env"), "RETIRE_ACKED"); got != "emergency-1.3" {
+			t.Errorf("RETIRE_ACKED is %q, want emergency-1.3", got)
 		}
 	})
 	t.Run("another failure exits 1", func(t *testing.T) {

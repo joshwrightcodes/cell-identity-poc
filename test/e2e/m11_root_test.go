@@ -26,10 +26,21 @@ const (
 	m11RootHold = 75 * time.Minute
 	// m11RootBundleWait is the time that a cell has to write its trust bundles after it adopts a set.
 	m11RootBundleWait = 5 * time.Minute
-	// m11RootAckWait is PKI_ROTATE_ACK_WAIT of the retire step during the island, in seconds. The island cannot acknowledge.
-	m11RetireWaits = 4 // the exit status of pki:rotate-root --step retire while a cell has not acknowledged
-	m11RootAckWait = "30"
+	m11RetireWaits    = 4 // the exit status of pki:rotate-root --step retire while a cell has not acknowledged
+	// m11RootAckWait is PKI_ROTATE_ACK_WAIT of the retire step during the island, in seconds. The island cannot acknowledge, and the
+	// connected cell restarts celld on its new bundle and then reports every 30 s.
+	m11RootAckWait = "120"
 )
+
+// m11HasField reports whether the env text has a line NAME=value with a non-empty value.
+func m11HasField(text, name string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if v, ok := strings.CutPrefix(line, name+"="); ok && v != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // m11BundleTarget is one trust bundle ConfigMap of a cell and the Deployment that reads it.
 type m11BundleTarget struct{ Namespace, ConfigMap, Deployment string }
@@ -253,6 +264,12 @@ func TestM11RootRotationIsland(t *testing.T) {
 	if _, err := os.Stat(m10BuildFile("pki/root-next.env")); err == nil {
 		t.Fatal("build/pki/root-next.env exists, so a rotation of the root is under way. Run: mise run gate:m11:repair")
 	}
+	if rootEnv, err := os.ReadFile(m10BuildFile("pki/root.env")); err == nil {
+		text := string(rootEnv)
+		if m11HasField(text, "SWITCHED_AT") && !m11HasField(text, "RETIRE_ACKED") {
+			t.Fatal("build/pki/root.env shows a switched root that is not retired, so a rotation of the root is under way. Run: mise run gate:m11:repair")
+		}
+	}
 	if _, err := os.Stat(m10GateFile("m11-root")); err == nil {
 		t.Fatal("build/gate/m11-root exists. Run: mise run gate:m11:repair")
 	}
@@ -363,7 +380,7 @@ func TestM11RootRotationIsland(t *testing.T) {
 		}
 		want := m11View(t).Classes["env-roots"].Version
 		if got := m11CellSets(t, islandCell)["env-roots"]; got.Compare(want) >= 0 {
-			t.Errorf("%s holds env-roots %s during the cut, below the %s of mgmtd", islandCell, m10Version(got), m10Version(want))
+			t.Errorf("%s holds env-roots %s during the cut, at or above the %s of mgmtd, so it is not behind", islandCell, m10Version(got), m10Version(want))
 		}
 		if n := demoLogCount(t, islandCell, id); n != 0 {
 			t.Errorf("%s applied the queued operation %s during the cut", islandCell, id)
@@ -378,7 +395,7 @@ func TestM11RootRotationIsland(t *testing.T) {
 	t.Run("heal_sets_first", func(t *testing.T) {
 		seen := map[string]m11CelldEvent{}
 		var adopted, result *m11CelldEvent
-		waitFor(t, "celld of "+islandCell+" to log keyset_adopted for env-roots "+m10Version(want)+" and the result of "+id, 15*time.Minute, func() (bool, string) {
+		waitFor(t, "celld of "+islandCell+" to log keyset_adopted for env-roots "+m10Version(want)+" and the result of "+id+" (the adopting celld pod may have been replaced before its log was read)", 15*time.Minute, func() (bool, string) {
 			m11CelldEvents(t, islandCell, since, seen)
 			adopted, result = nil, nil
 			for _, e := range seen {
@@ -388,7 +405,9 @@ func TestM11RootRotationIsland(t *testing.T) {
 						adopted = &e
 					}
 				case e.Line.str("msg") == "operation result" && e.Line.str("op_id") == id && e.Line.str("outcome") == "applied":
-					result = &e
+					if result == nil || e.At.Before(result.At) {
+						result = &e
+					}
 				}
 			}
 			return adopted != nil && result != nil, fmt.Sprintf("%d celld lines, adopted %v, result %v", len(seen), adopted != nil, result != nil)
