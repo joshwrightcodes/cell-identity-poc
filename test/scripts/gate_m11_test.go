@@ -301,12 +301,12 @@ func TestPocGateSlowIncludesM11(t *testing.T) {
 //   - keysets.json: the answer of mgmt -- keysets get. keysets restore keeps each envelope that it receives in restored, and clears forced for its class.
 //   - images-keep-overlay: mise run images leaves the overlay line in build/images.env. Without it the run writes a file with no overlay line.
 //   - cellup-fail: mise run cell:up fails for the cell that the file names, or for every cell when the file is empty.
-//   - status.json: the answer of mgmt -- status. plane-key: the key that the planes hold (KEY1 when absent, which equals mgmt -- pubkey); the step planes removes it, unless planes-noop exists. mgmtkey-fail: mgmt -- rotate-signing-key fails.
+//   - status.json: the answer of mgmt -- status. gw-plane-key: the key that the gateway pins (KEY1 when absent). plane-key: the key that the other planes hold (KEY1 when absent, which equals mgmt -- pubkey); the step planes removes it, unless planes-noop exists. mgmtkey-fail: mgmt -- rotate-signing-key fails.
 //   - gw.json: the answer of gw -- status (both cells connected by default). publish-fail-<cell>: mise run bundle -- publish --target <cell> fails. verify-fail-<cell>: mise run bundle -- verify --target <cell> fails (it passes by default).
 //   - <name>-fail: the call fails, for images, resume, restore-state, restore, rotate and approve. restore-keeps-forced: a restore leaves forced in place.
 const m11Mise = `#!/usr/bin/env bash
 d="$STUB_DIR"
-echo "mise $* approver=${POC_APPROVER:-} cell=${CELL:-} overlay=${POC_IMAGES_OVERLAY-unset} link=${LINK_ONLY:-}" >>"$d/calls"
+echo "mise $* approver=${POC_APPROVER:-} cell=${CELL:-} overlay=${POC_IMAGES_OVERLAY-unset} link=${LINK_ONLY:-} only=${HARNESS_ONLY:-}" >>"$d/calls"
 case "$1 $2 $3" in
   "run images "*|"run images")
     [[ ! -e "$d/images-fail" ]] || { echo "error: ko failed" >&2; exit 1; }
@@ -387,6 +387,7 @@ for a in "$@"; do
   prev="$a"
 done
 case " $* " in
+  *" -n gateway-system get configmap mgmt-spec-key "*) cat "$d/gw-plane-key" 2>/dev/null || echo KEY1; exit 0 ;;
   *" get configmap mgmt-signing-pub "*|*" get configmap mgmt-spec-key "*) cat "$d/plane-key" 2>/dev/null || echo KEY1; exit 0 ;;
   *" get pod mgmtd-0 "*)
     n="$(cat "$d/mgmtd-not-ready" 2>/dev/null || echo 0)"
@@ -1016,7 +1017,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Errorf("exit %d, stderr %s, calls %s; want no mgmt:resume with no marker", code, errOut, r.calls())
 		}
 	})
-	t.Run("a reset line restores the backup before the resume", func(t *testing.T) {
+	t.Run("a reset line undoes the reset before the resume and restores no backup", func(t *testing.T) {
 		t.Parallel()
 		const backup = "state.json.backup-20261205T101500.000Z"
 		r := newRepairM11Rig(t)
@@ -1025,12 +1026,12 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
 		}
 		calls := r.calls()
-		restore, resume := callAt(calls, "mise run mgmt:restore-state -- --from "+backup), callAt(calls, "mise run mgmt:resume")
-		if restore < 0 || resume < restore || strings.Count(calls, "mgmt:restore-state") != 1 || strings.Contains(calls, "mise run cell:up") || r.exists("build/gate/m11-restore") {
-			t.Errorf("restore-state at %d and resume at %d; want one restore-state before the resume, no cell:up of dev-cp while the planes hold the key, and no marker:\n%s", restore, resume, calls)
+		undo, resume := callAt(calls, "mise run mgmt:restore-state -- --undo-reset OLDKEY"), callAt(calls, "mise run mgmt:resume")
+		if undo < 0 || resume < undo || strings.Count(calls, "mgmt:restore-state") != 1 || strings.Contains(calls, "--from") || strings.Contains(calls, "mise run cell:up") || r.exists("build/gate/m11-restore") {
+			t.Errorf("undo at %d and resume at %d; want one undo before the resume, no --from, no cell:up while the planes hold the key, and no marker:\n%s", undo, resume, calls)
 		}
 	})
-	t.Run("a reset line renders dev-cp when the planes pin another key", func(t *testing.T) {
+	t.Run("a reset line renders envd only before the resume when the planes pin another key", func(t *testing.T) {
 		t.Parallel()
 		const backup = "state.json.backup-20261205T101500.000Z"
 		r := newRepairM11Rig(t)
@@ -1040,9 +1041,46 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
 		}
 		calls := r.calls()
-		order := []int{callAt(calls, "mise run mgmt:restore-state"), callAt(calls, "mise run cell:up", "cell=dev-cp"), callAt(calls, "mise run mgmt:resume")}
-		if order[0] < 0 || order[1] < order[0] || order[2] < order[1] {
-			t.Errorf("want restore-state, the cell:up of dev-cp and the resume in this order (%v):\n%s", order, calls)
+		order := []int{callAt(calls, "mise run mgmt:restore-state"), callAt(calls, "mise run cell:up", "cell=dev-cp", "only=envd"), callAt(calls, "mise run mgmt:resume")}
+		if order[0] < 0 || order[1] < order[0] || order[2] < order[1] || strings.Count(calls, "mise run cell:up") != 1 {
+			t.Errorf("want the undo, one HARNESS_ONLY=envd cell:up of dev-cp and the resume in this order, and no full cell:up (%v):\n%s", order, calls)
+		}
+	})
+	t.Run("a reset line renders dev-cp in full after the resume when the gateway pins another key", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z OLDKEY\n")
+		r.state("gw-plane-key", "OLD\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 {
+			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
+		}
+		calls := r.calls()
+		envd, resume, full := callAt(calls, "mise run cell:up", "only=envd"), callAt(calls, "mise run mgmt:resume"), fullCellUpAt(calls)
+		if envd < 0 || resume < envd || full < resume {
+			t.Errorf("want the envd render (%d), the resume (%d) and the full cell:up of dev-cp (%d) in this order:\n%s", envd, resume, full, calls)
+		}
+	})
+	t.Run("a failed undo stops with an owner message and does not fall back", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z OLDKEY\n")
+		r.state("restore-state-fail", "")
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+		calls := r.calls()
+		if code != 1 || !strings.Contains(errOut, "--undo-reset failed") || !strings.Contains(errOut, "restores no backup") || strings.Contains(calls, "--from") || strings.Contains(calls, "mgmt:resume") || strings.Contains(calls, "mise run cell:up") || !r.exists("build/gate/m11-restore") {
+			t.Errorf("exit %d, stderr %q, calls %s; want a stop with the owner message, one undo call, no resume, no cell:up and the marker kept", code, errOut, calls)
+		}
+	})
+	t.Run("build/gate/m10-targets names gate:m10:repair", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m10-targets", "dev-cell-1\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || !strings.Contains(errOut, "mise run gate:m10:repair") {
+			t.Errorf("exit %d, stderr %q; want the name of gate:m10:repair", code, errOut)
+		}
+		r2 := newRepairM11Rig(t)
+		if _, errOut, code := r2.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(errOut, "gate:m10:repair") {
+			t.Errorf("exit %d, stderr %q; want no name of gate:m10:repair with no marker", code, errOut)
 		}
 	})
 	t.Run("the host service syncs before harness:status", func(t *testing.T) {
@@ -1111,12 +1149,12 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Errorf("exit %d, stderr %q, calls %s; want a stop that names gate:m4:repair, with the marker kept", code, errOut, r.calls())
 		}
 	})
-	t.Run("a reset line with no key restores", func(t *testing.T) {
+	t.Run("a reset line with no key stops with an owner message", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)
 		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z\n")
-		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || !strings.Contains(r.calls(), "mgmt:restore-state -- --from state.json.backup-20261205T101500.000Z") {
-			t.Errorf("exit %d, stderr %s, calls %s; want restore-state", code, errOut, r.calls())
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 1 || !strings.Contains(errOut, "holds no public key") || strings.Contains(r.calls(), "mgmt:restore-state") || strings.Contains(r.calls(), "mgmt:resume") || !r.exists("build/gate/m11-restore") {
+			t.Errorf("exit %d, stderr %s, calls %s; want a stop with no restore-state and the marker kept", code, errOut, r.calls())
 		}
 	})
 	t.Run("a marker with no reset line only resumes", func(t *testing.T) {
@@ -1144,7 +1182,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z OLDKEY\n")
 		r.state("restore-state-fail", "")
 		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
-		if code != 1 || !strings.Contains(errOut, "mgmt:restore-state failed") || strings.Contains(r.calls(), "mgmt:resume") || !r.exists("build/gate/m11-restore") {
+		if code != 1 || !strings.Contains(errOut, "--undo-reset failed") || strings.Contains(r.calls(), "mgmt:resume") || !r.exists("build/gate/m11-restore") {
 			t.Errorf("exit %d, stderr %q, calls %s; want a stop with the marker kept", code, errOut, r.calls())
 		}
 	})
@@ -1363,4 +1401,14 @@ func TestGateM11RepairDescription(t *testing.T) {
 			t.Errorf("the description of gate:m11 does not name %s", want)
 		}
 	}
+}
+
+// fullCellUpAt returns the index of the call log line of mise run cell:up for dev-cp with no HARNESS_ONLY, or -1.
+func fullCellUpAt(calls string) int {
+	for i, l := range strings.Split(calls, "\n") {
+		if strings.Contains(l, "mise run cell:up") && strings.Contains(l, "cell=dev-cp") && strings.HasSuffix(l, "only=") {
+			return i
+		}
+	}
+	return -1
 }

@@ -7,10 +7,13 @@
 #      roll goes on in the next run. A failed read of the live cells stops the repair;
 #   2. heals every cut of the partition tool (scripts/partition.sh heal --all), because an M11 test cuts links with the helpers of M9. A failed list stops it;
 #   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker. A line "reset <backup name> <public key>" in the marker
-#      is written just before a test resets the state of mgmtd, which then holds a new key and an empty state. When mgmtd still signs with the recorded key, no reset took place and the script only resumes. Otherwise it first runs mise run mgmt:restore-state -- --from <backup name>
-#      (the name must match state.json.backup-<UTC time>), and CELL=dev-cp mise run cell:up when envd or the gateway does not pin the key of mgmtd, and then resumes. A forced epoch and a pending
+#      is written just before a test resets the state of mgmtd, which then holds a new key and an empty state. When mgmtd still signs with the recorded key, no reset took place and the script only resumes. Otherwise it first runs
+#      mise run mgmt:restore-state -- --undo-reset <public key>, which puts the state and the key from before the reset back (the backup name is evidence only, and the script restores no backup). A failed undo,
+#      or a line with no key, stops the repair with an owner message and no fallback, because a restored backup with the new key leaves the plane blocked. When envd or the gateway does not pin the key of mgmtd after the undo, it runs
+#      CELL=dev-cp HARNESS_ONLY=envd mise run cell:up before the resume. After the resume it runs a full CELL=dev-cp mise run cell:up only when the gateway still pins another key. A forced epoch and a pending
 #      epoch statement end at the epoch bump of mgmt:resume for mgmtd and envd, so the marker covers them. A host service with the old binary keeps the revision of a forced serve as its mark.
-#      After the resume, the script runs mise run hostsvc:serve -- spec --reset when its spec revision is above the revision that mgmtd signed. The command refuses while a step runs a stage;
+#      After the resume, the script runs mise run hostsvc:serve -- spec --reset when its spec revision is above the revision that mgmtd signed. The command refuses while a step runs a stage.
+#      When build/gate/m10-targets exists, the script names mise run gate:m10:repair at the end, because the test cleanup that lowers a mark of a bundle state belongs to that script;
 #   4. for each class in build/gate/m11-served (one class on each line, written before a test serves a forced set), puts the envelope that mgmtd holds for the class back with mise run mgmt -- keysets restore, confirms that no class has a forced envelope any more, and removes the marker. The script never
 #      serves a set from build/keysets. A forced class that the marker does not name is an owner action: the script never restores it, reports it with
 #      the owner command and ends with status 1;
@@ -253,9 +256,17 @@ planes_hold_key() {
   gw_key="$(kubectl --context kind-dev-cp -n gateway-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || gw_key=""
   [[ "$published" == "$live" && "$envd_key" == "$live" && "$gw_key" == "$live" ]]
 }
+# gateway_holds_key succeeds when the gateway of dev-cp pins the key that mgmtd signs with.
+gateway_holds_key() {
+  local live gw_key
+  live="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed"
+  gw_key="$(kubectl --context kind-dev-cp -n gateway-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || gw_key=""
+  [[ "$gw_key" == "$live" ]]
+}
 # Step 3: a restore of mgmtd.
 if [[ -e "$restore_marker" ]]; then
   reset_line="$(grep '^reset ' "$restore_marker" | tail -n 1)" || reset_line=""
+  undone=0
   if [[ -n "$reset_line" ]]; then
     read -r _ reset_backup reset_key _ <<<"$reset_line"
     [[ "$reset_backup" =~ ^state\.json\.backup-[0-9A-Za-z.-]+$ ]] || die "build/gate/m11-restore names '$reset_backup', which is no state backup. Fix the file"
@@ -263,11 +274,13 @@ if [[ -e "$restore_marker" ]]; then
     if [[ -n "$reset_key" && "$reset_key" == "$live_key" ]]; then
       log "mgmtd signs with the key that the marker recorded before the reset, so no reset took place and the script keeps the state"
     else
-      log "the marker build/gate/m11-restore names a reset, so mgmtd restores $reset_backup"
-      mise run mgmt:restore-state -- --from "$reset_backup" || die "mise run mgmt:restore-state failed"
+      [[ -n "$reset_key" ]] || die "build/gate/m11-restore holds no public key, so the undo of the reset cannot find the key from before it. The owner puts the files back on the volume of mgmtd, or adds the key to the line"
+      log "the marker build/gate/m11-restore names a reset, so mgmtd takes back the state and the key from before it"
+      mise run mgmt:restore-state -- --undo-reset "$reset_key" || die "mise run mgmt:restore-state -- --undo-reset failed. The script restores no backup, because a backup with the new key leaves the plane blocked. The owner checks the files ed25519.key.reset-<time> and state.json.reset-<time> on the volume of mgmtd (the backup is $reset_backup), then runs: $repair again"
+      undone=1
       if ! planes_hold_key; then
-        log "envd or the gateway does not pin the key of mgmtd, so dev-cp renders again"
-        CELL=dev-cp mise run cell:up || die "CELL=dev-cp mise run cell:up failed"
+        log "envd or the gateway does not pin the key of mgmtd, so envd renders again"
+        CELL=dev-cp HARNESS_ONLY=envd mise run cell:up || die "CELL=dev-cp HARNESS_ONLY=envd mise run cell:up failed"
       fi
     fi
   fi
@@ -279,6 +292,10 @@ if [[ -e "$restore_marker" ]]; then
     and [$h.spec_revision.epoch, $h.spec_revision.counter] > [$m.signed.epoch, $m.signed.counter]' >/dev/null 2>&1; then
     log "the host service holds a spec revision above the one that mgmtd signed, so its stored spec moves aside"
     mise run hostsvc:serve -- spec --reset || die "mise run hostsvc:serve -- spec --reset failed. Wait until no step runs a stage, then run: $repair again"
+  fi
+  if ((undone)) && ! gateway_holds_key; then
+    log "the gateway of dev-cp does not pin the key of mgmtd, so dev-cp renders in full"
+    CELL=dev-cp mise run cell:up || die "CELL=dev-cp mise run cell:up failed"
   fi
   rm -f "$restore_marker"
 fi
@@ -475,6 +492,9 @@ mgmtd_ready() {
 wait_until "$wait_seconds" "mgmtd-0 is Ready" mgmtd_ready || die "mgmtd-0 is not Ready after ${wait_seconds}s, so the host service cannot read the recovery set"
 mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
 harness_status_settled || die "harness:status reports a bad value after the repair. Read its problems"
+if [[ -e "$BUILD_ROOT/gate/m10-targets" ]]; then
+  log "build/gate/m10-targets exists, so a test left the bundle state of a target. Run: mise run gate:m10:repair"
+fi
 if ((${#left[@]} > 0)); then
   printf 'error: %s\n' "${left[@]}" >&2
   what=()
