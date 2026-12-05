@@ -338,12 +338,17 @@ func Parse(envelope []byte) (Held, []record.Signature, error) {
 }
 
 // Sign returns an envelope that holds s, signed with key under keyID. It refuses a set that Parse
-// would refuse.
+// would refuse. Every root of s counts as new.
 func Sign(s Set, keyID string, key ed25519.PrivateKey) ([]byte, error) {
+	return SignOnto(nil, s, keyID, key)
+}
+
+// SignOnto is Sign for a successor of held. A root that held keeps is not checked again, as in Adopt.
+func SignOnto(held *Held, s Set, keyID string, key ed25519.PrivateKey) ([]byte, error) {
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
-	if err := checkNewRoots(nil, s); err != nil {
+	if err := checkNewRoots(held, s); err != nil {
 		return nil, err
 	}
 	body, err := json.Marshal(s)

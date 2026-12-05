@@ -433,7 +433,7 @@ func (p *Plane) proposeIn(t *txn, next keyset.Set, mode keyset.Mode, emergency b
 // holdProposal signs next as mgmtd and holds it as the pending set of its class. The caller has
 // applied the change gate.
 func (p *Plane) holdProposal(t *txn, cur keyset.Held, next keyset.Set, mode keyset.Mode, emergency bool) error {
-	env, err := keyset.Sign(next, approve.KeyIDMgmt, t.key)
+	env, err := keyset.SignOnto(&cur, next, approve.KeyIDMgmt, t.key)
 	if err != nil {
 		return invalidKeyset(err)
 	}

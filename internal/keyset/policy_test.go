@@ -173,6 +173,16 @@ func TestKeysetRootExpiry(t *testing.T) {
 		_, _, err := Adopt(held, env, testEnv, f.trust, Quorum)
 		wantDetail(t, err, DetailShape)
 	})
+	t.Run("adopt_adds_root_valid_only_later", func(t *testing.T) {
+		held := heldOf(t, envelope(t, rootsSet(ver(1, 1), "", fresh), rec(0)))
+		near := rootKey(t, "spiffe://dev.env.poc.internal", now.Add(4*time.Minute), now.Add(time.Hour))
+		if _, changed, err := Adopt(held, rawBy(t, rootsSet(ver(1, 2), held.PayloadSHA256, fresh, near), q...), testEnv, f.trust, Quorum); err != nil || !changed {
+			t.Fatalf("a root valid in 4 minutes: %v", err)
+		}
+		far := rootKey(t, "spiffe://dev.env.poc.internal", now.Add(10*time.Minute), now.Add(time.Hour))
+		_, _, err := Adopt(held, rawBy(t, rootsSet(ver(1, 2), held.PayloadSHA256, fresh, far), q...), testEnv, f.trust, Quorum)
+		wantDetail(t, err, DetailShape)
+	})
 }
 
 func TestKeysetShortHeldSet(t *testing.T) {

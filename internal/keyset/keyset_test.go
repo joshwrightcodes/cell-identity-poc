@@ -375,6 +375,18 @@ func TestKeysetFormatRules(t *testing.T) {
 		_, err := Sign(rootsSet(ver(1, 1), "", old), "recovery-1", recKeys[0])
 		wantDetail(t, err, DetailShape)
 	})
+	t.Run("sign_onto_keeps_expired_root_of_held_set", func(t *testing.T) {
+		now := time.Now()
+		old := rootKey(t, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))
+		fresh := goodRoot(t)
+		held := heldOf(t, rawBy(t, rootsSet(ver(1, 1), "", old), rec(0)))
+		next := rootsSet(ver(1, 2), held.PayloadSHA256, old, fresh)
+		if _, err := SignOnto(held, next, "recovery-1", recKeys[0]); err != nil {
+			t.Fatalf("SignOnto keeps the expired root of the held set: %v", err)
+		}
+		_, err := SignOnto(held, rootsSet(ver(1, 2), held.PayloadSHA256, old, rootKey(t, "spiffe://dev.env.poc.internal", now.Add(-48*time.Hour), now.Add(-time.Hour))), "recovery-1", recKeys[0])
+		wantDetail(t, err, DetailShape)
+	})
 	t.Run("not_before_skew_within_5m", func(t *testing.T) {
 		now := time.Now()
 		near := rootKey(t, "spiffe://dev.env.poc.internal", now.Add(4*time.Minute), now.Add(time.Hour))
