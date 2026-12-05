@@ -68,6 +68,9 @@
 # until more than 10 minutes in the past, an Application root at another digest than root.digest of a healthy state, an AppProject whose annotation
 # poc.internal/allow-sha256 differs from the allowSHA256 that the applier reports, and, in dev-cp, a set that envd applied and mgmtd has not closed
 # for more than 5 minutes.
+# The problems of the node addresses name a node that moved since its render, and each NetworkPolicy ipBlock /32 of a cluster with components that names an
+# old address, the address of a cluster with no components, or an address that no node holds (readdress_scan in scripts/readdress-lib.sh), with the command
+# mise run harness:readdress. A read that fails adds no problem.
 # The checks of cell:verify, the hops of obs:uplink-status and the parts of mesh:status are read from those
 # tasks and not repeated here. STATUS_SAMPLE_MAX_AGE (default 300) is the age limit for a sample, and
 # STATUS_VERIFY_TIMEOUT (default 900) is the time in seconds that the task waits for cell:verify of one cluster.
@@ -78,6 +81,7 @@ source "$ROOT/components/lib/peer-root.sh"
 source "$ROOT/components/lib/hostsvc-pin.sh"
 source "$ROOT/scripts/verify-lib.sh"
 source "$ROOT/scripts/steps-lib.sh"
+source "$ROOT/scripts/readdress-lib.sh"
 
 cd "$ROOT"
 clusters="$(yq -r '.clusters[] | select(.components | length > 0) | .name' "$ROOT/harness/topology.yaml")"
@@ -678,6 +682,10 @@ if ! m8="$(bundle_problems 2>"$tmp/m8.err")" || ! jq -e 'type == "array"' >/dev/
   m8="$(jq -nc --arg e "$(tail -n 1 "$tmp/m8.err" 2>/dev/null)" '[{cluster: "management", problem: "the bundle states could not be read\(if $e != "" then ": " + $e else "" end). Run: mise run mgmt -- status"}]')"
 fi
 m6="$(jq -c --argjson b "$m8" '. + $b' <<<"$m6")"
+
+log "reading the node addresses"
+m19="$(readdress_problems)" || m19='[]'
+m6="$(jq -c --argjson b "$m19" '. + $b' <<<"$m6")"
 
 status=0
 for cluster in $clusters; do

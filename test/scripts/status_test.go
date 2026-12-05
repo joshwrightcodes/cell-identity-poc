@@ -219,6 +219,9 @@ case "$args" in
     [[ "$ctx" == "kind-${STUB_APP_BAD:-none}" ]] && s=OutOfSync
     [[ "$ctx" == "kind-${STUB_APP_PROGRESSING:-none}" ]] && h=Progressing
     echo '{"items":[{"metadata":{"name":"root"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}},{"metadata":{"name":"istiod"},"status":{"sync":{"status":"'$s'"},"health":{"status":"'$h'"}}}]}' ;;
+  *" get networkpolicy -A -o json "*)
+    var="STUB_NETPOL_${ctx#kind-}"; var="${var//-/_}"
+    if [[ -n "${!var+x}" ]]; then printf '%s' "${!var}"; else echo '{"items":[]}'; fi ;;
   *" logs deploy/argocd-agent-principal "*) printf '%s\n' "${STUB_PRINCIPAL:-}" ;;
   *" exec lgtm-0 "*) printf '%s' "${STUB_SAMPLES:-}" ;;
   *" get deployment kiali "*) printf '%s' "${STUB_KIALI_READY-1}" ;;
@@ -333,6 +336,7 @@ const nodeClockDocker = `#!/usr/bin/env bash
 if [[ "$1" == inspect ]]; then
   name="${*: -1}"; cell="${name%-control-plane}"
   if [[ " ${STUB_NO_NODE_IP:-} " == *" $cell "* ]]; then echo; exit 0; fi
+  if [[ "$cell" == rogue && -n "${STUB_ROGUE_IP:-}" ]]; then echo "$STUB_ROGUE_IP"; exit 0; fi
   case "$cell" in dev-cell-1) echo 172.18.0.5 ;; dev-cell-2) echo 172.18.0.6 ;; *) echo 172.18.0.9 ;; esac
   exit 0
 fi

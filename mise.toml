@@ -41,6 +41,7 @@ run = [
   "colima start --profile poc --vm-type vz --cpu 14 --memory 40 --disk 120 --runtime docker",
   # Five kind nodes need more inotify instances than the default of 128. The setting resets on VM restart.
   "colima ssh --profile poc -- sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=1048576",
+  "scripts/readdress.sh --check --advise || true",
 ]
 
 [tasks."vm:down"]
@@ -207,6 +208,10 @@ run = "scripts/harness-verify.sh"
 description = "Report whether the PoC is healthy. Print one JSON object for each cluster with components: Applications, cell:verify, telemetry, and for management the agents, the Prometheus samples, Kiali and the mesh view. Exit status 1 when a value is bad"
 env = { CELL = "management" }
 run = "scripts/status.sh"
+
+[tasks."harness:readdress"]
+description = "Repair the harness after the kind node addresses move (for example after a VM restart): build the images when their stamp is older than the code, apply the NetworkPolicies of the fresh render of management, run cell:up and cell:link of management, render and apply the late harness components of dev-cp, run cell:up of dev-cp, refresh the harness components of each live cell, then run harness:status. With --check, only print one JSON line with the moved clusters and the stale NetworkPolicy rules, and exit 1 when something moved. Reads no secret and approves nothing. Safe to run again"
+run = "scripts/readdress.sh"
 
 [tasks."harness:logs"]
 description = "Print the JSON log lines of the pods that match a label selector, each with the field cluster. The first argument is a cluster or all. For example: mise run harness:logs all app.kubernetes.io/name=argocd-agent-principal"
