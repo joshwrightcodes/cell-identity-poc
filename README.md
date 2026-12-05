@@ -1412,7 +1412,8 @@ The host service refuses a spec at a higher epoch with `epoch_unproven` in the s
 `mise run hostsvc:serve -- sync` gives it the recovery set, which is public data.
 A host service with the old binary keeps the revision of a forced epoch after the bump.
 A restart with the new binary drops that spec. Run `mise run hostsvc:serve -- spec --reset` when its revision is above the one that `mgmtd` signed.
-`hostsvc:serve -- status` shows `recovery_version`. A status problem names a version that differs from `mgmtd` or envd. The command moves `spec.json` aside and refuses while a step runs a stage.
+The command moves `spec.json` aside and refuses while a step runs a stage.
+`hostsvc:serve -- status` shows `recovery_version`. A status problem names a version that differs from `mgmtd` or envd.
 A restored `mgmtd` stays refused until the quorum bumps the epoch.
 
 A restored gateway gets a new store ID, so each lease of the copy fails with `lease_other_store`.
