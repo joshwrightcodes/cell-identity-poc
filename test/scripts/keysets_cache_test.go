@@ -1,0 +1,60 @@
+package scripts
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool"
+)
+
+// TestKeysetsCachePutKeepsGenesis: the chain cache keeps the version 1.1 link next to the newest 16 links, so the genesis that an
+// envd render pins stays in the cache after many recovery changes.
+func TestKeysetsCachePutKeepsGenesis(t *testing.T) {
+	t.Parallel()
+	testtool.Need(t, "jq", "bash")
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := t.TempDir()
+	envelope := func(counter int) string {
+		payload, _ := json.Marshal(map[string]any{"class": "recovery", "env": "dev", "version": map[string]int{"epoch": 1, "counter": counter}})
+		out, _ := json.Marshal(map[string]any{"payloadType": "application/vnd.poc.keyset+json", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": []any{}})
+		return string(out)
+	}
+	script := `ROOT="$1" BUILD_ROOT="$2"; source "$ROOT/scripts/keysets-lib.sh"; shift 2; for e in "$@"; do cache_put recovery "$e" || exit 1; done`
+	args := []string{"-c", script, "_", root, build}
+	for i := 1; i <= 25; i++ {
+		args = append(args, envelope(i))
+	}
+	if out, err := exec.Command("bash", args...).CombinedOutput(); err != nil {
+		t.Fatalf("cache_put: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(build, "keysets", "recovery.chain.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chain []struct{ Payload string }
+	if err := json.Unmarshal(raw, &chain); err != nil {
+		t.Fatal(err)
+	}
+	var counters []int
+	for _, l := range chain {
+		b, _ := base64.StdEncoding.DecodeString(l.Payload)
+		var p struct{ Version struct{ Counter int } }
+		_ = json.Unmarshal(b, &p)
+		counters = append(counters, p.Version.Counter)
+	}
+	want := []int{1}
+	for i := 10; i <= 25; i++ {
+		want = append(want, i)
+	}
+	if fmt.Sprint(counters) != fmt.Sprint(want) {
+		t.Errorf("the chain holds the counters %v, want the genesis 1 and the newest 16 %v", counters, want)
+	}
+}

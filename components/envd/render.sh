@@ -42,7 +42,8 @@
 #     unless OPERATOR_KEY_ACCEPT_CHANGE=1, and stops the render while operator-pub is absent. The cell gateway and the
 #     SPIRE server of this cluster pin the same keys.
 #   - the recovery genesis, the version 1.1 recovery set of key recovery.json of ConfigMap keysets in management, or the 1.1 link of
-#     build/keysets/recovery.chain.json. The render prints it as key recovery.json of ConfigMap recovery-pin and passes
+#     build/keysets/recovery.chain.json when the chain holds the newest set too. The keys of the newest set must equal build/recovery/keys.env.
+#     The render prints it as key recovery.json of ConfigMap recovery-pin and passes
 #     --recovery-pin to envd. While management holds no genesis, the render logs one line and passes no flag.
 #   - the root of the environment trust domain, from the live SPIRE server of this cluster, for the
 #     trust bundle of the sidecar.
@@ -171,6 +172,8 @@ if [[ -n "$RECOVERY_GENESIS" ]]; then
   recovery_pin="$(NS="$namespace" PIN="$RECOVERY_GENESIS" yq -n '
     .apiVersion = "v1" | .kind = "ConfigMap" | .metadata.name = "recovery-pin" | .metadata.namespace = strenv(NS)
     | .data["recovery.json"] = strenv(PIN)')"
+elif [[ -n "$KEYSET_SKIP" ]]; then
+  printf 'envd render: %s, so envd gets no recovery pin. The owner creates the recovery keys with: mise run recovery:create-key\n' "$KEYSET_SKIP" >&2
 else
   printf 'envd render: management holds no recovery genesis (the version 1.1 recovery set), so envd gets no recovery pin. The owner creates the key sets with: mise run keysets -- init\n' >&2
 fi

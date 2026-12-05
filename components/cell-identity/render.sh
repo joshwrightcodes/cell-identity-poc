@@ -25,7 +25,8 @@
 #     the render prints no ConfigMap, logs one line, and the checksum is absent.
 #   - the key sets of mgmtd, from keys recovery.json, mgmt-keys.json and env-roots.json of ConfigMap keysets in management. The render
 #     prints the bytes of each key that holds a key set of this env as ConfigMap keysets-pin, and logs one line for each class that
-#     has none. celld mounts it with optional: true and takes each pin only at start, so the pod template carries a checksum.
+#     has none. The recovery pin must hold the keys of build/recovery/keys.env, in order, and is left out while that file is absent. Before
+#     the cell holds an env-roots set, the env-roots pin must hold the roots of the live bundle. celld mounts it with optional: true and takes each pin only at start, so the pod template carries a checksum.
 #   - the held env-roots set of the cell, from ConfigMap cell-ops-system/keyset-state. While the cell holds one, its PEM is the trust
 #     bundle of the SPIRE agent sidecar, else the live bundle is. celld writes the held set into the four trust bundle ConfigMaps of the
 #     cell and restarts their owners, so Role celld-trust-bundle gives it get and update on its own bundle and patch on its own Deployment.
@@ -101,8 +102,13 @@ for class in recovery mgmt-keys env-roots; do
   mgmt_keyset_pin "$class" "$POC_ENV" || exit 1
   if [[ -n "$KEYSET_PIN" ]]; then
     pin_data="$(jq -c --arg k "$class.json" --arg v "$KEYSET_PIN" '. + {($k): $v}' <<<"$pin_data")"
+  elif [[ -n "$KEYSET_SKIP" ]]; then
+    printf 'cell-identity render: %s, so celld gets no %s pin. The owner creates the recovery keys with: mise run recovery:create-key\n' "$KEYSET_SKIP" "$class" >&2
   else
     printf 'cell-identity render: ConfigMap mgmt-system/keysets holds no %s key set, so celld gets no %s pin. The owner creates the key sets with: mise run keysets -- init\n' "$class" "$class" >&2
+  fi
+  if [[ "$class" == env-roots && -n "$KEYSET_PIN" && -z "$HELD_ENV_ROOTS_PEM" ]]; then
+    env_roots_match_bundle "$KEYSET_PIN" "$bundle" || exit 1
   fi
 done
 if [[ "$pin_data" != '{}' ]]; then

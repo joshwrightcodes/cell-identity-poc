@@ -1,6 +1,8 @@
 package render
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -516,7 +518,7 @@ func TestEnvdRootGuardFlag(t *testing.T) {
 func TestEnvdRecoveryPin(t *testing.T) {
 	t.Parallel()
 	genesis := genesisSet(t, "recovery", "dev") + "\n"
-	later := keysetEnvelope(t, "recovery", "dev", 1, 3, []map[string]string{{"id": "recovery-1", "kind": "ed25519", "data": pinKeyPub}})
+	later := recoverySet(t, "dev", 1, 3)
 	flag := "--recovery-pin=/run/envd/recovery-pin/recovery.json"
 	args := func(objs map[string]object) []string {
 		return containerArgs(t, named(t, get[[]any](t, get[map[string]any](t, objs["Deployment envd-system/envd"], "spec", "template", "spec"), "containers"), "envd"))
@@ -545,7 +547,7 @@ func TestEnvdRecoveryPin(t *testing.T) {
 			t.Error("recovery-pin lacks the harness label")
 		}
 	}
-	noPin := func(t *testing.T, r result) {
+	noPin := func(t *testing.T, r result, log string) {
 		t.Helper()
 		if r.err != nil {
 			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
@@ -554,8 +556,8 @@ func TestEnvdRecoveryPin(t *testing.T) {
 		if objs["ConfigMap envd-system/recovery-pin"] != nil || strings.Contains(strings.Join(args(objs), "\n"), "--recovery-pin") {
 			t.Errorf("the render printed a recovery pin: %v", args(objs))
 		}
-		if n := strings.Count(r.stderr, "holds no recovery genesis"); n != 1 {
-			t.Errorf("the render logged %d lines about the missing genesis, want 1:\n%s", n, r.stderr)
+		if n := strings.Count(r.stderr, log); n != 1 {
+			t.Errorf("the render logged %d lines with %q, want 1:\n%s", n, log, r.stderr)
 		}
 		pod := get[map[string]any](t, objs["Deployment envd-system/envd"], "spec", "template", "spec")
 		for _, v := range get[[]any](t, pod, "volumes") {
@@ -566,25 +568,45 @@ func TestEnvdRecoveryPin(t *testing.T) {
 	}
 
 	t.Run("genesis in management", func(t *testing.T) {
-		r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": genesis}))
+		r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": genesis}), "POC_BUILD_ROOT="+recoveryRoot(t))
 		if r.err != nil {
 			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
 		}
 		withPin(t, objectsIn(t, r.stdout), genesis)
 	})
-	t.Run("no key sets", func(t *testing.T) { noPin(t, renderEnvd(t)) })
+	const noGenesis = "holds no recovery genesis"
+	t.Run("no key sets", func(t *testing.T) { noPin(t, renderEnvd(t), noGenesis) })
 	t.Run("a later set only", func(t *testing.T) {
-		noPin(t, renderEnvd(t, keysetsData(t, map[string]string{"recovery": later})))
+		noPin(t, renderEnvd(t, keysetsData(t, map[string]string{"recovery": later}), "POC_BUILD_ROOT="+recoveryRoot(t)), noGenesis)
 	})
-	t.Run("genesis in the cache", func(t *testing.T) {
-		dir := t.TempDir()
+	t.Run("no keys.env", func(t *testing.T) {
+		noPin(t, renderEnvd(t, keysetsData(t, map[string]string{"recovery": genesis})), "recovery/keys.env is absent, so envd gets no recovery pin")
+	})
+	t.Run("keys differ from keys.env", func(t *testing.T) {
+		pubs := recoveryPubs()
+		pubs[1] = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x7f}, 32))
+		r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": genesis}), "POC_BUILD_ROOT="+recoveryRoot(t, pubs...))
+		if r.err == nil || !strings.Contains(r.stderr, "at index 2") || r.stdout != "" {
+			t.Errorf("err %v, stderr %q, stdout %d bytes; want a stop that names index 2 and prints nothing", r.err, r.stderr, len(r.stdout))
+		}
+	})
+	writeChain := func(t *testing.T, links ...string) string {
+		t.Helper()
+		dir := recoveryRoot(t)
 		if err := os.MkdirAll(filepath.Join(dir, "keysets"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		chain := "[" + strings.TrimSpace(genesis) + "," + later + "]"
-		if err := os.WriteFile(filepath.Join(dir, "keysets", "recovery.chain.json"), []byte(chain), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "keysets", "recovery.chain.json"), []byte("["+strings.Join(links, ",")+"]"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		return dir
+	}
+	t.Run("genesis of another chain", func(t *testing.T) {
+		old := keysetEnvelope(t, "recovery", "dev", 1, 1, []map[string]string{{"id": "recovery-1", "kind": "ed25519", "data": pinKeyPub}})
+		noPin(t, renderEnvd(t, keysetsData(t, map[string]string{"recovery": later}), "POC_BUILD_ROOT="+writeChain(t, old, recoverySet(t, "dev", 1, 2))), noGenesis)
+	})
+	t.Run("genesis in the cache", func(t *testing.T) {
+		dir := writeChain(t, strings.TrimSpace(genesis), later)
 		r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": later}), "POC_BUILD_ROOT="+dir)
 		if r.err != nil {
 			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)

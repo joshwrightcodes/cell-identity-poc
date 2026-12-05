@@ -64,7 +64,8 @@ cache_put() {
   ((rank > have)) || return 0
   [[ ! -s "$ks_cache/$class.chain.json" ]] || chain="$(cat "$ks_cache/$class.chain.json")"
   printf '%s\n' "$env" >"$ks_cache/$class.json.new" && mv "$ks_cache/$class.json.new" "$ks_cache/$class.json" || return 1
-  printf '%s' "$chain" | jq -c --argjson e "$env" '(. + [$e]) | sort_by(.payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter) | .[-16:]' \
+  printf '%s' "$chain" | jq -c --argjson e "$env" '(. + [$e]) | def rank: .payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter;
+      sort_by(rank) | (map(select(rank == 1000000001)) + (map(select(rank != 1000000001)) | .[-16:]))' \
     >"$ks_cache/$class.chain.json.new" && mv "$ks_cache/$class.chain.json.new" "$ks_cache/$class.chain.json"
 }
 

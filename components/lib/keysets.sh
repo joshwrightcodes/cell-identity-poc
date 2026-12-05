@@ -3,11 +3,15 @@
 # mgmt_keysets_load reads ConfigMap mgmt-system/keysets in management, which mgmtd writes with one key <class>.json for each held
 # class. mgmt_keyset_pin <class> <env> sets KEYSET_PIN to the exact bytes of one key, or to nothing while the key is absent. The
 # helper fails when the value is not one JSON object that holds the key set of that class and env.
+# For class recovery, mgmt_keyset_pin also checks the ed25519 keys of the key set against RECOVERY_<n>_PUB, n = 1 to 5, of
+# $POC_BUILD_ROOT/recovery/keys.env, in order, and fails with the index that differs. While keys.env is absent, KEYSET_PIN stays empty and
+# KEYSET_SKIP holds the reason.
 # held_env_roots_pem <cell> <trust domain> sets HELD_ENV_ROOTS_PEM to the PEM of the env-roots set that keyset-state of the cell
 # holds, in the order of the set and with the bytes that celld writes into the trust bundle ConfigMaps, or to nothing while the
 # cell holds no set. pkigen checks each root first.
 # mgmt_recovery_genesis <env> sets RECOVERY_GENESIS to the version 1.1 recovery set of env: key recovery.json of ConfigMap keysets while
-# it holds that version, else the 1.1 link of the cache build/keysets/recovery.chain.json on this Mac, else nothing.
+# it holds that version, else the 1.1 link of the cache build/keysets/recovery.chain.json on this Mac when the chain also holds the set of
+# that key, else nothing.
 # cell_trust_bundle <cell> <server cluster> <trust domain> sets CELL_TRUST_BUNDLE to the held set, else to the live bundle.
 # trust_bundle_role <configmap> <deployment> <namespace> prints Role and RoleBinding celld-trust-bundle.
 
@@ -15,6 +19,51 @@ KEYSETS_LIB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$KEYSETS_LIB_ROOT/components/lib/peer-root.sh"
 
 MGMT_KEYSETS_CM=""
+KEYSET_SKIP=""
+
+recovery_keys_env() { printf '%s/recovery/keys.env' "${POC_BUILD_ROOT:-$KEYSETS_LIB_ROOT/build}"; }
+
+# recovery_anchor <envelope> returns 0 when the keys equal keys.env, 2 when keys.env is absent, and 1 with the index on standard error.
+recovery_anchor() {
+  local file want got i n=0 w g
+  file="$(recovery_keys_env)"
+  [[ -f "$file" ]] || return 2
+  want=() got=()
+  for i in 1 2 3 4 5; do
+    w="$(sed -n "s/^RECOVERY_${i}_PUB=//p" "$file" | head -n 1)"
+    [[ -z "$w" ]] || want+=("$w")
+  done
+  while IFS= read -r g; do
+    [[ -z "$g" ]] || got+=("$g")
+  done < <(jq -r '.payload | @base64d | fromjson | .keys[] | select(.kind == "ed25519") | .data' <<<"$1" 2>/dev/null)
+  while ((n < ${#want[@]} || n < ${#got[@]})); do
+    if [[ "${want[n]:-}" != "${got[n]:-}" ]]; then
+      printf 'error: the recovery key set of mgmt-system/keysets differs from %s at index %s (set: %s, keys.env: %s)\n' \
+        "$file" "$((n + 1))" "${got[n]:-none}" "${want[n]:-none}" >&2
+      return 1
+    fi
+    n=$((n + 1))
+  done
+}
+
+# pem_root_sums prints the sorted SHA-256 of the DER of each certificate in the PEM on standard input.
+pem_root_sums() {
+  awk '/-----BEGIN CERTIFICATE-----/ { body = ""; next } /-----END CERTIFICATE-----/ { print body; next } { gsub(/[ \t\r]/, ""); body = body $0 }' \
+    | while IFS= read -r b; do printf '%s' "$b" | base64 -d | shasum -a 256 | cut -d' ' -f1; done | sort
+}
+
+# env_roots_match_bundle <env-roots envelope> <bundle PEM> fails with both root sets when they differ as sets.
+env_roots_match_bundle() {
+  local pin bundle
+  pin="$(jq -r '.payload | @base64d | fromjson | .keys[] | select(.kind == "x509") | .data' <<<"$1" | while IFS= read -r d; do
+    printf '%s' "$d" | base64 -d | shasum -a 256 | cut -d' ' -f1; done | sort)"
+  bundle="$(pem_root_sums <<<"$2")"
+  if [[ "$pin" != "$bundle" ]]; then
+    printf 'error: the env-roots set of mgmt-system/keysets holds the roots [%s], and the live bundle holds [%s], so celld would refuse the pin and hold no env-roots set. Run: mise run keysets -- show, and re-render after the sets agree\n' \
+      "$(tr '\n' ' ' <<<"$pin" | sed 's/ $//')" "$(tr '\n' ' ' <<<"$bundle" | sed 's/ $//')" >&2
+    return 1
+  fi
+}
 
 mgmt_keysets_load() {
   MGMT_KEYSETS_CM=""
@@ -26,7 +75,7 @@ mgmt_keysets_load() {
 
 mgmt_keyset_pin() {
   local class="$1" env="$2" pin
-  KEYSET_PIN=""
+  KEYSET_PIN="" KEYSET_SKIP=""
   [[ -n "$MGMT_KEYSETS_CM" ]] || return 0
   pin="$(jq -j --arg k "$class.json" '.data[$k] // ""' <<<"$MGMT_KEYSETS_CM"; printf x)"
   pin="${pin%x}"
@@ -35,6 +84,15 @@ mgmt_keyset_pin() {
     ((.[0].payload | @base64d | fromjson) as $p | $p.class == $c and $p.env == $e)' >/dev/null 2>&1 <<<"$pin"; then
     printf 'error: key %s.json of mgmt-system/keysets is not one JSON object that holds the %s key set of env %s\n' "$class" "$class" "$env" >&2
     return 1
+  fi
+  if [[ "$class" == recovery ]]; then
+    local rc=0
+    recovery_anchor "$pin" || rc=$?
+    case "$rc" in
+      0) ;;
+      2) KEYSET_SKIP="$(recovery_keys_env) is absent"; return 0 ;;
+      *) return 1 ;;
+    esac
   fi
   KEYSET_PIN="$pin"
 }
@@ -45,15 +103,18 @@ is_recovery_genesis() {
 }
 
 mgmt_recovery_genesis() {
-  local env="$1" chain link
+  local env="$1" chain link payload
   RECOVERY_GENESIS=""
   mgmt_keyset_pin recovery "$env" || return 1
-  if [[ -n "$KEYSET_PIN" ]] && is_recovery_genesis "$env" <<<"$KEYSET_PIN"; then
+  [[ -n "$KEYSET_PIN" ]] || return 0
+  if is_recovery_genesis "$env" <<<"$KEYSET_PIN"; then
     RECOVERY_GENESIS="$KEYSET_PIN"
     return 0
   fi
   chain="${POC_BUILD_ROOT:-$KEYSETS_LIB_ROOT/build}/keysets/recovery.chain.json"
   [[ -s "$chain" ]] || return 0
+  payload="$(jq -r '.payload' <<<"$KEYSET_PIN")"
+  jq -e --arg p "$payload" 'any(.[]?; .payload == $p)' "$chain" >/dev/null 2>&1 || return 0
   while IFS= read -r link; do
     if is_recovery_genesis "$env" <<<"$link"; then
       RECOVERY_GENESIS="$link"
