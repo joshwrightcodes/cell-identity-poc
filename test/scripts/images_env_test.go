@@ -1,6 +1,8 @@
 package scripts
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -218,4 +220,115 @@ func TestImagesStampOnlyAfterAFullBuild(t *testing.T) {
 			t.Fatalf("a missing stamp: err %v, stdout %q, stderr %q; want a refusal that names the stamp", err, out, errOut)
 		}
 	})
+}
+
+const imagesMiseGoflags = "-mod=readonly -buildvcs=false"
+
+// imagesLoggingKo replaces the stub ko of the root with one that appends its GOFLAGS to ko-goflags.log, then prints the references.
+func imagesLoggingKo(t *testing.T, root string) string {
+	t.Helper()
+	logFile := filepath.Join(root, "ko-goflags.log")
+	ko := `#!/usr/bin/env bash
+printf '%s\n' "${GOFLAGS-unset}" >>"` + logFile + `"
+shift 4
+for p in "$@"; do printf 'localhost:5001/%s@sha256:%s\n' "${p##*/}" "$(printf "%64s" "" | tr ' ' a)"; done
+`
+	if err := os.WriteFile(filepath.Join(root, "bin", "ko"), []byte(ko), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return logFile
+}
+
+// imagesTry runs images.sh and returns its output and error, with no failure on a non-zero exit.
+func imagesTry(t *testing.T, root string, env []string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(root, "scripts", "images.sh"), args...)
+	cmd.Env = append([]string{"PATH=" + filepath.Join(root, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "KO_DOCKER_REPO=localhost:5001"}, env...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func imagesOverlayFile(t *testing.T) (string, string) {
+	t.Helper()
+	body := `{"Replace":{}}` + "\n"
+	path := filepath.Join(t.TempDir(), "overlay.json")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	return path, hex.EncodeToString(sum[:])
+}
+
+// TestImagesOverlayAppendsToGoflags: the GOFLAGS that ko sees are the GOFLAGS of the images task followed by ` -overlay=<path>`.
+func TestImagesOverlayAppendsToGoflags(t *testing.T) {
+	t.Parallel()
+	root := imagesRoot(t)
+	logFile := imagesLoggingKo(t, root)
+	overlay, _ := imagesOverlayFile(t)
+	imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags, "POC_IMAGES_OVERLAY=" + overlay})
+	got, _ := os.ReadFile(logFile)
+	if want := imagesMiseGoflags + " -overlay=" + overlay + "\n"; string(got) != want {
+		t.Errorf("ko saw GOFLAGS %q, want %q", got, want)
+	}
+}
+
+// TestImagesOverlayLine: a full run with the overlay writes `# overlay <SHA-256 of the file>`, and a plain run drops it.
+func TestImagesOverlayLine(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []string{"overlay_writes_line", "plain_run_drops_line", "named_run_keeps_line"} {
+		t.Run(tc, func(t *testing.T) {
+			t.Parallel()
+			root := imagesRoot(t)
+			overlay, sum := imagesOverlayFile(t)
+			file := imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags, "POC_IMAGES_OVERLAY=" + overlay})
+			body, _ := os.ReadFile(file)
+			line := "# overlay " + sum
+			if !strings.Contains(string(body), "\n"+line+"\n") {
+				t.Fatalf("images.env %q lacks the line %q", body, line)
+			}
+			switch tc {
+			case "plain_run_drops_line":
+				imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags})
+				if body, _ = os.ReadFile(file); strings.Contains(string(body), "# overlay") {
+					t.Errorf("a plain run kept the overlay line: %q", body)
+				}
+			case "named_run_keeps_line":
+				imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags}, "celld")
+				if body, _ = os.ReadFile(file); !strings.Contains(string(body), line) {
+					t.Errorf("a run of one image dropped the overlay line: %q", body)
+				}
+			}
+		})
+	}
+}
+
+// TestImagesOverlayRefusals: the variable is refused with image names, with a missing file, with a relative path and with an overlay in GOFLAGS.
+func TestImagesOverlayRefusals(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		env   func(overlay string) []string
+		args  []string
+		reply string
+	}{
+		{"named_images", func(o string) []string { return []string{"POC_IMAGES_OVERLAY=" + o} }, []string{"celld"}, "takes no image names"},
+		{"missing_file", func(string) []string { return []string{"POC_IMAGES_OVERLAY=/nonexistent/overlay.json"} }, nil, "names no file"},
+		{"relative_path", func(string) []string { return []string{"POC_IMAGES_OVERLAY=overlay.json"} }, nil, "absolute path"},
+		{"overlay_in_goflags", func(o string) []string { return []string{"POC_IMAGES_OVERLAY=" + o, "GOFLAGS=-overlay=/x.json"} }, nil, "GOFLAGS carries an overlay"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := imagesRoot(t)
+			imagesRun(t, root, nil)
+			overlay, _ := imagesOverlayFile(t)
+			before, _ := os.ReadFile(filepath.Join(root, "build", "images.env"))
+			out, err := imagesTry(t, root, tc.env(overlay), tc.args...)
+			if err == nil || !strings.Contains(out, tc.reply) {
+				t.Fatalf("err %v, output %q; want a refusal that says %q", err, out, tc.reply)
+			}
+			if after, _ := os.ReadFile(filepath.Join(root, "build", "images.env")); string(after) != string(before) {
+				t.Errorf("a refused run changed images.env: %q", after)
+			}
+		})
+	}
 }

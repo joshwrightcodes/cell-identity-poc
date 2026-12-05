@@ -323,6 +323,14 @@ run = "scripts/gate.sh m10"
 description = "Repair what a gate:m10 run left: heal every cut of the partition tool, restore a forced directory, drop a pending one (also one that a person started), add a removed approver again, close the expired operations, restore a raised floor, publish the hydrated set of each target in build/gate/m10-targets, remove a guard pause and delete the namespaces m10-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
 run = "scripts/gate-m10-repair.sh"
 
+[tasks."gate:m11"]
+description = "Run the M11 end-to-end tests: key sets, epochs, the restore of mgmtd and the rotation of the root CA, plus the go test arguments after --. It needs POC_APPROVER in .envrc.local and exits with status 3 without it. It runs the repair checks of M6 to M11 and the image check of M8 first, and scans the logs for a token afterwards. The budget and the timeout are provisional until the live part. The task builds no image: run mise run images first"
+run = "scripts/gate.sh m11"
+
+[tasks."gate:m11:repair"]
+description = "Repair what a gate:m11 run left: build every image again with no overlay and roll the cells, heal every cut of the partition tool, end a restore with mgmt:resume, serve the newest cached sets again after a forced set, finish a root rotation with pki:rotate-root, approve the held cluster keys of a cell (not dev-cell-1) and repair the API server of dev-cell-1, and delete the namespaces m11-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
+run = "scripts/gate-m11-repair.sh"
+
 [tasks."gate:m15"]
 description = "Run the M15 end-to-end tests: dashboards, alert rules and the checks of the observability store, plus the go test arguments after --. It runs the repair checks of M6 to M9 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
 run = "scripts/gate.sh m15"
@@ -336,7 +344,7 @@ description = "Switch the SVID lifetime of dev-cp for the slow tier, with the ar
 run = "scripts/svid-ttl.sh"
 
 [tasks."poc:gate"]
-description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10 and gate:m15, and stops at the first failure, slow runs gate:m9, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
+description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10 and gate:m15, and stops at the first failure, slow runs gate:m9 and then gate:m11, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
 run = "scripts/poc-gate.sh"
 
 [tasks.partition]

@@ -272,6 +272,8 @@ case "$*" in
   "run mgmt -- op list")
     if [[ -n "${STUB_MGMT_OPS:-}" ]]; then printf '%s\n' "$STUB_MGMT_OPS"; else echo '{"ops":[]}'; fi
     exit "${STUB_MGMT_OPS_RC:-0}" ;;
+  "run mgmt -- epoch get") e='{"epoch":1}'; printf '%s\n' "${STUB_EPOCH:-$e}" ;;
+  "run mgmt -- keys held") printf '%s\n' "${STUB_KEYS_HELD:-[]}" ;;
   "run mgmt -- pubkey") printf '{"spec.pub":"%s"}\n' "${STUB_PUBKEY:-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=}" ;;
   "run gw -- status")
     printf '%s\n' "${STUB_GW_STATUS:-}"

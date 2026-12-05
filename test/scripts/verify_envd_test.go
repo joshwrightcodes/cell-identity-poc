@@ -33,6 +33,7 @@ case " $* " in
   *" -n envd-system get pods -l app.kubernetes.io/name=envd "*) cat "$d/envd-pods.json" ;;
   *" -n cell-identity-system get configmap mgmt-op-key "*) cat "$d/op-key.json" ;;
   *" -n cell-identity-system get pods -l app.kubernetes.io/name=celld "*) cat "$d/celld-pods.json" ;;
+  *" -n cell-ops-system get configmap keyset-state "*) [[ ! -s "$d/keyset-state.json" ]] || cat "$d/keyset-state.json" ;;
   *" get --raw /openid/v1/jwks "*) cat "$d/live-jwks.json" ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac

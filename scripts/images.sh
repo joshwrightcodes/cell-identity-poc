@@ -7,6 +7,10 @@
 # deployed images stay green. It keeps the `# commit` line too, unless the names cover every image.
 # It replaces the file only when an image line changes, so the time of the file moves only with a digest.
 # A run of every image that succeeds touches build/images.stamp, which ko_image compares with the Go sources. A run of some images does not.
+# POC_IMAGES_OVERLAY is the absolute path of a go build -overlay JSON file. A run of every image appends ` -overlay=<path>` to the GOFLAGS that
+# mise sets, and writes the line `# overlay <SHA-256 of the file>` into build/images.env. A run with no variable writes no such line, and a
+# run of some images keeps the line of the file. The variable is refused with image names, with a relative path, with a path to no file, and
+# while GOFLAGS carries an overlay already.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,6 +21,17 @@ full=1
 all=(netprobe cluster-jwt-server cluster-jwt-agent celld attestprobe cell-proxy viewkeys relay mgmtd envd cell-controller cellgw)
 
 die() { printf 'error: images: %s\n' "$*" >&2; exit 1; }
+
+overlay="${POC_IMAGES_OVERLAY:-}"
+overlay_sha=""
+if [[ -n "$overlay" ]]; then
+  (($# == 0)) || die "POC_IMAGES_OVERLAY builds every image, so it takes no image names. Run: POC_IMAGES_OVERLAY=$overlay mise run images"
+  [[ "$overlay" == /* ]] || die "POC_IMAGES_OVERLAY must be an absolute path, and it is '$overlay'"
+  [[ -f "$overlay" ]] || die "POC_IMAGES_OVERLAY names no file: $overlay"
+  [[ "${GOFLAGS:-}" != *-overlay* ]] || die "GOFLAGS carries an overlay already. Set POC_IMAGES_OVERLAY and leave GOFLAGS as mise sets it"
+  overlay_sha="$(shasum -a 256 "$overlay" | cut -d' ' -f1)" || die "could not read $overlay"
+  export GOFLAGS="${GOFLAGS:+$GOFLAGS }-overlay=$overlay"
+fi
 
 images=("$@")
 if ((${#images[@]} == 0)); then
@@ -52,6 +67,10 @@ if ((named)); then
   ((all_named)) || full=0
 fi
 if [[ -n "$old_commit" ]]; then printf '%s\n' "$old_commit" >"$tmp"; else printf '# commit %s\n' "$commit" >"$tmp"; fi
+# A build of some images keeps the overlay line of the file, because the other digests come from that build.
+new_overlay=""
+if [[ -n "$overlay_sha" ]]; then new_overlay="# overlay $overlay_sha"; elif [[ -n "$old_commit" ]]; then new_overlay="$(grep -m1 '^# overlay ' "$out_file" || true)"; fi
+if [[ -n "$new_overlay" ]]; then printf '%s\n' "$new_overlay" >>"$tmp"; fi
 # line_for <name> prints the new IMAGE_<NAME>=<reference> line.
 line_for() {
   local ref var
@@ -85,7 +104,8 @@ else
 fi
 # The render pins these lines, and bundle.sh publish refuses a build that is older than build/images.env. So the file keeps its time when no digest changed.
 # Only the image lines count: the note of the commit changes with every commit, and the old file keeps its note.
-if [[ -f "$out_file" ]] && [[ "$(grep -v '^#' "$out_file" | sed '/^$/d')" == "$(grep -v '^#' "$tmp" | sed '/^$/d')" ]]; then
+if [[ -f "$out_file" ]] && [[ "$(grep -v '^#' "$out_file" | sed '/^$/d')" == "$(grep -v '^#' "$tmp" | sed '/^$/d')" ]] \
+  && [[ "$(grep -m1 '^# overlay ' "$out_file" || true)" == "$new_overlay" ]]; then
   rm -f "$tmp"
   trap - EXIT
   ((!full)) || touch "$stamp_file"

@@ -417,35 +417,97 @@ check_envd_peer_root() {
   peer_root_pods_current envd-system envd peer-root "CELL=$CELL_NAME mise run cell:up" || return 1
 }
 
+# held_keyset_keys <class> prints the data of each key of the held <class> key set of the cell, one per line, from the envelope in
+# ConfigMap cell-ops-system/keyset-state. It prints nothing while the cell holds no such set, and fails when the ConfigMap cannot be read.
+held_keyset_keys() {
+  local out raw
+  out="$(k -n cell-ops-system get configmap keyset-state --ignore-not-found -o json)" || return 1
+  [[ -n "$out" ]] || return 0
+  raw="$(jq -r '.data["keysets.json"] // ""' <<<"$out")"
+  [[ -n "$raw" ]] || return 0
+  jq -r --arg c "$1" '.[$c].payload // empty | @base64d | fromjson | .keys[].data' <<<"$raw" 2>/dev/null || return 0
+}
+
 # check_op_key_pinned succeeds when each key in ConfigMap cell-identity-system/mgmt-op-key is the live signing key of
-# mgmtd (`mgmt -- pubkey`) or the key that mgmtd has staged for the next rotation (the SHA-256 of its bytes equals
-# `stagedKey` in `mgmt -- status`), when the live key is among them, and when each running celld pod carries the
-# checksum of the ConfigMap. celld trusts an operation signed by any key in the mount, and loads the mount only at start.
+# mgmtd (`mgmt -- pubkey`), the key that mgmtd has staged for the next rotation (the SHA-256 of its bytes equals
+# `stagedKey` in `mgmt -- status`), when the live key is among them, and when each running celld pod carries the checksum of the
+# ConfigMap. celld trusts an operation signed by any key in the mount, and loads the mount only at start. While the held mgmt-keys set of
+# the cell holds the live key, the mount may hold other keys, because a rotation that no cell pass followed leaves the old key there.
 check_op_key_pinned() {
-  local fix="CELL=$CELL_NAME mise run cell:up" live status staged cm name value fp sum got pods bad problems=() found=0
+  local fix="CELL=$CELL_NAME mise run cell:up" live status staged cm name value fp sum got pods bad problems=() found=0 held held_live=0
   live="$(cd "$ROOT" && mise run mgmt -- pubkey 2>/dev/null | jq -r '."spec.pub" // ""')" || live=""
   [[ -n "$live" ]] || { echo "mise run mgmt -- pubkey gave no key."; echo "Run: CELL=management LINK_ONLY=mgmt-api mise run cell:link"; return 1; }
   status="$(cd "$ROOT" && mise run mgmt -- status 2>/dev/null)" || status='{}'
   staged="$(jq -r '.stagedKey // ""' <<<"$status" 2>/dev/null)" || staged=""
   cm="$(k -n cell-identity-system get configmap mgmt-op-key -o json 2>/dev/null)" \
     || { echo "ConfigMap cell-identity-system/mgmt-op-key is absent."; echo "Run: $fix"; return 1; }
+  held="$(held_keyset_keys mgmt-keys)" || { echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
+  grep -qxF -- "$live" <<<"$held" && held_live=1
   while IFS=$'\t' read -r name value; do
     [[ -n "$name" ]] || continue
     fp="$(printf '%s' "$value" | base64 -d 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
     if [[ "$value" == "$live" ]]; then
       found=1
-    elif [[ -n "$staged" && "$fp" == "$staged" ]]; then
+    elif [[ -n "$staged" && "$fp" == "$staged" ]] || ((held_live)); then
       :
     else
       problems+=("mgmt-op-key holds $name = $value, which is neither the live key of mgmtd nor its staged key")
     fi
   done < <(jq -r '((.data // {}) + ((.binaryData // {}) | map_values(@base64d))) | to_entries[] | select(.key | endswith(".pub")) | [.key, .value] | @tsv' <<<"$cm")
-  ((found == 1)) || problems+=("mgmt-op-key holds no key that equals the live key $live")
+  if ((held_live)); then found=1; fi
+  ((found == 1)) || problems+=("mgmt-op-key holds no key that equals the live key $live, and the held mgmt-keys set of the cell does not hold it")
   sum="$(jq -r '.metadata.annotations["poc.internal/op-key-sha256"] // ""' <<<"$cm")"
   pods="$(k -n cell-identity-system get pods -l app.kubernetes.io/name=celld -o json)" || { echo "could not read the pods of celld"; return 1; }
   bad="$(jq -r --arg want "$sum" '.items[] | select(.metadata.deletionTimestamp == null)
     | (.metadata.annotations["poc.internal/op-key-sha256"] // "none") as $got | select($got != $want) | "\(.metadata.name) carries the key checksum \($got)"' <<<"$pods")"
   [[ -z "$bad" ]] || problems+=("$bad, and mgmt-op-key has $sum, which celld reads only at start")
+  if ((${#problems[@]} > 0)); then
+    printf '%s\n' "${problems[@]}"
+    echo "Run: $fix"
+    return 1
+  fi
+}
+
+# check_keysets_pin succeeds when ConfigMap cell-identity-system/keysets-pin holds, for each class, the bytes of key <class>.json of ConfigMap
+# mgmt-system/keysets in management (no key on both sides is equal), and when each running celld pod carries the checksum of the pin.
+check_keysets_pin() {
+  local fix="CELL=$CELL_NAME mise run cell:up" want got class held sum pods bad problems=() sums_want sums_got
+  want="$(kubectl --context kind-management -n mgmt-system get configmap keysets --ignore-not-found -o json)" \
+    || { echo "could not read ConfigMap mgmt-system/keysets in management."; echo "Run: mise run harness:status"; return 1; }
+  got="$(k -n cell-identity-system get configmap keysets-pin --ignore-not-found -o json)" \
+    || { echo "could not read ConfigMap cell-identity-system/keysets-pin."; echo "Run: $fix"; return 1; }
+  for class in recovery mgmt-keys env-roots; do
+    sums_want="$(jq -j --arg k "$class.json" '.data[$k] // ""' <<<"${want:-null}" 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
+    sums_got="$(jq -j --arg k "$class.json" '.data[$k] // ""' <<<"${got:-null}" 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
+    [[ "$sums_want" == "$sums_got" ]] || problems+=("keysets-pin of $CELL_NAME holds the $class set with SHA-256 $sums_got, and mgmt-system/keysets holds SHA-256 $sums_want")
+  done
+  sum="$(jq -r '.metadata.annotations["poc.internal/keysets-pin-sha256"] // "absent"' <<<"${got:-null}")"
+  pods="$(k -n cell-identity-system get pods -l app.kubernetes.io/name=celld -o json)" || { echo "could not read the pods of celld"; return 1; }
+  bad="$(jq -r --arg want "$sum" '.items[] | select(.metadata.deletionTimestamp == null)
+    | (.metadata.annotations["poc.internal/keysets-pin-sha256"] // "absent") as $got | select($got != $want) | "\(.metadata.name) carries the key set checksum \($got)"' <<<"$pods")"
+  [[ -z "$bad" ]] || problems+=("$bad, and keysets-pin has $sum, which celld reads only at start")
+  if ((${#problems[@]} > 0)); then
+    printf '%s\n' "${problems[@]}"
+    echo "Run: $fix"
+    return 1
+  fi
+}
+
+# check_cell_trust_bundles succeeds when each of the four ConfigMaps spire-trust-bundle* of the cell holds exactly the roots of the held
+# env-roots set, and succeeds with no check while the cell holds no such set. celld writes the four ConfigMaps from the held set.
+check_cell_trust_bundles() {
+  local fix="CELL=$CELL_NAME mise run cell:up" held want got target ns name problems=()
+  held="$(held_keyset_keys env-roots)" || { echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
+  [[ -n "$held" ]] || return 0
+  want="$(while IFS= read -r d; do printf '%s' "$d" | base64 -d | shasum -a 256 | cut -d' ' -f1; done <<<"$held" | sort)"
+  for target in argocd/spire-trust-bundle-argocd-agent mesh-view-system/spire-trust-bundle-mesh-view \
+    observability-system/spire-trust-bundle-otel-uplink cell-identity-system/spire-trust-bundle; do
+    ns="${target%%/*}" name="${target#*/}"
+    got="$(k -n "$ns" get configmap "$name" -o jsonpath='{.data.bundle\.crt}')" || { problems+=("could not read ConfigMap $target"); continue; }
+    got="$(awk '/-----BEGIN CERTIFICATE-----/ { body = ""; next } /-----END CERTIFICATE-----/ { print body; next } { gsub(/[ \t\r]/, ""); body = body $0 }' <<<"$got" \
+      | while IFS= read -r b; do printf '%s' "$b" | base64 -d | shasum -a 256 | cut -d' ' -f1; done | sort)"
+    [[ "$got" == "$want" ]] || problems+=("ConfigMap $target holds the roots [$(tr '\n' ' ' <<<"$got" | sed 's/ $//')], and the held env-roots set holds [$(tr '\n' ' ' <<<"$want" | sed 's/ $//')]")
+  done
   if ((${#problems[@]} > 0)); then
     printf '%s\n' "${problems[@]}"
     echo "Run: $fix"

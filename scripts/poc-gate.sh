@@ -2,7 +2,7 @@
 # Run the gates of the PoC as tiers. Usage: poc-gate.sh fast|slow|all
 #   fast  gate:m1 to gate:m8, gate:m10 and gate:m15, with gate:m6:provision after gate:m6. It stops at the first failure. GATE_FAST_BUDGET_MINUTES in
 #         harness/versions.env bounds the tier when it is set.
-#   slow  gate:m9, the slow tier at the SVID lifetime of GATE_M9_SVID_TTL, which takes the night.
+#   slow  gate:m9, the slow tier at the SVID lifetime of GATE_M9_SVID_TTL, which takes the night, then gate:m11.
 #   all   fast, then slow.
 # gate:m4:rotate, gate:m5:soak and gate:m5:drill stay manual drills. The script runs under keep_awake, and it refuses a start on battery
 # power unless GATE_ALLOW_BATTERY=1. It prints one JSON line with the tier, the gates that passed and the seconds.
@@ -43,5 +43,5 @@ if [[ "$tier" == fast || "$tier" == all ]]; then
   fi
   log "the fast tier passed in ${took}s"
 fi
-[[ "$tier" == fast ]] || run_gates gate:m9
+[[ "$tier" == fast ]] || run_gates gate:m9 gate:m11
 jq -nc --arg tier "$tier" --argjson seconds "$(($(date +%s) - start))" '{tier: $tier, passed: $ARGS.positional, seconds: $seconds}' --args ${passed[@]+"${passed[@]}"}

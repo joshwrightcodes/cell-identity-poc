@@ -56,6 +56,13 @@
 # none). A cell that is bound, with a status from the last 2 minutes, is a problem while mgmtd holds a directory and the cell holds none, and while the cell holds an
 # older version than mgmtd for more than 10 minutes after approversAdoptedAt. The advice to delete the approval state of a cell is for a cell more than 8 changes
 # behind. mgmtd holds none while a connected cell holds one: the problem names approvers -- restore. pendingApprovers is the version of a pending directory.
+# The management field also holds keysets: {mgmtd, envd, cells, heldKeys, retiredRoots, errors}. mgmtd is {versions, epoch, behind}: the held version of each key set
+# class (recovery, mgmt-keys, env-roots) as {epoch, counter}, the epoch of mgmt -- epoch get, and whether mgmtd is behind. envd is the recovery version and the epoch
+# that envd reported. cells lists each cell as {name, bound, connected, versions, epoch, lagSince}, where lagSince gives, for each class (and epoch) in which a connected
+# cell holds less than mgmtd, the time that this script first saw the gap, kept in build/status/keysets-lag.json. heldKeys lists the cluster keys that mgmtd holds for a cell
+# (mgmt -- keys held), as {cell, jwksSHA256, added, fetchedAt}. retiredRoots lists build/pki/retired-roots.env as {rootSha256, notAfter, retiredAt, daysLeft}. errors names the
+# reads that failed. A connected cell that lags for more than 10 minutes and a mgmtd that is behind are problems. The gateway object of dev-cp also holds restoring,
+# restoredAt and recordFramesRefused. A gateway that restores for more than 5 minutes, and one that names a cell in recordFramesRefused, are problems.
 # The problems of the signed bundle sets name each cell and dev-cp with: a live cluster with no signed bundle state, the state rolled_back (with the
 # command bundle -- publish, or bundle -- repair when the rollback itself failed with rollback_unhealthy), a state applying or rolling_back with an
 # until more than 10 minutes in the past, an Application root at another digest than root.digest of a healthy state, an AppProject whose annotation
@@ -145,10 +152,45 @@ run_telemetry() {
         | .wait = (.ok == false and (.verdict | startswith("collector export:")) and ($o.store.ok == true)) end' <<<"$out"
 }
 
+# keysets_view <mgmt -- status output> prints the field keysets of the management object. It reads mgmt -- epoch get, mgmt -- keys held and
+# build/pki/retired-roots.env, and it keeps the time of the first sight of each gap of a connected cell in build/status/keysets-lag.json.
+keysets_view() {
+  local st="$1" epoch held retired="" lag_file="$BUILD_ROOT/status/keysets-lag.json" lag='{}' gaps errors='[]' now clock_problem new
+  epoch="$(mise run mgmt -- epoch get 2>/dev/null)" && jq -e 'type == "object" and has("epoch")' >/dev/null 2>&1 <<<"$epoch" \
+    || { epoch='{}'; errors="$(jq -c '. + ["mise run mgmt -- epoch get failed"]' <<<"$errors")"; }
+  held="$(mise run mgmt -- keys held 2>/dev/null)" && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$held" \
+    || { held='[]'; errors="$(jq -c '. + ["mise run mgmt -- keys held failed"]' <<<"$errors")"; }
+  [[ ! -f "$BUILD_ROOT/pki/retired-roots.env" ]] || retired="$(cat "$BUILD_ROOT/pki/retired-roots.env")"
+  [[ ! -s "$lag_file" ]] || lag="$(jq -c 'if type == "object" then . else {} end' "$lag_file" 2>/dev/null)" || lag='{}'
+  read_clock
+  gaps="$(jq -c --argjson now "$now" --argjson epoch "$epoch" 'def ts: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0;
+    def lt($a; $b): [$a.epoch // 0, $a.counter // 0] < [$b.epoch, $b.counter];
+    (.keySets // {}) as $m
+    | [.cells[]? | select(.bound and ($now - ((.lastStatusAt // "") | ts)) <= 120) | .name as $n | (.keySets // {}) as $c
+      | ($m | to_entries[] | select(($c[.key] == null) or lt($c[.key]; .value)) | "\($n) \(.key)"),
+        (if ($epoch.epoch // 0) > 0 and (.epoch // 0) < $epoch.epoch then "\($n) epoch" else empty end)]' <<<"$st")"
+  new="$(jq -c --argjson now "$now" --argjson gaps "$gaps" '. as $old | [$gaps[] | {key: ., value: ($old[.] // $now)}] | from_entries' <<<"$lag")"
+  if [[ "$new" != "$lag" ]]; then
+    mkdir -p "$(dirname "$lag_file")" 2>/dev/null && printf '%s\n' "$new" >"$lag_file.new" 2>/dev/null && mv "$lag_file.new" "$lag_file" 2>/dev/null \
+      || errors="$(jq -c '. + ["build/status/keysets-lag.json could not be written"]' <<<"$errors")"
+  fi
+  jq -c --argjson now "$now" --argjson epoch "$epoch" --argjson held "$held" --arg retired "$retired" --argjson lag "$new" --argjson errors "$errors" \
+    'def ts: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch 0;
+    def iso: todate;
+    {mgmtd: {versions: (.keySets // {}), epoch: ($epoch.epoch // null), behind: (.behind // false), marks: (.marks // [])},
+     envd: {recovery: (.envdKeySets // null), epoch: (.envdEpoch // null)},
+     cells: [.cells[]? | .name as $n | {name: $n, bound, connected: (.bound and ($now - ((.lastStatusAt // "") | ts)) <= 120), versions: (.keySets // {}), epoch: (.epoch // null),
+       lagSince: ([$lag | to_entries[] | select(.key | startswith($n + " ")) | {key: (.key | sub("^[^ ]* "; "")), value: (.value | iso)}] | from_entries)}],
+     heldKeys: [$held[]? | {cell, jwksSHA256, added, fetchedAt}],
+     retiredRoots: [$retired | split("\n")[] | select(length > 0) | split(" ") | map(split("=") | {key: .[0], value: (.[1:] | join("="))}) | from_entries
+       | {rootSha256: .ROOT_SHA256, notAfter: .NOT_AFTER, retiredAt: .RETIRED_AT, daysLeft: (if (.NOT_AFTER | ts) > 0 then (((.NOT_AFTER | ts) - $now) / 86400 | floor) else null end)}],
+     errors: $errors}' <<<"$st"
+}
+
 # management_plane prints the field management: the status of mgmtd and of the host service. The pin and the root
 # of the host service are checked with the functions of cell:verify, which print the reason and the command.
 management_plane() {
-  local st rc=0 serve hs check="" crc=0 ops opsFailed
+  local st rc=0 serve hs check="" crc=0 ops opsFailed keysets
   st="$(mise run mgmt -- status 2>/dev/null)" || rc=$?
   if ((rc != 0)) || ! jq -e 'type == "object" and has("signed")' >/dev/null 2>&1 <<<"$st"; then
     jq -Rsc --argjson rc "$rc" '(split("\n") | map(fromjson? | select(type == "object")) | .[0]) as $o
@@ -168,10 +210,11 @@ management_plane() {
   ops="$(mise run mgmt -- op list 2>/dev/null)" || ops=""
   opsFailed=false
   jq -e 'type == "object" and has("ops")' >/dev/null 2>&1 <<<"$ops" || { ops='{"ops":[]}'; opsFailed=true; }
-  jq -c --argjson hs "$hs" --arg check "$check" --argjson ops "$ops" --argjson opsFailed "$opsFailed" '{env, signed, applied, appliedAt, lagSince, lastReportAt, lastRefusal, storeError,
+  keysets="$(keysets_view "$st")"
+  jq -c --argjson hs "$hs" --arg check "$check" --argjson ops "$ops" --argjson opsFailed "$opsFailed" --argjson keysets "$keysets" '{env, signed, applied, appliedAt, lagSince, lastReportAt, lastRefusal, storeError,
     restoreActive, pendingDrops, approvers: (.approvers // null), approversAdoptedAt: (.approversAdoptedAt // null), pendingApprovers: (.pendingApprovers // null),
     cells: [.cells[]? | {name, bound, lastCheck, lastStatusAt, unreported, oldestUnreportedAt, records, openOps, expiredOps, forgedSeen, lastRefusal, lastHintCheck, approvers: (.approvers // null)}],
-    opsFailed: $opsFailed,
+    opsFailed: $opsFailed, keysets: $keysets,
     expiredOps: [$ops.ops[]? | select(.state == "expired" and ((.kind == "bundle.apply" and .served == false) | not)) | {id, cell, expiredAt}],
     unservedExpiredOps: [$ops.ops[]? | select(.state == "expired" and .kind == "bundle.apply" and .served == false) | {id, cell, expiredAt}],
     hostsvc: ($hs + {check: ($check | gsub("\n"; " "))})}' <<<"$st"
@@ -217,6 +260,10 @@ management_problems() {
                  then "The cell is more than 8 changes behind, so it cannot catch up from a record frame. Recovery drops the held floor. Scale celld to 0 with: scripts/harness-replicas.sh \($c.name) cell-identity-system deployment/celld 0. Wait until no celld pod is left with: mise x -- kubectl --context kind-\($c.name) -n cell-identity-system wait --for=delete pod -l app.kubernetes.io/name=celld --timeout=120s. Delete ConfigMap cell-ops-system/approval-state with: mise x -- kubectl --context kind-\($c.name) -n cell-ops-system delete configmap approval-state. Then scale celld to 1 with: scripts/harness-replicas.sh \($c.name) cell-identity-system deployment/celld 1"
                  else "The cell catches up on its next record frame. Read the reason in the log of celld, the line approvers_refused: mise x -- kubectl --context kind-\($c.name) -n cell-identity-system logs deploy/celld. A forced directory keeps every cell behind, so restore it with: mise run gate:m10:repair" end)
             else empty end),
+        (if .keysets.mgmtd.behind then "mgmtd is behind and signs nothing (\(.keysets.mgmtd.marks | map("\(.name): held \(.held), reported \(.reported)") | join("; "))). Run: mise run mgmt:resume" else empty end),
+        (.keysets.cells[]? | .name as $n | .lagSince // {} | to_entries[] | select(($now - (.value | ts)) > 600)
+          | "\($n) lags in the key set \(.key) since \(.value), more than 10 minutes, while it is connected. Run: CELL=\($n) mise run cell:restart, then read its log: mise x -- kubectl --context kind-\($n) -n cell-identity-system logs deploy/celld"),
+        (.keysets.errors[]? | . + ", so the key set status is incomplete. Run: mise run mgmt -- status"),
         (.cells[] | select((.unreported // 0) > 0 and ((.oldestUnreportedAt // "") | ts) > 1000000000 and ($now - (.oldestUnreportedAt | ts)) > 300)
           | "\(.name) has \(.unreported) unreported items, the oldest from \(.oldestUnreportedAt), more than 5 minutes ago. Run: CELL=\(.name) mise run cell:verify"),
         (.cells[] | select((.records // 0) > 800) | "\(.name) holds \(.records) operation records, above 800. Run: CELL=\(.name) mise run cell:verify"),
@@ -249,7 +296,8 @@ gateway_plane() {
     report="$(jq -c '{lastReportAt, applied, signed, pendingRevokes: [.pendingRevokes[]? | .cell]}' <<<"$mg")"
   fi
   jq -c --argjson up "$up" --argjson bound "$bound" --argjson report "$report" '{gateway: {epoch, epochChangedAt, syncedAt, outboxItems, oldestOutboxAt, dropped, droppedAt,
-    recordOld, recordOldAt, queued, streams, mostClaimed, lastBindRefusal, storeError}, mgmt_up: $up, mgmt: $report, bound: $bound}' <<<"$gw"
+    recordOld, recordOldAt, queued, streams, mostClaimed, lastBindRefusal, storeError, restoring: (.restoring // false), restoredAt: (.restoredAt // null),
+    recordFramesRefused: (.recordFramesRefused // {})}, mgmt_up: $up, mgmt: $report, bound: $bound}' <<<"$gw"
 }
 
 # gateway_problems reads the output of gateway_plane on standard input and prints one problem for each bad value, as a
@@ -269,6 +317,9 @@ gateway_problems() {
          then "the oldest outbox item of the gateway is from \($g.oldestOutboxAt), more than 2 minutes ago, and mgmtd answers. Run: mise run gw -- outbox" else empty end),
         (if recent($g.droppedAt; 900) then "the gateway dropped an outbox item at \($g.droppedAt), within the last 15 minutes. Run: mise run gw -- outbox" else empty end),
         (if recent($g.recordOldAt; 900) then "the gateway refused an older record at \($g.recordOldAt), within the last 15 minutes. Run: CELL=dev-cp mise run cell:up" else empty end),
+        (if ($g.restoring // false) and (($g.restoredAt | ts) < 1000000000 or ($now - ($g.restoredAt | ts)) > 300)
+         then "the gateway runs on a restored store and has had no accepted envd sync since \($g.restoredAt // "an unknown time"), which is more than 5 minutes. Run: CELL=dev-cp mise run cell:up, then read the log of envd: mise x -- kubectl --context kind-dev-cp -n envd-system logs deploy/envd -c envd" else empty end),
+        (($g.recordFramesRefused // {}) | to_entries[] | "the gateway did not send the record frame \(.value.revision.epoch).\(.value.revision.counter) of \(.key) (\(.value.bytes) bytes, at \(.value.at)) because it passes the frame limit. Read it with: mise run gw -- status"),
         ($bound[] as $c | select(($g.streams[$c] // 0) < 1) | "the gateway holds no stream of \($c). Run: CELL=\($c) mise run cell:up"),
         (($g.mostClaimed // {}) | to_entries[] | select(.value.count > 3)
           | "the cell \(.key) claimed operation \(.value.opId) \(.value.count) times. Run: mise run ops -- trace \(.value.opId)")

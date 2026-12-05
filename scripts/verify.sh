@@ -821,6 +821,8 @@ if has_harness cell-identity; then
   check "cell-ops-system has exactly the objects of the bundle, besides the records that celld wrote" \
     check_harness_objects cell-identity cell-ops-system
   check "celld pins the live signing key of mgmtd, or the staged key during a rotation" check_op_key_pinned
+  check "celld holds the key set pins that mgmtd publishes, and its pods started with them" check_keysets_pin
+  check "The four spire-trust-bundle ConfigMaps hold the roots of the held env-roots set" check_cell_trust_bundles
   check "The node holds no trace of the M2 key rotation test, and the API server publishes the keys of the record" \
     check_keytest_clean
   check "A probe pod with no app label in cell-identity-system cannot open TCP to the SPIRE node port (steady state)" \
