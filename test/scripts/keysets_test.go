@@ -193,7 +193,7 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 				}
 			}
 		}
-		if swap, err := os.ReadFile(filepath.Join(dir, "swap-pending.env")); err == nil && n >= 2 {
+		if swap, err := os.ReadFile(filepath.Join(dir, "swap-pending.env")); err == nil && (ksNumber(dir, "swap-at") == 0 && n >= 2 || n == ksNumber(dir, "swap-at")) {
 			put("pending-", keyset.ClassMgmtKeys, swap)
 		}
 		return view()

@@ -20,11 +20,12 @@
 #       Make sure that the public key of mgmtd is in the held mgmt-keys set. A key that is in the set changes nothing. Otherwise the
 #       recovery quorum signs an emergency change: it adds the key, and it first removes the first key of a set that holds two. Each
 #       signer signs only the set that keysetctl build made (sign --expect), in its own pipe. mise run mgmt:resume uses it.
-#   approve [--as <id>] [--yes]
+#   approve [--as <id>] [--yes] [--expect <file>]
 #       Sign the pending mgmt-keys set as a platform approver, for a planned change. It shows the pending set (keysetctl show), asks for
 #       a yes on the terminal unless --yes, fetches the pending set again and refuses a set that differs from the one it showed. Then
 #       the read command pipes the seed into approverctl keyset sign, which signs only the payload that was shown. The approver is
-#       --as, or POC_APPROVER. A planned change needs two platform approvers and the signature of mgmtd.
+#       --as, or POC_APPROVER. With --expect, approverctl signs only a payload that equals the file, so a caller that checked a payload
+#       gets a signature for exactly that payload. A planned change needs two platform approvers and the signature of mgmtd.
 #   serve --class <c> --envelope <file>
 #       Tell mgmtd to put an envelope into every record with no check (mgmt -- keysets serve --force). It models a compromised mgmtd
 #       for the gate. Each cell checks the envelope itself.
@@ -279,12 +280,13 @@ cmd_mgmt_key() {
 }
 
 cmd_approve() {
-  local as="" yes=0 name before after reply sig
+  local as="" yes=0 expect_arg="" expect_file name before after reply sig
   while (($#)); do
     case "$1" in
       --as) as="${2:-}"; shift 2 || fail "--as needs a value" ;;
       --yes) yes=1; shift ;;
-      *) fail "usage: keysets.sh approve [--as <id>] [--yes]" ;;
+      --expect) expect_arg="${2:-}"; [[ -n "$expect_arg" ]] || fail "--expect needs a file"; shift 2 ;;
+      *) fail "usage: keysets.sh approve [--as <id>] [--yes] [--expect <file>]" ;;
     esac
   done
   load_local_settings POC_APPROVER
@@ -312,8 +314,13 @@ cmd_approve() {
   keysets_view || fail "mgmtd did not answer. Nothing was signed"
   after="$(printf '%s' "$VIEW" | jq -c '.pending["mgmt-keys"] // empty')"
   [[ "$after" == "$before" ]] || fail "the pending set changed after it was shown, so nothing was signed. Run the command again"
-  jq -r '.payload | @base64d' "$WORK/shown.env" >"$WORK/expect.json" || fail "the pending set has no payload"
-  sig="$(approver_seed_sign "$name" keyset sign --id "$as" --envelope "$WORK/shown.env" --expect "$WORK/expect.json")" \
+  expect_file="$WORK/expect.json"
+  if [[ -n "$expect_arg" ]]; then
+    expect_file="$expect_arg"
+  else
+    jq -r '.payload | @base64d' "$WORK/shown.env" >"$expect_file" || fail "the pending set has no payload"
+  fi
+  sig="$(approver_seed_sign "$name" keyset sign --id "$as" --envelope "$WORK/shown.env" --expect "$expect_file")" \
     || fail "$as could not sign ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true))"
   printf '%s' "$sig" | jq -er .sig | mise run mgmt -- keysets sign --class mgmt-keys --id "$as" \
     || fail "mgmtd refused the approval of $as"

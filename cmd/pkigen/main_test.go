@@ -394,7 +394,7 @@ func TestVerifyChecksTheSignature(t *testing.T) {
 	}
 	for name, tc := range map[string]struct{ in, want string }{
 		"another root":    {certOnly(t, other) + certOnly(t, inter), "did not sign"},
-		"reversed":        {certOnly(t, inter) + certOnly(t, root), "did not sign"},
+		"reversed":        {certOnly(t, inter) + certOnly(t, root), "not a self-signed root"},
 		"one certificate": {certOnly(t, root), "exactly two"},
 		"three":           {chain + certOnly(t, root), "exactly two"},
 		"a bundle":        {inter + certOnly(t, root), "CERTIFICATE blocks only"},
@@ -408,5 +408,74 @@ func TestVerifyChecksTheSignature(t *testing.T) {
 	var out bytes.Buffer
 	if code := execute([]string{"verify"}, strings.NewReader(chain), &out, late); code == 0 || !strings.Contains(out.String(), "not valid now") {
 		t.Fatalf("an expired certificate: exit %d, %s", code, out.String())
+	}
+}
+
+// verifyCert makes a certificate for the verify tests. parent and parentKey are nil for a self-signed certificate.
+func verifyCert(t *testing.T, cn string, ca bool, usage x509.KeyUsage, notAfter time.Time, parent *x509.Certificate, parentKey *ecdsa.PrivateKey, subjectOf *x509.Certificate) (string, *x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: cn}, NotBefore: testNow.Add(-time.Hour),
+		NotAfter: notAfter, KeyUsage: usage, IsCA: ca, BasicConstraintsValid: true}
+	signer, signKey := tmpl, key
+	if parent != nil {
+		signer, signKey = parent, parentKey
+	}
+	if subjectOf != nil {
+		signer = &x509.Certificate{Subject: subjectOf.Subject, SubjectKeyId: subjectOf.SubjectKeyId}
+		if parent == nil {
+			signKey = key
+		}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signer, &key.PublicKey, signKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), c, key
+}
+
+// TestVerifyRefusesWeakChains: verify refuses a child that is not a CA or may not sign, an issuer name that is not the root subject, a
+// root that is not self-signed, and a root or a child outside its validity.
+func TestVerifyRefusesWeakChains(t *testing.T) {
+	t.Parallel()
+	const ca = x509.KeyUsageCertSign
+	future := testNow.Add(24 * time.Hour)
+	rootPEM, root, rootKey := verifyCert(t, "root", true, ca, future, nil, nil, nil)
+	okChild, _, _ := verifyCert(t, "child", true, ca, future, root, rootKey, nil)
+	if out := runOK(t, []string{"verify"}, rootPEM+okChild); strings.TrimSpace(out) != `{"verified":true}` {
+		t.Fatalf("a valid chain printed %q", out)
+	}
+	leaf, _, _ := verifyCert(t, "leaf", false, x509.KeyUsageDigitalSignature, future, root, rootKey, nil)
+	noSign, _, _ := verifyCert(t, "nosign", true, x509.KeyUsageCRLSign, future, root, rootKey, nil)
+	_, other, otherKey := verifyCert(t, "other", true, ca, future, nil, nil, nil)
+	// A child that other signed but that names root as its issuer: the signature check fails.
+	named, _, _ := verifyCert(t, "named", true, ca, future, other, otherKey, root)
+	// A child that root signed but whose issuer name is another CA.
+	wrongIssuer, _, _ := verifyCert(t, "wrong", true, ca, future, root, rootKey, other)
+	// A root whose issuer is another CA: not self-signed.
+	notSelfRoot, _, _ := verifyCert(t, "notself", true, ca, future, other, otherKey, nil)
+	expiredRoot, expRoot, expKey := verifyCert(t, "expired", true, ca, testNow.Add(-time.Minute), nil, nil, nil)
+	childOfExpired, _, _ := verifyCert(t, "child", true, ca, future, expRoot, expKey, nil)
+	nonCARoot, nonCA, nonCAKey := verifyCert(t, "nonca", false, x509.KeyUsageDigitalSignature, future, nil, nil, nil)
+	childOfNonCA, _, _ := verifyCert(t, "child", true, ca, future, nonCA, nonCAKey, nil)
+	for name, tc := range map[string]struct{ in, want string }{
+		"a leaf child":                   {rootPEM + leaf, "second certificate is not a CA"},
+		"a child with no cert sign":      {rootPEM + noSign, "second certificate is not a CA"},
+		"signed by another root":         {rootPEM + named, "did not sign"},
+		"an issuer name mismatch":        {rootPEM + wrongIssuer, "issuer of the second certificate"},
+		"a root that is not self-signed": {notSelfRoot + okChild, "not a self-signed root"},
+		"an expired root":                {expiredRoot + childOfExpired, "first certificate is not valid now"},
+		"a root that is no CA":           {nonCARoot + childOfNonCA, "first certificate is not a CA"},
+	} {
+		if msg := runFail(t, []string{"verify"}, tc.in); !strings.Contains(msg, tc.want) {
+			t.Errorf("%s: error %q, want %q", name, msg, tc.want)
+		}
 	}
 }

@@ -11,7 +11,8 @@
 #           quorum signs an env-roots set with both roots, and <cluster>/spire-server/root-cert takes both certificates. secrets:connect
 #           syncs the Secret, the SPIRE server restarts, and the script checks that the bundle of the server holds the new root. Last, the
 #           renders of dev-cp and of the management copies run, and the script waits until each cell acknowledges the set.
-#   switch  Check that the staged certificate chains to the new root, before any write. Copy the staged key and then the staged
+#   switch  Check that the held env-roots set holds the new root and, unless --emergency, that each cell acknowledged it. Check that the
+#           staged certificate chains to the new root. Both checks come before the marker and any write. Copy the staged key and then the staged
 #           certificate into intermediate-key and intermediate-cert, with one read and one write for each field. secrets:connect syncs
 #           the Secret, and the script checks it. The SPIRE server restarts. The script then checks that the subject key ID of
 #           .active.upstream_authority_subject_key_id of spire-server localauthority x509 show equals the one of the staged certificate.
@@ -20,7 +21,12 @@
 #           Deployments restart. That last restart reads build/dev-cp/bundles, so it belongs in the worktree that rendered the harness.
 #   retire  The quorum signs an env-roots set with the new root alone, and root-cert takes the new certificate alone. The old root goes
 #           into build/pki/retired-roots.env with its end time. The renders run, and the script waits until each cell acknowledges the
-#           set. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its bundle until the root expires.
+#           set. Unless --emergency, the step first waits until the lifetime of an SVID has passed since the switch (SWITCHED_AT in
+#           build/pki/root.env), because an SVID that the old root signed must expire before the cells drop that root. The lifetime is
+#           SPIRE_SVID_TTL of cells/dev-cp.env, which render.sh writes as default_x509_svid_ttl of the server. PKI_ROTATE_SVID_TTL (in
+#           seconds) overrides it. The step writes RETIRE_ACKED to root.env after the acknowledgements, so a run that stops earlier
+#           redoes the renders and the wait. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
+#           bundle until the root expires.
 #
 # With no --step the script runs the three steps in order. Each step reads the held env-roots set, build/pki/root.env,
 # build/pki/root-next.env and the active authority, and skips what they show as done. A run that stops goes on from its step when it
@@ -107,13 +113,34 @@ if ((emergency)); then propose_flags=(--emergency); fi
 SECS=() VERSIONS=() SKIPPED=()
 OLD_SHA="" NEW_SHA=""
 
-# state prints fresh, staged or switched: nothing is under way, a new root is staged and not switched, or the switch ran and the old
-# root is not retired.
+# state prints fresh, staged, switched or retiring: nothing is under way, a new root is staged and not switched, the switch ran and the
+# old root is not retired, or the old root is retired and the retire step did not see each cell acknowledge it (RETIRE_ACKED).
 state() {
   local old
   [[ ! -f "$next_env" ]] || { echo staged; return; }
   old="$(env_field "$root_env" OLD_ROOT_SHA256)"
-  if [[ -n "$old" ]] && ! retired_root "$old"; then echo switched; else echo fresh; fi
+  if [[ -z "$old" ]]; then echo fresh
+  elif ! retired_root "$old"; then echo switched
+  elif [[ -z "$(env_field "$root_env" RETIRE_ACKED)" ]]; then echo retiring
+  else echo fresh; fi
+}
+
+# svid_ttl_seconds sets SVID_TTL to the lifetime of the SVIDs of the SPIRE server in seconds. PKI_ROTATE_SVID_TTL (seconds) wins. Otherwise the
+# value is SPIRE_SVID_TTL of cells/dev-cp.env, which render.sh writes as default_x509_svid_ttl of the server and which cell:verify checks
+# against the live server. The live config is not read, because the server image has no shell to cat it.
+svid_ttl_seconds() {
+  local v="${PKI_ROTATE_SVID_TTL:-${SPIRE_SVID_TTL:-}}"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then SVID_TTL="$v"
+  elif [[ "$v" =~ ^([0-9]+)([smh])$ ]]; then
+    case "${BASH_REMATCH[2]}" in s) SVID_TTL="${BASH_REMATCH[1]}" ;; m) SVID_TTL=$((BASH_REMATCH[1] * 60)) ;; h) SVID_TTL=$((BASH_REMATCH[1] * 3600)) ;; esac
+  else fail "the SVID lifetime '$v' is not a number of seconds or a number with s, m or h. Set SPIRE_SVID_TTL in cells/dev-cp.env"; fi
+}
+
+# harness_restart restarts the harness Deployments, and then clears the HARNESS_RESTART line of root.env.
+harness_restart() {
+  RESTART_SCOPE=harness "$ROOT/scripts/restart.sh" \
+    || fail "the root switched and the SPIRE server chains to the new intermediate, but the restart of the harness Deployments failed. Run it in the worktree that rendered the harness, because it reads build/$CELL_NAME/bundles: CELL=$CELL_NAME mise run cell:restart"
+  { grep -v '^HARNESS_RESTART=' "$root_env" || true; } >"$root_env.new" && mv "$root_env.new" "$root_env" || fail "could not update $root_env"
 }
 
 # load_view reads the key sets of mgmtd into VIEW and checks that it holds an env-roots set.
@@ -234,7 +261,7 @@ create_root() {
   root_key_name="$(secret_name "$item" "$section" key)"
   root_cert_name="$(secret_name "$item" "$section" cert)"
   local targets=("$root_key_name" "$root_cert_name" "$next_key_name" "$next_cert_name")
-  mkdir "$d" && mkfifo "$d/rk" "$d/rc" "$d/ri" "$d/ik" "$d/ic" || fail "could not make the fifos in $WORK"
+  mkdir -m 700 "$d" && mkfifo -m 600 "$d/rk" "$d/rc" "$d/ri" "$d/ik" "$d/ic" || fail "could not make the fifos in $WORK"
   ( set -o pipefail; pki key <"$d/rk" | bash -c "$POC_SECRET_WRITE_CMD" _ "$root_key_name" ) & pids+=($!)
   ( set -o pipefail; pki cert <"$d/rc" | tee "$WORK/root.crt" | bash -c "$POC_SECRET_WRITE_CMD" _ "$root_cert_name" ) & pids+=($!)
   ( set -o pipefail; pki key <"$d/ik" | bash -c "$POC_SECRET_WRITE_CMD" _ "$next_key_name" ) & pids+=($!)
@@ -268,7 +295,7 @@ create_root() {
 step_add() {
   local st old_b64 old_not_after
   st="$(state)"
-  if [[ "$st" == switched ]]; then SKIPPED+=(add); log "the root is switched already, so the step add is done"; return 0; fi
+  if [[ "$st" == switched || "$st" == retiring ]]; then SKIPPED+=(add); log "the root is switched already, so the step add is done"; return 0; fi
   load_view
   if [[ "$st" == fresh ]]; then
     local roots
@@ -343,7 +370,7 @@ active_ski() {
 step_switch() {
   local st staged staged_ski have end got
   st="$(state)"
-  if [[ "$st" == switched ]]; then SKIPPED+=(switch); log "the root is switched already"; return 0; fi
+  if [[ "$st" == switched || "$st" == retiring ]]; then SKIPPED+=(switch); log "the root is switched already"; return 0; fi
   if [[ "$st" == fresh ]]; then
     [[ -f "$root_env" ]] || fail "no root is staged. Run: mise run pki:rotate-root -- --step add"
     SKIPPED+=(switch)
@@ -355,6 +382,13 @@ step_switch() {
   OLD_SHA="$(env_field "$next_env" OLD_ROOT_SHA256)"
   NEXT_SKI="$(env_field "$next_env" NEXT_INTERMEDIATE_SKI)"
   [[ -n "$NEW_B64" && -n "$NEXT_SKI" ]] || fail "build/pki/root-next.env is incomplete. Delete it, and run: mise run pki:rotate-root -- --step add"
+  load_view
+  held_has "$NEW_B64" || fail "the env-roots set of mgmtd does not hold the new root $NEW_SHA, so no cell trusts it and nothing was written. Run: mise run pki:rotate-root -- --step add"
+  if ((!emergency)); then
+    WAIT_REASON=""
+    wait_acks env-roots "$(set_version env-roots)" 0 \
+      || fail "the cells did not all acknowledge the env-roots set, so nothing was written: $WAIT_REASON. Wait, then run: mise run pki:rotate-root -- --step switch"
+  fi
   staged="$(read_secret "$next_cert_name" | pem_bodies)" || fail "POC_SECRET_READ_CMD failed for $next_cert_name"
   [[ -n "$staged" ]] || fail "$next_cert_name holds no certificate"
   [[ "$(printf '%s\n' "$staged" | wc -l | tr -d ' ')" == 1 ]] || fail "$next_cert_name holds more than one certificate"
@@ -387,10 +421,27 @@ step_switch() {
     done
     log "the active X.509 authority of the SPIRE server chains to the new intermediate $staged_ski"
   fi
+  [[ -n "$(env_field "$next_env" SWITCHED_AT)" ]] || printf 'SWITCHED_AT=%s\n' "$(date +%s)" >>"$next_env"
+  printf 'HARNESS_RESTART=pending\n' >>"$next_env"
   mv "$next_env" "$root_env" || fail "could not move $next_env to $root_env"
   rm -f "$marker" "$legacy_marker"
-  RESTART_SCOPE=harness "$ROOT/scripts/restart.sh" \
-    || fail "the root switched and the SPIRE server chains to the new intermediate, but the restart of the harness Deployments failed. Run it in the worktree that rendered the harness, because it reads build/$CELL_NAME/bundles: CELL=$CELL_NAME mise run cell:restart"
+  harness_restart
+}
+
+# svid_wait waits until the SVIDs that the old root signed have expired: SWITCHED_AT plus the lifetime of an SVID.
+svid_wait() {
+  local at ttl until_t now
+  at="$(env_field "$root_env" SWITCHED_AT)"
+  [[ "$at" =~ ^[0-9]+$ ]] || return 0
+  svid_ttl_seconds
+  ttl="$SVID_TTL"
+  until_t=$((at + ttl))
+  now="$(date +%s)"
+  if ((now >= until_t)); then return 0; fi
+  log "the old root stays until the SVIDs that it signed expire, in $((until_t - now)) s"
+  while now="$(date +%s)" && ((now < until_t)); do
+    sleep "$(( until_t - now < 1 ? 1 : until_t - now ))"
+  done
 }
 
 step_retire() {
@@ -404,6 +455,7 @@ step_retire() {
   not_after="$(env_field "$root_env" OLD_ROOT_NOT_AFTER)"
   old_b64="$(find_held "$OLD_SHA")"
   if [[ -n "$old_b64" ]]; then
+    if ((!emergency)); then svid_wait; fi
     old_id="$(key_id_of "$old_b64")"
     build_change --remove "$old_id"
     propose_roots "$WORK/change.json"
@@ -421,10 +473,15 @@ step_retire() {
   fi
   renders
   await_acks "$(set_version env-roots)"
+  if ((emergency)); then printf 'RETIRE_ACKED=emergency-%s\n' "$(set_version env-roots)" >>"$root_env"; else printf 'RETIRE_ACKED=%s\n' "$(set_version env-roots)" >>"$root_env"; fi
 }
 
 make_work
 if [[ "$step" != switch ]]; then pick_signers; fi
+if [[ ! -f "$next_env" && "$(env_field "$root_env" HARNESS_RESTART)" == pending ]]; then
+  log "an earlier switch did not finish the restart of the harness Deployments, so it runs now"
+  harness_restart
+fi
 for s in "${steps[@]}"; do
   CUR="$s"
   begun=$SECONDS

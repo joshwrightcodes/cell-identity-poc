@@ -44,6 +44,9 @@ export POC_RECOVERY_SIGNERS='1,2,3'
 # The approver for harness publishes and gates, and the author that they put on a set.
 export POC_APPROVER='approver-a'
 export POC_AUTHOR='harness'
+# The two platform approvers that sign a planned rotation of the mgmtd signing key, as a comma list of two different approver IDs.
+# mise run mgmt -- rotate-signing-key also takes --approvers <id>,<id>, which wins over this setting.
+export POC_ROTATE_APPROVERS='approver-a,approver-b'
 # The <item>/<section> of the root CA. Its fields are key and cert. Only the owner reads the key, through pki:rotate-intermediate.
 export POC_ROOT_CA='<item>/<section> of the root CA'
 # The item that takes the new root CAs of a root rotation.

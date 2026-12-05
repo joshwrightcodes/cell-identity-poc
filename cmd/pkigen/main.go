@@ -225,8 +225,8 @@ func certInfo(r io.Reader, w io.Writer) error {
 	}{hex.EncodeToString(cert.SubjectKeyId), cert.NotAfter.UTC().Format(time.RFC3339)})
 }
 
-// verifyChain reads a root certificate and then a certificate on r. It succeeds when the root signed the certificate and the
-// certificate is valid at now.
+// verifyChain reads a root certificate and then a CA certificate on r. It succeeds when the root is a valid self-signed CA, the
+// certificate is a CA that the root issued and signed, and both are valid at now.
 func verifyChain(r io.Reader, w io.Writer, now time.Time) error {
 	data, err := readInput(r, "stdin")
 	if err != nil {
@@ -252,11 +252,23 @@ func verifyChain(r io.Reader, w io.Writer, now time.Time) error {
 		return errors.New("stdin must hold exactly two CERTIFICATE blocks: the root, then the certificate")
 	}
 	root, cert := certs[0], certs[1]
-	if !root.IsCA {
-		return errors.New("the first certificate is not a CA")
+	if !root.IsCA || !root.BasicConstraintsValid || root.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return errors.New("the first certificate is not a CA that may sign certificates")
+	}
+	if !bytes.Equal(root.RawIssuer, root.RawSubject) || root.CheckSignature(root.SignatureAlgorithm, root.RawTBSCertificate, root.Signature) != nil {
+		return errors.New("the first certificate is not a self-signed root")
+	}
+	if now.Before(root.NotBefore) || !now.Before(root.NotAfter) {
+		return errors.New("the first certificate is not valid now")
+	}
+	if !cert.IsCA || !cert.BasicConstraintsValid || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return errors.New("the second certificate is not a CA that may sign certificates")
 	}
 	if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
 		return errors.New("the second certificate is not valid now")
+	}
+	if !bytes.Equal(cert.RawIssuer, root.RawSubject) {
+		return errors.New("the issuer of the second certificate is not the subject of the root")
 	}
 	if err := cert.CheckSignatureFrom(root); err != nil {
 		return errors.New("the root did not sign the second certificate")

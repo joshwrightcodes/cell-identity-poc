@@ -211,7 +211,7 @@ func (r *rrRig) cellsOwe(n int) {
 func (r *rrRig) runRoot(env []string, args ...string) (stdout, stderr string, code int) {
 	r.t.Helper()
 	env = append([]string{"STUB_PKIGEN=" + pkigen(r.t), "POC_ROOT_CA=vault/root-ca", "POC_ROOT_CA_ITEM=vault", "POC_SECRET_TOKEN_CMD=printf %s " + token,
-		"POC_SECRET_STORE_PROVIDER=" + provider, "ROTATE_POLL=0.05", "PKI_ROTATE_CHECK_WAIT=2", "PKI_ROTATE_ACK_WAIT=3"}, env...)
+		"POC_SECRET_STORE_PROVIDER=" + provider, "ROTATE_POLL=0.05", "PKI_ROTATE_CHECK_WAIT=2", "PKI_ROTATE_ACK_WAIT=3", "PKI_ROTATE_SVID_TTL=1"}, env...)
 	cmd := exec.Command("bash", append([]string{filepath.Join(r.scripts, "pki-rotate-root.sh")}, args...)...)
 	cmd.Env = r.env(append([]string{"STUB_SCRIPTS=" + r.scripts, "STUB_APPROVERCTL=" + approverctlBinary(r.t)}, env...)...)
 	var out, errBuf bytes.Buffer

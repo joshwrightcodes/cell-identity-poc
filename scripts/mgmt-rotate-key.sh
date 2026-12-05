@@ -169,7 +169,7 @@ fi
 before="$(mise run mgmt -- pubkey)" || json_fail mgmt-rotate-key "could not read the current public key of mgmtd"
 old_pub="$(jq -er '."spec.pub"' <<<"$before")" || json_fail mgmt-rotate-key "mgmtd ctl pubkey printed no spec.pub: $before"
 old_fp="$(fingerprint "$old_pub")"
-new_pub="" new_fp="" next_pub="" epoch=0 rotated_flag=false STEP_REASON="" PENDING_VERSION=""
+new_pub="" new_fp="" next_pub="" epoch=0 rotated_flag=false STEP_REASON="" PENDING_VERSION="" ADOPTED=0
 
 # The steps of the run: a name, the command that a person runs by hand, and the function that runs it.
 names=() cmds=() funcs=()
@@ -387,6 +387,22 @@ do_rotate() {
   log "mgmtd signs with a new key at epoch $epoch"
 }
 
+# held_keys_equal <staged|retire> succeeds when the held mgmt-keys set already holds the keys of the step, which means that the
+# approvers signed it earlier. It then sets ADOPTED=1 and PENDING_VERSION to the held version, so the run goes on to the wait.
+held_keys_equal() {
+  local want got
+  if [[ "$1" == staged ]]; then
+    [[ -n "$next_pub" ]] || return 1
+    want="$(printf '%s\n%s\n' "$old_pub" "$next_pub" | sort)"
+  else
+    want="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || return 1
+  fi
+  got="$(printf '%s' "$VIEW" | jq -r '.classes["mgmt-keys"].envelope.payload | @base64d | fromjson | .keys[].data' | sort)"
+  [[ "$got" == "$(printf '%s\n' "$want" | sort)" ]] || return 1
+  PENDING_VERSION="$(printf '%s' "$VIEW" | jq -r '.classes["mgmt-keys"].version | "\(.epoch).\(.counter)"')"
+  ADOPTED=1
+}
+
 # check_pending <staged|retire> checks the pending mgmt-keys set before a person signs it, and sets PENDING_VERSION. A staged set holds
 # exactly the old and the staged key. A retire set holds exactly the key that signs now. Each links to the held set. The checks stop a
 # set that mgmtd did not propose in this run from getting a signature.
@@ -394,7 +410,13 @@ check_pending() {
   local pend want got held_sha prev
   keysets_view || { STEP_REASON="mgmtd did not answer the read of its key sets. Run: mise run harness:status"; return 1; }
   pend="$(printf '%s' "$VIEW" | jq -c '.pending["mgmt-keys"] // empty')"
-  [[ -n "$pend" ]] || { STEP_REASON="mgmtd holds no pending mgmt-keys set"; return 1; }
+  if [[ -z "$pend" ]]; then
+    ADOPTED=0
+    held_keys_equal "$1" && return 0
+    STEP_REASON="mgmtd holds no pending mgmt-keys set"
+    return 1
+  fi
+  ADOPTED=0
   if [[ "$1" == staged ]]; then
     [[ -n "$next_pub" ]] || { STEP_REASON="no staged key is known, so the pending set cannot be checked"; return 1; }
     want="$(printf '%s\n%s\n' "$old_pub" "$next_pub" | sort)"
@@ -410,14 +432,16 @@ check_pending() {
   [[ "$(printf '%s' "$VIEW" | jq -r '.quorumOnly["mgmt-keys"] // false')" != true ]] \
     || { STEP_REASON="the pending mgmt-keys set needs the recovery quorum, and an approver signature counts for nothing"; return 1; }
   PENDING_VERSION="$(printf '%s' "$pend" | jq -r '.payload | @base64d | fromjson | .version | "\(.epoch).\(.counter)"')"
+  printf '%s' "$pend" | jq -j '.payload | @base64d' >"$WORK/expect-approve.json"
 }
 
 # do_approve <approver> <staged|retire> signs the pending set as one approver, through keys of the approver only.
 do_approve() {
   local flags=()
   check_pending "$2" || return 1
+  if ((ADOPTED)); then log "the held mgmt-keys set holds the keys of this step already, so $1 signs nothing"; return 0; fi
   if ((yes)); then flags+=(--yes); fi
-  mise run keysets -- approve --as "$1" ${flags[@]+"${flags[@]}"} >&2 || { STEP_REASON="the approval of $1 failed. Look at: mise run keysets -- show"; return 1; }
+  mise run keysets -- approve --as "$1" --expect "$WORK/expect-approve.json" ${flags[@]+"${flags[@]}"} >&2 || { STEP_REASON="the approval of $1 failed. Look at: mise run keysets -- show"; return 1; }
 }
 
 # wait_set_acks <staged|retire> waits until mgmtd adopted the set that the approvers signed, and each cell acknowledged it.

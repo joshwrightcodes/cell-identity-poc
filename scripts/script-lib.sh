@@ -19,6 +19,6 @@ make_work() {
   mkdir -p "$BUILD_ROOT/work" || fail "could not create $BUILD_ROOT/work"
   WORK="$BUILD_ROOT/work/work.$$"
   rm -rf "$WORK"
-  mkdir "$WORK" || fail "could not create $WORK"
+  mkdir -m 700 "$WORK" || fail "could not create $WORK"
   trap 'rm -rf "$WORK"' EXIT
 }

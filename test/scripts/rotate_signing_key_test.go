@@ -174,3 +174,57 @@ func TestRotateSigningKeyEmergencyBlocked(t *testing.T) {
 		t.Errorf("result %v, want the step emergency and the advice mise run mgmt:resume", res)
 	}
 }
+
+// pendingSameKeys makes a pending mgmt-keys set with the keys of the held set at the held counter plus bump, signed by mgmtd, as a
+// retire set looks when the held set holds the signing key alone.
+func (r *ksRig) pendingSameKeys(bump uint64) []byte {
+	r.t.Helper()
+	held := r.heldClass(keyset.ClassMgmtKeys)
+	next := held.Set
+	next.Version.Counter += bump
+	next.PreviousSHA256 = held.PayloadSHA256
+	env, err := keyset.Sign(next, "mgmtd", r.mgmt)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return env
+}
+
+// TestRotateSigningKeyApprovalSignsTheCheckedPayload: the run checks one fetch of the pending set and has the approver sign exactly that
+// payload. A set that mgmtd swaps for another one between the check and the approval gets no signature, with or without --yes.
+func TestRotateSigningKeyApprovalSignsTheCheckedPayload(t *testing.T) {
+	t.Parallel()
+	r := newRSRig(t)
+	r.installApprovers()
+	r.putMgmt("pending-mgmt-keys.env", r.pendingSameKeys(1))
+	r.putMgmt("mode-mgmt-keys", []byte("planned"))
+	r.putMgmt("swap-pending.env", r.pendingSameKeys(2))
+	r.putMgmt("swap-at", []byte("3"))
+	out, errOut, code := r.runRotate(nil, "--step", "retire", "--approvers", "approver-a,approver-b", "--yes")
+	if code != 1 {
+		t.Fatalf("exit %d, want a refusal\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if got := callsWith(r.calls(), "mgmt keysets sign"); len(got) != 0 {
+		t.Errorf("signatures reached mgmtd: %v", got)
+	}
+}
+
+// TestRotateSigningKeyApprovalResumes: when the held set already holds the keys of the step, the approvals sign nothing and the run goes
+// on to the wait for the acknowledgements.
+func TestRotateSigningKeyApprovalResumes(t *testing.T) {
+	t.Parallel()
+	r := newRSRig(t)
+	r.installApprovers()
+	r.putMgmt("unacked-mgmt-keys.txt", []byte("dev-cell-1\n"))
+	r.putMgmt("ack-gets", []byte("2"))
+	out, errOut, code := r.runRotate(nil, "--step", "retire", "--approvers", "approver-a,approver-b", "--yes")
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if len(r.seedReads()) != 0 || len(callsWith(r.calls(), "mgmt keysets sign")) != 0 {
+		t.Errorf("seed reads %v, signatures %v; want none", r.seedReads(), callsWith(r.calls(), "mgmt keysets sign"))
+	}
+	if _, err := os.Stat(r.mgmtPath("unacked-mgmt-keys.txt")); err == nil {
+		t.Error("the run did not wait for the acknowledgement")
+	}
+}
