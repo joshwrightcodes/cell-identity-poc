@@ -1352,8 +1352,9 @@ trust_restart_annotations() {
     mesh-view-system/spire-trust-bundle-mesh-view/mesh-view argocd/spire-trust-bundle-argocd-agent/argocd-agent; do
     [[ "${pair%%/*}" == "$1" ]] || continue
     cm="${pair#*/}" dep="${cm#*/}" cm="${cm%%/*}"
-    want="$(jq -r --arg d "$dep" '.items[] | select(.metadata.name == $d) | .spec.template.metadata.annotations["cell.poc.internal/trust-bundle-sha256"] // empty' <<<"$deps")" || return 1
+    want="$(jq -r --arg d "$dep" '.items[] | select(.metadata.name == $d) | (.spec.template.metadata.annotations // {}) | select(has("cell.poc.internal/trust-bundle-sha256")) | "v=" + (.["cell.poc.internal/trust-bundle-sha256"] // "")' <<<"$deps")" || return 1
     [[ -n "$want" ]] || continue
+    want="${want#v=}"
     have="$(jq -r --arg c "$cm" '[.items[] | select(.metadata.name == $c)] | length' <<<"$cms")" || return 1
     if [[ "$have" == 0 ]]; then
       echo "Deployment/$dep in $1 carries the restart annotation $want, and ConfigMap/$cm is missing"

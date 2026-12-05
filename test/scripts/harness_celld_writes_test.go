@@ -380,6 +380,9 @@ func restartCase(p struct{ comp, ns, configMap, deployment string }, ann, bundle
 	dep := objectJSON("Deployment", "other", label, kubectlApply)
 	extra := ""
 	if ann != "" {
+		if ann == emptyAnnotation {
+			ann = ""
+		}
 		extra = `"spec":{"template":{"metadata":{"annotations":{"cell.poc.internal/trust-bundle-sha256":"` + ann + `"}}}},`
 	}
 	c.files[p.ns+".Deployment.json"] = listJSON(objectJSONWith("Deployment", p.deployment, extra, label, kubectlApply, celld(depFields)), dep)
@@ -393,6 +396,9 @@ func restartCase(p struct{ comp, ns, configMap, deployment string }, ann, bundle
 	}
 	return c
 }
+
+// emptyAnnotation stands for a restart annotation that is present with an empty value.
+const emptyAnnotation = "<empty>"
 
 func sumOf(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
 
@@ -409,6 +415,7 @@ func TestHarnessObjectsChecksTheRestartAnnotation(t *testing.T) {
 		}{
 			{name: "the digest of the bundle", ann: sumOf(bundle), bundle: bundle},
 			{name: "no annotation", bundle: bundle},
+			{name: "an empty annotation", ann: emptyAnnotation, bundle: bundle, want: "Deployment/" + p.deployment + " in " + p.ns + " carries the restart annotation ,"},
 			{name: "the digest without the trailing line break", ann: sumOf(strings.TrimSuffix(bundle, "\n")), bundle: bundle, want: "Deployment/" + p.deployment + " in " + p.ns + " carries the restart annotation"},
 			{name: "a wrong digest", ann: strings.Repeat("0", 64), bundle: bundle, want: "Deployment/" + p.deployment + " in " + p.ns + " carries the restart annotation " + strings.Repeat("0", 64)},
 			{name: "the digest of another bundle", ann: sumOf(bundle), bundle: bundle + bundle, want: "ConfigMap/" + p.configMap},
