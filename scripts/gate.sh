@@ -76,19 +76,25 @@ if [[ "$milestone" == m11 ]]; then
   done
 fi
 if [[ "$milestone" == m11 ]]; then
-  # A -run that names a gated test while its flag is unset would skip the test and still pass.
+  # A -run that selects a gated test while its flag is unset would skip the test and still pass. The value is a regular expression, and go test
+  # matches its first element (before a slash) against the name of each test.
   m11_run=""
   m11_args=("$@")
   for ((_i = 1; _i < ${#m11_args[@]}; _i++)); do
     case "${m11_args[_i]}" in
-      -run | --run) m11_run="${m11_args[_i + 1]:-}" ;;
-      -run=* | --run=*) m11_run="${m11_args[_i]#*=}" ;;
+      -run | --run | -test.run | --test.run) m11_run="${m11_args[_i + 1]:-}" ;;
+      -run=* | --run=* | -test.run=* | --test.run=*) m11_run="${m11_args[_i]#*=}" ;;
     esac
   done
-  for _gated in "GATE_M11_ROOT TestM11RootRotationIsland" "GATE_M11_MGMTKEY TestM11PlannedKeyRotation" "GATE_M11_MGMTKEY TestM11QuorumKeyRemoval"; do
-    _flag="${_gated%% *}" _name="${_gated##* }"
-    [[ "$m11_run" != *"$_name"* || "${!_flag:-}" == 1 ]] || die "-run names $_name, and that test runs only with $_flag=1, so the gate would run no test. Set $_flag=1, or leave the test out of -run"
-  done
+  m11_run="${m11_run%%/*}"
+  if [[ -n "$m11_run" ]]; then
+    for _gated in "GATE_M11_ROOT TestM11RootRotationIsland" "GATE_M11_MGMTKEY TestM11PlannedKeyRotation" "GATE_M11_MGMTKEY TestM11QuorumKeyRemoval"; do
+      _flag="${_gated%% *}" _name="${_gated##* }"
+      if [[ "${!_flag:-}" != 1 ]] && printf '%s\n' "$_name" | grep -Eq -- "$m11_run"; then
+        die "-run selects $_name, and that test runs only with $_flag=1, so the gate would skip it. Set $_flag=1, or change -run"
+      fi
+    done
+  fi
 fi
 if [[ "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m11 || "$milestone" == m15 ]]; then
   require_approver
@@ -422,9 +428,9 @@ if [[ "$milestone" == m11 ]]; then
   m11_skips=()
   [[ "${GATE_M11_ROOT:-}" == 1 ]] || m11_skips+=(TestM11RootRotationIsland)
   [[ "${GATE_M11_MGMTKEY:-}" == 1 ]] || m11_skips+=(TestM11PlannedKeyRotation TestM11QuorumKeyRemoval)
-  # The tests of the flags that are set add their worst case to the timeout: 150 minutes for the root rotation, 200 for the two rotations of the mgmtd key.
-  [[ "${GATE_M11_ROOT:-}" != 1 ]] || test_timeout=$((test_timeout + 150))
-  [[ "${GATE_M11_MGMTKEY:-}" != 1 ]] || test_timeout=$((test_timeout + 200))
+  # The tests of the flags that are set add their worst case to the timeout: 250 minutes for the root rotation (four runs of pki:rotate-root and the waits after the heal), 210 for the two rotations of the mgmtd key.
+  [[ "${GATE_M11_ROOT:-}" != 1 ]] || test_timeout=$((test_timeout + 250))
+  [[ "${GATE_M11_MGMTKEY:-}" != 1 ]] || test_timeout=$((test_timeout + 210))
   if ((${#m11_skips[@]} > 0)); then
     m11_pattern="$(IFS='|'; printf '%s' "${m11_skips[*]}")"
     set -- -skip "^($m11_pattern)\$" "$@"

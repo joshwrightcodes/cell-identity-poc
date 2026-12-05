@@ -327,7 +327,7 @@ if [[ -e "$mgmtkey_marker" ]]; then
       action=retire
     fi
   else
-    if [[ -n "$pending_set" && -z "$quorum_only" ]]; then
+    if [[ ( -n "$pending_set" && -z "$quorum_only" ) || "$held_keys" -gt 1 ]]; then
       action=owner
       owner_cmd="mise run mgmt -- keysets get, then mise run mgmt -- rotate-signing-key --yes (to finish the planned stage), or mise run mgmt -- rotate-signing-key --emergency (to discard it)"
     elif [[ -n "$staged_key" || -n "$pending_set" ]]; then
@@ -349,7 +349,10 @@ if [[ -e "$mgmtkey_marker" ]]; then
       mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
       mise run mgmt -- rotate-signing-key --yes --step retire || die "mise run mgmt -- rotate-signing-key --step retire failed"
       ;;
-    none) log "the marker build/gate/m11-mgmtkey exists, but no rotation of the signing key is in flight" ;;
+    none)
+      log "the marker build/gate/m11-mgmtkey exists, but no rotation of the signing key is in flight"
+      mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
+      ;;
   esac
   if [[ -z "$mgmtkey_left" ]]; then
     if ! planes_hold_key; then
