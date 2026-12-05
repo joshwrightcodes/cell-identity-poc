@@ -130,10 +130,10 @@ log "attest-wait $cell: stage applied took $((SECONDS - stage_start))s"
 # stage applied waited for or a later one. The plugin logs "records reloaded" with the cells and the spec
 # revision only when a record changes, and "configured" with the spec revision and the number of records at
 # start. A line below the revision is old and does not count. When those lines have rotated out of the pod log,
-# the plugin holds the record if the ConfigMap has not been written since the server container started and the
-# log has an "attested" line of an agent of the cell: the container loaded the ConfigMap at the wanted revision
-# at start, nothing has changed it since, and the line shows that the plugin serves the record of the cell.
-# Without those two facts, a log that has rotated away fails here.
+# the stage passes if no write to the ConfigMap is as new as the start of the pod and the log has an "attested"
+# line of an agent of the cell. The kubelet fills the ConfigMap volume when the pod starts, so the plugin
+# loaded the wanted revision at start, and the line shows that it serves the record of the cell. The pod start
+# is the bound, because a restart of the container alone does not refresh the volume. The line has no revision.
 records_reloaded() {
   local logs cm want
   logs="$(ctx "$server_cluster" -n spire-system logs spire-server-0 -c spire-server 2>/dev/null)" || return 1
@@ -141,7 +141,7 @@ records_reloaded() {
       and ((.cells // []) | index($cell)) != null and ((.spec_epoch // -1) > $e or ((.spec_epoch // -1) == $e and (.spec_counter // -1) >= $c)))' <<<"$logs" >/dev/null; then
     return 0
   fi
-  cm="$(ctx "$server_cluster" -n spire-system get configmap cell-records -o json 2>/dev/null)" || return 1
+  cm="$(ctx "$server_cluster" -n spire-system get configmap cell-records -o json --show-managed-fields 2>/dev/null)" || return 1
   jq -e --arg key "$cell.dsse.json" '.data[$key] != null' <<<"$cm" >/dev/null || return 1
   want="$(jq -r '[.data | keys[] | select(endswith(".dsse.json"))] | length' <<<"$cm")"
   if jq -R -s -e --argjson want "$want" --argjson e "$want_epoch" --argjson c "$want_counter" '[split("\n")[] | fromjson? | select(.msg == "configured")] | last
@@ -150,19 +150,19 @@ records_reloaded() {
   fi
   unchanged_since_start "$cm" && jq -R -e --arg cell "$cell" 'fromjson? | select(.msg == "attested" and .cell == $cell)' <<<"$logs" >/dev/null
 }
-# unchanged_since_start <ConfigMap JSON> succeeds when the last write to the ConfigMap is older than the start of
-# the spire-server container.
+# unchanged_since_start <ConfigMap JSON> succeeds when the container runs and every write to the ConfigMap is
+# older than the start of the pod.
 unchanged_since_start() {
   local pod started
   pod="$(ctx "$server_cluster" -n spire-system get pod spire-server-0 -o json 2>/dev/null)" || return 1
-  started="$(jq -r '[.status.containerStatuses[]? | select(.name == "spire-server") | .state.running.startedAt // empty][0] // empty' <<<"$pod")"
+  started="$(jq -r '. as $p | if any($p.status.containerStatuses[]?; .name == "spire-server" and .state.running != null) then $p.status.startTime // empty else empty end' <<<"$pod")"
   [[ -n "$started" ]] || return 1
-  jq -e --arg started "$started" '[.metadata.managedFields[]?.time // empty | fromdateiso8601] as $w
-      | ($w | length) > 0 and ($w | max) < ($started | fromdateiso8601)' <<<"$1" >/dev/null
+  jq -e --arg started "$started" '[.metadata.managedFields[]? | .time] as $w
+      | ($w | length) > 0 and all($w[]; . != null) and (($w | map(fromdateiso8601) | max) < ($started | fromdateiso8601))' <<<"$1" >/dev/null
 }
 stage_start=$SECONDS
 if ! poll_until "${ATTEST_RELOADED_WAIT:-150}" records_reloaded; then
-  fail reloaded "the plugin of the SPIRE server in $server_cluster does not hold the record of $cell at the revision $want_epoch/$want_counter (no 'records reloaded' with it, and no 'configured' line with enough records) after $((SECONDS - stage_start))s. The kubelet syncs the ConfigMap volume of the server pod before the plugin reloads it (verify row 1: the time from the write to the log line; row 5: a volume that was absent at pod start). The check reads the log of the server since the last record change, so a log that has rotated away fails here too" \
+  fail reloaded "the plugin of the SPIRE server in $server_cluster does not hold the record of $cell at the revision $want_epoch/$want_counter (no 'records reloaded' with it, no 'configured' line with enough records, and no pass of the fallback: no write to the ConfigMap since the start of the pod, with an 'attested' line of the cell, which carries no revision) after $((SECONDS - stage_start))s. The kubelet syncs the ConfigMap volume of the server pod before the plugin reloads it (verify row 1: the time from the write to the log line; row 5: a volume that was absent at pod start). A log that has rotated away fails here unless the ConfigMap is older than the pod and the log has an 'attested' line of the cell" \
     "mise x -- kubectl --context kind-$server_cluster -n spire-system logs spire-server-0 -c spire-server --tail=100, then CELL=$server_cluster mise run cell:restart"
 fi
 log "attest-wait $cell: stage reloaded took $((SECONDS - stage_start))s"
