@@ -71,10 +71,9 @@ cache_put() {
   write_cache_file "$ks_cache/$class.json" "$env"
 }
 
-# write_cache_file <file> <text> replaces the file with the text and a newline, through a temporary file of its own, with mode 0644.
+# write_cache_file <file> <text> replaces the file with the text and a newline, through a temporary file of this process, with mode 0644.
 write_cache_file() {
-  local tmp
-  tmp="$(mktemp "$1.XXXXXX")" || return 1
+  local tmp="$1.$$.new"
   { printf '%s\n' "$2" >"$tmp" && chmod 644 "$tmp" && mv "$tmp" "$1"; } || { rm -f "$tmp"; return 1; }
 }
 

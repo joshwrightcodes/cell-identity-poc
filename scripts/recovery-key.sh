@@ -212,7 +212,7 @@ wait_published() {
   want="$(printf '%s' "$VIEW" | jq -c '.classes.recovery.envelope.payload | @base64d | fromjson | .version')" || return 1
   while :; do
     if mgmt_keysets_load 2>/dev/null; then
-      got="$(jq -c '(.data["recovery.json"] // "") | fromjson | .payload | @base64d | fromjson | .version' <<<"$MGMT_KEYSETS_CM" 2>/dev/null)" || got=""
+      got="$(printf '%s' "$MGMT_KEYSETS_CM" | jq -c '(.data["recovery.json"] // "") | fromjson | .payload | @base64d | fromjson | .version' 2>/dev/null)" || got=""
       [[ "$got" != "$want" ]] || return 0
     fi
     ((SECONDS < end)) || return 1
