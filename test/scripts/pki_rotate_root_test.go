@@ -991,7 +991,9 @@ func TestRotateRootRetireWaitsForIsland(t *testing.T) {
 		r.runOK(nil, "--step", "switch")
 		r.putMgmt("cells", []byte("dev-cell-2\n"))
 		r.putMgmt("ack-delay", []byte("100000"))
-		env := []string{"PKI_ROTATE_ACK_WAIT=1", "ROTATE_POLL=1.5"}
+		// Each read takes longer than the wait of 1 s, so the wait makes one read and the check after it makes the second.
+		r.putMgmt("get-sleep-ms", []byte("1100"))
+		env := []string{"PKI_ROTATE_ACK_WAIT=1"}
 		if _, errOut, code := r.runRoot(env, "--step", "retire"); code != 4 {
 			t.Fatalf("exit %d, stderr %q, want status 4", code, errOut)
 		}

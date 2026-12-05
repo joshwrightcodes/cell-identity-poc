@@ -185,6 +185,9 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 	case "keysets get":
 		n := ksNumber(dir, "gets") + 1
 		ksSetNumber(dir, "gets", n)
+		if ms := ksNumber(dir, "get-sleep-ms"); ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
 		if left := ksNumber(dir, "ack-gets"); left > 0 {
 			ksSetNumber(dir, "ack-gets", left-1)
 			if left == 1 {
