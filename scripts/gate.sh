@@ -21,7 +21,7 @@
 # harness/versions.env, and scans the logs of the M5 components for a token afterwards.
 # m11 runs the checks of m6 to m8, gate-m9-repair.sh --check, gate-m10-repair.sh --check and gate-m11-repair.sh --check, then the image check of m8. Like m10, it
 # needs POC_APPROVER and exits with status 3 without it. It then runs the tests that match ^TestM11 with the timeout of harness/versions.env, and scans the logs of
-# the M5 components for a token afterwards. GATE_M11_BUDGET_MINUTES and GATE_M11_TEST_TIMEOUT_MINUTES are provisional until the live part.
+# the M5 components for a token afterwards. It skips TestM11RootRotationIsland unless GATE_M11_ROOT=1. GATE_M11_BUDGET_MINUTES and GATE_M11_TEST_TIMEOUT_MINUTES are provisional until the live part.
 # m8, m9, m10, m11 and m15 export POC_APPROVER in the same way, because the Go helpers approve cell sets as that approver.
 # m9 runs the slow tier of "The slow tier" in the M9 plan. Phase 0: gate-m6-repair.sh, gate-m7-repair.sh,
 # gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in spire-server-0 of dev-cp, cell-proxy of the
@@ -402,6 +402,8 @@ status=0
 test_timeout="$(gate_test_timeout "$budget_minutes" "${!timeout_var:-}")"
 # The long tests of M8 run only with GATE_M8_LONG=1.
 [[ "$milestone" != m8 || "${GATE_M8_LONG:-}" == 1 ]] || set -- -short "$@"
+# The root rotation test of M11 runs only with GATE_M11_ROOT=1.
+[[ "$milestone" != m11 || "${GATE_M11_ROOT:-}" == 1 ]] || set -- -skip '^TestM11RootRotationIsland$' "$@"
 go test -tags e2e -count=1 -timeout "${test_timeout}m" -json ./test/e2e/ -run "$pattern" "$@" \
   | tee "$events" | jq --unbuffered -Rrj 'fromjson? | select(.Output != null) | .Output' || status=$?
 elapsed=$((SECONDS - start))

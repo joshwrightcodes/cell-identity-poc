@@ -192,7 +192,7 @@ func TestVerifyEnvdChecks(t *testing.T) {
 			want: []string{"mgmt-op-key holds op.pub = " + pub, "holds no key that equals the live key " + otherPub, "Run: CELL=dev-cell-1 mise run cell:up"}},
 		{name: "op key: a key that nobody staged", check: "check_op_key_pinned", cell: "dev-cell-1",
 			change: map[string]string{"op-key.json": opKey(map[string]string{"op.pub": pub, "op.next.pub": otherPub})},
-			want:   []string{"mgmt-op-key holds op.next.pub = " + otherPub + ", which is neither the live key of mgmtd nor its staged key", "Run: CELL=dev-cell-1 mise run cell:up"}},
+			want:   []string{"mgmt-op-key holds op.next.pub = " + otherPub + ", which is neither the live key of mgmtd, nor its staged key", "Run: CELL=dev-cell-1 mise run cell:up"}},
 		{name: "op key: the staged key differs from the mounted one", check: "check_op_key_pinned", cell: "dev-cell-1",
 			change: map[string]string{"op-key.json": opKey(map[string]string{"op.pub": pub, "op.next.pub": otherPub}), "status.json": stagedStatus(base64.StdEncoding.EncodeToString([]byte(strings.Repeat("z", 32))))},
 			want:   []string{"op.next.pub", "neither the live key"}},

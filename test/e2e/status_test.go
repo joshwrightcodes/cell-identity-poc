@@ -125,6 +125,7 @@ type statusKeysets struct {
 
 // TestStatusObjectReadsKeysets decodes an object of the shape that scripts/status.sh prints, so a renamed field fails here and not in a live run.
 func TestStatusObjectReadsKeysets(t *testing.T) {
+	t.Parallel()
 	const line = `{"cluster":"management","ok":true,"management":{"keysets":{"mgmtd":{"versions":{"recovery":{"epoch":1,"counter":2}},"epoch":4,"behind":false},
 "envd":{"recovery":{"epoch":1,"counter":2},"epoch":4},"cells":[{"name":"dev-cell-1","connected":true,"versions":{"env-roots":{"epoch":1,"counter":3}},"epoch":4,"lagSince":{"env-roots":"2026-12-05T01:00:00Z"}}],
 "heldKeys":[{"cell":"dev-cell-2"}],"retiredRoots":[{"rootSha256":"aa","daysLeft":10}],"errors":[]}},"gateway":null}`

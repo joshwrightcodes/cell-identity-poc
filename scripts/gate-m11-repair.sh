@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # Repair what a gate:m11 run can leave behind. The M11 tests restore mgmtd, force key sets into the records, rotate the root CA and the keys of
 # mgmtd, change the API server key of dev-cell-1, cut links with the helpers of M9 and may build images with an overlay. The script
-#   1. when build/images.env holds a line "# overlay", runs a full mise run images with no POC_IMAGES_OVERLAY, then CELL=<cell> mise run cell:up for
-#      each live cell and CELL=dev-cp mise run cell:up, so each workload runs an image with no overlay again;
-#   2. heals every cut of the partition tool (scripts/partition.sh heal --all), because an M11 test cuts links with the helpers of M9;
+#   1. when build/images.env holds a line "# overlay" or build/gate/m11-roll exists, runs a full mise run images with no POC_IMAGES_OVERLAY, then
+#      CELL=<cell> mise run cell:up for each live cell, CELL=dev-cp mise run cell:up and CELL=management LINK_ONLY=mgmt-api mise run cell:link, so each
+#      workload runs an image with no overlay again. The script writes build/gate/m11-roll before the build and removes it after the roll, so a stopped
+#      roll goes on in the next run. A failed read of the live cells stops the repair;
+#   2. heals every cut of the partition tool (scripts/partition.sh heal --all), because an M11 test cuts links with the helpers of M9. A failed list stops it;
 #   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker;
-#   4. when build/gate/m11-served names classes (one class on each line, written before a test serves a forced set), serves the newest cached set of each
-#      class again with mise run keysets -- serve (the cache is build/keysets/<class>.json) and removes the marker;
-#   5. when build/gate/m11-root exists (a test writes it before it rotates the root), runs CELL=dev-cp mise run pki:rotate-root, which goes on from the step
-#      that stopped (the word emergency in the marker adds --emergency), and removes the marker;
-#   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys, as POC_APPROVER, only when
+#   4. for each class in build/gate/m11-served (one class on each line, written before a test serves a forced set) and each class with a forced envelope in
+#      mgmtd, puts the envelope that mgmtd holds for the class back with mise run mgmt -- keysets restore, confirms that no class has a forced envelope any more, and removes the marker. The script never
+#      serves a set from build/keysets;
+#   5. when build/gate/m11-root exists (a test writes it before it rotates the root) and a rotation is in flight (build/pki/root-next.env exists, or
+#      build/pki/root.env has SWITCHED_AT and no RETIRE_ACKED), runs CELL=dev-cp mise run pki:rotate-root, which goes on from the step that stopped, and
+#      removes the marker. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
+#      removes the marker and logs it. Any other content stops the repair;
+#   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
 #      build/gate/m11-held has a line "<cell> <key-sha256>" that names the cell and the jwksSHA256 of the hold (a test writes the line before it makes the
-#      hold), and removes that line. Any other hold stays, and the repair fails with the owner command mise run approve -- keys --cell <cell>. The hold of
+#      hold), and removes that line. A line with no matching hold is pruned and logged. Any other hold stays, and the repair fails with the owner command mise run approve -- keys --cell <cell>. The hold of
 #      dev-cell-1 comes from the key rotation test and is dropped: gate-m2-repair.sh puts the API server back and runs the key check, which ends the hold.
 #      The script runs gate-m2-repair.sh when it reports a trace or mgmtd holds keys of dev-cell-1;
 #   7. deletes each namespace m11-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   8. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
-# Recovery seeds: the script reads none and holds none. Step 3 (mgmt:resume) and step 5 (pki:rotate-root) call scripts that read a recovery seed in a pipe
+# Recovery seeds: the script reads none and holds none. Step 1 (cell:link of management), step 3 (mgmt:resume) and step 5 (pki:rotate-root) call scripts that may read a recovery seed in a pipe
 # when the quorum signs a change, with the signers of POC_RECOVERY_SIGNERS. Step 4 reads no seed. Step 6 reads the seed of an approver in a pipe of
 # approve.sh. The script reads no root CA key. It touches no object without the label and none with another prefix. It is safe to run again.
 #
@@ -38,9 +43,12 @@ repair="mise run gate:m11:repair"
 test_label="cell.poc.internal/e2e"
 restore_marker="$BUILD_ROOT/gate/m11-restore"
 served_marker="$BUILD_ROOT/gate/m11-served"
+roll_marker="$BUILD_ROOT/gate/m11-roll"
 root_marker="$BUILD_ROOT/gate/m11-root"
 held_marker="$BUILD_ROOT/gate/m11-held"
 images_env="$BUILD_ROOT/images.env"
+root_env="$BUILD_ROOT/pki/root.env"
+root_next_env="$BUILD_ROOT/pki/root-next.env"
 wait_seconds="${GATE_M11_WAIT:-180}"
 poll="${GATE_M11_POLL:-5}"
 classes=(recovery mgmt-keys env-roots)
@@ -78,6 +86,20 @@ held_cells() {
 # recorded_hold <cell> <sha> succeeds when build/gate/m11-held has the line "<cell> <sha>".
 recorded_hold() { [[ -f "$held_marker" ]] && grep -qxF -- "$1 $2" "$held_marker"; }
 
+# root_in_flight succeeds when a root rotation started and did not end.
+root_in_flight() {
+  [[ -e "$root_next_env" ]] && return 0
+  [[ -f "$root_env" ]] && grep -q '^SWITCHED_AT=.' "$root_env" && ! grep -q '^RETIRE_ACKED=.' "$root_env"
+}
+
+# forced_classes prints each class for which mgmtd serves a forced envelope.
+forced_classes() {
+  local out
+  out="$(mise run mgmt -- keysets get 2>/dev/null)" || die "mise run mgmt -- keysets get failed. Run: mise run harness:status"
+  jq -r '(.classes // {}) | to_entries[] | select((.value.forced // null) | . != null and . != false and . != "" and . != {}) | .key' <<<"$out" \
+    || die "mise run mgmt -- keysets get printed no key sets"
+}
+
 # m2_traces prints the report of gate-m2-repair.sh --check, and fails when it finds a trace.
 m2_traces() {
   [[ -x "$ROOT/scripts/gate-m2-repair.sh" ]] || return 0
@@ -97,6 +119,9 @@ traces() {
   if has_overlay; then
     echo "build/images.env holds a line # overlay, so the images come from a build with an overlay"
   fi
+  if [[ -e "$roll_marker" ]]; then
+    echo "build/gate/m11-roll exists, so the roll of the workloads after the build with no overlay did not end"
+  fi
   out="$(cuts)" || exit 1
   while read -r node tag; do
     [[ -z "$node" ]] || echo "the node $node holds the cut $tag of the partition tool"
@@ -107,6 +132,10 @@ traces() {
   out="$(served_classes)" || exit 1
   for c in $out; do
     echo "build/gate/m11-served names the class $c, so mgmtd may serve a set that no quorum signed"
+  done
+  out="$(forced_classes)" || exit 1
+  for c in $out; do
+    echo "mgmtd serves a forced envelope for the class $c, so it may serve a set that no quorum signed"
   done
   if [[ -e "$root_marker" ]]; then
     echo "build/gate/m11-root exists, so a root rotation did not end"
@@ -157,20 +186,31 @@ wait_until() {
 
 left=()
 
-# Step 1: an image build with an overlay.
-if has_overlay; then
-  log "build/images.env holds a line # overlay, so every image is built again with no overlay"
-  env -u POC_IMAGES_OVERLAY mise run images || die "mise run images failed"
-  has_overlay && die "build/images.env still holds a line # overlay after a full run of mise run images"
-  for c in $(live_cells); do
+# Step 1: an image build with an overlay, and the roll after it.
+if has_overlay && [[ ! -e "$roll_marker" ]]; then
+  mkdir -p "$BUILD_ROOT/gate" || die "could not create build/gate"
+  printf 'roll\n' >"$roll_marker" || die "could not write build/gate/m11-roll"
+fi
+if [[ -e "$roll_marker" ]]; then
+  if has_overlay; then
+    log "build/images.env holds a line # overlay, so every image is built again with no overlay"
+    env -u POC_IMAGES_OVERLAY mise run images || die "mise run images failed"
+    has_overlay && die "build/images.env still holds a line # overlay after a full run of mise run images"
+  fi
+  cells="$(live_cells)" || die "the live cells are unknown, so the roll cannot go on"
+  for c in $cells; do
     log "rolling $c"
     CELL="$c" mise run cell:up || die "CELL=$c mise run cell:up failed"
   done
   CELL=dev-cp mise run cell:up || die "CELL=dev-cp mise run cell:up failed"
+  log "rolling the management workloads"
+  CELL=management LINK_ONLY=mgmt-api mise run cell:link || die "CELL=management LINK_ONLY=mgmt-api mise run cell:link failed"
+  rm -f "$roll_marker"
 fi
 
 # Step 2: the cuts.
-if [[ -n "$(cuts)" ]]; then
+out="$(cuts)" || die "the partition tool could not list its rules"
+if [[ -n "$out" ]]; then
   "$ROOT/scripts/partition.sh" heal --all >/dev/null || die "the partition tool could not heal every cut"
 fi
 
@@ -183,32 +223,59 @@ fi
 
 # Step 4: forced sets.
 ids="$(served_classes)" || exit 1
+forced="$(forced_classes)" || exit 1
+ids="$(printf '%s\n%s\n' "$ids" "$forced" | sed '/^$/d' | sort -u)"
 if [[ -n "$ids" ]]; then
+  view="$(mise run mgmt -- keysets get)" || die "mise run mgmt -- keysets get failed"
   for c in $ids; do
-    [[ -s "$BUILD_ROOT/keysets/$c.json" ]] || die "build/keysets/$c.json holds no cached set, so mgmtd keeps serving a forced $c set. Run: mise run keysets -- restore"
-    log "serving the newest cached $c set again"
-    mise run keysets -- serve --class "$c" --envelope "$BUILD_ROOT/keysets/$c.json" >/dev/null || die "mise run keysets -- serve for $c failed"
+    envelope="$(jq -c --arg c "$c" '.classes[$c].envelope // empty' <<<"$view")" || die "mise run mgmt -- keysets get printed no key sets"
+    [[ -n "$envelope" ]] || die "mgmtd holds no $c set, so it cannot restore it. Put the sets back with: mise run keysets -- restore"
+    log "restoring the $c set that mgmtd holds"
+    printf '[%s]' "$envelope" | mise run mgmt -- keysets restore >/dev/null || die "mise run mgmt -- keysets restore for $c failed"
   done
+  forced="$(forced_classes)" || exit 1
+  [[ -z "$forced" ]] || die "mgmtd still serves a forced envelope for $(paste -sd' ' - <<<"$forced") after the restore"
   rm -f "$served_marker"
 fi
 
 # Step 5: a root rotation.
 if [[ -e "$root_marker" ]]; then
+  mode="$(cat "$root_marker")" || die "could not read build/gate/m11-root"
   args=()
-  if grep -qw emergency "$root_marker"; then args=(-- --emergency); fi
-  log "the marker build/gate/m11-root exists, so the root rotation goes on"
-  CELL=dev-cp mise run pki:rotate-root ${args[@]+"${args[@]}"} || die "mise run pki:rotate-root failed"
+  case "$mode" in
+    mode=planned) ;;
+    mode=emergency) args=(-- --emergency) ;;
+    *) die "build/gate/m11-root holds '$mode', which is neither mode=planned nor mode=emergency. Fix the file" ;;
+  esac
+  if root_in_flight; then
+    log "the marker build/gate/m11-root exists and a root rotation is in flight, so it goes on ($mode)"
+    CELL=dev-cp mise run pki:rotate-root ${args[@]+"${args[@]}"} || die "mise run pki:rotate-root failed"
+  else
+    log "the marker build/gate/m11-root exists, but no root rotation is in flight, so the script only removes the marker"
+  fi
   rm -f "$root_marker"
 fi
 
 # Step 6: held cluster keys, then the API server of dev-cell-1.
 held="$(held_cells)" || exit 1
+if [[ -f "$held_marker" ]]; then
+  : >"$held_marker.new"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    if grep -qxF -- "$line" <<<"$held"; then
+      printf '%s\n' "$line" >>"$held_marker.new"
+    else
+      log "build/gate/m11-held names '$line', and mgmtd holds no such keys, so the script removes the line"
+    fi
+  done <"$held_marker"
+  mv "$held_marker.new" "$held_marker"
+fi
 while read -r c sha; do
   [[ -n "$c" && "$c" != dev-cell-1 ]] || continue
   recorded_hold "$c" "$sha" || continue
   require_approver
   log "approving the cluster keys of $c that an M11 test recorded, as $POC_APPROVER"
-  mise run approve -- keys --cell "$c" --yes >/dev/null || die "mise run approve -- keys for $c failed"
+  mise run approve -- keys --cell "$c" --expect-sha "$sha" --yes >/dev/null || die "mise run approve -- keys for $c failed"
   grep -vxF -- "$c $sha" "$held_marker" >"$held_marker.new" || true
   mv "$held_marker.new" "$held_marker"
 done <<<"$held"

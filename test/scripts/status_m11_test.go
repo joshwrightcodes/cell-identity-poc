@@ -157,7 +157,7 @@ func TestStatusKeysetsConditions(t *testing.T) {
 			return keysetsPlane(cellAtMgmtd(nil), cellAtMgmtd(nil), map[string]any{"behind": true, "marks": []any{map[string]any{"name": "env-roots", "held": "1.3", "reported": "1.4"}}})
 		}, want: []string{"mgmtd is behind and signs nothing", "env-roots: held 1.3, reported 1.4", "mise run mgmt:resume"}},
 		{name: "the gateway restores for 6 minutes", plane: func() string { return keysetsPlane(cellAtMgmtd(nil), cellAtMgmtd(nil), nil) },
-			gw: healthyGateway(func(m map[string]any) { m["restoring"] = true; m["restoredAt"] = timeAgo(6 * time.Minute) }),
+			gw:   healthyGateway(func(m map[string]any) { m["restoring"] = true; m["restoredAt"] = timeAgo(6 * time.Minute) }),
 			want: []string{"the gateway runs on a restored store", "more than 5 minutes"}},
 		{name: "the gateway restores for 2 minutes", plane: func() string { return keysetsPlane(cellAtMgmtd(nil), cellAtMgmtd(nil), nil) },
 			gw: healthyGateway(func(m map[string]any) { m["restoring"] = true; m["restoredAt"] = timeAgo(2 * time.Minute) }), deny: []string{"restored store"}},

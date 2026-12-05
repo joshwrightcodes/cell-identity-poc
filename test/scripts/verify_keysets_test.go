@@ -117,9 +117,26 @@ func newKeysetsRig(t *testing.T) *keysetsRig {
 	return r
 }
 
+// set writes files of the stub directory. A name that starts with build/ is a file of the build root of the rig, and an empty body removes it.
 func (r *keysetsRig) set(t *testing.T, files map[string]string) {
 	t.Helper()
 	for name, body := range files {
+		if strings.HasPrefix(name, "build/") {
+			p := filepath.Join(r.root, name)
+			if body == "" {
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		if err := os.WriteFile(filepath.Join(r.stub, name), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -169,8 +186,9 @@ func (r *keysetsRig) rows(t *testing.T, check string, rows []keysetsRow) {
 	}
 }
 
-// TestVerifyOpKeyFromHeldSet: check_op_key_pinned accepts a mgmt-op-key that holds an old key while the held mgmt-keys set of the cell holds the
-// live key, which is what a rotation of the key of mgmtd with no cell pass leaves. A mount key outside the held set is still refused.
+// TestVerifyOpKeyFromHeldSet: check_op_key_pinned accepts a mgmt-op-key that holds the live key, the staged key, a key of the held mgmt-keys set of the
+// cell, or a key of a set in build/keysets/mgmt-keys.chain.json, which is what a rotation of the key of mgmtd with no cell pass leaves. Any other key
+// in the mount is refused, also when the held set holds the live key.
 func TestVerifyOpKeyFromHeldSet(t *testing.T) {
 	t.Parallel()
 	r := newKeysetsRig(t)
@@ -188,9 +206,17 @@ func TestVerifyOpKeyFromHeldSet(t *testing.T) {
 	held := func(keys ...string) string {
 		return keysetState(t, map[string]string{"mgmt-keys": keysetEnvelope(t, "mgmt-keys", "ed25519", keys...)})
 	}
+	chain := func(sets ...[]string) string {
+		var links []json.RawMessage
+		for _, keys := range sets {
+			links = append(links, json.RawMessage(keysetEnvelope(t, "mgmt-keys", "ed25519", keys...)))
+		}
+		out, _ := json.Marshal(links)
+		return string(out)
+	}
 	base := map[string]string{"signing-pub": live, "celld-pods.json": `{"items":[{"metadata":{"name":"celld-0","annotations":{"poc.internal/op-key-sha256":"sum"}}}]}`}
 	with := func(over map[string]string) map[string]string {
-		m := map[string]string{"keyset-state.json": ""}
+		m := map[string]string{"keyset-state.json": "", "build/keysets/mgmt-keys.chain.json": ""}
 		for k, v := range base {
 			m[k] = v
 		}
@@ -199,12 +225,18 @@ func TestVerifyOpKeyFromHeldSet(t *testing.T) {
 		}
 		return m
 	}
+	const chainFile = "build/keysets/mgmt-keys.chain.json"
 	r.rows(t, "check_op_key_pinned", []keysetsRow{
 		{name: "the mount holds the live key", files: with(map[string]string{"op-key.json": opKey(live)})},
-		{name: "no cell pass: the mount holds the old key, and the held set holds the live key", files: with(map[string]string{"op-key.json": opKey(old), "keyset-state.json": held(live)})},
+		{name: "no cell pass: the mount holds the old key, the held set holds the live key, and the chain holds the old key",
+			files: with(map[string]string{"op-key.json": opKey(old), "keyset-state.json": held(live), chainFile: chain([]string{old}, []string{live})})},
 		{name: "no cell pass: the held set holds both keys", files: with(map[string]string{"op-key.json": opKey(old), "keyset-state.json": held(old, live)})},
+		{name: "a stray key in the mount while the held set holds the live key", files: with(map[string]string{"op-key.json": opKey(live, stray), "keyset-state.json": held(live), chainFile: chain([]string{old}, []string{live})}),
+			want: []string{"op.next.pub = " + stray, "neither the live key of mgmtd, nor its staged key, nor a key of an earlier mgmt-keys set", "Run: CELL=dev-cell-1 mise run cell:up"}},
+		{name: "the old key is in no chain, and the held set holds the live key", files: with(map[string]string{"op-key.json": opKey(old), "keyset-state.json": held(live), chainFile: chain([]string{live})}),
+			want: []string{"op.pub = " + old, "nor a key of an earlier mgmt-keys set"}},
 		{name: "the mount holds a key that nobody staged, and the held set lacks the live key", files: with(map[string]string{"op-key.json": opKey(live, stray), "keyset-state.json": held(old)}),
-			want: []string{"op.next.pub = " + stray, "neither the live key of mgmtd nor its staged key", "Run: CELL=dev-cell-1 mise run cell:up"}},
+			want: []string{"op.next.pub = " + stray, "neither the live key of mgmtd", "Run: CELL=dev-cell-1 mise run cell:up"}},
 		{name: "the held set lacks the live key", files: with(map[string]string{"op-key.json": opKey(old), "keyset-state.json": held(old)}),
 			want: []string{"holds no key that equals the live key " + live, "the held mgmt-keys set of the cell does not hold it"}},
 		{name: "no held set: the old mount is refused as before", files: with(map[string]string{"op-key.json": opKey(old)}),
@@ -212,11 +244,14 @@ func TestVerifyOpKeyFromHeldSet(t *testing.T) {
 	})
 }
 
-// TestVerifyKeysetsPin: ConfigMap keysets-pin of the cell holds the bytes of each key of ConfigMap mgmt-system/keysets, and each celld pod carries its checksum.
+// TestVerifyKeysetsPin: ConfigMap keysets-pin of the cell holds what the render prints for each key of ConfigMap mgmt-system/keysets (no recovery pin
+// while build/recovery/keys.env is absent), and each celld pod carries its checksum. A newer set in management names CELL=<cell> mise run cell:up.
 func TestVerifyKeysetsPin(t *testing.T) {
 	t.Parallel()
 	r := newKeysetsRig(t)
 	pub := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("k", 32)))
+	keysEnv := "RECOVERY_1_PUB=" + pub + "\n"
+	const keysFile = "build/recovery/keys.env"
 	sets := map[string]string{
 		"recovery.json":  keysetEnvelope(t, "recovery", "ed25519", pub),
 		"mgmt-keys.json": keysetEnvelope(t, "mgmt-keys", "ed25519", pub),
@@ -227,30 +262,41 @@ func TestVerifyKeysetsPin(t *testing.T) {
 	}
 	noPodAnnotation := `{"items":[{"metadata":{"name":"celld-0"}}]}`
 	mgmt := keysetsConfigMap(sets, "")
-	changed := map[string]string{}
-	for k, v := range sets {
-		changed[k] = v
+	without := func(drop string) map[string]string {
+		m := map[string]string{}
+		for k, v := range sets {
+			if k != drop {
+				m[k] = v
+			}
+		}
+		return m
 	}
+	changed := without("")
 	changed["env-roots.json"] = keysetEnvelope(t, "env-roots", "x509", "AAAA", "BBBB")
-	missing := map[string]string{"recovery.json": sets["recovery.json"], "mgmt-keys.json": sets["mgmt-keys.json"]}
+	otherEnv := without("")
+	otherPayload, _ := json.Marshal(map[string]any{"class": "mgmt-keys", "env": "prod", "keys": []any{}})
+	otherLink, _ := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(otherPayload), "signatures": []any{}})
+	otherEnv["mgmt-keys.json"] = string(otherLink)
 	r.rows(t, "check_keysets_pin", []keysetsRow{
-		{name: "the pin equals the sets", files: map[string]string{"mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(sets, "s1"), "celld-pods.json": pods("s1")}},
-		{name: "management holds no sets and the cell holds no pin", files: map[string]string{"mgmt-keysets.json": "", "keysets-pin.json": "", "celld-pods.json": noPodAnnotation}},
-		{name: "management holds no sets and the cell holds no pin: the pod carries the absent marker", files: map[string]string{"mgmt-keysets.json": "", "keysets-pin.json": "", "celld-pods.json": pods("absent")}},
-		{name: "a class is missing in the pin", files: map[string]string{"mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(missing, "s1"), "celld-pods.json": pods("s1")},
-			want: []string{"keysets-pin of dev-cell-1 holds the env-roots set", "Run: CELL=dev-cell-1 mise run cell:up"}},
-		{name: "a class differs in the pin", files: map[string]string{"mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(changed, "s1"), "celld-pods.json": pods("s1")},
+		{name: "the pin equals the sets", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(sets, "s1"), "celld-pods.json": pods("s1")}},
+		{name: "no keys.env: the render prints no recovery pin", files: map[string]string{keysFile: "", "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(without("recovery.json"), "s1"), "celld-pods.json": pods("s1")}},
+		{name: "no keys.env: a recovery pin that the render drops", files: map[string]string{keysFile: "", "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(sets, "s1"), "celld-pods.json": pods("s1")},
+			want: []string{"holds the recovery set", "a newer set waits for a render", "Run: CELL=dev-cell-1 mise run cell:up"}},
+		{name: "keys.env differs from the recovery set: the render stops", files: map[string]string{keysFile: "RECOVERY_1_PUB=other\n", "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(sets, "s1"), "celld-pods.json": pods("s1")},
+			want: []string{"the render of cell-identity would stop for the recovery set", "differs from"}},
+		{name: "management holds no sets and the cell holds no pin", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": "", "keysets-pin.json": "", "celld-pods.json": noPodAnnotation}},
+		{name: "management holds no sets and the cell holds no pin: the pod carries the absent marker", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": "", "keysets-pin.json": "", "celld-pods.json": pods("absent")}},
+		{name: "a class is missing in the pin", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(without("env-roots.json"), "s1"), "celld-pods.json": pods("s1")},
+			want: []string{"keysets-pin of dev-cell-1 holds the env-roots set", "a newer set waits for a render", "Run: CELL=dev-cell-1 mise run cell:up"}},
+		{name: "a class differs in the pin", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(changed, "s1"), "celld-pods.json": pods("s1")},
 			want: []string{"holds the env-roots set"}},
-		{name: "no pin while management holds sets", files: map[string]string{"mgmt-keysets.json": mgmt, "keysets-pin.json": "", "celld-pods.json": noPodAnnotation},
+		{name: "a set of another env: the render stops", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": keysetsConfigMap(otherEnv, ""), "keysets-pin.json": keysetsConfigMap(sets, "s1"), "celld-pods.json": pods("s1")},
+			want: []string{"the render of cell-identity would stop for the mgmt-keys set", "env dev"}},
+		{name: "no pin while management holds sets", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": mgmt, "keysets-pin.json": "", "celld-pods.json": noPodAnnotation},
 			want: []string{"holds the recovery set", "holds the mgmt-keys set", "holds the env-roots set"}},
-		{name: "a pod started with another pin", files: map[string]string{"mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(sets, "s2"), "celld-pods.json": pods("s1")},
+		{name: "a pod started with another pin", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(sets, "s2"), "celld-pods.json": pods("s1")},
 			want: []string{"celld-0 carries the key set checksum s1", "keysets-pin has s2", "reads only at start"}},
 	})
-	for _, name := range []string{"recovery", "mgmt-keys"} {
-		if _, ok := sets[name+".json"]; !ok {
-			t.Fatalf("no set %s", name)
-		}
-	}
 }
 
 // TestVerifyCellTrustBundles: each of the four spire-trust-bundle ConfigMaps holds exactly the roots of the held env-roots set, and a cell with

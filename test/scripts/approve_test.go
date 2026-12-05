@@ -517,6 +517,29 @@ func TestApproveKeysShowsBeforeSign(t *testing.T) {
 			}
 		}
 	})
+	t.Run("expect-sha binds the approval to one key set", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		r.keysHeld()
+		out, _, code := r.runS("approve.sh", nil, "keys", "--cell", "dev-cell-1", "--as", "approver-a", "--yes", "--expect-sha", strings.Repeat("cd", 32))
+		if code != 1 || !strings.Contains(out, "another key set") {
+			t.Fatalf("exit %d, output %q, want a refusal for a digest that differs", code, out)
+		}
+		for _, bad := range []string{"secret-read", "approverctl -- keychange", "mgmt keys approve"} {
+			if firstCall(r.calls(), bad) >= 0 {
+				t.Errorf("%s ran for a hold with another digest:\n%s", bad, strings.Join(r.calls(), "\n"))
+			}
+		}
+		out, _, code = r.runS("approve.sh", nil, "keys", "--cell", "dev-cell-1", "--as", "approver-a", "--yes", "--expect-sha", "xyz")
+		if code != 1 || !strings.Contains(out, "64 lower-case hex") {
+			t.Errorf("exit %d, output %q, want a refusal for a malformed digest", code, out)
+		}
+		out, errOut, code := r.runS("approve.sh", nil, "keys", "--cell", "dev-cell-1", "--as", "approver-a", "--yes", "--expect-sha", strings.Repeat("ab", 32))
+		if code != 0 || firstCall(r.calls(), "mgmt keys approve --cell dev-cell-1") < 0 {
+			t.Errorf("exit %d, output %q, stderr %q, want the approval for the matching digest", code, out, errOut)
+		}
+	})
 	t.Run("no terminal and no --yes signs nothing", func(t *testing.T) {
 		t.Parallel()
 		r := newApRig(t)

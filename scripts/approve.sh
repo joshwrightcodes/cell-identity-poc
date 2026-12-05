@@ -14,12 +14,14 @@
 #       The approval then counts for nothing, and the tests use that signature.
 #   pending [--target <cell>]...
 #       Print one JSON line for each cell: the pending set without its envelope, or pending:false.
-#   keys --cell <cell> [--as <id>] [--yes] [--print-only]
+#   keys --cell <cell> [--as <id>] [--yes] [--print-only] [--expect-sha <hex>]
 #       Release the cluster keys that mgmtd holds for a cell (mgmt -- keys held). The script shows the cell, the digest of the key
 #       set, the key IDs that the change adds and the time of the hold. Then it asks on the terminal for a yes, as sign does. The
 #       script fetches the statement again and refuses when it differs from the statement that it showed. Then the read command
 #       pipes the seed into approverctl keychange sign, which signs only the bytes of that statement. The script posts the signature
 #       with mgmt -- keys approve. The approver is --as, or POC_APPROVER, with the role platform. A held set expires after 1 hour.
+#       --expect-sha binds the approval to one key set. The script refuses unless the jwksSHA256 of the held statement equals the digest
+#       (64 hex characters), on both reads, and it refuses before it reads a seed.
 #
 # Settings in .envrc.local, as in .envrc.local.example: POC_SECRET_READ_CMD and POC_APPROVER. The seed moves only through pipes
 # between the read command and approverctl. No file, shell variable, argument or log line holds it, and no error line holds the
@@ -174,17 +176,19 @@ held_statement() {
 }
 
 cmd_keys() {
-  local cell="" as="" yes=0 print_only=0 id name stmt again reply sig sigb64 answer
+  local cell="" as="" yes=0 print_only=0 expect_sha="" id name stmt again reply sig sigb64 answer
   while (($#)); do
     case "$1" in
       --cell) cell="${2:-}"; shift 2 || fail "--cell needs a value" ;;
       --as) as="${2:-}"; shift 2 || fail "--as needs a value" ;;
       --yes) yes=1; shift ;;
       --print-only) print_only=1; shift ;;
-      *) fail "usage: approve.sh keys --cell <cell> [--as <id>] [--yes] [--print-only]" ;;
+      --expect-sha) expect_sha="${2:-}"; shift 2 || fail "--expect-sha needs a value" ;;
+      *) fail "usage: approve.sh keys --cell <cell> [--as <id>] [--yes] [--print-only] [--expect-sha <hex>]" ;;
     esac
   done
   [[ -n "$cell" ]] || fail "keys needs --cell"
+  [[ -z "$expect_sha" || "$expect_sha" =~ ^[0-9a-f]{64}$ ]] || fail "--expect-sha needs 64 lower-case hex characters"
   target_valid "$cell"
   if [[ -z "$as" ]]; then
     load_local_settings POC_APPROVER
@@ -198,6 +202,8 @@ cmd_keys() {
   need_settings POC_SECRET_READ_CMD
   stmt="$(held_statement "$cell")" || fail "mgmtd did not answer the call keys held"
   [[ -n "$stmt" ]] || fail "mgmtd holds no cluster keys for $cell, or the hold ended after 1 hour. Look at: mise run mgmt -- keys held"
+  [[ -z "$expect_sha" || "$(printf '%s' "$stmt" | jq -r '.jwksSHA256 // empty')" == "$expect_sha" ]] \
+    || fail "mgmtd holds another key set for $cell than the expected sha256:$expect_sha, so nothing was signed"
   make_work
   printf '%s\n' "$stmt" >"$WORK/statement.json" || fail "could not write the statement"
   printf '%s' "$stmt" | jq -r '"cell:      \(.cell)\nenv:       \(.env)\nrecord:    \(.record.epoch).\(.record.counter)\nkey set:   sha256:\(.jwksSHA256)\nnew keys:  \(.added | join(", "))\nheld at:   \(.heldAt)"' >&2 \
@@ -210,6 +216,8 @@ cmd_keys() {
   # The approver signs the statement that was shown. A hold that mgmtd replaced meanwhile is refused.
   again="$(held_statement "$cell")" || fail "mgmtd did not answer the call keys held"
   [[ "$again" == "$stmt" ]] || fail "the held keys of $cell changed after they were shown, so nothing was signed. Run the command again"
+  [[ -z "$expect_sha" || "$(printf '%s' "$again" | jq -r '.jwksSHA256 // empty')" == "$expect_sha" ]] \
+    || fail "mgmtd holds another key set for $cell than the expected sha256:$expect_sha, so nothing was signed"
   printf '%s\n' "$again" >"$WORK/expect.json" || fail "could not write the statement"
   sig="$(approver_seed_sign "$name" keychange sign --id "$id" --statement "$WORK/statement.json" --expect "$WORK/expect.json")" \
     || fail "the secret read of the remote key $name and approverctl keychange sign failed ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true))"

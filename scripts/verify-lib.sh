@@ -3,6 +3,7 @@
 # check_mgmt_* need scripts/lib.sh and the helpers of components/lib/hostsvc-pin.sh, peer-root.sh and mgmt-key.sh.
 # The operator checks need scripts/lib.sh. This file sources components/lib/operator-key.sh itself.
 source "$ROOT/components/lib/operator-key.sh"
+source "$ROOT/components/lib/keysets.sh"
 
 # pem_lines prints each PEM certificate on standard input as one line, sorted.
 pem_lines() {
@@ -430,11 +431,12 @@ held_keyset_keys() {
 
 # check_op_key_pinned succeeds when each key in ConfigMap cell-identity-system/mgmt-op-key is the live signing key of
 # mgmtd (`mgmt -- pubkey`), the key that mgmtd has staged for the next rotation (the SHA-256 of its bytes equals
-# `stagedKey` in `mgmt -- status`), when the live key is among them, and when each running celld pod carries the checksum of the
-# ConfigMap. celld trusts an operation signed by any key in the mount, and loads the mount only at start. While the held mgmt-keys set of
-# the cell holds the live key, the mount may hold other keys, because a rotation that no cell pass followed leaves the old key there.
+# `stagedKey` in `mgmt -- status`), a key of the held mgmt-keys set of the cell, or a key of a set in build/keysets/mgmt-keys.chain.json (the sets
+# before the live one), when the live key is among them or in the held set, and when each running celld pod carries the checksum of the
+# ConfigMap. celld trusts an operation signed by any key in the mount, and loads the mount only at start. A rotation that no cell pass followed
+# leaves the old key in the mount, and that key is in the chain. Any other key in the mount fails.
 check_op_key_pinned() {
-  local fix="CELL=$CELL_NAME mise run cell:up" live status staged cm name value fp sum got pods bad problems=() found=0 held held_live=0
+  local fix="CELL=$CELL_NAME mise run cell:up" live status staged cm name value fp sum got pods bad problems=() found=0 held held_live=0 chain="" earlier=""
   live="$(cd "$ROOT" && mise run mgmt -- pubkey 2>/dev/null | jq -r '."spec.pub" // ""')" || live=""
   [[ -n "$live" ]] || { echo "mise run mgmt -- pubkey gave no key."; echo "Run: CELL=management LINK_ONLY=mgmt-api mise run cell:link"; return 1; }
   status="$(cd "$ROOT" && mise run mgmt -- status 2>/dev/null)" || status='{}'
@@ -443,15 +445,20 @@ check_op_key_pinned() {
     || { echo "ConfigMap cell-identity-system/mgmt-op-key is absent."; echo "Run: $fix"; return 1; }
   held="$(held_keyset_keys mgmt-keys)" || { echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
   grep -qxF -- "$live" <<<"$held" && held_live=1
+  if [[ -s "$BUILD_ROOT/keysets/mgmt-keys.chain.json" ]]; then
+    chain="$(jq -r '.[]? | .payload | @base64d | fromjson | .keys[].data' "$BUILD_ROOT/keysets/mgmt-keys.chain.json" 2>/dev/null)" \
+      || { echo "build/keysets/mgmt-keys.chain.json is no chain of key sets."; echo "Run: mise run keysets -- restore"; return 1; }
+  fi
+  earlier="$held"$'\n'"$chain"
   while IFS=$'\t' read -r name value; do
     [[ -n "$name" ]] || continue
     fp="$(printf '%s' "$value" | base64 -d 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
     if [[ "$value" == "$live" ]]; then
       found=1
-    elif [[ -n "$staged" && "$fp" == "$staged" ]] || ((held_live)); then
+    elif [[ -n "$staged" && "$fp" == "$staged" ]] || grep -qxF -- "$value" <<<"$earlier"; then
       :
     else
-      problems+=("mgmt-op-key holds $name = $value, which is neither the live key of mgmtd nor its staged key")
+      problems+=("mgmt-op-key holds $name = $value, which is neither the live key of mgmtd, nor its staged key, nor a key of an earlier mgmt-keys set")
     fi
   done < <(jq -r '((.data // {}) + ((.binaryData // {}) | map_values(@base64d))) | to_entries[] | select(.key | endswith(".pub")) | [.key, .value] | @tsv' <<<"$cm")
   if ((held_live)); then found=1; fi
@@ -468,19 +475,28 @@ check_op_key_pinned() {
   fi
 }
 
-# check_keysets_pin succeeds when ConfigMap cell-identity-system/keysets-pin holds, for each class, the bytes of key <class>.json of ConfigMap
-# mgmt-system/keysets in management (no key on both sides is equal), and when each running celld pod carries the checksum of the pin.
+# check_keysets_pin succeeds when ConfigMap cell-identity-system/keysets-pin holds, for each class, the bytes that the render of cell-identity
+# prints (mgmt_keyset_pin: the key <class>.json of ConfigMap mgmt-system/keysets in management, and no recovery pin while build/recovery/keys.env
+# is absent), and when each running celld pod carries the checksum of the pin. A set that management holds and the pin lacks waits for a render.
 check_keysets_pin() {
-  local fix="CELL=$CELL_NAME mise run cell:up" want got class held sum pods bad problems=() sums_want sums_got
-  want="$(kubectl --context kind-management -n mgmt-system get configmap keysets --ignore-not-found -o json)" \
-    || { echo "could not read ConfigMap mgmt-system/keysets in management."; echo "Run: mise run harness:status"; return 1; }
+  local fix="CELL=$CELL_NAME mise run cell:up" got class sum pods bad problems=() sums_want sums_got errf rc
+  mgmt_keysets_load || { echo "could not read ConfigMap mgmt-system/keysets in management."; echo "Run: mise run harness:status"; return 1; }
   got="$(k -n cell-identity-system get configmap keysets-pin --ignore-not-found -o json)" \
     || { echo "could not read ConfigMap cell-identity-system/keysets-pin."; echo "Run: $fix"; return 1; }
+  errf="$(mktemp)" || return 1
   for class in recovery mgmt-keys env-roots; do
-    sums_want="$(jq -j --arg k "$class.json" '.data[$k] // ""' <<<"${want:-null}" 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
+    rc=0
+    mgmt_keyset_pin "$class" "$POC_ENV" 2>"$errf" || rc=$?
+    if ((rc != 0)); then
+      problems+=("the render of cell-identity would stop for the $class set: $(tr '\n' ' ' <"$errf")")
+      continue
+    fi
+    sums_want="$(printf '%s' "$KEYSET_PIN" | shasum -a 256 | cut -d' ' -f1)"
     sums_got="$(jq -j --arg k "$class.json" '.data[$k] // ""' <<<"${got:-null}" 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
-    [[ "$sums_want" == "$sums_got" ]] || problems+=("keysets-pin of $CELL_NAME holds the $class set with SHA-256 $sums_got, and mgmt-system/keysets holds SHA-256 $sums_want")
+    [[ "$sums_want" == "$sums_got" ]] \
+      || problems+=("keysets-pin of $CELL_NAME holds the $class set with SHA-256 $sums_got, and the render would print SHA-256 $sums_want, so a newer set waits for a render")
   done
+  rm -f "$errf"
   sum="$(jq -r '.metadata.annotations["poc.internal/keysets-pin-sha256"] // "absent"' <<<"${got:-null}")"
   pods="$(k -n cell-identity-system get pods -l app.kubernetes.io/name=celld -o json)" || { echo "could not read the pods of celld"; return 1; }
   bad="$(jq -r --arg want "$sum" '.items[] | select(.metadata.deletionTimestamp == null)

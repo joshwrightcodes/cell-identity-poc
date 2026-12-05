@@ -27,6 +27,7 @@ overlay_sha=""
 if [[ -n "$overlay" ]]; then
   (($# == 0)) || die "POC_IMAGES_OVERLAY builds every image, so it takes no image names. Run: POC_IMAGES_OVERLAY=$overlay mise run images"
   [[ "$overlay" == /* ]] || die "POC_IMAGES_OVERLAY must be an absolute path, and it is '$overlay'"
+  [[ "$overlay" != *[[:space:]]* ]] || die "POC_IMAGES_OVERLAY holds a space, and GOFLAGS splits at spaces, so the path is '$overlay'. Use a path with no space"
   [[ -f "$overlay" ]] || die "POC_IMAGES_OVERLAY names no file: $overlay"
   [[ "${GOFLAGS:-}" != *-overlay* ]] || die "GOFLAGS carries an overlay already. Set POC_IMAGES_OVERLAY and leave GOFLAGS as mise sets it"
   overlay_sha="$(shasum -a 256 "$overlay" | cut -d' ' -f1)" || die "could not read $overlay"

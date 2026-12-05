@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -222,7 +223,21 @@ func TestImagesStampOnlyAfterAFullBuild(t *testing.T) {
 	})
 }
 
-const imagesMiseGoflags = "-mod=readonly -buildvcs=false"
+var imagesGoflagsRe = regexp.MustCompile(`(?m)^env = \{[^\n]*KO_DOCKER_REPO = "[^"]*", GOFLAGS = "([^"]*)"`)
+
+// imagesMiseGoflags returns the GOFLAGS that mise.toml sets for the images task.
+func imagesMiseGoflags(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("../../mise.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := imagesGoflagsRe.FindSubmatch(b)
+	if m == nil {
+		t.Fatal("mise.toml has no env line with KO_DOCKER_REPO and GOFLAGS for the images task")
+	}
+	return string(m[1])
+}
 
 // imagesLoggingKo replaces the stub ko of the root with one that appends its GOFLAGS to ko-goflags.log, then prints the references.
 func imagesLoggingKo(t *testing.T, root string) string {
@@ -265,9 +280,9 @@ func TestImagesOverlayAppendsToGoflags(t *testing.T) {
 	root := imagesRoot(t)
 	logFile := imagesLoggingKo(t, root)
 	overlay, _ := imagesOverlayFile(t)
-	imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags, "POC_IMAGES_OVERLAY=" + overlay})
+	imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags(t), "POC_IMAGES_OVERLAY=" + overlay})
 	got, _ := os.ReadFile(logFile)
-	if want := imagesMiseGoflags + " -overlay=" + overlay + "\n"; string(got) != want {
+	if want := imagesMiseGoflags(t) + " -overlay=" + overlay + "\n"; string(got) != want {
 		t.Errorf("ko saw GOFLAGS %q, want %q", got, want)
 	}
 }
@@ -280,7 +295,7 @@ func TestImagesOverlayLine(t *testing.T) {
 			t.Parallel()
 			root := imagesRoot(t)
 			overlay, sum := imagesOverlayFile(t)
-			file := imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags, "POC_IMAGES_OVERLAY=" + overlay})
+			file := imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags(t), "POC_IMAGES_OVERLAY=" + overlay})
 			body, _ := os.ReadFile(file)
 			line := "# overlay " + sum
 			if !strings.Contains(string(body), "\n"+line+"\n") {
@@ -288,12 +303,12 @@ func TestImagesOverlayLine(t *testing.T) {
 			}
 			switch tc {
 			case "plain_run_drops_line":
-				imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags})
+				imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags(t)})
 				if body, _ = os.ReadFile(file); strings.Contains(string(body), "# overlay") {
 					t.Errorf("a plain run kept the overlay line: %q", body)
 				}
 			case "named_run_keeps_line":
-				imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags}, "celld")
+				imagesRun(t, root, []string{"GOFLAGS=" + imagesMiseGoflags(t)}, "celld")
 				if body, _ = os.ReadFile(file); !strings.Contains(string(body), line) {
 					t.Errorf("a run of one image dropped the overlay line: %q", body)
 				}
@@ -302,7 +317,7 @@ func TestImagesOverlayLine(t *testing.T) {
 	}
 }
 
-// TestImagesOverlayRefusals: the variable is refused with image names, with a missing file, with a relative path and with an overlay in GOFLAGS.
+// TestImagesOverlayRefusals: the variable is refused with image names, with a missing file, with a relative path, with a space in the path and with an overlay in GOFLAGS.
 func TestImagesOverlayRefusals(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -313,6 +328,13 @@ func TestImagesOverlayRefusals(t *testing.T) {
 	}{
 		{"named_images", func(o string) []string { return []string{"POC_IMAGES_OVERLAY=" + o} }, []string{"celld"}, "takes no image names"},
 		{"missing_file", func(string) []string { return []string{"POC_IMAGES_OVERLAY=/nonexistent/overlay.json"} }, nil, "names no file"},
+		{"space_in_path", func(string) []string {
+			path := filepath.Join(t.TempDir(), "my overlay.json")
+			if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return []string{"POC_IMAGES_OVERLAY=" + path}
+		}, nil, "holds a space"},
 		{"relative_path", func(string) []string { return []string{"POC_IMAGES_OVERLAY=overlay.json"} }, nil, "absolute path"},
 		{"overlay_in_goflags", func(o string) []string { return []string{"POC_IMAGES_OVERLAY=" + o, "GOFLAGS=-overlay=/x.json"} }, nil, "GOFLAGS carries an overlay"},
 	} {
