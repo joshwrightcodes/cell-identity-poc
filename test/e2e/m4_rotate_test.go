@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,8 @@ func sortedStrings(v ...string) []string {
 
 // rotateWait bounds each call of rotate-signing-key: the cell passes, the render of dev-cp, the link of management and two verify runs.
 const rotateWait = 45 * time.Minute
+
+var approversLine = regexp.MustCompile(`^\s*(?:export\s+)?POC_ROTATE_APPROVERS=(.+)$`)
 
 var recordKeysLine = regexp.MustCompile(`(?m)^\s*record_public_keys = \[(.*)\]$`)
 
@@ -66,9 +69,9 @@ type rotateOut struct {
 
 // rotateStepErr runs `mise run mgmt -- rotate-signing-key --step <name> --yes` and returns the one JSON line that it prints. It never
 // stops the test, so a goroutine can call it.
-func rotateStepErr(t *testing.T, name string) (out rotateOut, err error) {
+func rotateStepErr(t *testing.T, name string, env ...string) (out rotateOut, err error) {
 	started := time.Now()
-	res, err := cmdrun.Run(rotateWait, "", nil, "mise", "run", "mgmt", "--", "rotate-signing-key", "--step", name, "--yes")
+	res, err := cmdrun.Run(rotateWait, "", env, "mise", "run", "mgmt", "--", "rotate-signing-key", "--step", name, "--yes")
 	if err == nil && res.Code != 0 {
 		err = fmt.Errorf("exit status %d", res.Code)
 	}
@@ -91,14 +94,29 @@ func rotateStep(t *testing.T, name string) rotateOut {
 	return out
 }
 
+// nodeNow returns the time of the dev-cp node, which stamps the cluster logs and the container start. It falls back to the Mac clock.
+func nodeNow(t *testing.T) time.Time {
+	t.Helper()
+	out, err := command("", "docker", "exec", "dev-cp-control-plane", "date", "-u", "+%s")
+	if sec, perr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); err == nil && perr == nil {
+		return time.Unix(sec, 0)
+	}
+	t.Logf("the time of the node is unreadable (%v), so the Mac clock stands in for it", err)
+	return time.Now()
+}
+
 // rotateApproversReady fails the test when the approvers of a planned rotation are not set up.
 func rotateApproversReady(t *testing.T) {
 	t.Helper()
 	list := os.Getenv("POC_ROTATE_APPROVERS")
-	if local, err := os.ReadFile("../../.envrc.local"); list == "" && err == nil {
+	file := os.Getenv("POC_ENVRC_LOCAL")
+	if file == "" {
+		file = "../../.envrc.local"
+	}
+	if local, err := os.ReadFile(file); list == "" && err == nil {
 		for line := range strings.SplitSeq(string(local), "\n") {
-			if strings.Contains(line, "POC_ROTATE_APPROVERS=") {
-				list = line
+			if m := approversLine.FindStringSubmatch(line); m != nil {
+				list = strings.Trim(strings.TrimSpace(m[1]), `"'`)
 			}
 		}
 	}
@@ -184,7 +202,7 @@ func TestRotationSigningKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (1) The stage, and the first cell pass.
+	// The stage, and the first cell pass of a plane with no key set.
 	staged := rotateStep(t, "stage")
 	if staged.Rotated || !staged.Staged || staged.New == "" || staged.Old == staged.New {
 		t.Fatalf("the stage printed %+v, want a staged key that differs from the live key", staged)
@@ -203,7 +221,7 @@ func TestRotationSigningKey(t *testing.T) {
 		}
 	}
 
-	// (2), (3) An operation that mgmtd signs under the old key waits in the queue while celld is down.
+	// An operation that mgmtd signs under the old key waits in the queue while celld is down.
 	setReplicas(t, cell, celldNamespace, "deployment/"+celldDeployment, 0)
 	t.Cleanup(func() { setReplicas(t, cell, celldNamespace, "deployment/"+celldDeployment, 1) })
 	line := "m5 rotation " + randomHex(t, 4)
@@ -213,7 +231,10 @@ func TestRotationSigningKey(t *testing.T) {
 	if created.KeyEpoch != before.Signed.Epoch {
 		t.Fatalf("the operation %s has the key epoch %d, want %d", id, created.KeyEpoch, before.Signed.Epoch)
 	}
-	oldDigest := op.EnvelopeSHA256(created.Envelope)
+	if len(created.Envelopes) != 1 {
+		t.Fatalf("the operation %s has %d envelope digests, want 1", id, len(created.Envelopes))
+	}
+	oldDigest := created.Envelopes[0]
 	waitFor(t, "the queue of the gateway to hold "+id+" with the first envelope", 3*time.Minute, func() (bool, string) {
 		row := queueRow(t, cell, id)
 		return row.OpID == id && row.EnvelopeSHA256 == oldDigest, fmt.Sprintf("row %+v", row)
@@ -223,6 +244,7 @@ func TestRotationSigningKey(t *testing.T) {
 	// The stage pass has let the controller send the old-epoch step already, and the host logged bootstrap_mismatch for it. Only a line
 	// after this time shows that the re-signed envelope reached the host service.
 	commitAt := time.Now()
+	nodeCommitAt := nodeNow(t)
 	commit := rotateStep(t, "commit")
 	if !commit.Rotated || commit.Epoch != before.Signed.Epoch || commit.New != staged.New {
 		t.Fatalf("the commit printed %+v, want the staged key at the epoch %d", commit, before.Signed.Epoch)
@@ -255,7 +277,8 @@ func TestRotationSigningKey(t *testing.T) {
 		}
 	}
 	waitFor(t, "the queue of the gateway to swap the row of "+id+" to the latest envelope of mgmtd", 5*time.Minute, func() (bool, string) {
-		latest := op.EnvelopeSHA256(opGet(t, id).Envelope)
+		digests := opGet(t, id).Envelopes
+		latest := digests[len(digests)-1]
 		row := queueRow(t, cell, id)
 		return latest != oldDigest && row.OpID == id && row.EnvelopeSHA256 == latest && row.Claims == 0,
 			fmt.Sprintf("row %s with %d claims, latest %s, first %s", row.EnvelopeSHA256, row.Claims, latest, oldDigest)
@@ -266,16 +289,23 @@ func TestRotationSigningKey(t *testing.T) {
 		// The retire step runs while celld is down, so celld adopts the retire set before its first claim.
 		retired := make(chan error, 1)
 		go func() {
-			_, err := rotateStepErr(t, "retire")
+			_, err := rotateStepErr(t, "retire", "MGMT_ROTATE_KEY_WAIT=300")
 			retired <- err
 		}()
 		joined := false
 		t.Cleanup(func() {
 			if !joined {
+				setReplicas(t, cell, celldNamespace, "deployment/"+celldDeployment, 1)
 				<-retired
 			}
 		})
 		waitFor(t, "mgmtd to hold the retire mgmt-keys set with the new key alone", 20*time.Minute, func() (bool, string) {
+			select {
+			case err := <-retired:
+				joined = true
+				t.Fatalf("the retire step ended before mgmtd held the retire set: %v", err)
+			default:
+			}
 			_, set := m11Held(t, "mgmt-keys")
 			return len(set.Keys) == 1 && set.Keys[0].Data == newPub, fmt.Sprintf("%d keys at %s", len(set.Keys), m10Version(set.Version))
 		})
@@ -361,8 +391,8 @@ func TestRotationSigningKey(t *testing.T) {
 
 	// The attestation gap.
 	start := serverStart(t)
-	if start.Before(commitAt) {
-		t.Logf("the SPIRE server container started at %s, before the commit at %s, so the planes did not restart it and no attestation gap is measured", start.Format(time.RFC3339), commitAt.Format(time.RFC3339))
+	if start.Before(nodeCommitAt) {
+		t.Logf("the SPIRE server container started at %s, before the commit at %s by the clock of the node, so the planes did not restart it and no attestation gap is measured", start.Format(time.RFC3339), nodeCommitAt.Format(time.RFC3339))
 		return
 	}
 	logs, err := serverLog(t, start.Add(-logMargin))
