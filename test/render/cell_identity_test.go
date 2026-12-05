@@ -1615,6 +1615,50 @@ func TestKeysetsPin(t *testing.T) {
 		}
 	})
 
+	t.Run("env-roots pin after a retire", func(t *testing.T) {
+		old, err := os.ReadFile(devEnvCA(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldBlock, _ := pem.Decode(old)
+		oldSum := sha256.Sum256(oldBlock.Bytes)
+		freshPEM, der := freshRoot(t, "dev.env.poc.internal")
+		both := filepath.Join(t.TempDir(), "both.pem")
+		if err := os.WriteFile(both, append(bytes.Clone(old), freshPEM...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		retireSet := keysetEnvelope(t, "env-roots", "dev", 1, 2, []map[string]string{{"id": "root-2", "kind": "x509", "data": base64.StdEncoding.EncodeToString(der)}})
+		build := func(retired string) string {
+			dir := recoveryRoot(t)
+			if retired != "" {
+				if err := os.MkdirAll(filepath.Join(dir, "pki"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "pki", "retired-roots.env"), []byte(retired), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return "POC_BUILD_ROOT=" + dir
+		}
+		data := keysetsData(t, map[string]string{"env-roots": retireSet})
+		line := "ROOT_SHA256=" + hex.EncodeToString(oldSum[:]) + " NOT_AFTER=2027-01-01T00:00:00Z RETIRED_AT=2026-12-01T00:00:00Z\n"
+		r := renderCellIdentity(t, data, "STUB_BUNDLE_FILE="+both, build(line))
+		if r.err != nil {
+			t.Fatalf("a cell with no held set cannot render after a retire: %v\n%s", r.err, r.stderr)
+		}
+		objs := docsIn(t, r.stdout, "cell-identity-system")
+		if got := get[string](t, objs["ConfigMap/spire-trust-bundle"], "data", "bundle.crt"); strings.TrimSpace(got) != strings.TrimSpace(freshPEM) {
+			t.Errorf("spire-trust-bundle holds %q, want the new root alone", got)
+		}
+		if r := renderCellIdentity(t, data, "STUB_BUNDLE_FILE="+both, build("")); r.err == nil || !strings.Contains(r.stderr, "the live bundle holds") {
+			t.Errorf("err %v, stderr %q; want a stop while no retired root is listed", r.err, r.stderr)
+		}
+		other := "ROOT_SHA256=" + strings.Repeat("a", 64) + " NOT_AFTER=2027-01-01T00:00:00Z RETIRED_AT=2026-12-01T00:00:00Z\n"
+		if r := renderCellIdentity(t, data, "STUB_BUNDLE_FILE="+both, build(other)); r.err == nil {
+			t.Error("the render passes while the listed root is another one")
+		}
+	})
+
 	t.Run("fails closed", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, want string

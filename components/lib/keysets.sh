@@ -12,8 +12,9 @@
 # mgmt_recovery_genesis <env> sets RECOVERY_GENESIS to the version 1.1 recovery set of env: key recovery.json of ConfigMap keysets while
 # it holds that version, else the 1.1 link of the cache build/keysets/recovery.chain.json on this Mac when the chain also holds the set of
 # that key, else nothing.
-# cell_trust_bundle <cell> <server cluster> <trust domain> sets CELL_TRUST_BUNDLE to the held set, else to the live bundle. Both end
-# with one line break, like the PEM that celld writes, so the checksums of the renders and of celld agree.
+# cell_trust_bundle <cell> <server cluster> <trust domain> sets CELL_TRUST_BUNDLE to the held set, else to the live bundle without the
+# roots that $POC_BUILD_ROOT/pki/retired-roots.env lists, because the server bundle keeps a retired root and the env-roots pin of the
+# retire set does not hold it. Both end with one line break, like the PEM that celld writes, so the checksums of the renders and of celld agree.
 # trust_bundle_role <configmap> <deployment> <namespace> prints Role and RoleBinding celld-trust-bundle.
 
 KEYSETS_LIB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -51,6 +52,24 @@ recovery_anchor() {
 pem_root_sums() {
   awk '/-----BEGIN CERTIFICATE-----/ { body = ""; next } /-----END CERTIFICATE-----/ { print body; next } { gsub(/[ \t\r]/, ""); body = body $0 }' \
     | while IFS= read -r b; do printf '%s' "$b" | base64 -d | shasum -a 256 | cut -d' ' -f1; done | sort
+}
+
+# drop_retired_roots prints the PEM on standard input without the certificates whose SHA-256 of the DER build/pki/retired-roots.env lists.
+drop_retired_roots() {
+  local file line block="" sum
+  file="${POC_BUILD_ROOT:-$KEYSETS_LIB_ROOT/build}/pki/retired-roots.env"
+  if [[ ! -f "$file" ]]; then cat; return 0; fi
+  while IFS= read -r line; do
+    case "$line" in
+      "-----BEGIN CERTIFICATE-----") block="$line"$'\n' ;;
+      "-----END CERTIFICATE-----")
+        block+="$line"$'\n'
+        sum="$(sed -e '/-----/d' <<<"$block" | base64 -d | shasum -a 256 | cut -d' ' -f1)"
+        grep -q "^ROOT_SHA256=$sum " "$file" || printf '%s' "$block"
+        block="" ;;
+      *) [[ -z "$block" ]] || block+="$line"$'\n' ;;
+    esac
+  done
 }
 
 # env_roots_match_bundle <env-roots envelope> <bundle PEM> fails with both root sets when they differ as sets.
@@ -158,6 +177,7 @@ cell_trust_bundle() {
     return 0
   fi
   CELL_TRUST_BUNDLE="$(peer_root_pem "$2" "$3")" || return 1
+  CELL_TRUST_BUNDLE="$(drop_retired_roots <<<"$CELL_TRUST_BUNDLE")" || return 1
   CELL_TRUST_BUNDLE+=$'\n'
 }
 
