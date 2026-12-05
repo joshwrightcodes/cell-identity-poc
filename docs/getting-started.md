@@ -41,6 +41,10 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 | `POC_ROOT_CA` | The `<item>/<section>` of the root CA, with the fields `key` and `cert`. Only the owner reads the key, through `pki:rotate-intermediate` |
 | `POC_APPROVER_KEY` | The prefix of the remote keys that hold the approver keys |
 | `POC_APPROVER` | The ID of the approver that signs each publish and each gate run. It has no default |
+| `POC_RECOVERY_ITEM` | The item that holds the five recovery seeds, as one word with no slash |
+| `POC_RECOVERY_SIGNERS` | Three recovery indices that sign a quorum change. The default is `1,2,3` |
+| `POC_ROTATE_APPROVERS` | Two platform approver IDs that sign a planned rotation of the signing key of `mgmtd` |
+| `POC_ROOT_CA_ITEM` | The item that takes the new root CAs of a root rotation |
 | `POC_AUTHOR` | The author name in each set. The default is `harness`. The author never approves its own set |
 
 ## Start the PoC
@@ -126,6 +130,35 @@ Run `mise run approver:check-key` afterwards. It prints `"match":true` when each
 
 After a rebuild on the same Mac, `harness:up` restores the directory from `build/approvers/directory.json`.
 Run `mise run approvers -- restore` when that file is absent and a live cell holds the directory.
+
+### The recovery keys
+
+Five recovery keys protect the key sets of the PoC.
+Three of the five keys sign a root change, an emergency removal of a key and a raise of the epoch.
+[Key sets and recovery](../README.md#key-sets-and-recovery) describes the rules.
+Set `POC_RECOVERY_ITEM` and `POC_RECOVERY_SIGNERS` in `.envrc.local` first.
+
+Make the five keys once, after the approver keys:
+
+```sh
+mise run recovery:create-key -- --index 1
+mise run recovery:create-key -- --index 2
+mise run recovery:create-key -- --index 3
+mise run recovery:create-key -- --index 4
+mise run recovery:create-key -- --index 5
+```
+
+Each seed goes to the secret manager through `POC_SECRET_WRITE_CMD`, and no file holds it.
+`build/recovery/keys.env` holds the public keys.
+Then make the key sets of `mgmtd`:
+
+```sh
+mise run keysets -- init
+```
+
+Run `mise run recovery:check-key` afterwards. It prints `"match":true` when each seed fits `keys.env` and the recovery set of `mgmtd`.
+On a Mac that already has `build/recovery/keys.env`, `mise run recovery:restore-key` checks each seed against it.
+Each cell and `dev-cp` take the sets with their next `cell:up`, as [Key sets and recovery](../README.md#key-sets-and-recovery) describes.
 
 ### Check the health
 
@@ -249,6 +282,9 @@ mise run harness:up
 `harness:up` then stops at the operator key. Run `mise run operator:restore-key`.
 Then continue as [The operator key](#the-operator-key) describes.
 The approver directory comes back from `build/approvers/directory.json`, as [The approver keys](#the-approver-keys) describes.
+After a rebuild of `management`, `mgmtd` holds no key sets, and the cells still hold theirs. A cell never takes a lower version, so `mgmtd` stays behind.
+Run `mise run mgmt:resume` once `mgmtd` runs. The task raises the epoch with three recovery keys, restores the key sets and the approver directory from `build/`, and waits until `mgmtd` is no longer behind.
+It reads the seeds of `POC_RECOVERY_SIGNERS`, as [Back up and restore](../README.md#back-up-and-restore) describes.
 `mise run vm:up` runs the check when it starts the VM.
 [Restart of the VM](../README.md#restart-of-the-vm) describes both results of a restart and what the repair does.
 
@@ -268,6 +304,8 @@ Keep the Mac awake while you use the PoC. [SVID lifetimes and sleep](../README.m
 | `mgmtd holds no approver directory, and build/approvers/directory.json does not exist` | The owner makes the directory once. See [The approver keys](#the-approver-keys) |
 | `sign needs --as <id>, or POC_APPROVER in .envrc.local`, or `bundle -- publish` exits with status 3 | `POC_APPROVER` is not set. Set it in `.envrc.local`. The set stays pending until an approver signs it |
 | `approval_missing` with the detail `self` | The approver is the author of the set. Use another approver, or change `POC_AUTHOR` |
+| `mgmtd holds no recovery set. Make the key sets with: mise run keysets -- init` | The key sets do not exist yet. See [The recovery keys](#the-recovery-keys) |
+| `state_behind` from `mgmtd` after a restore or a rebuild | `mgmtd` holds a state below a mark that a cell or envd reports. Run `mise run mgmt:resume` |
 | `FAIL: <tool> is <version>, expected <version>` | A tool version differs from `harness/versions.env`. Run `mise install` |
 | `harness:down` fails with a Docker error after a restart | The VM does not run. Run `mise run vm:up` first |
 | `cell_needs_step: cell <cell> has no cluster` | Only the portal creates a cell. Run the portal command in the message |

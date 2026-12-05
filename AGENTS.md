@@ -54,11 +54,11 @@
 | Repair `dev-cp` and `dev-cell-1` after any `gate:m2` run that stopped before its cleanups (usually a few minutes; the README lists the bounds) | `mise run gate:m2:repair` |
 | Run the host service on this Mac (see README "Host service and mgmtd"): `start`, `stop`, `restart [--force]`, `status`, `pin`, `sync`, `steps [--reset]`, `log --step <id> [--follow]` or `cancel` | `mise run hostsvc:serve -- status` |
 | Ask for a cell, wait for it, withdraw it, ask again, retry or cancel its step (see README "Provisioning"): `request`, `wait`, `withdraw`, `recreate`, `retry`, `cancel` | `mise run portal -- request --cell dev-cell-1 --wait` |
-| Run `mgmtd ctl` in `mgmtd-0`: `status`, `records`, `pubkey`, `keys`, `keycheck`, `restore`, `rotate-key [--stage|--commit|--emergency]`, `rotate-signing-key [--emergency|--step <name>]` for the overlap rotation of the signing key, with the cell passes and the render of the new key (see README "Rotate the signing key of mgmtd"), or `reset-state` to start `mgmtd` with a fresh state (see README "Recover lost management state") | `mise run mgmt -- status` |
+| Run `mgmtd ctl` in `mgmtd-0`: `status`, `records`, `pubkey`, `keys`, `keycheck`, `restore`, `backup`, `backups`, `rotate-key [--stage|--commit|--emergency]`, `rotate-signing-key [--emergency|--step <name>]` for the overlap rotation of the signing key, through key sets when `mgmtd` holds a `mgmt-keys` set (see README "Rotate the signing key of mgmtd"), or `reset-state` to start `mgmtd` with a fresh state (see README "Recover lost management state") | `mise run mgmt -- status` |
 | Run the M4 end-to-end gate (build the images first with `mise run images`) | `mise run gate:m4` |
 | Rotate the signing key of `mgmtd` and print the attestation gap. Run it alone, after `gate:m4` | `mise run gate:m4:rotate` |
 | Start the host service again, set the replicas of `mgmtd` and `envd` back to 1 (`--check` only reports) | `mise run gate:m4:repair` |
-| Run `cellgw ctl` in `cell-gateway-0` of `dev-cp`: `status`, `queue --cell <cell>`, `outbox`, `enqueue` or `inject` (see README "Cell gateway") | `mise run gw -- status` |
+| Run `cellgw ctl` in `cell-gateway-0` of `dev-cp`: `status`, `queue --cell <cell>`, `outbox`, `enqueue`, `inject`, `backup` or `backups` (see README "Cell gateway" and "Back up and restore") | `mise run gw -- status` |
 | Start the cell gateway with an empty store when its store is lost, corrupt or full (break-glass) | `mise run gw:reset` |
 | Run the M5 end-to-end gate (build the images first with `mise run images`) | `mise run gate:m5` |
 | Send one operation a minute for 30 minutes and check that each applies once. Run it alone, after `gate:m5` | `mise run gate:m5:soak` |
@@ -81,9 +81,18 @@
 | Run the approver key tool of this Mac (the seed moves only through standard input and output) | `mise run approverctl -- pub` |
 | Run the M10 end-to-end gate: approvals, the floor, directory changes and the root guard (see README "Gate of M10"; it needs `POC_APPROVER`; build the images first) | `mise run gate:m10` |
 | Repair what `gate:m10` leaves: cuts, a forced or pending directory, a raised floor, a guard pause and `m10-*` namespaces (`--check` only reports) | `mise run gate:m10:repair` |
+| Run the M11 end-to-end gate: key sets, epochs, restores and the rotation of the root of `dev-cp` (see README "Gate of M11"; it needs `POC_APPROVER`; flags `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` add the long tests; build the images first) | `mise run gate:m11` |
+| Repair what `gate:m11` leaves: images with an overlay, cuts, a restore, forced sets, a rotation in flight and `m11-*` namespaces (`--check` only reports) | `mise run gate:m11:repair` |
+| Create, restore, check and rotate the five recovery keys (see README "The recovery keys") | `mise run recovery:create-key -- --index 1`, `mise run recovery:restore-key`, `mise run recovery:check-key`, `mise run recovery:rotate-key -- --index 1` |
+| Make, read, restore and serve the key sets of `mgmtd`: `init`, `show`, `restore`, `mgmt-key`, `approve` or `serve` (see README "Key sets and recovery") | `mise run keysets -- show` |
+| Read and raise the epoch with three recovery keys: `show` or `bump` | `mise run epoch -- show` |
+| Run the key set tool of this Mac (the seed moves only through standard input and output) | `mise run keysetctl -- pub` |
+| Replace the root of `dev-cp` with the recovery quorum: `--step add\|switch\|retire`, `--emergency` (see README "Rotate the root of dev-cp"; the owner runs it) | `mise run pki:rotate-root` |
+| Restore the state of `mgmtd` from a backup of its volume, then let it sign again (see README "Back up and restore") | `mise run mgmt:restore-state -- --from <name>`, `mise run mgmt:resume` |
+| Restore the store of the cell gateway from a backup of its volume | `mise run gw:restore -- --from <name>` |
 | Run the M15 end-to-end gate: dashboards, alert rules and the checks of the telemetry store (see README "Gate of M15"; build the images first) | `mise run gate:m15` |
 | Repair what `gate:m15` leaves: it runs `gate:m9:repair`, then deletes `m15-*` namespaces (`--check` only reports) | `mise run gate:m15:repair` |
-| Run the gates as tiers: `fast` (M1 to M8, then M10 and M15), `slow` (M9) or `all` | `mise run poc:gate -- fast` |
+| Run the gates as tiers: `fast` (M1 to M8, then M10 and M15), `slow` (M9, then M11) or `all` | `mise run poc:gate -- fast` |
 | Cut and heal the traffic between two clusters: `cut`, `heal` or `list` (see README "Island mode and revocation") | `mise run partition -- cut --from dev-cell-2 --to dev-cp --hold 10` |
 | Switch the SVID lifetime of `dev-cp` for the slow tier: `set <ttl>`, `restore` or `show` | `mise run svid-ttl -- show` |
 | Revoke a cell through `mgmtd`, or undo it, while `dev-cp` is connected | `mise run mgmt -- revoke --cell dev-cell-2`, `mise run mgmt -- unrevoke --cell dev-cell-2` |

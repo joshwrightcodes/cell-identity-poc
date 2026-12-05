@@ -35,7 +35,8 @@ trust_domains:
     cluster: each cell
     ca: istiod self-signed CA, never federated, not integrated with SPIRE (BC "Mesh")
 root_distribution:
-  - The dev root reaches management and the cells as ConfigMap peer-root, fetched live at render. (README "Central Argo CD view")
+  - The dev root reaches management as ConfigMap peer-root, fetched live at render. (README "Central Argo CD view")
+  - The dev root reaches a cell through the env-roots key set. celld checks the set, and writes the roots into four trust bundles of its cell. A render of pki:rotate-root carries the copies in management and the bootstrap bundles of dev-cp. The SPIRE server of dev-cp keeps a retired root until it expires. (README "Key sets and recovery")
   - The management root reaches dev-cp as ConfigMap mgmt-root, and reaches a cell in its bootstrap set as a static file, never from the Workload API. (TA, SC)
 
 clusters:
@@ -273,3 +274,17 @@ flows:
     changed components, and a floor that approvers sign. It keeps the approver directory in ConfigMap approval-state, takes it
     from a record frame, and applies a change before queued work on each reconnect. A root guard moves a foreign root:current
     tag back to the signed root after Argo CD syncs it. (README)
+  keysets: >-
+    mgmtd holds three classes of signed key sets: recovery (five keys), mgmt-keys and env-roots. Each set has a version, the digest
+    of the previous set and its keys. A record carries at most four sets of each class, and the record frame delivers them before any
+    work. celld checks the signers of each set against the set that it holds, applies it, and reports its version in the status. That
+    status is the acknowledgement, and mgmtd refuses the next change of a class until each live cell acknowledges. A quorum of three
+    of the five recovery keys signs root changes, emergency key removals and epoch bumps, and each signature reads one seed in its own
+    pipe. A planned change of the mgmtd key needs two platform approvers. A cell in an island applies the sets of its record before
+    its first claim after the heal. Only an epoch statement with three recovery signatures raises the epoch, and mgmtd signs nothing
+    while a mark that envd, the gateway or a cell reports is above its state. (README "Key sets and recovery")
+  backup_and_restore: >-
+    mgmtd and the cell gateway copy their stores onto their own volumes, and keep the newest three copies. A restore renames the live
+    file and copies a backup in place. A restored mgmtd signs nothing until mgmt:resume lets the quorum bump the epoch. A
+    restored gateway raises its queue epoch, and admits no stream until envd syncs the records and the local revocations again.
+    (README "Back up and restore")
