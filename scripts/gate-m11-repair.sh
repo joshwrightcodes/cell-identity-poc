@@ -35,7 +35,7 @@
 #      dev-cell-1 comes from the key rotation test and is dropped: gate-m2-repair.sh puts the API server back and runs the key check, which ends the hold.
 #      The script runs gate-m2-repair.sh when it reports a trace or mgmtd holds keys of dev-cell-1;
 #   7. deletes each namespace m11-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
-#   8. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
+#   8. waits until mgmtd-0 is Ready (GATE_M11_WAIT), runs hostsvc:serve -- sync, then runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
 # Recovery seeds: the script reads none and holds none. Step 1 (cell:link of management), step 3 (mgmt:resume), step 5 (pki:rotate-root) and step 5b (rotate-signing-key with mode=emergency) call scripts that
 # may read a recovery seed in a pipe when the quorum signs a change, with the signers of POC_RECOVERY_SIGNERS. Step 5b with mode=planned reads the seeds of the two approvers of POC_ROTATE_APPROVERS in the pipes
 # of keysets -- approve, and the sync and planes steps read no seed. Step 4 reads no seed. Step 6 reads the seed of an approver in a pipe of
@@ -466,6 +466,10 @@ no_namespaces() {
 wait_until "$wait_seconds" "no test namespace m11-* is left" no_namespaces || die "a test namespace m11-* is still there after ${wait_seconds}s"
 
 # Step 8: harness:status. The host service takes the recovery set that mgmtd holds first.
+mgmtd_ready() {
+  [[ "$(kubectl --context kind-management -n mgmt-system get pod mgmtd-0 -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" == True ]]
+}
+wait_until "$wait_seconds" "mgmtd-0 is Ready" mgmtd_ready || die "mgmtd-0 is not Ready after ${wait_seconds}s, so the host service cannot read the recovery set"
 mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
 harness_status_settled || die "harness:status reports a bad value after the repair. Read its problems"
 if ((${#left[@]} > 0)); then

@@ -374,6 +374,10 @@ for a in "$@"; do
 done
 case " $* " in
   *" get configmap mgmt-signing-pub "*|*" get configmap mgmt-spec-key "*) cat "$d/plane-key" 2>/dev/null || echo KEY1; exit 0 ;;
+  *" get pod mgmtd-0 "*)
+    n="$(cat "$d/mgmtd-not-ready" 2>/dev/null || echo 0)"
+    if ((n > 0)); then echo $((n - 1)) >"$d/mgmtd-not-ready"; exit 0; fi
+    echo True; exit 0 ;;
   *" get namespaces -l cell.poc.internal/e2e=true -o name "*) cat "$d/ns-$ctx" 2>/dev/null; exit 0 ;;
   *" delete namespace "*)
     for a in "$@"; do
@@ -1200,6 +1204,22 @@ func TestGateM11RepairSteps(t *testing.T) {
 		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
 		if code != 1 || !strings.Contains(errOut, "approve -- keys for dev-cell-2 failed") || !strings.Contains(r.read("stub/held"), strings.Repeat("cd", 32)) {
 			t.Errorf("exit %d, stderr %q, held %q; want a failure, and the changed hold still held", code, errOut, r.read("stub/held"))
+		}
+	})
+	t.Run("the host service syncs after mgmtd-0 is Ready", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.state("mgmtd-not-ready", "2")
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{"GATE_M11_WAIT=20", "GATE_M11_POLL=1"})
+		calls := r.calls()
+		if code != 0 || r.read("stub/mgmtd-not-ready") != "0\n" || callAt(calls, "get pod mgmtd-0") < 0 || callAt(calls, "hostsvc:serve -- sync") < callAt(calls, "get pod mgmtd-0") {
+			t.Errorf("exit %d, stderr %q, calls %s; want the sync after the reads of mgmtd-0 until it is Ready", code, errOut, calls)
+		}
+		r = newRepairM11Rig(t)
+		r.state("mgmtd-not-ready", "100")
+		_, errOut, code = r.run("gate-m11-repair.sh", []string{"GATE_M11_WAIT=2", "GATE_M11_POLL=1"})
+		if code != 1 || !strings.Contains(errOut, "mgmtd-0 is not Ready after 2s") || strings.Contains(r.calls(), "hostsvc:serve -- sync") {
+			t.Errorf("exit %d, stderr %q; want a failure before the sync", code, errOut)
 		}
 	})
 	t.Run("a namespace that stays", func(t *testing.T) {
