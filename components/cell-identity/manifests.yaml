@@ -45,6 +45,7 @@ spec:
         poc.internal/op-key-sha256: "@OP_KEY_SHA256@"
         # celld reads the approver pin at start only, so a change of the pin restarts the pod.
         poc.internal/approvers-pin-sha256: "@APPROVERS_PIN_SHA256@"
+        poc.internal/keysets-pin-sha256: "@KEYSETS_PIN_SHA256@"
     spec:
       serviceAccountName: celld
       automountServiceAccountToken: false
@@ -57,8 +58,8 @@ spec:
         - name: celld
           image: "@CELLD_IMAGE@"
           # celld binds the cell issuer to the management plane and claims signed operations through the
-          # cell gateway in the environment control plane. It loads the trust bundle and the operation
-          # keys only at start, so each mount has a checksum annotation on the pod template.
+          # cell gateway in the environment control plane. It reads the trust bundle file again at each lookup
+          # and loads the operation keys at start, so the pod template carries a checksum of each mount.
           args:
             - --cell=@CELL_NAME@
             - --env=@POC_ENV@
@@ -76,6 +77,9 @@ spec:
             - --root-guard-every=10s
             - --approval-state-configmap=cell-ops-system/approval-state
             - --approvers-pin=/run/celld/approvers/directory.json
+            - --keyset-state-configmap=cell-ops-system/keyset-state
+            - --keysets-pin-dir=/run/celld/keysets
+            - --trust-bundle-targets=argocd/spire-trust-bundle-argocd-agent=argocd-agent,mesh-view-system/spire-trust-bundle-mesh-view=mesh-view,observability-system/spire-trust-bundle-otel-uplink=otel-uplink,cell-identity-system/spire-trust-bundle=celld
           env:
             - name: POD_NAME
               valueFrom:
@@ -125,6 +129,9 @@ spec:
             - name: approvers-pin
               mountPath: /run/celld/approvers
               readOnly: true
+            - name: keysets-pin
+              mountPath: /run/celld/keysets
+              readOnly: true
             - name: celld-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
@@ -142,6 +149,10 @@ spec:
         - name: approvers-pin
           configMap:
             name: approvers-pin
+            optional: true
+        - name: keysets-pin
+          configMap:
+            name: keysets-pin
             optional: true
         # The bundle store accepts this token only for the audience bundle-store, and only from the account celld.
         - name: bundle-store-token

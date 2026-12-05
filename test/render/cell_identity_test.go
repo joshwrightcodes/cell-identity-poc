@@ -2,13 +2,20 @@ package render
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"maps"
+	"math/big"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/hcl"
 	"sigs.k8s.io/yaml"
@@ -157,7 +165,7 @@ func TestRenderCellIdentity(t *testing.T) {
 			}
 			return out
 		}
-		if m := mounts("celld"); !slices.Equal(m, []string{"agent-socket", "spire-trust-bundle", "mgmt-op-key", "approvers-pin", "celld-api-token", "bundle-store-token"}) {
+		if m := mounts("celld"); !slices.Equal(m, []string{"agent-socket", "spire-trust-bundle", "mgmt-op-key", "approvers-pin", "keysets-pin", "celld-api-token", "bundle-store-token"}) {
 			t.Fatalf("celld mounts %v", m)
 		}
 		if m := mounts("spire-agent"); !slices.Contains(m, "api-token") || !slices.Contains(m, "agent-socket") || !slices.Contains(m, "trust-bundle") {
@@ -186,7 +194,7 @@ func TestRenderCellIdentity(t *testing.T) {
 		}
 		for _, v := range get[[]any](t, pod, "volumes") {
 			if name, ok := lookup(v, "configMap", "name"); ok {
-				if name == "approvers-pin" {
+				if name == "approvers-pin" || name == "keysets-pin" {
 					continue
 				}
 				if _, found := objs["ConfigMap/"+name.(string)]; !found {
@@ -603,9 +611,10 @@ func TestCelldBundleFlags(t *testing.T) {
 		"--bundle-refill-every=60s"}); got != want {
 		t.Errorf("the bundle flags are %s, want %s", got, want)
 	}
-	// The root guard flag and the two approval flags follow (TestCelldRootGuardFlag, TestCelldApprovalFlags).
-	if len(args) != 16 {
-		t.Errorf("celld has %d args, want 16", len(args))
+	// The root guard flag, the two approval flags and the three key set flags follow (TestCelldRootGuardFlag,
+	// TestCelldApprovalFlags, TestCelldKeysetFlags).
+	if len(args) != 19 {
+		t.Errorf("celld has %d args, want 19", len(args))
 	}
 	other := cellObjects(t, "STUB_REGISTRY_IP=172.18.0.99")
 	otherArgs := get[[]any](t, named(t, get[[]any](t, get[map[string]any](t, other["Deployment cell-identity-system/celld"], "spec", "template", "spec"), "containers"), "celld"), "args")
@@ -708,7 +717,7 @@ func TestCelldRBACExact(t *testing.T) {
 		}
 	}
 	slices.Sort(rights)
-	if want := []string{"ClusterRole celld-netpol-read", "Role argocd/celld-argocd", "Role cell-identity-system/celld-token", "Role cell-ops-system/celld-ops"}; !slices.Equal(rights, want) {
+	if want := []string{"ClusterRole celld-netpol-read", "Role argocd/celld-argocd", "Role cell-identity-system/celld-token", "Role cell-identity-system/celld-trust-bundle", "Role cell-ops-system/celld-ops"}; !slices.Equal(rights, want) {
 		t.Errorf("the render prints the roles %v, want %v", rights, want)
 	}
 }
@@ -1339,4 +1348,286 @@ func TestCelldRootGuardFlag(t *testing.T) {
 	if !slices.Equal(got, []string{"--root-guard-every=10s"}) {
 		t.Errorf("celld has the guard flags %v, want --root-guard-every=10s once", got)
 	}
+}
+
+// keysetEnvelope returns an envelope of the key set payload type with the given class, env and version, and the given keys.
+// The renders check the shape and the class and env of an envelope, not its signatures: celld and envd verify those.
+func keysetEnvelope(t *testing.T, class, env string, epoch, counter uint64, keys []map[string]string) string {
+	t.Helper()
+	payload := map[string]any{"class": class, "env": env, "version": map[string]uint64{"epoch": epoch, "counter": counter},
+		"previousSHA256": "", "keys": keys}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(map[string]any{"payloadType": "application/vnd.poc.keyset+json",
+		"payload": base64.StdEncoding.EncodeToString(raw), "signatures": []any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// genesisSet returns a version 1.1 envelope of class for env with one placeholder key.
+func genesisSet(t *testing.T, class, env string) string {
+	t.Helper()
+	return keysetEnvelope(t, class, env, 1, 1, []map[string]string{{"id": class + "-1", "kind": "ed25519", "data": pinKeyPub}})
+}
+
+// keysetsData returns the STUB_KEYSETS value: the data of ConfigMap mgmt-system/keysets with one key <class>.json for each pair.
+func keysetsData(t *testing.T, pairs map[string]string) string {
+	t.Helper()
+	data := map[string]string{}
+	for class, env := range pairs {
+		data[class+".json"] = env
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "STUB_KEYSETS=" + string(raw)
+}
+
+// freshRoot returns a new CA certificate of the trust domain td, as PEM and as DER. The stub server prints the cached root of caPEM, so
+// a fresh root differs from the live bundle.
+func freshRoot(t *testing.T, td string) (string, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri, _ := url.Parse("spiffe://" + td)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, URIs: []*url.URL{uri}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), der
+}
+
+// heldRoots returns the STUB_KEYSET_STATE value for a cell that holds an env-roots set of the given roots, and the PEM that celld
+// writes for it: each root in the order of the set, with a trailing line break.
+func heldRoots(t *testing.T, roots ...[]byte) (string, string) {
+	t.Helper()
+	var keys []map[string]string
+	var want strings.Builder
+	for i, der := range roots {
+		keys = append(keys, map[string]string{"id": fmt.Sprintf("root-%d", i+1), "kind": "x509", "data": base64.StdEncoding.EncodeToString(der)})
+		want.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	}
+	state, err := json.Marshal(map[string]json.RawMessage{"env-roots": json.RawMessage(keysetEnvelope(t, "env-roots", "dev", 1, 1, keys))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "STUB_KEYSET_STATE=" + string(state), want.String()
+}
+
+// TestKeysetsPin: the render copies each key set envelope of ConfigMap mgmt-system/keysets byte for byte into ConfigMap
+// keysets-pin, mounts it optional, and puts a checksum of the pins on the pod template, because celld takes a pin at start only.
+// A class with no envelope has no key and one log line.
+func TestKeysetsPin(t *testing.T) {
+	t.Parallel()
+	classes := []string{"recovery", "mgmt-keys", "env-roots"}
+	sum := func(objs map[string]object) any {
+		return lookupOr(objs["Deployment cell-identity-system/celld"], "spec", "template", "metadata", "annotations", "poc.internal/keysets-pin-sha256")
+	}
+
+	t.Run("all classes", func(t *testing.T) {
+		pairs := map[string]string{}
+		for _, c := range classes {
+			pairs[c] = genesisSet(t, c, "dev")
+		}
+		pairs["env-roots"] += "\n"
+		r := renderCellIdentity(t, keysetsData(t, pairs))
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		if strings.Contains(r.stderr, "key set, so celld gets no") {
+			t.Errorf("the render logged a missing class:\n%s", r.stderr)
+		}
+		objs := objectsIn(t, r.stdout)
+		cm := objs["ConfigMap cell-identity-system/keysets-pin"]
+		if cm == nil {
+			t.Fatalf("no ConfigMap keysets-pin in %v", keysOfObjects(objs))
+		}
+		data := get[map[string]any](t, cm, "data")
+		if len(data) != 3 {
+			t.Errorf("keysets-pin holds %v, want three keys", data)
+		}
+		for _, c := range classes {
+			if data[c+".json"] != pairs[c] {
+				t.Errorf("key %s.json is %q, want the bytes %q", c, data[c+".json"], pairs[c])
+			}
+		}
+		got := sum(objs)
+		if s, _ := got.(string); !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(s) || lookupOr(cm, "metadata", "annotations", "poc.internal/keysets-pin-sha256") != got {
+			t.Errorf("checksums are %v (pod) and %v (ConfigMap), want one SHA-256", got, lookupOr(cm, "metadata", "annotations", "poc.internal/keysets-pin-sha256"))
+		}
+		pod := get[map[string]any](t, objs["Deployment cell-identity-system/celld"], "spec", "template", "spec")
+		vol := named(t, get[[]any](t, pod, "volumes"), "keysets-pin")
+		if get[string](t, vol, "configMap", "name") != "keysets-pin" || lookupOr(vol, "configMap", "optional") != true {
+			t.Errorf("volume keysets-pin is %v, want ConfigMap keysets-pin with optional: true", vol)
+		}
+		mount := named(t, get[[]any](t, celldContainerOf(t, objs), "volumeMounts"), "keysets-pin")
+		if get[string](t, mount, "mountPath") != "/run/celld/keysets" || lookupOr(mount, "readOnly") != true {
+			t.Errorf("mount of keysets-pin is %v", mount)
+		}
+		if got := lookupOr(cm, "metadata", "labels", "cell.poc.internal/harness"); got != "cell-identity" {
+			t.Errorf("keysets-pin has the harness label %v", got)
+		}
+		var order []string
+		for _, d := range regexp.MustCompile(`(?m)^---$`).Split(r.stdout, -1) {
+			var o object
+			if err := yaml.Unmarshal([]byte(d), &o); err == nil && o != nil {
+				order = append(order, fmt.Sprint(o["kind"], "/", lookupOr(o, "metadata", "name")))
+			}
+		}
+		idx := func(s string) int { return slices.Index(order, s) }
+		if !(idx("Namespace/cell-identity-system") >= 0 && idx("Namespace/cell-identity-system") < idx("ConfigMap/keysets-pin") && idx("ConfigMap/keysets-pin") < idx("Deployment/celld")) {
+			t.Errorf("the render prints %v, want Namespace cell-identity-system, ConfigMap keysets-pin, Deployment celld in this order", order)
+		}
+
+		pairs["recovery"] = keysetEnvelope(t, "recovery", "dev", 1, 2, []map[string]string{{"id": "recovery-1", "kind": "ed25519", "data": pinKeyPub}})
+		if again := sum(cellObjects(t, keysetsData(t, pairs))); again == got {
+			t.Errorf("a new recovery set leaves the checksum at %v, so the pod would keep its old pin", got)
+		}
+	})
+
+	t.Run("no key sets", func(t *testing.T) {
+		r := renderCellIdentity(t)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		objs := objectsIn(t, r.stdout)
+		if objs["ConfigMap cell-identity-system/keysets-pin"] != nil {
+			t.Error("the render printed keysets-pin without a source")
+		}
+		if got := sum(objs); got != "absent" {
+			t.Errorf("the pin checksum is %v, want absent", got)
+		}
+		for _, c := range classes {
+			if n := strings.Count(r.stderr, "holds no "+c+" key set"); n != 1 {
+				t.Errorf("the render logged %d lines about the missing %s set, want 1:\n%s", n, c, r.stderr)
+			}
+		}
+	})
+
+	t.Run("one class", func(t *testing.T) {
+		r := renderCellIdentity(t, keysetsData(t, map[string]string{"recovery": genesisSet(t, "recovery", "dev")}))
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		data := get[map[string]any](t, objectsIn(t, r.stdout)["ConfigMap cell-identity-system/keysets-pin"], "data")
+		if len(data) != 1 || data["recovery.json"] == nil {
+			t.Errorf("keysets-pin holds %v, want recovery.json alone", data)
+		}
+		for c, want := range map[string]int{"recovery": 0, "mgmt-keys": 1, "env-roots": 1} {
+			if n := strings.Count(r.stderr, "holds no "+c+" key set"); n != want {
+				t.Errorf("the render logged %d lines about the %s set, want %d", n, c, want)
+			}
+		}
+	})
+
+	t.Run("fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, want string
+			env        []string
+		}{
+			{"read fails", "ConfigMap mgmt-system/keysets could not be read", []string{"STUB_KEYSETS_FAIL=1"}},
+			{"not json", "key recovery.json of mgmt-system/keysets is not one JSON object", []string{keysetsData(t, map[string]string{"recovery": "not json"})}},
+			{"two documents", "key recovery.json of mgmt-system/keysets is not one JSON object", []string{keysetsData(t, map[string]string{"recovery": "{}{}"})}},
+			{"another class", "key mgmt-keys.json of mgmt-system/keysets is not one JSON object that holds the mgmt-keys key set of env dev",
+				[]string{keysetsData(t, map[string]string{"mgmt-keys": genesisSet(t, "recovery", "dev")})}},
+			{"another env", "key env-roots.json of mgmt-system/keysets is not one JSON object that holds the env-roots key set of env dev",
+				[]string{keysetsData(t, map[string]string{"env-roots": genesisSet(t, "env-roots", "prod")})}},
+		} {
+			r := renderCellIdentity(t, tc.env...)
+			if r.err == nil || !strings.Contains(r.stderr, tc.want) || strings.Contains(r.stdout, "Deployment") {
+				t.Errorf("%s: err %v, stderr %q, want a failure that holds %q and prints nothing", tc.name, r.err, r.stderr, tc.want)
+			}
+		}
+	})
+}
+
+// TestCelldKeysetFlags: celld keeps the held key sets in ConfigMap cell-ops-system/keyset-state, which Role celld-ops covers, reads
+// the pins from the mounted directory, and writes the four trust bundles of its cell. It lists itself last, so it restarts last.
+func TestCelldKeysetFlags(t *testing.T) {
+	t.Parallel()
+	args := celldArgs(t, cellObjects(t))
+	var targets []string
+	for _, want := range []string{"--keyset-state-configmap=cell-ops-system/keyset-state", "--keysets-pin-dir=/run/celld/keysets"} {
+		if n := strings.Count(strings.Join(args, "\n")+"\n", want+"\n"); n != 1 {
+			t.Errorf("celld args %v hold %s %d times, want once", args, want, n)
+		}
+	}
+	for _, a := range args {
+		if v, ok := strings.CutPrefix(a, "--trust-bundle-targets="); ok {
+			targets = append(targets, strings.Split(v, ",")...)
+		}
+	}
+	want := []string{
+		"argocd/spire-trust-bundle-argocd-agent=argocd-agent",
+		"mesh-view-system/spire-trust-bundle-mesh-view=mesh-view",
+		"observability-system/spire-trust-bundle-otel-uplink=otel-uplink",
+		"cell-identity-system/spire-trust-bundle=celld"}
+	if !slices.Equal(targets, want) {
+		t.Errorf("--trust-bundle-targets lists %v, want %v with celld last", targets, want)
+	}
+}
+
+// TestTrustBundleFromHeldSet: while keyset-state of the cell holds an env-roots set, each of the four cell components takes the PEM of
+// that set as the bundle of its SPIRE agent sidecar, with the bytes that celld writes. Without a held set it takes the live bundle,
+// and a held set that fails the root check stops the render.
+func TestTrustBundleFromHeldSet(t *testing.T) {
+	t.Parallel()
+	_, derA := freshRoot(t, "dev.env.poc.internal")
+	_, derB := freshRoot(t, "dev.env.poc.internal")
+	state, held := heldRoots(t, derA, derB)
+	for _, tc := range []struct{ component, configMap, namespace string }{
+		{"cell-identity", "spire-trust-bundle", "cell-identity-system"},
+		{"argocd-agent", "spire-trust-bundle-argocd-agent", "argocd"},
+		{"mesh-view", "spire-trust-bundle-mesh-view", "mesh-view-system"},
+		{"otel-uplink", "spire-trust-bundle-otel-uplink", "observability-system"},
+	} {
+		t.Run(tc.component, func(t *testing.T) {
+			render := func(env ...string) (map[string]object, result) {
+				r := renderStubbed(t, tc, env...)
+				if r.err != nil {
+					t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+				}
+				return objectsIn(t, r.stdout), r
+			}
+			bundle := func(objs map[string]object) string {
+				return get[string](t, objs["ConfigMap "+tc.namespace+"/"+tc.configMap], "data", "bundle.crt")
+			}
+			objs, r := render(state)
+			if got := bundle(objs); got != held {
+				t.Errorf("ConfigMap %s holds %q, want the PEM of the held set %q", tc.configMap, got, held)
+			}
+			if !strings.Contains(r.log, "kubectl --context kind-dev-cell-1 -n cell-ops-system get configmap keyset-state") {
+				t.Errorf("the render did not read keyset-state of its own cell; it ran:\n%s", r.log)
+			}
+			objs, r = render()
+			if got := bundle(objs); strings.TrimSpace(got) != strings.TrimSpace(r.bundle) {
+				t.Errorf("without a held set ConfigMap %s holds %q, want the live bundle %q", tc.configMap, got, r.bundle)
+			}
+			bad := renderStubbed(t, tc, "STUB_KEYSET_STATE="+`{"env-roots":`+keysetEnvelope(t, "env-roots", "dev", 1, 1, []map[string]string{{"id": "root-1", "kind": "x509", "data": "AAAA"}})+`}`)
+			if bad.err == nil || !strings.Contains(bad.stderr, "failed the root check") || bad.stdout != "" {
+				t.Errorf("a held set with a bad root: err %v, stderr %q, stdout %d bytes; want a stop that says failed the root check", bad.err, bad.stderr, len(bad.stdout))
+			}
+			fail := renderStubbed(t, tc, "STUB_KEYSET_STATE_FAIL=1")
+			if fail.err == nil || !strings.Contains(fail.stderr, "keyset-state") || fail.stdout != "" {
+				t.Errorf("a failed read: err %v, stderr %q; want a stop that names keyset-state", fail.err, fail.stderr)
+			}
+		})
+	}
+}
+
+func renderStubbed(t *testing.T, tc struct{ component, configMap, namespace string }, env ...string) result {
+	t.Helper()
+	if tc.component == "cell-identity" {
+		return renderCellIdentity(t, env...)
+	}
+	return renderScript(t, tc.component, "/ko-app/cluster-jwt-agent", append(append([]string{"STUB_CELL=dev-cell-1"}, bundleFacts...), env...)...)
 }

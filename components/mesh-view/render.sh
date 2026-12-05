@@ -37,6 +37,7 @@ die() { printf 'error: mesh-view render: %s\n' "$*" >&2; exit 1; }
 source "$root/scripts/ko-image.sh"
 source "$root/components/lib/addresses.sh"
 source "$root/components/lib/peer-root.sh"
+source "$root/components/lib/keysets.sh"
 source "$root/components/lib/spire-sidecar.sh"
 
 [[ "$POC_ENV" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "POC_ENV '$POC_ENV' is not a short DNS label"
@@ -55,7 +56,8 @@ cell_proxy_image="$(ko_image cell-proxy)" || die "no cell-proxy image"
 mgmt_root="$(peer_root_configmap mgmt-root "$namespace" "$mgmt_cluster" "$mgmt_td")" || exit 1
 mgmt_sum="$(yq -r '.metadata.annotations["poc.internal/peer-root-sha256"]' <<<"$mgmt_root")"
 [[ "$mgmt_sum" =~ ^[0-9a-f]{64}$ ]] || die "ConfigMap mgmt-root has no checksum"
-env_bundle="$(peer_root_pem "$SPIRE_SERVER_CLUSTER" "$env_td")" || exit 1
+cell_trust_bundle "$CELL_NAME" "$SPIRE_SERVER_CLUSTER" "$env_td" || exit 1
+env_bundle="$CELL_TRUST_BUNDLE"
 
 manifests="$(sed -e "s|@CELL_PROXY_IMAGE@|$cell_proxy_image|" -e "s|@PEER_ROOT_SHA256@|$mgmt_sum|" \
   -e "s|@UPSTREAM@|$env_ip:$relay_port|" "$here/tunnel.yaml")"
@@ -173,6 +175,8 @@ EOF2
   echo "$deployment"
   echo "---"
   echo "$mgmt_root"
+  echo "---"
+  trust_bundle_role spire-trust-bundle-mesh-view mesh-view "$namespace"
 } | COMP="$component" yq 'select(.kind != null)
     | .metadata.labels["cell.poc.internal/harness"] = strenv(COMP)
     | with(select(.spec.template.metadata != null); .spec.template.metadata.labels["cell.poc.internal/harness"] = strenv(COMP))'

@@ -2,6 +2,8 @@ package render
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -506,4 +508,98 @@ func TestEnvdRootGuardFlag(t *testing.T) {
 	if !slices.Equal(got, []string{"--root-guard-every=10s"}) {
 		t.Errorf("envd has the guard flags %v, want --root-guard-every=10s once", got)
 	}
+}
+
+// TestEnvdRecoveryPin: once management holds the version 1.1 recovery set, the render prints it byte for byte as key recovery.json
+// of ConfigMap recovery-pin and passes --recovery-pin. A later recovery set is no genesis: the render takes the 1.1 link of the
+// cache on this Mac, or passes no flag. Before management holds a set, the render logs one line.
+func TestEnvdRecoveryPin(t *testing.T) {
+	t.Parallel()
+	genesis := genesisSet(t, "recovery", "dev") + "\n"
+	later := keysetEnvelope(t, "recovery", "dev", 1, 3, []map[string]string{{"id": "recovery-1", "kind": "ed25519", "data": pinKeyPub}})
+	flag := "--recovery-pin=/run/envd/recovery-pin/recovery.json"
+	args := func(objs map[string]object) []string {
+		return containerArgs(t, named(t, get[[]any](t, get[map[string]any](t, objs["Deployment envd-system/envd"], "spec", "template", "spec"), "containers"), "envd"))
+	}
+	withPin := func(t *testing.T, objs map[string]object, want string) {
+		t.Helper()
+		cm := objs["ConfigMap envd-system/recovery-pin"]
+		if cm == nil {
+			t.Fatalf("no ConfigMap recovery-pin in %v", keysOfObjects(objs))
+		}
+		if data := get[map[string]any](t, cm, "data"); len(data) != 1 || data["recovery.json"] != want {
+			t.Errorf("recovery-pin holds %v, want recovery.json with the bytes of the genesis", data)
+		}
+		if n := strings.Count(strings.Join(args(objs), "\n")+"\n", flag+"\n"); n != 1 {
+			t.Errorf("envd args %v hold %s %d times, want once", args(objs), flag, n)
+		}
+		pod := get[map[string]any](t, objs["Deployment envd-system/envd"], "spec", "template", "spec")
+		if get[string](t, named(t, get[[]any](t, pod, "volumes"), "recovery-pin"), "configMap", "name") != "recovery-pin" {
+			t.Error("volume recovery-pin does not name ConfigMap recovery-pin")
+		}
+		mount := named(t, get[[]any](t, named(t, get[[]any](t, pod, "containers"), "envd"), "volumeMounts"), "recovery-pin")
+		if get[string](t, mount, "mountPath") != "/run/envd/recovery-pin" || lookupOr(mount, "readOnly") != true {
+			t.Errorf("mount of recovery-pin is %v", mount)
+		}
+		if lookupOr(cm, "metadata", "labels", "cell.poc.internal/harness") != "envd" {
+			t.Error("recovery-pin lacks the harness label")
+		}
+	}
+	noPin := func(t *testing.T, r result) {
+		t.Helper()
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		objs := objectsIn(t, r.stdout)
+		if objs["ConfigMap envd-system/recovery-pin"] != nil || strings.Contains(strings.Join(args(objs), "\n"), "--recovery-pin") {
+			t.Errorf("the render printed a recovery pin: %v", args(objs))
+		}
+		if n := strings.Count(r.stderr, "holds no recovery genesis"); n != 1 {
+			t.Errorf("the render logged %d lines about the missing genesis, want 1:\n%s", n, r.stderr)
+		}
+		pod := get[map[string]any](t, objs["Deployment envd-system/envd"], "spec", "template", "spec")
+		for _, v := range get[[]any](t, pod, "volumes") {
+			if lookupOr(v, "name") == "recovery-pin" {
+				t.Error("the pod mounts recovery-pin without the ConfigMap")
+			}
+		}
+	}
+
+	t.Run("genesis in management", func(t *testing.T) {
+		r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": genesis}))
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		withPin(t, objectsIn(t, r.stdout), genesis)
+	})
+	t.Run("no key sets", func(t *testing.T) { noPin(t, renderEnvd(t)) })
+	t.Run("a later set only", func(t *testing.T) {
+		noPin(t, renderEnvd(t, keysetsData(t, map[string]string{"recovery": later})))
+	})
+	t.Run("genesis in the cache", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "keysets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		chain := "[" + strings.TrimSpace(genesis) + "," + later + "]"
+		if err := os.WriteFile(filepath.Join(dir, "keysets", "recovery.chain.json"), []byte(chain), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": later}), "POC_BUILD_ROOT="+dir)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		withPin(t, objectsIn(t, r.stdout), strings.TrimSpace(genesis))
+	})
+	t.Run("fails closed", func(t *testing.T) {
+		for name, env := range map[string][]string{
+			"read fails":  {"STUB_KEYSETS_FAIL=1"},
+			"not a set":   {keysetsData(t, map[string]string{"recovery": "{}"})},
+			"another env": {keysetsData(t, map[string]string{"recovery": genesisSet(t, "recovery", "prod")})},
+		} {
+			if r := renderEnvd(t, env...); r.err == nil || strings.Contains(r.stdout, "Deployment") {
+				t.Errorf("%s: err %v, stdout %d bytes, want a failure that prints nothing", name, r.err, len(r.stdout))
+			}
+		}
+	})
 }

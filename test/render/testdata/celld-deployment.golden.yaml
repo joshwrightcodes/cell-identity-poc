@@ -296,6 +296,7 @@ spec:
         poc.internal/op-key-sha256: "b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142"
         # celld reads the approver pin at start only, so a change of the pin restarts the pod.
         poc.internal/approvers-pin-sha256: "absent"
+        poc.internal/keysets-pin-sha256: "absent"
         cell.poc.internal/config-checksum: 90422a3ae8aa56071729d70fd371e1d8a1e600fe2a7e8cd49e0a8c3ec9b6f770
     spec:
       serviceAccountName: celld
@@ -378,8 +379,8 @@ spec:
         - name: celld
           image: "localhost:5001/celld@sha256:stub"
           # celld binds the cell issuer to the management plane and claims signed operations through the
-          # cell gateway in the environment control plane. It loads the trust bundle and the operation
-          # keys only at start, so each mount has a checksum annotation on the pod template.
+          # cell gateway in the environment control plane. It reads the trust bundle file again at each lookup
+          # and loads the operation keys at start, so the pod template carries a checksum of each mount.
           args:
             - --cell=dev-cell-1
             - --env=dev
@@ -397,6 +398,9 @@ spec:
             - --root-guard-every=10s
             - --approval-state-configmap=cell-ops-system/approval-state
             - --approvers-pin=/run/celld/approvers/directory.json
+            - --keyset-state-configmap=cell-ops-system/keyset-state
+            - --keysets-pin-dir=/run/celld/keysets
+            - --trust-bundle-targets=argocd/spire-trust-bundle-argocd-agent=argocd-agent,mesh-view-system/spire-trust-bundle-mesh-view=mesh-view,observability-system/spire-trust-bundle-otel-uplink=otel-uplink,cell-identity-system/spire-trust-bundle=celld
           env:
             - name: POD_NAME
               valueFrom:
@@ -446,6 +450,9 @@ spec:
             - name: approvers-pin
               mountPath: /run/celld/approvers
               readOnly: true
+            - name: keysets-pin
+              mountPath: /run/celld/keysets
+              readOnly: true
             - name: celld-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
@@ -463,6 +470,10 @@ spec:
         - name: approvers-pin
           configMap:
             name: approvers-pin
+            optional: true
+        - name: keysets-pin
+          configMap:
+            name: keysets-pin
             optional: true
         # The bundle store accepts this token only for the audience bundle-store, and only from the account celld.
         - name: bundle-store-token
@@ -663,6 +674,48 @@ metadata:
     cell.poc.internal/harness: cell-identity
 data:
   op.pub: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: celld-trust-bundle
+  namespace: cell-identity-system
+  labels:
+    cell.poc.internal/harness: cell-identity
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - spire-trust-bundle
+    verbs:
+      - get
+      - update
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - celld
+    verbs:
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: celld-trust-bundle
+  namespace: cell-identity-system
+  labels:
+    cell.poc.internal/harness: cell-identity
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: celld-trust-bundle
+subjects:
+  - kind: ServiceAccount
+    name: celld
+    namespace: cell-identity-system
 ---
 {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": "bundles-spare-harness", labels: {cell.poc.internal/harness: cell-identity}}, "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["CREATE", "UPDATE", "DELETE"], "resources": ["*/*"], "scope": "*"}]}, "matchConditions": [{"name": "argocd-controller", "expression": "request.userInfo.username == 'system:serviceaccount:argocd:argocd-application-controller'"}], "validations": [{"expression": "!has(request.namespace) || !(request.namespace in ['cell-identity-system', 'cell-ops-system', 'mesh-view-system'])", "message": "Argo CD may not change an object in a harness namespace", "reason": "Forbidden"}, {"expression": "oldObject == null || !has(oldObject.metadata.labels) || !('cell.poc.internal/harness' in oldObject.metadata.labels)", "message": "Argo CD may not change or delete an object that carries the harness label", "reason": "Forbidden"}, {"expression": "object == null || !has(object.metadata.labels) || !('cell.poc.internal/harness' in object.metadata.labels)", "message": "Argo CD may not give an object the harness label", "reason": "Forbidden"}]}}
 ---
