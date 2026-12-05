@@ -113,10 +113,11 @@ func TestM11ManyNewKeysNeedApprover(t *testing.T) {
 		t.Fatalf("the record of %s lists the key IDs %v, want one", cell, before.Kids)
 	}
 
-	oldKID, added := m11AddPublicKeys(t, cell)
-	if !slices.Equal(before.Kids, []string{oldKID}) {
-		t.Fatalf("the record of %s lists %v, and the API server published %s before the test", cell, before.Kids, oldKID)
+	if kids := apiKIDs(t, cell); !slices.Equal(before.Kids, kids) {
+		t.Fatalf("the record of %s lists %v, and the API server publishes %v before the test", cell, before.Kids, kids)
 	}
+
+	_, added := m11AddPublicKeys(t, cell)
 
 	t.Run("held", func(t *testing.T) {
 		called := time.Now().Add(-logMargin)
@@ -186,9 +187,11 @@ func TestM11ManyNewKeysNeedApprover(t *testing.T) {
 		}
 		var refusal struct {
 			Reason string `json:"reason"`
+			Error  string `json:"error"`
 		}
-		if json.Unmarshal([]byte(m10LastJSON(out)), &refusal) != nil || refusal.Reason != mgmtapi.ReasonApprovalMissing {
-			t.Errorf("mgmt -- keys approve as %s printed %q, want the reason %s", app, out, mgmtapi.ReasonApprovalMissing)
+		want := mgmtapi.ReasonApprovalMissing + ": " + approve.DetailRole
+		if json.Unmarshal([]byte(m10LastJSON(out)), &refusal) != nil || refusal.Reason != mgmtapi.ReasonApprovalMissing || refusal.Error != want {
+			t.Errorf("mgmt -- keys approve as %s printed %q, want the reason %s and the error %q", app, out, mgmtapi.ReasonApprovalMissing, want)
 		}
 		again, _, ok := m11HeldFor(t, cell)
 		if !ok || again.JWKSSHA256 != held.JWKSSHA256 {
