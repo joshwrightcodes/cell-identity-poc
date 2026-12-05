@@ -541,7 +541,7 @@ provisioning_problems() {
           (if $wantkeys == null then {cluster: "management", problem: "mgmtd prints no signing key, so the keys of the host service are unchecked. Run: mise run mgmt -- pubkey"}
            elif (($hs.keys // []) | sort) != $wantkeys then {cluster: "management", problem: "the host service trusts the keys \(($hs.keys // []) | tojson), and mgmtd holds \($wantkeys | tojson). Run: mise run hostsvc:serve -- sync"} else empty end),
           (if ($hs.spec_revision | tojson) != ($m.signed | tojson) and (($m.hostSpecPushedAt // "") | ts) < ($now - 120)
-           then {cluster: "management", problem: "the host service knows the spec revision \($hs.spec_revision | tojson), and mgmtd signed \($m.signed | tojson), for more than 2 minutes. Run: mise run hostsvc:serve -- sync, or run: CELL=management LINK_ONLY=mgmt-api mise run cell:link"} else empty end)
+           then {cluster: "management", problem: "the host service knows the spec revision \($hs.spec_revision | tojson), and mgmtd signed \($m.signed | tojson), for more than 2 minutes. \(if ($hs.spec_revision | type) == "object" and ($m.signed | type) == "object" and [$hs.spec_revision.epoch, $hs.spec_revision.counter] > [$m.signed.epoch, $m.signed.counter] then "The host service holds a revision above mgmtd, and a sync does not lower it. Run: mise run hostsvc:serve -- spec --reset" else "Run: mise run hostsvc:serve -- sync, or run: CELL=management LINK_ONLY=mgmt-api mise run cell:link" end)"} else empty end)
         else empty end]
       + $extra
       + (if $clockp != "" then [{cluster: "management", problem: $clockp}] else [] end))' <<<"$st"

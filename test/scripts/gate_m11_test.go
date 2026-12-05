@@ -326,7 +326,9 @@ case "$1 $2 $3" in
         echo '{"restored":true}' ;;
       *) echo "unexpected mgmt call: $*" >&2; exit 2 ;;
     esac ;;
-  "run hostsvc:serve --") ;;
+  "run hostsvc:serve --")
+    if [[ "$4" == status && -f "$d/hostsvc-status.json" ]]; then cat "$d/hostsvc-status.json"; fi
+    if [[ "$4 $5" == "spec --reset" && -e "$d/spec-reset-fail" ]]; then echo '{"error":"a step runs a stage"}'; exit 1; fi ;;
   "run gw --") cat "$d/gw.json" 2>/dev/null || echo '{"streams":{"dev-cell-1":1,"dev-cell-2":1}}' ;;
   "run bundle --")
     target=""; args=("$@")
@@ -1017,6 +1019,42 @@ func TestGateM11RepairSteps(t *testing.T) {
 		order := []int{callAt(calls, "mise run mgmt:restore-state"), callAt(calls, "mise run cell:up", "cell=dev-cp"), callAt(calls, "mise run mgmt:resume")}
 		if order[0] < 0 || order[1] < order[0] || order[2] < order[1] {
 			t.Errorf("want restore-state, the cell:up of dev-cp and the resume in this order (%v):\n%s", order, calls)
+		}
+	})
+	t.Run("a host service spec above mgmtd is reset after the resume", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\n")
+		r.state("status.json", `{"signed":{"epoch":2,"counter":2}}`+"\n")
+		r.state("hostsvc-status.json", `{"running":true,"spec_revision":{"epoch":3,"counter":1}}`+"\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 {
+			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
+		}
+		calls := r.calls()
+		resume, reset := callAt(calls, "mise run mgmt:resume"), callAt(calls, "mise run hostsvc:serve -- spec --reset")
+		if resume < 0 || reset < resume || strings.Count(calls, "spec --reset") != 1 || r.exists("build/gate/m11-restore") {
+			t.Errorf("resume at %d and reset at %d; want one spec --reset after the resume and no marker:\n%s", resume, reset, calls)
+		}
+	})
+	t.Run("a host service spec at the signed revision is kept", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\n")
+		r.state("status.json", `{"signed":{"epoch":2,"counter":2}}`+"\n")
+		r.state("hostsvc-status.json", `{"running":true,"spec_revision":{"epoch":2,"counter":2}}`+"\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(r.calls(), "spec --reset") {
+			t.Errorf("exit %d, stderr %s, calls %s; want no spec --reset", code, errOut, r.calls())
+		}
+	})
+	t.Run("a refused spec reset keeps the marker", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\n")
+		r.state("status.json", `{"signed":{"epoch":2,"counter":2}}`+"\n")
+		r.state("hostsvc-status.json", `{"running":true,"spec_revision":{"epoch":3,"counter":1}}`+"\n")
+		r.state("spec-reset-fail", "1\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 1 || !strings.Contains(errOut, "spec --reset failed") || !r.exists("build/gate/m11-restore") {
+			t.Errorf("exit %d, stderr %s; want exit 1, the failure and the marker", code, errOut)
 		}
 	})
 	t.Run("a reset line with the live key means no reset took place", func(t *testing.T) {

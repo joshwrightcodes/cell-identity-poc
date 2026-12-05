@@ -204,6 +204,11 @@ func TestStatusProvisioning(t *testing.T) {
 				env: []string{"STUB_MGMT_STATUS=" + healthyPlane(func(m map[string]any) { m["hostSpecPushedAt"] = timeAgo(5 * time.Minute) }),
 					`STUB_SERVE_PATCH={"spec_revision":{"epoch":1,"counter":3}}`},
 				want: []string{"knows the spec revision", "for more than 2 minutes", "Run: mise run hostsvc:serve -- sync, or run: CELL=management LINK_ONLY=mgmt-api mise run cell:link"}},
+			{name: "the spec revision of the host service is above mgmtd for more than 2 minutes", cluster: "management",
+				env: []string{"STUB_MGMT_STATUS=" + healthyPlane(func(m map[string]any) { m["hostSpecPushedAt"] = timeAgo(5 * time.Minute) }),
+					`STUB_SERVE_PATCH={"spec_revision":{"epoch":9,"counter":1}}`},
+				want: []string{"knows the spec revision", "a sync does not lower it", "Run: mise run hostsvc:serve -- spec --reset"},
+				deny: []string{"Run: mise run hostsvc:serve -- sync"}},
 			{name: "a spec revision that was pushed a moment ago is a wait",
 				env: []string{`STUB_SERVE_PATCH={"spec_revision":{"epoch":1,"counter":3}}`}},
 		}
