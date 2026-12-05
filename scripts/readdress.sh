@@ -79,10 +79,15 @@ cluster_harness() {
 
 # cell_up <cluster> [component] runs cell:up of the cluster, for one harness component when it is named, with no secret manager command.
 cell_up() {
-  local cluster="$1" only=() command="CELL=$1 mise run cell:up"
-  [[ -z "${2:-}" ]] || { only=(HARNESS_ONLY="$2"); command="CELL=$1 HARNESS_ONLY=$2 mise run cell:up"; }
+  local cluster="$1" only=() command="CELL=$1 mise run cell:up" hint=""
+  if [[ -n "${2:-}" ]]; then
+    only=(HARNESS_ONLY="$2")
+    command="CELL=$1 HARNESS_ONLY=$2 mise run cell:up"
+  elif [[ "$cluster" == dev-cp ]]; then
+    hint=" When dev-cp itself moved, its own Argo CD can hold an old rule for its API server, and the signed set can wait up to 900 s for it."
+  fi
   env -u POC_SECRET_TOKEN_CMD POC_ENVRC_LOCAL=/dev/null CELL="$cluster" ${only[@]+"${only[@]}"} mise run cell:up \
-    || die "cell:up of $cluster failed${2:+ for $2}, and the repair stops. Fix the cause. If the secret store needs a token, run secrets:connect first. Run: $command"
+    || die "cell:up of $cluster failed${2:+ for $2}, and the repair stops. If the secret store needs a token, run secrets:connect first.$hint Run: $command"
 }
 
 existing="$(existing_clusters)" || die "could not list the clusters. Run: docker ps"
@@ -141,13 +146,17 @@ log "step 5: harness:status"
 status=0
 mise run harness:status || status=$?
 
+published=0
 if scan="$(readdress_scan)"; then
   while IFS=$'\t' read -r role cluster; do
     [[ "$role" != open ]] || continue
-    log "the NetworkPolicies of $cluster change only in a signed set. Run: $(readdress_fix "$role" "$cluster")"
+    log "the NetworkPolicies of $cluster change only in a signed set. $(readdress_fix "$role" "$cluster")"
+    published=1
   done < <(jq -r '[.stale[] | [.role, .cluster]] | unique[] | @tsv' <<<"$scan")
   if jq -e '(.moved | length) == 0 and (.stale | length) == 0' >/dev/null <<<"$scan"; then
     rm -f "$READDRESS_RECORD"
+  elif ((published)); then
+    log "After the publish, run $repair again. A run that finds no stale rule removes build/status/readdress-moved.json"
   fi
 else
   log "the final scan could not read the NetworkPolicies. Run: $repair --check"

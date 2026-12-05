@@ -234,8 +234,11 @@ mise run harness:down
 mise run vm:down
 ```
 
-The clusters do not survive a restart of the VM or the Mac.
-After a restart, start the VM first, because `harness:down` reads the clusters through Docker:
+After a restart of the VM or the Mac, the clusters can come back with new node addresses, or their workloads can stay broken.
+Start the VM first, then run `mise run harness:readdress --check` and `mise run harness:status`.
+When the workloads are healthy and only the node addresses moved, run `mise run harness:readdress`.
+When the workloads did not recover, rebuild.
+`harness:down` reads the clusters through Docker, so the VM must run:
 
 ```sh
 mise run vm:up
@@ -246,12 +249,8 @@ mise run harness:up
 `harness:up` then stops at the operator key. Run `mise run operator:restore-key`.
 Then continue as [The operator key](#the-operator-key) describes.
 The approver directory comes back from `build/approvers/directory.json`, as [The approver keys](#the-approver-keys) describes.
-[Restart of the VM](../README.md#restart-of-the-vm) explains why the clusters do not recover.
-
-If the clusters did recover and only the node addresses moved, run `mise run harness:readdress --check`.
-`mise run vm:up` runs this check when it starts the VM.
-When the check exits with status 1, run `mise run harness:readdress`.
-[Restart of the VM](../README.md#restart-of-the-vm) describes what the repair does.
+`mise run vm:up` runs the check when it starts the VM.
+[Restart of the VM](../README.md#restart-of-the-vm) describes both results of a restart and what the repair does.
 
 A Mac sleep of more than about 30 seconds lets the agent SVIDs expire, because their lifetime is 1 minute.
 Keep the Mac awake while you use the PoC. [SVID lifetimes and sleep](../README.md#svid-lifetimes-and-sleep) gives the repair steps.

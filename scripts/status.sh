@@ -69,8 +69,8 @@
 # poc.internal/allow-sha256 differs from the allowSHA256 that the applier reports, and, in dev-cp, a set that envd applied and mgmtd has not closed
 # for more than 5 minutes.
 # The problems of the node addresses name a node that moved since its render, and each NetworkPolicy ipBlock /32 of a cluster with components that names an
-# old address, the address of a cluster with no components, or an address that no node holds (readdress_scan in scripts/readdress-lib.sh), with the command
-# mise run harness:readdress. A read that fails adds no problem.
+# old address, the address of a cluster with no components, or an address that no node holds (readdress_scan in scripts/readdress-lib.sh), with the repair
+# command (readdress_fix: harness:readdress for role open, the signed publish of the cluster for role cp or cell). A read that fails adds one problem.
 # The checks of cell:verify, the hops of obs:uplink-status and the parts of mesh:status are read from those
 # tasks and not repeated here. STATUS_SAMPLE_MAX_AGE (default 300) is the age limit for a sample, and
 # STATUS_VERIFY_TIMEOUT (default 900) is the time in seconds that the task waits for cell:verify of one cluster.

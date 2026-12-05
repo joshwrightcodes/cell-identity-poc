@@ -268,8 +268,8 @@ func TestReaddressOrder(t *testing.T) {
 			last = i
 		}
 		for _, l := range strings.Split(r.calls(), "\n") {
-			if strings.Contains(l, "mise run cell:up") && (!strings.Contains(l, "token=unset") || !strings.Contains(l, "envrc=/dev/null")) {
-				t.Errorf("cell:up runs with the secret manager command: %q", l)
+			if (strings.Contains(l, "mise run cell:up") || strings.Contains(l, "mise run cell:publish")) && (!strings.Contains(l, "token=unset") || !strings.Contains(l, "envrc=/dev/null")) {
+				t.Errorf("the call runs with the secret manager command: %q", l)
 			}
 		}
 		if strings.Contains(r.calls(), "cell:link") || strings.Contains(r.calls(), "bundle ") || strings.Contains(r.calls(), "approve") {
@@ -387,6 +387,85 @@ func TestReaddressSwapKeepsTheRecord(t *testing.T) {
 	}
 }
 
+// swapRecord writes a record of an earlier incident: dev-cell-1 left 172.18.0.5 for 172.18.0.7 on 2026-01-01.
+func swapRecord(r *m9Rig) {
+	r.write("build/status/readdress-moved.json", `{"172.18.0.5":{"cluster":"dev-cell-1","to":"172.18.0.7","at":"2026-01-01T00:00:00Z"}}`+"\n")
+	r.state("ip-dev-cell-1", "172.18.0.6\n")
+	r.state("ip-dev-cell-2", "172.18.0.5\n")
+}
+
+// TestReaddressOldRecordDoesNotHideANewMove: a record of an earlier incident names an address that a later move uses again. A move that facts.env shows wins over the
+// record, and a repair gives the entry the new time.
+func TestReaddressOldRecordDoesNotHideANewMove(t *testing.T) {
+	t.Parallel()
+	t.Run("a check before the repair", func(t *testing.T) {
+		t.Parallel()
+		r := newReaddressRig(t)
+		swapRecord(r)
+		r.state("np-dev-cp", npAt("relay-system", "plane-cells", "2026-06-01T00:00:00Z", "172.18.0.5", "172.18.0.6"))
+		m, code := checkOut(t, r)
+		var got []string
+		for _, e := range m["stale"].([]any) {
+			got = append(got, e.(map[string]any)["address"].(string))
+		}
+		slices.Sort(got)
+		if code != 1 || !slices.Equal(got, []string{"172.18.0.5", "172.18.0.6"}) {
+			t.Errorf("exit %d, stale addresses %v, want both addresses of the swap", code, got)
+		}
+	})
+	t.Run("a repair", func(t *testing.T) {
+		t.Parallel()
+		r := newReaddressRig(t)
+		swapRecord(r)
+		r.state("np-dev-cell-1", npAt("argocd", "agent", "2026-06-01T00:00:00Z", "172.18.0.5"))
+		_, errOut, code := r.run("readdress.sh", nil)
+		if code != 0 || !strings.Contains(errOut, "--target dev-cell-1 --wait") {
+			t.Fatalf("exit %d, stderr %s, want the publish command for dev-cell-1", code, errOut)
+		}
+		rec := r.read("build/status/readdress-moved.json")
+		if strings.Contains(rec, "2026-01-01") || !strings.Contains(rec, `"to":"172.18.0.6"`) {
+			t.Errorf("record %q, want a new time and the new address", rec)
+		}
+		r.write("build/dev-cell-1/facts.env", "NODE_IPS='172.18.0.6'\n")
+		r.write("build/dev-cell-2/facts.env", "NODE_IPS='172.18.0.5'\n")
+		m, code := checkOut(t, r)
+		stale := m["stale"].([]any)
+		if code != 1 || len(stale) != 1 || stale[0].(map[string]any)["cluster"] != "dev-cell-1" || stale[0].(map[string]any)["address"] != "172.18.0.5" {
+			t.Errorf("exit %d, stale %v, want the signed policy of dev-cell-1 that admits 172.18.0.5", code, stale)
+		}
+	})
+}
+
+// TestVmUp: vm-up.sh starts the VM and runs the check only when the VM was stopped.
+func TestVmUp(t *testing.T) {
+	t.Parallel()
+	const colima = `#!/usr/bin/env bash
+echo "colima $*" >>"$STUB_DIR/calls"
+[[ "$1" != status || ! -e "$STUB_DIR/vm-stopped" ]] || exit 1
+`
+	t.Run("a stopped VM", func(t *testing.T) {
+		t.Parallel()
+		r := newReaddressRig(t)
+		r.write("bin/colima", colima)
+		r.state("vm-stopped", "")
+		r.state("ip-management", "172.18.0.4\n")
+		_, errOut, code := r.run("vm-up.sh", nil)
+		if code != 0 || callAt(r.calls(), "colima start --profile poc") < 0 || callAt(r.calls(), "colima ssh --profile poc") < 0 || !strings.Contains(errOut, "mise run harness:readdress") {
+			t.Errorf("exit %d, stderr %q, want start, sysctl and the advice\n%s", code, errOut, r.calls())
+		}
+	})
+	t.Run("a running VM", func(t *testing.T) {
+		t.Parallel()
+		r := newReaddressRig(t)
+		r.write("bin/colima", colima)
+		r.state("ip-management", "172.18.0.4\n")
+		_, _, code := r.run("vm-up.sh", nil)
+		if code != 0 || callAt(r.calls(), "colima start --profile poc") < 0 || strings.Contains(r.calls(), "docker ") {
+			t.Errorf("exit %d, want a start and no scan\n%s", code, r.calls())
+		}
+	})
+}
+
 // TestReaddressRecordClears: a repair that ends with no stale rule removes the record.
 func TestReaddressRecordClears(t *testing.T) {
 	t.Parallel()
@@ -414,7 +493,7 @@ func TestReaddressOwnerCommand(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d, stderr %s", code, errOut)
 	}
-	for _, want := range []string{"CELL=dev-cell-1 mise run cell:hydrate && mise run bundle -- publish --target dev-cell-1 --wait, as POC_APPROVER",
+	for _, want := range []string{"Run with POC_APPROVER set: CELL=dev-cell-1 mise run cell:hydrate && mise run bundle -- publish --target dev-cell-1 --wait",
 		"CELL=dev-cp mise run cell:hydrate && mise run bundle -- publish --target dev-cp --wait"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)

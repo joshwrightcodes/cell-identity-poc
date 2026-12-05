@@ -1,8 +1,9 @@
 # Finds NetworkPolicy rules that name a node address which no longer belongs to the cluster the rule was rendered for. Source it after scripts/lib.sh.
 # It reads docker, kind and the NetworkPolicies of the clusters. Only readdress_record writes a file.
 
-# READDRESS_RECORD holds the old addresses of the clusters that moved, as {"<address>": {"cluster": "<name>", "at": "<time>"}}. A repair writes it at its start,
-# so a later render of facts.env does not hide the move. A rule that names a recorded address is stale until the policy is written after "at".
+# READDRESS_RECORD holds the old addresses of the clusters that moved, as {"<old address>": {"cluster": "<name>", "to": "<new address>", "at": "<time>"}}. A repair
+# writes it at its start, so a later render of facts.env does not hide the move. A rule that names a recorded address is stale until the policy is written
+# after "at". A move that facts.env shows wins over the record. A repair that finds no stale rule removes the record.
 READDRESS_RECORD="$BUILD_ROOT/status/readdress-moved.json"
 
 # readdress_addrs prints {"<cluster>": "<node address>"} for each existing kind cluster. It returns 1 with the reason on standard error when a read fails.
@@ -30,14 +31,16 @@ readdress_moved() {
   printf '%s\n' "$moved"
 }
 
-# readdress_record <moved> adds the old address of each moved cluster to READDRESS_RECORD. An address that the file holds keeps its time.
+# readdress_record <moved> adds each move to READDRESS_RECORD. An entry with the same cluster and the same new address keeps its time, because a repair that
+# runs again continues the same incident. Any other entry for the address gets the new time. It returns 1 when no node answers for the time.
 readdress_record() {
   local at old='{}'
   [[ "$(jq 'length' <<<"$1")" -gt 0 ]] || return 0
-  at="$(node_now_iso 2>/dev/null)" || at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  at="$(node_now_iso)" || { echo "error: no node answers for the time of the record" >&2; return 1; }
   [[ ! -s "$READDRESS_RECORD" ]] || old="$(jq -c . "$READDRESS_RECORD")" || return 1
   mkdir -p "$(dirname "$READDRESS_RECORD")" || return 1
-  jq -c --arg at "$at" --argjson m "$1" 'reduce $m[] as $e (.; if .[$e.from] == null then .[$e.from] = {cluster: $e.cluster, at: $at} else . end)' <<<"$old" >"$READDRESS_RECORD.new" \
+  jq -c --arg at "$at" --argjson m "$1" 'reduce $m[] as $e (.; .[$e.from] as $o
+    | if $o != null and $o.cluster == $e.cluster and $o.to == $e.to then . else .[$e.from] = {cluster: $e.cluster, to: $e.to, at: $at} end)' <<<"$old" >"$READDRESS_RECORD.new" \
     && mv "$READDRESS_RECORD.new" "$READDRESS_RECORD"
 }
 
@@ -68,7 +71,7 @@ readdress_scan() {
     stale="$(jq -c --arg c "$c" --arg role "$role" --argjson addrs "$addrs" --argjson comps "$comps_json" --argjson moved "$moved" --argjson record "$record" \
       --arg reg "$reg" --argjson regKnown "$reg_known" --argjson acc "$stale" '
       ($addrs | to_entries | map({key: .value, value: .key}) | from_entries) as $holder
-      | (($moved | map({key: .from, value: {cluster, at: null}}) | from_entries) + $record) as $was
+      | (($record | with_entries(select($addrs[.value.cluster] != .key))) + ($moved | map({key: .from, value: {cluster, at: null}}) | from_entries)) as $was
       | ([$addrs[]] | map(split(".")[0:2] | join(".")) | unique) as $nets
       | $acc + [.items[]? | .metadata as $m
         | ([($m.managedFields[]?.time // empty), ($m.creationTimestamp // empty)] | max // "") as $written
@@ -85,13 +88,13 @@ readdress_scan() {
     foreign: ([$stale[] | select(.holder != null) | {address, cluster: .holder}] | unique)}'
 }
 
-# readdress_fix <role> <cluster> prints the command that repairs a stale rule of the cluster. A cluster with a signed bundle set takes the rule only
-# through a signed publish, and a cell needs an approver for it.
+# readdress_fix <role> <cluster> prints the sentence that names the command which repairs a stale rule of the cluster. A cluster with a signed bundle set takes
+# the rule only through a signed publish, and a cell needs an approver for it.
 readdress_fix() {
   case "$1" in
-    cp) echo "CELL=$2 mise run cell:hydrate && mise run bundle -- publish --target $2 --wait" ;;
-    cell) echo "CELL=$2 mise run cell:hydrate && mise run bundle -- publish --target $2 --wait, as POC_APPROVER" ;;
-    *) echo "mise run harness:readdress" ;;
+    cp) echo "Run: CELL=$2 mise run cell:hydrate && mise run bundle -- publish --target $2 --wait" ;;
+    cell) echo "Run with POC_APPROVER set: CELL=$2 mise run cell:hydrate && mise run bundle -- publish --target $2 --wait" ;;
+    *) echo "Run: mise run harness:readdress" ;;
   esac
 }
 
@@ -109,7 +112,7 @@ readdress_problems() {
   while IFS=$'\t' read -r role cl text; do
     [[ -n "$cl" ]] || continue
     fix="$(readdress_fix "$role" "$cl")"
-    out="$(jq -c --arg c "$cl" --arg p "$text. Run: $fix" '. + [{cluster: $c, problem: $p}]' <<<"$out")"
+    out="$(jq -c --arg c "$cl" --arg p "$text. $fix" '. + [{cluster: $c, problem: $p}]' <<<"$out")"
   done < <(jq -r '.stale[] | [.role, .cluster, "NetworkPolicy \(.namespace)/\(.policy) of \(.cluster) admits \(.address), which \(
       if .reason == "moved" then "was the node address of a cluster that moved" + (if .holder != null then " and is now held by " + .holder else "" end)
       elif .reason == "foreign" then "now belongs to \(.holder), a cluster with no components"

@@ -2318,8 +2318,10 @@ On 2026-11-08 the clusters did not survive a restart.
 All five nodes returned to Ready within seconds.
 The workloads did not recover: `istiod` and the Istio CNI pod stayed not Ready, and the mesh pods stayed in `Unknown` or `istio-validation` back-off.
 Eight of the 15 `cell:verify` checks failed, and the first `gate:m1` run failed one test.
-Treat a restart of the Mac or the VM as a disaster recovery event.
-Run `mise run harness:down` and `mise run harness:up` after it.
+On 2026-12-04, a restart of Colima kept all kind clusters running, and every node had a new address.
+A restart therefore has two results.
+When the workloads do not recover, run `mise run harness:down` and `mise run harness:up`.
+When only the node addresses moved, run `mise run harness:readdress`, as the end of this section describes.
 
 The restart check ran again on 2026-11-15 and 2026-11-16, and the result was the same.
 After the second restart, the gateway pod `cell-gateway-0` stayed in `CrashLoopBackOff` for at least 6 minutes, with the error `x509 source from the workload api: context deadline exceeded`.
@@ -2335,12 +2337,12 @@ The identity checks still hold.
 A pod of `rogue` at an old address reaches only the unauthenticated surface that a pod on a cell node already has.
 The real cell, at its new address, is shut out.
 The `gate:m1` step is expected to fail after a restart, and a pass does not show that the harness works.
-Rebuild with `harness:down` and `harness:up`.
+When the workloads also did not recover, rebuild with `harness:down` and `harness:up`.
 A run of `CELL=dev-cp mise run cell:up` alone does not repair the policies of `management`.
 
 `mise run harness:readdress --check` lists each cluster whose node address moved and each NetworkPolicy rule that names an old address.
 It changes nothing and exits with status 1 when something moved.
-`mise run vm:up` runs this check when it starts the VM, and it prints the repair command.
+`mise run vm:up` runs this check when it starts the VM, and it prints the repair command when a node address moved.
 `mise run harness:status` reports each stale rule.
 `mise run harness:readdress` repairs the case where only the addresses moved and the clusters recovered.
 It builds the images when they are old, publishes and applies the NetworkPolicies of `management`, runs `cell:up` of `management` and `dev-cp`, and refreshes the harness components of each live cell.
@@ -2348,7 +2350,10 @@ It runs each `cell:up` with no secret manager command, and it never approves a s
 A cell or `dev-cp` takes its own NetworkPolicies only in a signed set.
 For a rule that stays there, the script prints `CELL=<cluster> mise run cell:hydrate && mise run bundle -- publish --target <cluster> --wait`.
 A cell needs `POC_APPROVER` for this publish.
-The repair is new, and no live run has shown it yet.
+When `dev-cp` itself moved, its `cell:up` publishes a signed set that the Argo CD of `dev-cp` must sync through its own old API server rule.
+This step can wait up to 900 seconds and fail. The script then prints the cause.
+After the owner publishes a signed set, run `mise run harness:readdress` again. A run that finds no stale rule removes `build/status/readdress-moved.json`.
+On 2026-12-04, the same steps, run by hand, repaired `management`. The script has no live run yet.
 
 ## How a change reaches the cell
 
