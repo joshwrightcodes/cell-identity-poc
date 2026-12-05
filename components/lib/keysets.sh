@@ -116,7 +116,7 @@ keyset_chain_record() {
   tmp="$(mktemp "$file.XXXXXX")" || return 1
   if jq -c --argjson e "$env" 'def rank: .payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter;
     (. + [$e]) | sort_by(rank) | (map(select(rank == 1000000001)) + (map(select(rank != 1000000001)) | .[-16:]))' "$file" >"$tmp"; then
-    mv "$tmp" "$file"
+    chmod 644 "$tmp" && mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
   else
     rm -f "$tmp"
     return 1

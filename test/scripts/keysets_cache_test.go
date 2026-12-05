@@ -39,6 +39,11 @@ func TestKeysetsCachePutKeepsGenesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, name := range []string{"recovery.json", "recovery.chain.json"} {
+		if fi, err := os.Stat(filepath.Join(build, "keysets", name)); err != nil || fi.Mode().Perm() != 0o644 {
+			t.Errorf("%s: %v %v, want mode 0644", name, fi, err)
+		}
+	}
 	var chain []struct{ Payload string }
 	if err := json.Unmarshal(raw, &chain); err != nil {
 		t.Fatal(err)
@@ -56,5 +61,40 @@ func TestKeysetsCachePutKeepsGenesis(t *testing.T) {
 	}
 	if fmt.Sprint(counters) != fmt.Sprint(want) {
 		t.Errorf("the chain holds the counters %v, want the genesis 1 and the newest 16 %v", counters, want)
+	}
+}
+
+// TestKeysetsCachePutWritesChainFirst: when the chain file cannot take the new link, cache_put fails and leaves the cached set as it was, so the
+// set file never runs ahead of the chain.
+func TestKeysetsCachePutWritesChainFirst(t *testing.T) {
+	t.Parallel()
+	testtool.Need(t, "jq", "bash")
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := t.TempDir()
+	envelope := func(counter int) string {
+		payload, _ := json.Marshal(map[string]any{"class": "recovery", "env": "dev", "version": map[string]int{"epoch": 1, "counter": counter}})
+		out, _ := json.Marshal(map[string]any{"payloadType": "application/vnd.poc.keyset+json", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": []any{}})
+		return string(out)
+	}
+	dir := filepath.Join(build, "keysets")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := envelope(1) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "recovery.json"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "recovery.chain.json"), []byte("not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := `ROOT="$1" BUILD_ROOT="$2"; source "$ROOT/scripts/keysets-lib.sh"; cache_put recovery "$3"`
+	if out, err := exec.Command("bash", "-c", script, "_", root, build, envelope(2)).CombinedOutput(); err == nil {
+		t.Fatalf("cache_put succeeded with a chain file that is no JSON: %s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "recovery.json")); err != nil || string(got) != old {
+		t.Errorf("recovery.json is %q (%v) after a failed chain write, want the old set %q", got, err, old)
 	}
 }

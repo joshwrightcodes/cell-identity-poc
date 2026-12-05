@@ -64,11 +64,18 @@ cache_put() {
   if [[ -s "$ks_cache/$class.json" ]]; then have="$(rank_of "$(cat "$ks_cache/$class.json")")" || have=0; fi
   ((rank > have)) || return 0
   [[ ! -s "$ks_cache/$class.chain.json" ]] || chain="$(cat "$ks_cache/$class.chain.json")"
-  printf '%s\n' "$env" >"$ks_cache/$class.json.new" && mv "$ks_cache/$class.json.new" "$ks_cache/$class.json" || return 1
   tmp="$ks_cache/$class.chain.json.$$.new"
   printf '%s' "$chain" | jq -c --argjson e "$env" '(. + [$e]) | def rank: .payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter;
       sort_by(rank) | (map(select(rank == 1000000001)) + (map(select(rank != 1000000001)) | .[-16:]))' \
-    >"$tmp" && mv "$tmp" "$ks_cache/$class.chain.json"
+    >"$tmp" && mv "$tmp" "$ks_cache/$class.chain.json" || { rm -f "$tmp"; return 1; }
+  write_cache_file "$ks_cache/$class.json" "$env"
+}
+
+# write_cache_file <file> <text> replaces the file with the text and a newline, through a temporary file of its own, with mode 0644.
+write_cache_file() {
+  local tmp
+  tmp="$(mktemp "$1.XXXXXX")" || return 1
+  { printf '%s\n' "$2" >"$tmp" && chmod 644 "$tmp" && mv "$tmp" "$1"; } || { rm -f "$tmp"; return 1; }
 }
 
 # cache_adopted_view <class>... records the set that mgmtd holds for each class, taken from VIEW, in build/keysets/<class>.chain.json and refreshes
@@ -80,7 +87,7 @@ cache_adopted_view() {
     env="$(printf '%s' "$VIEW" | jq -c --arg c "$class" '.classes[$c].envelope // empty')"
     [[ -n "$env" && -s "$ks_cache/$class.chain.json" ]] || continue
     keyset_chain_record "$class" "$env" || { echo "warning: build/keysets/$class.chain.json could not record the adopted $class set" >&2; continue; }
-    printf '%s\n' "$env" >"$ks_cache/$class.json.new" && mv "$ks_cache/$class.json.new" "$ks_cache/$class.json" || return 1
+    write_cache_file "$ks_cache/$class.json" "$env" || return 1
   done
 }
 
