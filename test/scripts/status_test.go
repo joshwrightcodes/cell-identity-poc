@@ -910,7 +910,7 @@ func TestStatusReportsTheManagementPlane(t *testing.T) {
 		{"a cell has untrusted keys", plane(cellCheck("dev-cell-2", "keys_untrusted")),
 			[]string{"dev-cell-2", "keys_untrusted", "CELL=dev-cell-2 mise run cell:restart"}},
 		{"a cell has an untrusted issuer", plane(cellCheck("dev-cell-2", "issuer_untrusted")),
-			[]string{"dev-cell-2", "issuer_untrusted", restart}},
+			[]string{"dev-cell-2", "issuer_untrusted", "mise run mgmt -- keycheck --cell dev-cell-2"}},
 		{"a cell has an unavailable issuer", plane(cellCheck("dev-cell-2", "issuer_unavailable")),
 			[]string{"dev-cell-2", "issuer_unavailable", "mise run hostsvc:serve -- status"}},
 		{"a cell with cell-identity is unbound", plane(func(m map[string]any) {
@@ -1060,7 +1060,7 @@ func TestStatusReportsTheGatewayAndSignedWork(t *testing.T) {
 		{"a hint check says keys_untrusted", plane(cellOf(map[string]any{"lastHintCheck": "keys_untrusted"})), "management",
 			[]string{"dev-cell-2", "hint check", "keys_untrusted", "CELL=dev-cell-2 mise run cell:restart"}},
 		{"a hint check says issuer_untrusted", plane(cellOf(map[string]any{"lastHintCheck": "issuer_untrusted"})), "management",
-			[]string{"dev-cell-2", "issuer_untrusted", "mise run hostsvc:serve -- restart"}},
+			[]string{"dev-cell-2", "issuer_untrusted", "mise run mgmt -- keycheck --cell dev-cell-2"}},
 		{"a hint check says issuer_unavailable", plane(cellOf(map[string]any{"lastHintCheck": "issuer_unavailable"})), "management",
 			[]string{"dev-cell-2", "issuer_unavailable", "mise run hostsvc:serve -- status"}},
 		{"the list of operations fails", []string{"STUB_MGMT_OPS_RC=1", `STUB_MGMT_OPS={"level":"ERROR","msg":"mgmt failed","error":"boom"}`}, "management",
