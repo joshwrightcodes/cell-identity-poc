@@ -3,10 +3,10 @@
 # The recovery quorum signs each change of the env-roots key set. The script reads no root CA key. It makes the new root in memory,
 # and uses it in the same process.
 #
-#   add     Make a new root and a staged intermediate CA that it signs. The new root feeds four writes in one process: the key and the
+#   add     Make a new root and a staged intermediate CA that it signs. The new root feeds four writes in one process, one at a time: the key and the
 #           certificate of the root at <POC_ROOT_CA_ITEM>/root-<UTC yyyymmddThhmmssZ>, and the key and the certificate of the staged
-#           intermediate at <cluster>/spire-server/next-intermediate-key and next-intermediate-cert. Each write is a branch of one fan-out,
-#           and the exit status of each branch counts. A failure after a write prints the names that exist, so that the owner can delete
+#           intermediate at <cluster>/spire-server/next-intermediate-key and next-intermediate-cert. Each write is a branch of one fan-out that
+#           reads its value into memory and then writes it under a lock, and the exit status of each branch counts. A failure after a write prints the names that exist, so that the owner can delete
 #           them. The script reads nothing back from <POC_ROOT_CA_ITEM>. build/pki/root-next.env then names the new root. Next, the
 #           quorum signs an env-roots set with both roots, and <cluster>/spire-server/root-cert takes both certificates. secrets:connect
 #           syncs the Secret, the SPIRE server restarts, and the script checks that the bundle of the server holds the new root. Last, the
@@ -292,9 +292,22 @@ write_env() {
   printf '%s\n' "${@:2}" >"$1.new" && mv "$1.new" "$1" || fail "could not write $1"
 }
 
+# write_locked <name> <value> writes the value to the remote key while it holds the lock directory, so that the secret store sees one write
+# at a time. It releases the lock on every path, and fails after PKI_ROTATE_WRITE_WAIT seconds without the lock.
+write_locked() {
+  local name="$1" value="$2" lock="$WORK/write.lock" rc end=$((SECONDS + ${PKI_ROTATE_WRITE_WAIT:-120}))
+  until mkdir "$lock" 2>/dev/null; do
+    if ((SECONDS >= end)); then echo "no write lock for $name after ${PKI_ROTATE_WRITE_WAIT:-120} seconds" >&2; return 1; fi
+    sleep 0.05
+  done
+  printf '%s\n' "$value" | bash -c "$POC_SECRET_WRITE_CMD" _ "$name" && rc=0 || rc=$?
+  rmdir "$lock"
+  return "$rc"
+}
+
 # create_root makes the new root and the staged intermediate in one fan-out. The root bundle goes from pkigen through tee into fifos, and
-# each branch reads one fifo. The branches are the four writes, and the exit status of each one is checked. It sets NEW_B64 and
-# NEXT_SKI, and leaves the public certificates in $WORK.
+# each branch reads one fifo into memory. The four writes then run one at a time, and the exit status of each branch is checked. It sets
+# NEW_B64 and NEXT_SKI, and leaves the public certificates in $WORK.
 create_root() {
   local stamp item section d="$WORK/fan" b pid
   local pids=() ok=() bad=() written=()
@@ -311,10 +324,10 @@ create_root() {
   root_cert_name="$(secret_name "$item" "$section" cert)"
   local targets=("$root_key_name" "$root_cert_name" "$next_key_name" "$next_cert_name")
   mkdir -m 700 "$d" && mkfifo -m 600 "$d/rk" "$d/rc" "$d/ri" "$d/ik" "$d/ic" || fail "could not make the fifos in $WORK"
-  ( set -o pipefail; pki key <"$d/rk" | bash -c "$POC_SECRET_WRITE_CMD" _ "$root_key_name" ) & pids+=($!)
-  ( set -o pipefail; pki cert <"$d/rc" | tee "$WORK/root.crt" | bash -c "$POC_SECRET_WRITE_CMD" _ "$root_cert_name" ) & pids+=($!)
-  ( set -o pipefail; pki key <"$d/ik" | bash -c "$POC_SECRET_WRITE_CMD" _ "$next_key_name" ) & pids+=($!)
-  ( set -o pipefail; pki cert <"$d/ic" | tee "$WORK/next.crt" | bash -c "$POC_SECRET_WRITE_CMD" _ "$next_cert_name" ) & pids+=($!)
+  ( set +x; set -o pipefail; v="$(pki key <"$d/rk")" && write_locked "$root_key_name" "$v" ) & pids+=($!)
+  ( set +x; set -o pipefail; v="$(pki cert <"$d/rc" | tee "$WORK/root.crt")" && write_locked "$root_cert_name" "$v" ) & pids+=($!)
+  ( set +x; set -o pipefail; v="$(pki key <"$d/ik")" && write_locked "$next_key_name" "$v" ) & pids+=($!)
+  ( set +x; set -o pipefail; v="$(pki cert <"$d/ic" | tee "$WORK/next.crt")" && write_locked "$next_cert_name" "$v" ) & pids+=($!)
   ( set -o pipefail; pki intermediate --trust-domain "$SPIRE_TRUST_DOMAIN" --days "$inter_days" <"$d/ri" | tee "$d/ik" >"$d/ic" ) & pids+=($!)
   local gen=0
   pki root --trust-domain "$SPIRE_TRUST_DOMAIN" --days "$root_days" | tee "$d/rk" "$d/rc" >"$d/ri" || gen=$?

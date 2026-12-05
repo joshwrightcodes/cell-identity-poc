@@ -112,6 +112,13 @@ echo "secret-write $*" >>"$STUB_DIR/calls"
 (($# == 1)) || { echo "secret-write takes one remote key" >&2; exit 2; }
 if [[ "$1" == "${STUB_WRITE_FAIL_FOR:-}" ]]; then cat >/dev/null; echo "the write was refused" >&2; exit 1; fi
 mkdir -p "$STUB_DIR/secrets"
+if [[ -n "${STUB_WRITE_EXCLUSIVE:-}" ]]; then
+  if ! mkdir "$STUB_DIR/writing" 2>/dev/null; then cat >/dev/null; echo "(409) Conflict, Internal server conflict." >&2; exit 1; fi
+  sleep 0.1
+  cat >"$STUB_DIR/secrets/$(printf '%s' "$1" | tr / _)"
+  rmdir "$STUB_DIR/writing"
+  exit 0
+fi
 cat >"$STUB_DIR/secrets/$(printf '%s' "$1" | tr / _)"
 `
 
@@ -673,6 +680,24 @@ func TestRotateRootAddFailureNamesWrittenKeys(t *testing.T) {
 	}
 	if slices.Contains(r.events(), "propose") {
 		t.Error("a proposal followed a failed write")
+	}
+}
+
+// TestRotateRootAddWritesOneAtATime: a store that refuses a write while another is in progress still takes the four writes of add, and
+// each value arrives complete with one final newline.
+func TestRotateRootAddWritesOneAtATime(t *testing.T) {
+	t.Parallel()
+	r := newRRRig(t)
+	r.runOK([]string{"STUB_WRITE_EXCLUSIVE=1"}, "--step", "add")
+	rootCA := envValue(r.pkiFile("root-next.env"), "ROOT_CA")
+	for _, name := range []string{rootCA + "/key", rootCA + "/cert", "dev-cp/spire-server/next-intermediate-key", "dev-cp/spire-server/next-intermediate-cert"} {
+		got := r.secret(name)
+		if !bytes.HasPrefix(got, []byte("-----BEGIN ")) || !bytes.HasSuffix(got, []byte("-----\n")) || bytes.HasSuffix(got, []byte("\n\n")) {
+			t.Errorf("%s is not one complete PEM block that ends in one newline", name)
+		}
+		if block, rest := pem.Decode(got); block == nil || len(rest) != 0 {
+			t.Errorf("%s does not decode as exactly one PEM block", name)
+		}
 	}
 }
 
