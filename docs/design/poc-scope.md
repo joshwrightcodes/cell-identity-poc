@@ -38,6 +38,8 @@ It also shows three properties that the owner set:
 | The management plane's root in cells | Pinned in the bootstrap set, and read from a static file, never from the Workload API | Network flows |
 | Bundles | `celld` in each cell and envd in `dev-cp` apply bundle sets that the management plane signs. Each applier pushes the bundles to the bundle store, and Argo CD applies them. A rollback points the root back at the last good root that the management plane signed | Bundles, Argo CD and safe updates |
 | Approvals | Each cell record carries an approver directory that approvers sign. `celld` checks one approval on each bundle set, by the class of the changed components, and a floor that approvers sign. The environment control plane keeps the rule of M8 | Approvals in the cell |
+| Key sets | Each cell record carries signed key sets for the recovery keys, the keys of the management plane and the roots of `dev-cp`. `celld` checks the signers of each set against the set that it holds, and applies it before any work. A quorum of 3 of 5 recovery keys signs root changes, emergency key removals and epoch bumps | Key rotation and recovery |
+| Restore | `mgmtd` and the cell gateway copy their stores onto their own volumes. A restored `mgmtd` signs nothing until the quorum bumps the epoch. A restored gateway admits no stream until envd sends the records and the local revocations again | Restore and counters |
 | Central view | Argo CD Agent in autonomous mode, with the principal in `management`. Agents connect through `cell-proxy` and a TLS passthrough relay in `dev-cp`. An admission policy in the cell blocks every write, every annotation except refresh, `.operation`, and exec | Central Argo CD view |
 | Observability | The `otel-lgtm` image in `management` runs Grafana, Loki, Tempo and Prometheus. Each cluster's collector scrapes local Prometheus endpoints and receives OTLP. It exports OTLP through `cell-proxy` and the telemetry relay to a gateway in `management` | Telemetry |
 | Dashboards and alerts | Grafana provisions the dashboards and alert rules from files in the store bundle. Grafana in `management` evaluates every rule, and no rule sends a notification | Telemetry |
@@ -53,8 +55,8 @@ These stay in the target architecture, and come in later increments:
 | --- | --- |
 | Approvals in `dev-cp`, on the steps of the host service and on operations other than bundle sets, and build provenance | The host service holds no secret, and the PoC has no provenance signer |
 | Customer-data operations, encrypted exports, exploration sessions | A separate capability on top of signed work |
-| Key sets, the recovery key and its ceremonies, root rotation | The PoC uses a fixed root. `pki:rotate-intermediate` replaces the intermediate CA (only the owner runs it, because it reads the root CA key), and `mgmt -- rotate-signing-key` replaces the signing key of `mgmtd` |
-| Restore with epochs, rebuild from empty, provider inventory and the sweeper | Disaster recovery work, once the core holds |
+| Key sets for the management root, export recipients and deny lists, local key set changes during an island, and offline recovery holders | The management root keeps `mgmt:rotate-ca`. The PoC has no exports and no deny list. Five seeds in one secret manager stand in for five holders |
+| Backups off the volume of a store, rebuild from empty, provider inventory and the sweeper | A copy on the same volume proves the epoch rules. The rest is disaster recovery work |
 | Relay hardening: outer mTLS, per-cell caps, revocation at the relay | The PoC relay only passes TLS through. The management plane enforces identity |
 | Watchdog and blue/green updates of `celld` and Argo CD | In the PoC, the harness updates `celld`, and a bundle updates Argo CD. The residual limits say what a bundle can still change |
 | HPA fan-out, cross-environment requests, alert evaluators inside each cluster, alert notifications, the personal-data canary test | Scale and operations work |
@@ -111,9 +113,10 @@ it exists.
 | M8 | Bundles | Bundles that the management plane signs reach Argo CD in each cell and in `dev-cp`. A bundle outside its allow-list fails, and a rollback restores the last good root |
 | M9 | Island mode and revocation | Both island levels hold for three SVID lifetimes, with no pod restarts. Revocation works connected and locally |
 | M10 | Approvals in the cell | A bundle set for a cell that only the management plane signs fails with `approval_missing`. A self-approval, an approval with the wrong role, an approval of another item and a set below the signed floor fail too. A `root:current` tag that Argo CD synced outside the signed path returns to the signed root, and `celld` logs the move |
+| M11 | Key sets, recovery and restore | A cell refuses a key set with a lower version, and a set with two quorum signatures where three are needed. The root of `dev-cp` rotates while one cell is in an island, and that cell trusts the old root until it reconnects. An old backup of `mgmtd` stays refused until the quorum bumps the epoch. A restore of the cell gateway store raises the queue epoch and reapplies the local revocations |
 | M15 | Dashboards and alert rules | Grafana in `management` provisions eight dashboards and eight alert rules from files in the `observability-store` bundle. Each panel query returns data on a fresh harness. A revoke, a cut and a key rotation each show on their dashboard within one minute. Each alert rule fires and clears in `gate:m15` |
 
-The full gate runs on the Mac, with a fast tier for M1–M8, M10 and M15 and a slow tier for M9. Each tier has a
+The full gate runs on the Mac, with a fast tier for M1–M8, M10 and M15 and a slow tier for M9 and M11. Each tier has a
 time budget, set at M1. The Mac must stay awake for the whole gate, so a keep-awake tool must run.
 macOS still sleeps when the lid closes on battery power.
 
