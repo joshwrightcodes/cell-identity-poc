@@ -51,9 +51,9 @@ const (
 
 // serveFlags holds the flags of serve and the flags that other commands share with it.
 type serveFlags struct {
-	listen, bundle, clientID                        string
-	stepBundle, stepID, keysDir, env, cpCluster     string
-	journalDir, repoRoot, adminSocket, bootstrapCmd string
+	listen, bundle, clientID                                 string
+	stepBundle, stepID, keysDir, recoveryDir, env, cpCluster string
+	journalDir, repoRoot, adminSocket, bootstrapCmd          string
 }
 
 func main() {
@@ -107,13 +107,13 @@ var (
 // run runs one command. It writes data to out, and the logs of serve go to logOut.
 func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: hostsvc up|down [--only <name>] | create --cluster <cell> | facts --cluster <name>|--registry | bootstrap-digest [--root <dir>] | ctl steps|log|cancel|reset-journal | serve --listen <addr> --client-bundle <file> [--client-id <id>] [--journal-dir <dir>] | pin --addr <addr> [--expect-sha256 <hex>]  [--topology <file>]")
+		return fmt.Errorf("usage: hostsvc up|down [--only <name>] | create --cluster <cell> | facts --cluster <name>|--registry | bootstrap-digest [--root <dir>] | ctl steps|log|cancel|reset-journal|reset-spec | serve --listen <addr> --client-bundle <file> [--client-id <id>] [--journal-dir <dir>] | pin --addr <addr> [--expect-sha256 <hex>]  [--topology <file>]")
 	}
 	cmd := args[0]
 	var sub string
 	if cmd == "ctl" {
 		if len(args) < 2 {
-			return errors.New("usage: hostsvc ctl steps | log --step <id> [--follow] | cancel --cell <c>|--step <id> | reset-journal")
+			return errors.New("usage: hostsvc ctl steps | log --step <id> [--follow] | cancel --cell <c>|--step <id> | reset-journal | reset-spec")
 		}
 		sub, args = args[1], args[1:]
 	}
@@ -132,6 +132,7 @@ func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 	fs.StringVar(&sf.stepBundle, "step-client-bundle", "", "PEM file with the roots of the step client trust domain; it may be absent at start (serve)")
 	fs.StringVar(&sf.stepID, "step-client-id", defaultStepClientID, "SPIFFE ID of the step client (serve)")
 	fs.StringVar(&sf.keysDir, "step-keys-dir", "", "directory of the management public keys, *.pub (serve)")
+	fs.StringVar(&sf.recoveryDir, "recovery-dir", "", "directory with recovery.json and recovery.chain.json, public data; without it a spec at a higher epoch needs no statement (serve)")
 	fs.StringVar(&sf.env, "env", "dev", "environment name of steps and specs (serve)")
 	fs.StringVar(&sf.cpCluster, "cp-cluster", "dev-cp", "control plane cluster that the admitting stage targets (serve)")
 	fs.StringVar(&sf.journalDir, "journal-dir", "", "directory of the step journal and logs (serve, create); serve runs the step route only with it")
@@ -261,7 +262,11 @@ func newStepStack(topo *topology.Topology, sf serveFlags, log *slog.Logger, mete
 		return nil, fmt.Errorf("find own executable: %w", err)
 	}
 	keys := hostsvc.KeysFromDir(sf.keysDir)
-	store, err := hostsvc.OpenSpecStore(sf.journalDir, keys, sf.env)
+	var storeOpts []hostsvc.StoreOption
+	if sf.recoveryDir != "" {
+		storeOpts = append(storeOpts, hostsvc.WithRecovery(hostsvc.RecoveryFromDir(sf.recoveryDir)))
+	}
+	store, err := hostsvc.OpenSpecStore(sf.journalDir, keys, sf.env, storeOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -469,6 +474,8 @@ func ctl(ctx context.Context, sub, sock, stepID, cell string, follow bool, out i
 		}
 	case "reset-journal":
 		method, path = http.MethodPost, "/reset-journal"
+	case "reset-spec":
+		method, path = http.MethodPost, "/reset-spec"
 	default:
 		return fmt.Errorf("unknown ctl command %q", sub)
 	}

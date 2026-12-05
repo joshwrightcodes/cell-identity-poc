@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/step"
@@ -49,6 +50,8 @@ type SpecStore struct {
 	env  string
 	log  *slog.Logger
 
+	recovery RecoverySource
+
 	mu     sync.Mutex
 	cur    *spec.Spec
 	sha    string
@@ -58,12 +61,16 @@ type SpecStore struct {
 }
 
 // OpenSpecStore loads dir/spec.json. A stored spec that no key verifies any more is ignored, and
-// the next Put replaces it. keys supplies the trusted public keys at each call.
-func OpenSpecStore(dir string, keys func() []ed25519.PublicKey, env string) (*SpecStore, error) {
+// the next Put replaces it. keys supplies the trusted public keys at each call. With WithRecovery,
+// a stored spec whose epoch no quorum statement in the spec proves is ignored in the same way.
+func OpenSpecStore(dir string, keys func() []ed25519.PublicKey, env string, opts ...StoreOption) (*SpecStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("spec directory: %w", err)
 	}
 	s := &SpecStore{dir: dir, keys: keys, env: env, log: slog.Default()}
+	for _, o := range opts {
+		o(s)
+	}
 	data, err := os.ReadFile(filepath.Join(dir, specFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -79,6 +86,10 @@ func OpenSpecStore(dir string, keys func() []ed25519.PublicKey, env string) (*Sp
 	sp, payload, err := spec.Verify([]byte(st.Envelope), keys())
 	if err != nil || sp.Env != env {
 		s.log.Warn("spec_reset", "reason", "stored spec does not verify under the current keys")
+		return s, nil
+	}
+	if err := s.checkEpoch(sp, 0); err != nil {
+		s.log.Warn("spec_reset", "reason", "stored spec epoch has no recovery quorum statement", "revision", sp.Revision)
 		return s, nil
 	}
 	s.cur, s.sha, s.signer = &sp, step.PayloadSHA256(payload), st.SignedBy
@@ -104,7 +115,9 @@ func keySHA(k ed25519.PublicKey) string {
 // nothing newer, and the actor ends its start hold on it. A lower
 // revision, or the same revision with another payload, gets revision_old, unless the signing key
 // replaced the key of the stored spec in the trusted set: then the mark resets, as envd does. The
-// errors carry a step detail: signature_invalid, payload_invalid, env_mismatch or revision_old.
+// errors carry a step detail: signature_invalid, payload_invalid, env_mismatch, epoch_unproven or
+// revision_old. With a recovery source, a spec above the held epoch needs a statement of three
+// recovery keys for its epoch, else epoch_unproven.
 func (s *SpecStore) Put(envelope []byte) (spec.Spec, error) {
 	keys := s.keys()
 	sp, payload, err := spec.Verify(envelope, keys)
@@ -125,6 +138,13 @@ func (s *SpecStore) Put(envelope []byte) (spec.Spec, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var curEpoch uint64
+	if s.cur != nil {
+		curEpoch = s.cur.Revision.Epoch
+	}
+	if err := s.checkEpoch(sp, curEpoch); err != nil {
+		return spec.Spec{}, err
+	}
 	reset := false
 	if s.cur != nil {
 		switch c := sp.Revision.Compare(s.cur.Revision); {
@@ -152,6 +172,25 @@ func (s *SpecStore) Put(envelope []byte) (spec.Spec, error) {
 	s.noteSeen(sp)
 	s.notify(sp)
 	return sp, nil
+}
+
+// Reset moves spec.json aside as spec.json.<UTC time>, keeps the file as evidence, and forgets the
+// stored spec, so that the next Put sets the mark again. It returns the new file name, and an empty
+// name when the store holds no file.
+func (s *SpecStore) Reset(now time.Time) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from := filepath.Join(s.dir, specFile)
+	to := from + "." + now.UTC().Format("20060102T150405Z")
+	if err := os.Rename(from, to); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.cur, s.sha, s.signer = nil, "", ""
+			return "", nil
+		}
+		return "", fmt.Errorf("move spec aside: %w", err)
+	}
+	s.cur, s.sha, s.signer = nil, "", ""
+	return filepath.Base(to), nil
 }
 
 // notify hands sp to every subscriber, in place of a spec that it has not read yet. The caller

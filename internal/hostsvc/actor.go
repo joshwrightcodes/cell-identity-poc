@@ -139,6 +139,23 @@ func (a *Actor) ResetJournal() error {
 	return a.cfg.Journal.Reset()
 }
 
+// ErrStagesOpen means a step runs a stage, so the stored spec stays.
+var ErrStagesOpen = errors.New("a step runs a stage, so the stored spec stays")
+
+// ResetSpec moves the stored spec aside under the lock that every actor write takes. It refuses
+// while a step is creating, admitting or bootstrapping. It returns the name of the moved file.
+func (a *Actor) ResetSpec() (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, e := range a.cfg.Journal.List() {
+		switch e.Status.State {
+		case mgmtapi.StepCreating, mgmtapi.StepAdmitting, mgmtapi.StepBootstrapping:
+			return "", ErrStagesOpen
+		}
+	}
+	return a.cfg.Spec.Reset(a.now())
+}
+
 // NewActor checks cfg, subscribes to the spec store and returns an Actor. Entries that the journal
 // holds in queued run first, in order. An entry in a running state with no recorded group is marked
 // failed with detail interrupted, because no stage can still run for it. No step runs until the spec
