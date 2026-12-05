@@ -1185,6 +1185,17 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Errorf("--check: exit %d, stderr %q", code, errOut)
 		}
 	})
+	t.Run("GATE_M11_OVERLAY=1 lets --check pass an overlay", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/images.env", "# commit a\n# overlay "+strings.Repeat("a", 64)+"\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", nil, "--check"); code != 1 || !strings.Contains(errOut, "# overlay") {
+			t.Fatalf("--check without the flag: exit %d, stderr %q; want the overlay trace", code, errOut)
+		}
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{"GATE_M11_OVERLAY=1"}, "--check"); code != 0 {
+			t.Errorf("--check with GATE_M11_OVERLAY=1: exit %d, stderr %q; want 0", code, errOut)
+		}
+	})
 	t.Run("a line with no hold is pruned and the others stay", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)

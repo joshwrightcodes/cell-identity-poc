@@ -43,6 +43,7 @@
 #
 # Usage: gate-m11-repair.sh [--check]
 #   --check lists each trace, and exits 1 when it finds one. It changes nothing.
+# GATE_M11_OVERLAY=1 makes --check ignore the line # overlay of build/images.env, for a gate run on an image build with an overlay. The repair itself still rebuilds the images with no overlay.
 # GATE_M11_WAIT bounds the wait for the namespaces in seconds (default 180) and GATE_M11_POLL the seconds between two reads (default 5).
 # Step 5b after an emergency rotation (a publish of each connected cell) and step 6 need POC_APPROVER (from the environment or .envrc.local, with no default) when they approve a set or a recorded hold. The script then stops with status 3.
 export CELL=management
@@ -134,7 +135,7 @@ m11_namespaces() {
 # traces prints one line for each trace of a stopped run. Each read that fails stops the script, because a failed read in a loop list would hide a trace.
 traces() {
   local out node tag c ns line
-  if has_overlay; then
+  if has_overlay && [[ "${GATE_M11_OVERLAY:-}" != 1 ]]; then
     echo "build/images.env holds a line # overlay, so the images come from a build with an overlay"
   fi
   if [[ -e "$roll_marker" ]]; then
