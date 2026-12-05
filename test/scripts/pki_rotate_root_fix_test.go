@@ -1,6 +1,7 @@
 package scripts
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -238,4 +239,102 @@ func TestRotateRootRendersAllowIslands(t *testing.T) {
 			t.Errorf("link run %q, want %q", line, "management 1")
 		}
 	}
+}
+
+func (r *rrRig) cellRenders() []string {
+	b, err := os.ReadFile(filepath.Join(r.stub, "cell-renders"))
+	if err != nil {
+		return nil
+	}
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+var cellHarness = []string{"cell-identity", "argocd-agent", "otel-uplink", "mesh-view"}
+
+func wantRenders(cells ...string) []string {
+	var want []string
+	for _, c := range cells {
+		for _, comp := range cellHarness {
+			want = append(want, c+" "+comp)
+		}
+	}
+	return want
+}
+
+// TestRotateRootRendersCells: the renders render each harness component of each live cell that is not an island with HARNESS_ONLY, and never
+// run a plain cell:up of a cell. A cell in an island is skipped and its commands are printed.
+func TestRotateRootRendersCells(t *testing.T) {
+	t.Parallel()
+	t.Run("every connected cell after add and after retire", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		gw := `STUB_GW_STATUS={"streams":{"dev-cell-1":1,"dev-cell-2":2}}`
+		r.runOK([]string{gw}, "--step", "add")
+		if got, want := r.cellRenders(), wantRenders("dev-cell-1", "dev-cell-2"); !slices.Equal(got, want) {
+			t.Errorf("renders after add %q, want %q", got, want)
+		}
+		r.runOK([]string{gw}, "--step", "switch")
+		r.runOK([]string{gw}, "--step", "retire")
+		got := r.cellRenders()
+		if want := wantRenders("dev-cell-1", "dev-cell-2", "dev-cell-1", "dev-cell-2"); !slices.Equal(got, want) {
+			t.Errorf("renders after retire %q, want %q", got, want)
+		}
+		if slices.ContainsFunc(got, func(l string) bool { return strings.HasSuffix(l, " plain") }) {
+			t.Errorf("a plain cell:up of a cell ran: %q", got)
+		}
+	})
+	t.Run("an island is skipped and its commands are printed", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		got := r.cellRenders()
+		_, errOut, code := r.runRoot(nil, "--step", "retire")
+		if code != 0 {
+			t.Fatalf("exit %d, stderr %q", code, errOut)
+		}
+		for _, l := range r.cellRenders()[len(got):] {
+			if strings.HasPrefix(l, "dev-cell-2 ") {
+				t.Errorf("the island dev-cell-2 was rendered: %q", l)
+			}
+		}
+		want := "CELL=dev-cell-2 HARNESS_ONLY=cell-identity mise run cell:up && CELL=dev-cell-2 HARNESS_ONLY=argocd-agent mise run cell:up"
+		if !strings.Contains(errOut, "dev-cell-2 is an island") || !strings.Contains(errOut, want) {
+			t.Errorf("stderr %q, want the island line with %q", errOut, want)
+		}
+		if strings.Contains(errOut, "CELL=dev-cell-1 ") {
+			t.Errorf("stderr %q names the connected cell dev-cell-1 as an island", errOut)
+		}
+	})
+	t.Run("the exit 4 line holds the commands of the island", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		out, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "retire")
+		var line struct {
+			Renders []string `json:"renders"`
+		}
+		if code != 4 || json.Unmarshal([]byte(strings.TrimSpace(out)), &line) != nil || len(line.Renders) != 1 || !strings.HasPrefix(line.Renders[0], "CELL=dev-cell-2 HARNESS_ONLY=cell-identity mise run cell:up") {
+			t.Errorf("exit %d, stdout %q, stderr %q; want status 4 and one render line for dev-cell-2", code, out, errOut)
+		}
+	})
+	t.Run("an unreadable gateway fails with the commands", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		_, errOut, code := r.runRoot([]string{"STUB_GW_FAIL=1"}, "--step", "add")
+		if code != 1 || !strings.Contains(errOut, "CELL=dev-cell-1 HARNESS_ONLY=cell-identity mise run cell:up") || len(r.cellRenders()) != 0 {
+			t.Errorf("exit %d, stderr %q, renders %q; want status 1, the commands and no cell render", code, errOut, r.cellRenders())
+		}
+	})
+	t.Run("a failed render of a cell fails the step", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		_, errOut, code := r.runRoot([]string{"STUB_CELL_RENDER_FAIL=1"}, "--step", "add")
+		if code != 1 || !strings.Contains(errOut, "HARNESS_ONLY=cell-identity mise run cell:up failed") {
+			t.Errorf("exit %d, stderr %q, want status 1", code, errOut)
+		}
+	})
 }

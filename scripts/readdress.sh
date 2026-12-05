@@ -69,14 +69,6 @@ images_stale() {
   return 1
 }
 
-# cluster_harness <cluster> [late] prints the harness components of the cluster, one on each line. With late, only the late ones.
-cluster_harness() {
-  ( export CELL="$1"; source "$ROOT/scripts/lib.sh"
-    for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
-      if [[ -z "${2:-}" || " ${LATE_HARNESS[*]} " == *" ${entry%%:*} "* ]]; then echo "${entry%%:*}"; fi
-    done )
-}
-
 # cell_up <cluster> [component] runs cell:up of the cluster, for one harness component when it is named, with no secret manager command.
 cell_up() {
   local cluster="$1" only=() command="CELL=$1 mise run cell:up" hint=""

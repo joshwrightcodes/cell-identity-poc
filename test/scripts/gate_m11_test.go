@@ -280,7 +280,7 @@ func TestPocGateSlowIncludesM11(t *testing.T) {
 //   - <name>-fail: the call fails, for images, resume, restore, rotate and approve. restore-keeps-forced: a restore leaves forced in place.
 const m11Mise = `#!/usr/bin/env bash
 d="$STUB_DIR"
-echo "mise $* approver=${POC_APPROVER:-} cell=${CELL:-} overlay=${POC_IMAGES_OVERLAY-unset} link=${LINK_ONLY:-}" >>"$d/calls"
+echo "mise $* approver=${POC_APPROVER:-} cell=${CELL:-} overlay=${POC_IMAGES_OVERLAY-unset} link=${LINK_ONLY:-} only=${HARNESS_ONLY:-}" >>"$d/calls"
 case "$1 $2 $3" in
   "run images "*|"run images")
     [[ ! -e "$d/images-fail" ]] || { echo "error: ko failed" >&2; exit 1; }
@@ -296,7 +296,8 @@ case "$1 $2 $3" in
   "run cell:link "*|"run cell:link") [[ ! -e "$d/celllink-fail" ]] || { echo "error: cell:link failed" >&2; exit 1; } ;;
   "run mgmt:resume "*|"run mgmt:resume") [[ ! -e "$d/resume-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; } ;;
   "run pki:rotate-root "*|"run pki:rotate-root") [[ ! -e "$d/rotate-wait" ]] || { echo '{"msg":"pki-rotate-root waits for acknowledgements","unacked":["dev-cell-2","dev-cell-3"]}'; exit 4; }
-    [[ ! -e "$d/rotate-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; } ;;
+    [[ ! -e "$d/rotate-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; }
+    [[ ! -e "$d/rotate-acks" ]] || { mkdir -p "$POC_BUILD_ROOT/pki"; echo "RETIRE_ACKED=1.3" >>"$POC_BUILD_ROOT/pki/root.env"; } ;;
   "run mgmt --")
     case "$4 $5" in
       "keys held")
@@ -683,6 +684,37 @@ func TestGateM11RepairSteps(t *testing.T) {
 			if code != 0 || strings.Contains(r.calls(), "--emergency") || !strings.Contains(r.calls(), "mise run pki:rotate-root approver= cell=dev-cp") || r.exists("build/gate/m11-root") {
 				t.Errorf("%s: exit %d, stderr %s, calls %s; want a plain rotation in dev-cp and no marker", name, code, errOut, r.calls())
 			}
+		}
+	})
+	t.Run("a retire that finished renders each harness component of each live cell", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-root", "mode=planned")
+		r.write("build/pki/root.env", "ROOT_SHA256=x\nSWITCHED_AT=1700000000\n")
+		r.state("rotate-acks", "1")
+		_, errOut, code := r.run("gate-m11-repair.sh", nil)
+		calls := r.calls()
+		if code != 0 {
+			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, calls)
+		}
+		at := callAt(calls, "mise run pki:rotate-root")
+		for _, cell := range []string{"dev-cell-1", "dev-cell-2"} {
+			for _, comp := range []string{"cell-identity", "argocd-agent", "otel-uplink", "mesh-view"} {
+				if i := callAt(calls, "mise run cell:up", "cell="+cell, "only="+comp); i < 0 || i < at {
+					t.Errorf("no render of %s in %s after the rotation (%d, rotation at %d):\n%s", comp, cell, i, at, calls)
+				}
+			}
+		}
+	})
+	t.Run("a retire that waits for a cell renders no cell", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-root", "mode=planned")
+		r.write("build/pki/root.env", "ROOT_SHA256=x\nSWITCHED_AT=1700000000\nRETIRE_SET=1.3\n")
+		r.state("rotate-wait", "1")
+		r.run("gate-m11-repair.sh", nil)
+		if strings.Contains(r.calls(), "only=cell-identity") {
+			t.Errorf("a cell was rendered after a retire that waits:\n%s", r.calls())
 		}
 	})
 	t.Run("a retire that waits for a cell keeps the marker and starts nothing new", func(t *testing.T) {

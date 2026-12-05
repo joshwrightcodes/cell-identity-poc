@@ -10,7 +10,10 @@
 #           them. The script reads nothing back from <POC_ROOT_CA_ITEM>. build/pki/root-next.env then names the new root. Next, the
 #           quorum signs an env-roots set with both roots, and <cluster>/spire-server/root-cert takes both certificates. secrets:connect
 #           syncs the Secret, the SPIRE server restarts, and the script checks that the bundle of the server holds the new root. Last, the
-#           renders of dev-cp and of the management copies run, and the script waits until each cell acknowledges the set.
+#           renders of dev-cp, of the management copies and of the harness components of each live cell run, and the script waits until each cell
+#           acknowledges the set. A render of a cell runs one component at a time (HARNESS_ONLY=<component> mise run cell:up) and skips a cell in an
+#           island, which the gateway holds no stream for. The script prints the render commands of such a cell on standard error. When the island list
+#           is not readable, the step fails with the commands of every live cell.
 #   switch  Check that the held env-roots set holds the new root and, unless --emergency, that each cell acknowledged it. Check that the
 #           staged certificate chains to the new root. Both checks come before the marker and any write. Copy the staged key and then the staged
 #           certificate into intermediate-key and intermediate-cert, with one read and one write for each field. secrets:connect syncs
@@ -28,7 +31,7 @@
 #           redoes the renders and the wait. The step writes RETIRE_SET (the version of the set) to root.env after the renders. When
 #           the wait for acknowledgements times out, mgmtd holds the retire set and every cell that did not acknowledge has no stream at
 #           the gateway, the step exits with status 4, writes no RETIRE_ACKED and prints one JSON line with the cells, the version and
-#           the resume command. Those cells are cut off, and they keep the old root until they reconnect. The same command later only
+#           the resume command and the render commands of the cells in an island (renders). Those cells are cut off, and they keep the old root until they reconnect. The same command later only
 #           waits for the acknowledgements, with no new signature or render, and then writes
 #           RETIRE_ACKED. When mgmtd lacks the retire set or holds the old root, the rerun redoes the step from the proposal. A cell
 #           with a stream that did not acknowledge, and any other failure, exit with status 1. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
@@ -218,10 +221,47 @@ restart_server() {
   RESTART_SCOPE=server "$ROOT/scripts/restart.sh" || fail "the restart of the SPIRE server failed. Run: CELL=$CELL_NAME mise run cell:restart"
 }
 
-# renders gives the new roots to the dev-cp renders and to the management copies.
+# render_commands <cell> prints the commands that render the harness components of the cell, joined on one line.
+render_commands() {
+  local comp line=""
+  for comp in $(cluster_harness "$1"); do
+    line+="${line:+ && }CELL=$1 HARNESS_ONLY=$comp mise run cell:up"
+  done
+  printf '%s\n' "$line"
+}
+
+ISLAND_RENDERS=()
+
+# render_cells renders each harness component of each live cell that is not an island, one at a time with HARNESS_ONLY. A plain cell:up of a
+# cell would publish a signed set. A cell in an island keeps its old render until it reconnects, and ISLAND_RENDERS holds its commands. When
+# the island list is not readable, the step fails with the commands for every live cell, because a render of an island could stop the step.
+render_cells() {
+  local live islands cell comp cmds=""
+  ISLAND_RENDERS=()
+  live="$(live_cells)" || fail "the live cells are unknown, so the cells are not rendered. Run, for each live cell: CELL=<cell> HARNESS_ONLY=<component> mise run cell:up"
+  [[ -n "$live" ]] || return 0
+  if ! islands="$(island_cells)"; then
+    for cell in $live; do cmds+=" $(render_commands "$cell");"; done
+    fail "the gateway status is not readable, so the cells in an island are unknown and the cells are not rendered. Run:$cmds then run the step again"
+  fi
+  for cell in $live; do
+    if printf '%s\n' "$islands" | grep -qx -- "$cell"; then
+      ISLAND_RENDERS+=("$(render_commands "$cell")")
+      printf 'warning: the cell %s is an island, so it is not rendered. Run: %s\n' "$cell" "$(render_commands "$cell")" >&2
+      continue
+    fi
+    for comp in $(cluster_harness "$cell"); do
+      HARNESS_ONLY="$comp" CELL="$cell" mise run cell:up >&2 \
+        || fail "CELL=$cell HARNESS_ONLY=$comp mise run cell:up failed. Run it, then run the step again"
+    done
+  done
+}
+
+# renders gives the new roots to the dev-cp renders, the management copies and the harness of each cell.
 renders() {
   CELL=dev-cp mise run cell:up >&2 || fail "CELL=dev-cp mise run cell:up failed. Run it, then run the step again"
   CELL=management LINK_ISLANDS_OK=1 mise run cell:link >&2 || fail "CELL=management mise run cell:link failed. Run it, then run the step again"
+  render_cells
 }
 
 # await_acks <epoch.counter> waits for the cells to acknowledge the env-roots set, unless the run is an emergency.
@@ -263,8 +303,8 @@ retire_wait() {
   [[ -z "$connected" ]] || fail "the connected cells ($connected) did not acknowledge the env-roots set $1. Look at: mise run keysets -- show"
   names="$(printf '%s' "$unacked" | jq -r 'join(",")')"
   printf 'warning: the retire step waits for the cells that did not acknowledge the env-roots set %s: %s\n' "$1" "$names" >&2
-  jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg version "$1" --argjson unacked "$unacked" \
-    '{time: $time, level: "WARN", msg: "pki-rotate-root waits for acknowledgements", step: "retire", version: $version, unacked: $unacked, resume: "mise run pki:rotate-root -- --step retire"}'
+  jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg version "$1" --argjson unacked "$unacked" --arg renders "$(printf '%s\n' ${ISLAND_RENDERS[@]+"${ISLAND_RENDERS[@]}"})" \
+    '{time: $time, level: "WARN", msg: "pki-rotate-root waits for acknowledgements", step: "retire", version: $version, unacked: $unacked, renders: ($renders | split("\n") | map(select(length > 0))), resume: "mise run pki:rotate-root -- --step retire"}'
   exit 4
 }
 

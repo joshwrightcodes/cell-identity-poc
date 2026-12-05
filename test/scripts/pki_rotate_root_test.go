@@ -39,6 +39,7 @@ case "$task" in
     [[ -z "${STUB_GW_FAIL:-}" ]] || { echo '{"error":"gateway down"}'; exit 1; }
     if [[ -n "${STUB_GW_STATUS:-}" ]]; then printf '%s\n' "$STUB_GW_STATUS"; else echo '{"streams":{"dev-cell-1":1}}'; fi ;;
   cell:up|cell:link)
+    if [[ "$task" == cell:up && "${CELL:-}" != dev-cp ]]; then echo "${CELL:-} ${HARNESS_ONLY:-plain}" >>"$STUB_DIR/cell-renders"; [[ -z "${STUB_CELL_RENDER_FAIL:-}" ]] || exit 1; exit 0; fi
     echo "render ${CELL:-} $task" >>"$STUB_DIR/calls"
     [[ "$task" != cell:link ]] || echo "${CELL:-} ${LINK_ISLANDS_OK:-unset}" >>"$STUB_DIR/link-islands"
     [[ -z "${STUB_RENDER_FAIL:-}" ]] || exit 1 ;;
@@ -159,6 +160,7 @@ func newRRRig(t *testing.T) *rrRig {
 			t.Fatal(err)
 		}
 	}
+	writeLiveStubs(t, r.bin)
 	bundle := rrPkigen(t, nil, "root")
 	r.oldKeyPEM = rrPkigen(t, bundle, "key")
 	r.oldPEM = rrPkigen(t, bundle, "cert")

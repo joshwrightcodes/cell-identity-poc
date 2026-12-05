@@ -997,6 +997,14 @@ island_cells() {
   jq -r --arg live "$live" '. as $g | $live | split("\n")[] | select(length > 0) | select(($g.streams[.] // 0) < 1)' <<<"$gw"
 }
 
+# cluster_harness <cluster> [late] prints the harness components of the cluster, one on each line. With late, only the late ones.
+cluster_harness() {
+  ( export CELL="$1"; source "$ROOT/scripts/lib.sh"
+    for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+      if [[ -z "${2:-}" || " ${LATE_HARNESS[*]} " == *" ${entry%%:*} "* ]]; then echo "${entry%%:*}"; fi
+    done )
+}
+
 # new_ready_pods <namespace> <selector> <old UIDs> prints the UIDs of the Ready pods that are not old.
 new_ready_pods() {
   k -n "$1" get pods -l "$2" -o json | jq -r --arg old " $3 " '
