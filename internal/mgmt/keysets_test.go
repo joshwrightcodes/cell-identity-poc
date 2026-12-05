@@ -76,7 +76,10 @@ func mgmtSet(v keyset.Version, prev string, pubs ...ed25519.PublicKey) keyset.Se
 }
 
 // newRoot returns a self-signed ECDSA P-256 CA of the trust domain of env dev.
-func newRoot(t testing.TB) keyset.Key {
+func newRoot(t testing.TB) keyset.Key { return newRootUntil(t, time.Now().Add(24*time.Hour)) }
+
+// newRootUntil is newRoot with an end time.
+func newRootUntil(t testing.TB, notAfter time.Time) keyset.Key {
 	t.Helper()
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -85,7 +88,7 @@ func newRoot(t testing.TB) keyset.Key {
 	serial, _ := rand.Int(rand.Reader, big.NewInt(1<<60))
 	tpl := &x509.Certificate{
 		SerialNumber: serial, Subject: pkix.Name{CommonName: "root", Organization: []string{"poc"}},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: notAfter,
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		URIs: []*url.URL{{Scheme: "spiffe", Host: "dev.env.poc.internal"}},
 	}
@@ -1481,5 +1484,19 @@ func TestKeysetsViewQuorumOnly(t *testing.T) {
 	}
 	if !view.QuorumOnly[keyset.ClassEnvRoots] {
 		t.Fatalf("an env-roots set: quorumOnly %v, want true", view.QuorumOnly)
+	}
+}
+
+// TestProposeKeepsExpiredHeldRoot: a successor of the held env-roots set may keep a root that has expired since its intake, and may not add one.
+func TestProposeKeepsExpiredHeldRoot(t *testing.T) {
+	r := boundKsRig(t)
+	soon := newRootUntil(t, time.Now().Add(2*time.Second))
+	k := r.initKeysets(t, soon)
+	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1), keyset.ClassEnvRoots: ver(1, 1)})
+	prev := heldOfSet(t, signedBy(t, rootSet(ver(1, 1), "", soon), k.rec[0])).PayloadSHA256
+	time.Sleep(2500 * time.Millisecond)
+	view, err := r.plane.ProposeKeyset(t.Context(), rootSet(ver(1, 2), prev, soon, newRoot(t)), keyset.Planned, false)
+	if err != nil || view.Pending[keyset.ClassEnvRoots] == nil {
+		t.Fatalf("a set that keeps the expired held root: %v, pending %v", err, view.Pending[keyset.ClassEnvRoots] != nil)
 	}
 }
