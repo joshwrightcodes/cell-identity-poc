@@ -204,13 +204,13 @@ case "$1 $2 $3" in
   "run pki:rotate-root "*|"run pki:rotate-root") [[ ! -e "$d/rotate-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; } ;;
   "run mgmt --")
     case "$4 $5" in
-      "keys held") jq -Rnc '[inputs | select(length > 0) | {cell: ., jwksSHA256: "x"}]' "$d/held" 2>/dev/null || echo '[]' ;;
+      "keys held") jq -Rnc '[inputs | select(length > 0) | split(" ") | {cell: .[0], jwksSHA256: (.[1] // "x")}]' "$d/held" 2>/dev/null || echo '[]' ;;
       *) echo "unexpected mgmt call: $*" >&2; exit 2 ;;
     esac ;;
   "run approve --")
     [[ ! -e "$d/approve-fail" ]] || { echo '{"error":"refused"}'; exit 1; }
     cell="$6"; [[ "$5" == keys && "$6" == --cell ]] && cell="$7"
-    grep -vx "$cell" "$d/held" >"$d/held.new"; mv "$d/held.new" "$d/held"; echo '{"approved":true}' ;;
+    grep -v "^$cell\( \|\$\)" "$d/held" >"$d/held.new"; mv "$d/held.new" "$d/held"; echo '{"approved":true}' ;;
   "run harness:status "*|"run harness:status")
     [[ ! -e "$d/status-run-fail" ]] || { echo '{"cluster":"dev-cp","ok":false}'; exit 1; }
     echo '{"cluster":"dev-cp","ok":true}' ;;
@@ -248,7 +248,7 @@ if [[ "${1:-}" == --check ]]; then
   exit 0
 fi
 rm -f "$STUB_DIR/m2-trace"
-grep -vx dev-cell-1 "$STUB_DIR/held" >"$STUB_DIR/held.new"; mv "$STUB_DIR/held.new" "$STUB_DIR/held"
+grep -v '^dev-cell-1\( \|$\)' "$STUB_DIR/held" >"$STUB_DIR/held.new"; mv "$STUB_DIR/held.new" "$STUB_DIR/held"
 `
 
 // newRepairM11Rig is an m9Rig with the stubs that gate-m11-repair.sh calls: mise, kubectl, the partition tool and gate-m2-repair.sh. The rig has no
@@ -275,11 +275,15 @@ func (r *m9Rig) m11Traces() {
 	r.write("build/keysets/recovery.json", `{"payloadType":"x"}`+"\n")
 	r.write("build/keysets/env-roots.json", `{"payloadType":"x"}`+"\n")
 	r.write("build/gate/m11-root", "emergency\n")
-	r.state("held", "dev-cell-1\ndev-cell-2\n")
+	r.state("held", "dev-cell-1\ndev-cell-2 "+m11Sha+"\n")
+	r.write("build/gate/m11-held", "dev-cell-2 "+m11Sha+"\n")
 	r.state("m2-trace", "")
 	r.state("ns-dev-cell-1", "namespace/m11-ab12cd\nnamespace/m10-keep\n")
 	r.state("ns-dev-cp", "namespace/m11-ef34ab\n")
 }
+
+// m11Sha is the key set digest of the hold that m11Traces records.
+const m11Sha = "abababababababababababababababababababababababababababababababab"
 
 // m11Mutations are the call log parts of a repair that changes something.
 var m11Mutations = []string{"partition heal", "mise run images", "cell:up", "mgmt:resume", "keysets -- serve", "pki:rotate-root", "approve -- keys", "delete namespace"}
@@ -440,23 +444,45 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Errorf("exit %d, stderr %s, calls %s; want gate-m2-repair.sh and no approval", code, errOut, r.calls())
 		}
 	})
-	t.Run("held keys of another cell need an approver", func(t *testing.T) {
+	t.Run("a recorded hold is approved and its line removed", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)
-		r.state("held", "dev-cell-2\n")
+		r.state("held", "dev-cell-2 "+m11Sha+"\n")
+		r.write("build/gate/m11-held", "dev-cell-2 "+m11Sha+"\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || !strings.Contains(r.calls(), "approve -- keys --cell dev-cell-2 --yes approver=approver-a") || r.exists("build/gate/m11-held") {
+			t.Errorf("exit %d, stderr %s, calls %s; want an approval and no marker", code, errOut, r.calls())
+		}
+	})
+	t.Run("a recorded hold needs an approver", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.state("held", "dev-cell-2 "+m11Sha+"\n")
+		r.write("build/gate/m11-held", "dev-cell-2 "+m11Sha+"\n")
 		_, errOut, code := r.run("gate-m11-repair.sh", nil)
 		if code != 3 || !strings.Contains(errOut, "POC_APPROVER") || strings.Contains(r.calls(), "approve -- keys") {
 			t.Errorf("exit %d, stderr %q; want exit 3 that names POC_APPROVER", code, errOut)
 		}
 	})
-	t.Run("held keys that stay", func(t *testing.T) {
+	t.Run("an unrecorded hold is not approved", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)
-		r.state("held", "dev-cell-2\n")
-		r.write("bin/mise", strings.Replace(m11Mise, `grep -vx "$cell" "$d/held" >"$d/held.new"; mv "$d/held.new" "$d/held"; `, ``, 1))
+		r.state("held", "dev-cell-2 "+m11Sha+"\n")
 		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
-		if code != 1 || !strings.Contains(errOut, "mgmtd still holds cluster keys for dev-cell-2") {
-			t.Errorf("exit %d, stderr %q; want a failure that names the cell", code, errOut)
+		if code != 1 || strings.Contains(r.calls(), "approve -- keys") || !strings.Contains(errOut, "mise run approve -- keys --cell dev-cell-2") {
+			t.Errorf("exit %d, stderr %q, calls %s; want a failure with the owner command and no approval", code, errOut, r.calls())
+		}
+	})
+	t.Run("a recorded line with another digest is not approved", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.state("held", "dev-cell-2 "+m11Sha+"\n")
+		r.write("build/gate/m11-held", "dev-cell-2 "+strings.Repeat("cd", 32)+"\n")
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+		if code != 1 || strings.Contains(r.calls(), "approve -- keys") || !strings.Contains(errOut, "mise run approve -- keys --cell dev-cell-2") || !r.exists("build/gate/m11-held") {
+			t.Errorf("exit %d, stderr %q; want a failure and no approval", code, errOut)
+		}
+		if _, errOut, code := r.run("gate-m11-repair.sh", nil, "--check"); code != 1 || !strings.Contains(errOut, "that no M11 test recorded") {
+			t.Errorf("--check: exit %d, stderr %q", code, errOut)
 		}
 	})
 	t.Run("a namespace that stays", func(t *testing.T) {
@@ -491,7 +517,9 @@ func TestGateM11RepairCheck(t *testing.T) {
 		{"a restore", "m11-restore exists", func(r *m9Rig) { r.write("build/gate/m11-restore", "x\n") }},
 		{"a forced class", "m11-served names the class env-roots", func(r *m9Rig) { r.write("build/gate/m11-served", "env-roots\n") }},
 		{"a root rotation", "m11-root exists", func(r *m9Rig) { r.write("build/gate/m11-root", "\n") }},
-		{"held keys", "mgmtd holds cluster keys for dev-cell-2", func(r *m9Rig) { r.state("held", "dev-cell-2\n") }},
+		{"held keys", "mgmtd holds cluster keys for dev-cell-2 (key set x) that no M11 test recorded. The owner releases them with: mise run approve -- keys --cell dev-cell-2",
+			func(r *m9Rig) { r.state("held", "dev-cell-2\n") }},
+		{"a recorded hold", "that an M11 test recorded", func(r *m9Rig) { r.state("held", "dev-cell-2 x\n"); r.write("build/gate/m11-held", "dev-cell-2 x\n") }},
 		{"a trace of the key rotation test", "gate-m2-repair.sh --check: the node names the test key", func(r *m9Rig) { r.state("m2-trace", "") }},
 		{"a namespace", "dev-cell-1 holds the test namespace m11-ab12cd", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m11-ab12cd\n") }},
 	} {

@@ -9,9 +9,11 @@
 #      class again with mise run keysets -- serve (the cache is build/keysets/<class>.json) and removes the marker;
 #   5. when build/gate/m11-root exists (a test writes it before it rotates the root), runs CELL=dev-cp mise run pki:rotate-root, which goes on from the step
 #      that stopped (the word emergency in the marker adds --emergency), and removes the marker;
-#   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the keys of a cell except dev-cell-1 with mise run approve -- keys, as
-#      POC_APPROVER. The keys of dev-cell-1 come from the key rotation test and are dropped: gate-m2-repair.sh puts the API server back and runs the key check,
-#      which ends the hold. The script runs gate-m2-repair.sh when it reports a trace or mgmtd holds keys of dev-cell-1;
+#   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys, as POC_APPROVER, only when
+#      build/gate/m11-held has a line "<cell> <key-sha256>" that names the cell and the jwksSHA256 of the hold (a test writes the line before it makes the
+#      hold), and removes that line. Any other hold stays, and the repair fails with the owner command mise run approve -- keys --cell <cell>. The hold of
+#      dev-cell-1 comes from the key rotation test and is dropped: gate-m2-repair.sh puts the API server back and runs the key check, which ends the hold.
+#      The script runs gate-m2-repair.sh when it reports a trace or mgmtd holds keys of dev-cell-1;
 #   7. deletes each namespace m11-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   8. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
 # Recovery seeds: the script reads none and holds none. Step 3 (mgmt:resume) and step 5 (pki:rotate-root) call scripts that read a recovery seed in a pipe
@@ -21,7 +23,7 @@
 # Usage: gate-m11-repair.sh [--check]
 #   --check lists each trace, and exits 1 when it finds one. It changes nothing.
 # GATE_M11_WAIT bounds the wait for the namespaces in seconds (default 180) and GATE_M11_POLL the seconds between two reads (default 5).
-# Step 6 needs POC_APPROVER (from the environment or .envrc.local, with no default) when a cell other than dev-cell-1 holds keys. The script then stops with status 3.
+# Step 6 needs POC_APPROVER (from the environment or .envrc.local, with no default) when it approves a recorded hold. The script then stops with status 3.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
 
@@ -37,6 +39,7 @@ test_label="cell.poc.internal/e2e"
 restore_marker="$BUILD_ROOT/gate/m11-restore"
 served_marker="$BUILD_ROOT/gate/m11-served"
 root_marker="$BUILD_ROOT/gate/m11-root"
+held_marker="$BUILD_ROOT/gate/m11-held"
 images_env="$BUILD_ROOT/images.env"
 wait_seconds="${GATE_M11_WAIT:-180}"
 poll="${GATE_M11_POLL:-5}"
@@ -65,12 +68,15 @@ served_classes() {
   done <"$served_marker"
 }
 
-# held_cells prints the cells that mgmtd holds cluster keys for.
+# held_cells prints one line "<cell> <key-sha256>" for each hold of cluster keys that mgmtd lists.
 held_cells() {
   local out
   out="$(mise run mgmt -- keys held 2>/dev/null)" || die "mise run mgmt -- keys held failed. Run: mise run harness:status"
-  jq -r '.[]?.cell' <<<"$out" || die "mise run mgmt -- keys held printed no list"
+  jq -r '.[]? | "\(.cell) \(.jwksSHA256)"' <<<"$out" || die "mise run mgmt -- keys held printed no list"
 }
+
+# recorded_hold <cell> <sha> succeeds when build/gate/m11-held has the line "<cell> <sha>".
+recorded_hold() { [[ -f "$held_marker" ]] && grep -qxF -- "$1 $2" "$held_marker"; }
 
 # m2_traces prints the report of gate-m2-repair.sh --check, and fails when it finds a trace.
 m2_traces() {
@@ -106,9 +112,14 @@ traces() {
     echo "build/gate/m11-root exists, so a root rotation did not end"
   fi
   out="$(held_cells)" || exit 1
-  for c in $out; do
-    echo "mgmtd holds cluster keys for $c, which no approver released"
-  done
+  while read -r c sha; do
+    [[ -n "$c" ]] || continue
+    if recorded_hold "$c" "$sha"; then
+      echo "mgmtd holds cluster keys for $c (key set $sha) that an M11 test recorded, and no approver released them"
+    else
+      echo "mgmtd holds cluster keys for $c (key set $sha) that no M11 test recorded. The owner releases them with: mise run approve -- keys --cell $c"
+    fi
+  done <<<"$out"
   if out="$(m2_traces)"; then :; else
     while IFS= read -r line; do
       [[ -z "$line" ]] || echo "gate-m2-repair.sh --check: $line"
@@ -192,19 +203,24 @@ fi
 
 # Step 6: held cluster keys, then the API server of dev-cell-1.
 held="$(held_cells)" || exit 1
-for c in $held; do
-  [[ "$c" != dev-cell-1 ]] || continue
+while read -r c sha; do
+  [[ -n "$c" && "$c" != dev-cell-1 ]] || continue
+  recorded_hold "$c" "$sha" || continue
   require_approver
-  log "approving the cluster keys of $c as $POC_APPROVER"
+  log "approving the cluster keys of $c that an M11 test recorded, as $POC_APPROVER"
   mise run approve -- keys --cell "$c" --yes >/dev/null || die "mise run approve -- keys for $c failed"
-done
-if grep -qx dev-cell-1 <<<"$held" || ! m2_traces >/dev/null; then
+  grep -vxF -- "$c $sha" "$held_marker" >"$held_marker.new" || true
+  mv "$held_marker.new" "$held_marker"
+done <<<"$held"
+if grep -q '^dev-cell-1 ' <<<"$held" || ! m2_traces >/dev/null; then
   "$ROOT/scripts/gate-m2-repair.sh" || die "gate-m2-repair.sh failed"
 fi
 held="$(held_cells)" || exit 1
-for c in $held; do
-  left+=("mgmtd still holds cluster keys for $c. Approve them with: mise run approve -- keys --cell $c, or wait up to 1 hour until the hold ends")
-done
+while read -r c sha; do
+  [[ -n "$c" ]] || continue
+  left+=("mgmtd still holds cluster keys for $c (key set $sha). The owner releases them with: mise run approve -- keys --cell $c")
+done <<<"$held"
+[[ -s "$held_marker" || ! -e "$held_marker" ]] || rm -f "$held_marker"
 
 # Step 7: the test namespaces.
 for c in $existing; do
