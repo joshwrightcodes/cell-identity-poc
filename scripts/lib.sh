@@ -1277,15 +1277,15 @@ check_plane_pods() {
 # with the field manager foo and updates them as argocd-agent (v0.10.0
 # internal/backend/kubernetes/appproject/kubernetes.go lines 88 and 123). Each one keeps the labels
 # of the copy in the cell, so it carries the harness label argocd-agent.
-# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub and ConfigMap mgmt-system/approvers (the approver directory that the
-# render pins into the cells) with the field manager
+# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub, ConfigMap mgmt-system/approvers (the approver directory that the
+# render pins into the cells) and ConfigMap mgmt-system/keysets (the key sets) with the field manager
 # mgmtd, the harness label mgmt-api and the marker label poc.internal/made-by=mgmtd. A listed
 # object counts as a runtime object only when it carries the marker, so a person cannot add an
 # object of that name without it.
 # The third case: mgmtd publishes ConfigMap cell-registry into central-view-system (central-view),
 # observability-system (telemetry-gateway) and mesh-view-system (mesh-view-hub), with the field manager mgmtd, no
 # harness label and the marker label poc.internal/made-by=mgmtd.
-# The fourth case: celld writes the ConfigMaps op-<id> (an operation record) and demo-log in cell-ops-system
+# The fourth case: celld writes the ConfigMaps op-<id> (an operation record), demo-log and keyset-state in cell-ops-system
 # with the field manager celld and the marker label poc.internal/made-by=celld. The bundle holds neither, so
 # the check skips them, and prints no delete hint for them. The ConfigMap bundle-state is a runtime object too:
 # cell:up creates it with kubectl create and the marker poc.internal/made-by=bundle-bootstrap, and celld
@@ -1310,12 +1310,12 @@ runtime_objects() {
     return
   fi
   if [[ "$1" == mgmt-api && "$2" == mgmt-system && "$3" == ConfigMap ]]; then
-    jq -cn '[{names: "^(mgmt-signing-pub|approvers)$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
+    jq -cn '[{names: "^(mgmt-signing-pub|approvers|keysets)$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
       {names: "^operator-pub$", managers: ["operator"], labels: []}]'
     return
   fi
   if [[ "$1" == cell-identity && "$2" == cell-ops-system && "$3" == ConfigMap ]]; then
-    jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
+    jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log|keyset-state)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["celld", "kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}},
       {names: "^approval-state$", managers: ["celld", "harness-floor"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}, fields: {"harness-floor": {"f:data": {"f:floor.json": {}}}}}]'
@@ -1349,14 +1349,34 @@ check_harness_objects() {
   # kubectl Apply and the status writes named above. The manager harness-replicas (scripts/harness-replicas.sh)
   # is allowed on a StatefulSet or Deployment, as an Update of the scale subresource that owns exactly spec.replicas.
   managers_of() {
-    jq -r --arg want " $2 " '.items[] | .metadata.name as $name | select($want | contains(" " + $name + " "))
+    jq -r --arg want " $2 " --arg ns "$ns" "$celld_trust"'.items[] | .metadata.name as $name | select($want | contains(" " + $name + " "))
       | . as $o | $o.metadata.managedFields[]? | select((.manager == "kubectl" and .operation == "Apply")
+        or celld_trust_ok($o; $ns; .)
         or (.manager == "kube-controller-manager" and .subresource == "status")
         or (.manager == "validatingadmissionpolicy-status" and .subresource == "status" and $o.kind == "ValidatingAdmissionPolicy")
         or (.manager == "harness-replicas" and .operation == "Update" and .subresource == "scale"
           and (["StatefulSet", "Deployment"] | index($o.kind) != null) and .fieldsV1 == {"f:spec": {"f:replicas": {}}}) | not)
       | "\($o.kind)/\($name) has the field manager \(.manager) (\(.operation) \(.subresource // "object"))"' <<<"$1"
   }
+  # celld_trust_ok($o; $ns; $f) is true for the one write that celld makes to each of the four trust bundles: an Update that owns exactly
+  # data.bundle.crt of the ConfigMap, or exactly the template annotation cell.poc.internal/trust-bundle-sha256 of the owner Deployment. It
+  # holds the pairs of the Role celld-trust-bundle (resourceNames) of each render.
+  local celld_trust='def celld_trust_ok($o; $ns; $f):
+    def bare: walk(if type == "object" then del(.["."]) else . end);
+    [{kind: "ConfigMap", ns: "cell-identity-system", name: "spire-trust-bundle"},
+     {kind: "ConfigMap", ns: "observability-system", name: "spire-trust-bundle-otel-uplink"},
+     {kind: "ConfigMap", ns: "mesh-view-system", name: "spire-trust-bundle-mesh-view"},
+     {kind: "ConfigMap", ns: "argocd", name: "spire-trust-bundle-argocd-agent"},
+     {kind: "Deployment", ns: "cell-identity-system", name: "celld"},
+     {kind: "Deployment", ns: "observability-system", name: "otel-uplink"},
+     {kind: "Deployment", ns: "mesh-view-system", name: "mesh-view"},
+     {kind: "Deployment", ns: "argocd", name: "argocd-agent"}] as $pairs
+    | {ConfigMap: {"f:data": {"f:bundle.crt": {}}},
+       Deployment: {"f:spec": {"f:template": {"f:metadata": {"f:annotations": {"f:cell.poc.internal/trust-bundle-sha256": {}}}}}}} as $fields
+    | $f.manager == "celld" and $f.operation == "Update" and ($f.subresource // null) == null
+      and any($pairs[]; .kind == $o.kind and .ns == $ns and .name == $o.metadata.name)
+      and ($f.fieldsV1 | bare) == $fields[$o.kind];
+    '
   # fields_ok is the one jq definition of the rule for the managed fields of a runtime object: every entry names a manager
   # of the case, and a manager with a fields rule must be an Update of the object that owns exactly those fields.
   local fields_ok='def fields_ok($o; $c): (($o.metadata.managedFields // []) | length) > 0

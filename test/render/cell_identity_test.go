@@ -1695,7 +1695,7 @@ func TestTrustBundleFromHeldSet(t *testing.T) {
 				t.Errorf("the render did not read keyset-state of its own cell; it ran:\n%s", r.log)
 			}
 			objs, r = render()
-			if got := bundle(objs); strings.TrimSpace(got) != strings.TrimSpace(r.bundle) {
+			if got := bundle(objs); got != strings.TrimRight(r.bundle, "\n")+"\n" {
 				t.Errorf("without a held set ConfigMap %s holds %q, want the live bundle %q", tc.configMap, got, r.bundle)
 			}
 			bad := renderStubbed(t, tc, "STUB_KEYSET_STATE="+`{"env-roots":`+keysetEnvelope(t, "env-roots", "dev", 1, 1, []map[string]string{{"id": "root-1", "kind": "x509", "data": "AAAA"}})+`}`)

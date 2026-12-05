@@ -378,12 +378,12 @@ spec:
       labels:
         app.kubernetes.io/name: celld
       annotations:
-        poc.internal/trust-bundle-sha256: "a9b0e85b184525a44655bdca8f337af2ba419eb5b9dccf1dd99b8c2eecf9ae38"
+        poc.internal/trust-bundle-sha256: "3c8ae06cabdd01887bf540b3aca74c900dfd26fbd3d9589927e7ce3701f74eb7"
         poc.internal/op-key-sha256: "b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142"
         # celld reads the approver pin at start only, so a change of the pin restarts the pod.
         poc.internal/approvers-pin-sha256: "absent"
         poc.internal/keysets-pin-sha256: "absent"
-        cell.poc.internal/config-checksum: 90422a3ae8aa56071729d70fd371e1d8a1e600fe2a7e8cd49e0a8c3ec9b6f770
+        cell.poc.internal/config-checksum: 4553b65a5b2dd671c530080ff70671572ed16ed2e038abb2fd8000eeb05cd364
     spec:
       serviceAccountName: celld
       automountServiceAccountToken: false
@@ -736,7 +736,7 @@ metadata:
   labels:
     cell.poc.internal/harness: cell-identity
 data:
-  bundle.crt: |-
+  bundle.crt: |
     -----BEGIN CERTIFICATE-----
     MIIBjTCCATOgAwIBAgIBBzAKBggqhkjOPQQDAjAZMRcwFQYDVQQDEw5yZW5kZXIg
     dGVzdCBDQTAeFw0yNjAxMDEwMDAwMDBaFw00NjAxMDEwMDAwMDBaMBkxFzAVBgNV

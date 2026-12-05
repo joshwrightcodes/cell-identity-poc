@@ -12,7 +12,8 @@
 # mgmt_recovery_genesis <env> sets RECOVERY_GENESIS to the version 1.1 recovery set of env: key recovery.json of ConfigMap keysets while
 # it holds that version, else the 1.1 link of the cache build/keysets/recovery.chain.json on this Mac when the chain also holds the set of
 # that key, else nothing.
-# cell_trust_bundle <cell> <server cluster> <trust domain> sets CELL_TRUST_BUNDLE to the held set, else to the live bundle.
+# cell_trust_bundle <cell> <server cluster> <trust domain> sets CELL_TRUST_BUNDLE to the held set, else to the live bundle. Both end
+# with one line break, like the PEM that celld writes, so the checksums of the renders and of celld agree.
 # trust_bundle_role <configmap> <deployment> <namespace> prints Role and RoleBinding celld-trust-bundle.
 
 KEYSETS_LIB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -157,6 +158,7 @@ cell_trust_bundle() {
     return 0
   fi
   CELL_TRUST_BUNDLE="$(peer_root_pem "$2" "$3")" || return 1
+  CELL_TRUST_BUNDLE+=$'\n'
 }
 
 trust_bundle_role() {
