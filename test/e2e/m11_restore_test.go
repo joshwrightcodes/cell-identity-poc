@@ -16,6 +16,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
@@ -425,6 +426,16 @@ func TestM11OldBackupRefused(t *testing.T) {
 			got := hostSpecRevision(t)
 			return got != nil && *got == signed, fmt.Sprintf("host service %v, mgmtd signed %v", got, signed)
 		})
+		// The probe set of the raised marks adds the Application apps-sample, and harness:status counts it. The hydrated set removes it, and
+		// mgmtd signs it at the new epoch above the newer set that the cell kept.
+		pub, err := m8PublishHydrated(t, cell)
+		if err != nil || pub["outcome"] != op.OutcomeApplied {
+			t.Fatalf("the hydrated set of %s after the resume: outcome %v, error %v, want %s", cell, pub["outcome"], err, op.OutcomeApplied)
+		}
+		if mark, ok := m11Marks(mgmtStatus(t).Marks)["bundle_version/"+cell]; !ok || mark.Held != mark.Reported || !strings.HasPrefix(mark.Held, want+".") {
+			t.Errorf("bundle_version/%s is held %q, reported %q, want one version at the epoch %s (mark found %v)", cell, mark.Held, mark.Reported, want, ok)
+		}
+		m8DeleteProbeObjects(t, cell)
 		deadline := time.Now().Add(statusRetryWindow)
 		for {
 			if _, out, code := statusOnce(t); code == 0 {
