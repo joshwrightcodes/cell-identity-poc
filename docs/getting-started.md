@@ -283,7 +283,7 @@ mise run harness:up
 Then continue as [The operator key](#the-operator-key) describes.
 The approver directory comes back from `build/approvers/directory.json`, as [The approver keys](#the-approver-keys) describes.
 After a rebuild of `management`, `mgmtd` holds no key sets, and the cells still hold theirs. A cell never takes a lower version, so `mgmtd` stays behind.
-Run `mise run mgmt:resume` once `mgmtd` runs. The task raises the epoch with three recovery keys, restores the key sets and the approver directory from `build/`, and waits until `mgmtd` is no longer behind.
+Run `mise run mgmt:resume` once `mgmtd` runs. The task raises the epoch with three recovery keys. It restores the key sets and the approver directory from `build/`. Then it waits until `mgmtd` is not behind.
 It reads the seeds of `POC_RECOVERY_SIGNERS`, as [Back up and restore](../README.md#back-up-and-restore) describes.
 `mise run vm:up` runs the check when it starts the VM.
 [Restart of the VM](../README.md#restart-of-the-vm) describes both results of a restart and what the repair does.

@@ -36,7 +36,7 @@ trust_domains:
     ca: istiod self-signed CA, never federated, not integrated with SPIRE (BC "Mesh")
 root_distribution:
   - The dev root reaches management as ConfigMap peer-root, fetched live at render. (README "Central Argo CD view")
-  - The dev root reaches a cell through the env-roots key set. celld checks the set, and writes the roots into four trust bundles of its cell. A render of pki:rotate-root carries the copies in management and the bootstrap bundles of dev-cp. The SPIRE server of dev-cp keeps a retired root until it expires. (README "Key sets and recovery")
+  - The dev root reaches a cell through the env-roots key set. celld checks the set. It writes the roots into four trust bundles of its cell. A render of pki:rotate-root carries the copies in management and the bootstrap bundles of dev-cp. The SPIRE server of dev-cp keeps a retired root until it expires. (README "Key sets and recovery")
   - The management root reaches dev-cp as ConfigMap mgmt-root, and reaches a cell in its bootstrap set as a static file, never from the Workload API. (TA, SC)
 
 clusters:

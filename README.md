@@ -1037,7 +1037,7 @@ A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
 `mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10` and `gate:m15`, and stops at the first failure.
 `GATE_FAST_BUDGET_MINUTES` is 525. This is 1.5 times one clean run, 20932 s on 2026-12-01, rounded up to 5 minutes.
-`mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11`, and `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. The estimate for a run of both tiers is about 10 hours.
+`mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11`, and `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. The estimate for a run of both tiers is `<measured in the live part>`. The budget of `gate:m11` is `GATE_M11_BUDGET_MINUTES`, 120 minutes as of 2026-12-05, and `gate.sh` adds the flagged tests to its timeout.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
 
 The slow tier needs these conditions for its whole run:
@@ -1219,7 +1219,7 @@ Four more cases:
   A writer of ConfigMaps in `cell-ops-system` can also move the tag to an older signed root through the guard, with no `mgmtd` and no approval.
   The guard restores only a root that the bundle mirror holds by digest, so the writer can choose among mirrored roots.
 - The guard cannot protect a bootstrap `good[0]`, because the mirror never holds it.
-- A compromised `mgmtd` can withhold the removal of an approver, because a removal reaches a cell through `mgmtd`. A cell takes a removal that two approvers sign with no signature of `mgmtd`, and it takes any directory change that three recovery keys sign.
+- A compromised `mgmtd` can withhold the removal of an approver, because a removal reaches a cell through `mgmtd`. A cell takes a removal that two approvers sign with no signature of `mgmtd`. It also takes any directory change that three recovery keys sign.
 - The recovery for a cell more than 8 changes behind takes the current pin on trust. It trusts `mgmtd`, as a first directory does.
 - After a reset of the version mark, only a signed floor stops the replay of an older approved set. `bundle -- publish` signs one for each set.
 - `approvers -- restore` with no cache reads the approval state of one cell. A writer of that ConfigMap can plant a directory there.
@@ -1260,7 +1260,7 @@ It publishes the hydrated set of each target in `build/gate/m10-targets`, and th
 
 A key set is a signed list of keys with a version.
 `mgmtd` puts the newest sets of each class into the record of each cell.
-`celld` checks the signers of each set against the set that it holds, and it applies the set before any other work.
+`celld` checks the signers of each set against the set that it holds. It applies the set before any other work.
 A cell never takes a lower version, and it never skips a version.
 
 Three classes of sets exist:
@@ -1298,25 +1298,25 @@ The settings in `.envrc.local` are `POC_RECOVERY_ITEM` and `POC_RECOVERY_SIGNERS
 
 | Command | What it does |
 | --- | --- |
-| `mise run recovery:create-key -- --index <1 to 5>` | Writes a new seed, reads it again to check it, and writes `keys.env`. It refuses an index that `keys.env` holds |
+| `mise run recovery:create-key -- --index <1 to 5>` | Writes a new seed, reads it to check it, and writes `keys.env`. It refuses an index that `keys.env` holds |
 | `mise run recovery:restore-key` | Compares each seed with `keys.env` |
 | `mise run recovery:check-key` | Compares each seed with `keys.env` and with the recovery set of `mgmtd`. It prints one JSON line with `match` |
 | `mise run recovery:rotate-key -- --index <n>` | Writes a new seed for one index, and three other indices sign the new set. It reads no seed of the index `n` |
 | `mise run keysets -- init` | Makes the first version of the three classes. It refuses while `mgmtd` holds a set |
-| `mise run keysets -- show [--write]` | Prints the versions, the acknowledgements and the pending classes. With `--write` it also records each held set in `build/keysets` |
+| `mise run keysets -- show [--write]` | Prints the versions, the acknowledgements and the classes that wait for a signature. With `--write` it also records each held set in `build/keysets` |
 | `mise run keysets -- restore` | Restores held sets into a `mgmtd` that lost its state, one link at a time |
 | `mise run keysets -- mgmt-key` | Lets the quorum add the key of `mgmtd` to the `mgmt-keys` set when it is outside |
-| `mise run keysets -- approve [--as <id>]` | Lets a platform approver sign the pending `mgmt-keys` set of a planned change |
-| `mise run epoch -- show` | Prints the epoch of `mgmtd`, the highest reported epoch and the pending statement |
+| `mise run keysets -- approve [--as <id>]` | Lets a platform approver sign the `mgmt-keys` set of a planned change that waits for a signature |
+| `mise run epoch -- show` | Prints the epoch of `mgmtd`, the highest reported epoch and the statement that waits for a signature |
 | `mise run epoch -- bump [--signers a,b,c]` | Raises the epoch with three recovery keys |
-| `mise run mgmt:resume` | Lets `mgmtd` sign again after a restore. [Back up and restore](#back-up-and-restore) describes it |
+| `mise run mgmt:resume` | Lets `mgmtd` sign after a restore. [Back up and restore](#back-up-and-restore) describes it |
 
 A rotation of a recovery key leaves the old seed in the secret manager. Delete it there by hand.
-Each key set command signs only the payload that `keysetctl` built, so a `mgmtd` that holds another payload gets no signature.
+Each key set command signs only the payload that `keysetctl` built. A `mgmtd` that holds another payload gets no signature.
 `mise run keysetctl` runs that tool, and its source is in `cmd/keysetctl`.
 
 A cell takes its first key sets from its pin on trust.
-The render of a cell writes ConfigMap `keysets-pin`, and the render of `dev-cp` writes the pin of envd for the recovery set.
+The render of a cell writes ConfigMap `keysets-pin`. The render of `dev-cp` writes the pin of envd for the recovery set.
 A render compares the recovery set of `mgmtd` with `build/recovery/keys.env`, and it stops at the first index that differs.
 A pin never replaces a set that a cell holds.
 
@@ -1330,24 +1330,24 @@ The owner runs it. It reads no root CA key, and it makes the new root in memory.
 The quorum signs the step that adds the new root and the step that retires the old one.
 The steps run in this order:
 
-1. `add` makes a new root and a staged intermediate that it signs. It writes the new root to the secret manager at `<POC_ROOT_CA_ITEM>/root-<UTC time>`, and the staged intermediate to `next-intermediate-key` and `next-intermediate-cert` of `dev-cp`. The writes run one at a time, because the secret manager refuses parallel writes. Then the quorum signs an `env-roots` set with both roots. The task syncs the Secret, restarts the SPIRE server, and checks that its bundle holds both roots. Last it renders `dev-cp` and the management copies, and it waits until each cell acknowledges the set.
-2. `switch` checks that the held set holds the new root and that each cell acknowledged it. It copies the staged intermediate into `intermediate-key` and `intermediate-cert`, syncs the Secret and restarts the SPIRE server. Then it checks that the active authority has the subject key ID of the staged certificate. A mismatch stops the step with exit status 1, because the SPIRE server keeps its cached CA when a reload fails.
-3. `retire` waits one SVID lifetime after the switch. Then the quorum signs an `env-roots` set with the new root alone, and the task waits until each cell acknowledges it.
+1. `add` makes a new root and a staged intermediate that it signs. It writes the new root to the secret manager at `<POC_ROOT_CA_ITEM>/root-<UTC time>`. It writes the staged intermediate to `next-intermediate-key` and `next-intermediate-cert` of `dev-cp`. The writes run one at a time, because the secret manager refuses parallel writes. Then the quorum signs an `env-roots` set with both roots. The task syncs the Secret, restarts the SPIRE server, and checks that its bundle holds both roots. Last it renders `dev-cp` and the management copies, and it waits until each cell acknowledges the set.
+2. `switch` checks that the held set holds the new root and that each cell acknowledged it. It copies the staged intermediate into `intermediate-key` and `intermediate-cert`, syncs the Secret and restarts the SPIRE server. Then it checks that the active authority has the subject key ID of the staged certificate. A mismatch stops the step with exit status 1. The SPIRE server keeps its cached CA when a reload fails.
+3. `retire` waits one SVID lifetime after the switch. Then the quorum signs an `env-roots` set with the new root alone. The task waits until each cell acknowledges it.
 
 Run `mise run pki:rotate-root` alone to run the three steps in order.
 Run `mise run pki:rotate-root -- --step add|switch|retire` for one step.
-A run that stops goes on from its step when you run it again.
-With `--emergency`, each proposal is an emergency change that skips the change gate of `mgmtd`, and no step waits for an acknowledgement.
+A run that stops continues from its step when you run the task a second time.
+With `--emergency`, each proposal is an emergency change that skips the change gate of `mgmtd`. No step waits for an acknowledgement.
 A cell in an island then trusts the old root until it reconnects.
 The task prints one JSON line with the digests of both roots, the versions of the `env-roots` set and the seconds of each step.
 
-The step `retire` exits with status 4 when `mgmtd` holds the retire set and a cell that did not acknowledge has no stream at the gateway.
+The step `retire` exits with status 4 in one case. `mgmtd` holds the retire set, and a cell that did not acknowledge has no stream at the gateway.
 That cell is an island, and it keeps both roots until it reconnects.
 The task prints the cell, the version and the command to resume.
 Run the same command after the heal. It only waits for the acknowledgement and then records `RETIRE_ACKED`. For the step alone, run `mise run pki:rotate-root -- --step retire`.
-After a heal, the cell applies the retire set before its first claim, and no render of the cell is needed.
+After the heal, the cell applies the retire set before its first claim. The cell needs no render.
 
-`celld` writes the roots of the held `env-roots` set into four trust bundles of its cell, and it restarts the four Deployments that read a bundle at start.
+`celld` writes the roots of the held `env-roots` set into four trust bundles of its cell. It restarts the four Deployments that read a bundle at start.
 Its Roles let it update those four ConfigMaps and patch those four Deployments by name, and nothing more.
 The management copies of the `dev-cp` root and the bootstrap bundles of `dev-cp` change through renders of the task.
 The root of `management` keeps `mise run mgmt:rotate-ca`.
@@ -1396,15 +1396,15 @@ Nothing reads that file, and it takes the space of one copy.
 
 A restored `mgmtd` starts behind and signs nothing.
 Its state is older than a mark that envd, the gateway or a cell reports.
-`mise run mgmt:resume` lets it sign again in these steps, and each step is safe to run again:
+`mise run mgmt:resume` lets it sign in these steps. Each step is safe to repeat:
 
-1. It raises the epoch with three recovery keys, above every reported epoch. The epoch calls need a report since the start from envd and from each bound cell, so the task repeats the step until the reports arrive.
+1. It raises the epoch with three recovery keys, above every reported epoch. The epoch calls need a report since the start from envd and from each bound cell. The task repeats the step until the reports arrive.
 2. It restores the key sets from `build/keysets`, or from a cell, link by link.
 3. It restores the approver directory from `build/approvers`, or from a cell.
 4. It lets the quorum add the key of `mgmtd` to the `mgmt-keys` set when the key is outside.
 5. It polls `mgmt -- status` until `behind` is false. `--wait <seconds>` or `POC_RESUME_WAIT` bounds this wait, and the default is 600.
 
-The revocations that envd holds merge into `mgmtd` at the epoch bump, so a restore never goes back past a revocation.
+The revocations that envd holds merge into `mgmtd` at the epoch bump. A restore never loses a revocation.
 `--signers a,b,c` or `POC_RECOVERY_SIGNERS` names the three signers.
 After a restore, envd refuses the old spec with `revision_old`, and a spec at a higher epoch with `epoch_unproven`.
 The detail is `missing` for a spec with no statement, and `quorum` for a statement with fewer than three signatures.
@@ -1412,11 +1412,11 @@ A restored `mgmtd` stays refused until the quorum bumps the epoch.
 
 A restored gateway gets a new store ID, so each lease of the copy fails with `lease_other_store`.
 Its queue epoch rises above the epoch of the store and above the epoch of the copy.
-It answers each hello with `restoring` until the next sync of envd.
-Envd then sends the records and the local revocations again, and the gateway logs `queue_restored` with the count of revocations.
+Until the next sync of envd, it answers each hello with `restoring`.
+Envd then sends the records and the local revocations a second time. The gateway logs `queue_restored` with the count of revocations.
 `mise run gw -- status` shows `restoring` and `restoredAt`.
 A cell with a local revocation gets `cell_revoked` at its first hello after that sync.
-A gateway stays in `restoring` while envd does not run.
+A gateway keeps the answer `restoring` while envd does not run.
 
 ### Runbook: key sets and recovery
 
@@ -1441,9 +1441,9 @@ A few facts decide how to repair a stuck rotation.
 
 - One silent bound cell blocks an epoch bump and each change of a class, because `mgmtd` waits for its report or acknowledgement. Revoke or retire a dead cell first.
 - A rotation of a recovery key that signed the held epoch statement needs a new quorum statement before the next bump. Run `mise run epoch -- bump` again after the rotation.
-- With a held `mgmt-keys` set, a replaced key file outside the set blocks the plane with `signing_key_not_in_set`. The earlier `signing_key_changed` re-sign no longer runs.
+- With a held `mgmt-keys` set, a replaced key file outside the set blocks the plane with `signing_key_not_in_set`.
 - A signer needs an index in `keys.env`. With fewer than five indices, each render stops at the first index that differs from the recovery set.
-- When the restored state is older than a rotation of a recovery key, the default signers of `mgmt:resume` can include an index whose seed no longer fits the set, and the bump fails with `signers`. Name three other indices with `--signers a,b,c`.
+- A restored state can be older than a rotation of a recovery key. The default signers of `mgmt:resume` can then include an index whose seed does not fit the set. The bump fails with `signers`. Name three other indices with `--signers a,b,c`.
 - A gateway row of an operation that `mgmtd` closed stays until a replay. Run `mise run gw -- enqueue --cell <cell> --replay` with the envelope from `mise run mgmt -- op get <id>` on standard input. `celld` answers `expired`, and the row ends.
 - A cell that holds a set above `mgmtd` after a mutated run blocks every signature of `mgmtd` with `state_behind`. Delete ConfigMap `cell-ops-system/keyset-state` in that cell, and run `HARNESS_ONLY=cell-identity CELL=<cell> mise run cell:restart`. The cell then takes its sets again from its pin and its record. `mgmt:resume` cannot do this, because the bad link fails the signer rule of `mgmtd`.
 - The chain files `build/keysets/<class>.chain.json` are unsigned local evidence. `bundle -- verify` and `cell:verify` read them to tell a planned retired key from a removed key. Each cell checks its own sets. A file with a gap counts as a break, and keys that drop across a break count as removed. Run `mise run keysets -- show --write` to start a chain file again.
@@ -1454,7 +1454,7 @@ A few facts decide how to repair a stuck rotation.
 
 `mise run gate:m11` runs the end-to-end tests of this section. Build the images first with `mise run images`.
 It needs `POC_APPROVER` in `.envrc.local`, and it exits with status 3 without it.
-It runs the repair checks of M6 to M11 and the image check of M8, and then the tests whose names start with `TestM11`.
+It runs the repair checks of M6 to M11 and the image check of M8. Then it runs the tests whose names start with `TestM11`.
 Afterwards it scans the logs for a token. Add `-- -run <pattern>` to run one test.
 Three groups of tests run only with a flag, because each rotates a live key or restores a store:
 
@@ -1465,25 +1465,25 @@ Three groups of tests run only with a flag, because each rotates a live key or r
 | `GATE_M11_RESTORE=1` | `TestM11OldBackupRefused` | 300 minutes |
 
 `gate.sh` fails when `-run` names a flagged test and the flag is unset.
+`TestM11QueueRestore` and `TestM11ManyNewKeysNeedApprover` always run. `TestM11RepairEnvRoots` is a repair helper that runs only with `GATE_M11_REPAIR_ENVROOTS=1`.
 `GATE_M11_BUDGET_MINUTES` is 120, and `GATE_M11_TEST_TIMEOUT_MINUTES` is 240. Both values are provisional until the live part: `<measured in the live part>`.
 A Go timeout skips every cleanup, so run `gate:m11:repair` after a timeout.
 
 The gate makes these checks:
 
 1. `TestM11RootRotationIsland` rotates the root of `dev-cp` while `dev-cell-2` is in an island. The connected cell holds the new root alone, and the island cell holds both roots until the heal. After the heal it adopts the set before it claims the queued operation.
-2. `TestM11KeysetRules` serves a lower version, a set that only `mgmtd` signs, a set with two quorum signatures, a set with one key twice and a skipped counter. Each cell refuses each one with its detail. A valid change reaches each cell and envd.
-3. `TestM11OldBackupRefused` restores an old backup of `mgmtd`. It stays behind, envd refuses its spec, and a forced epoch and a statement with two signatures fail. A quorum bump lets it sign again.
-4. `TestM11QueueRestore` restores the gateway store while `dev-cp` is cut off from `management`. The queue epoch rises, no hello passes before `queue_restored`, and a local revocation applies again. An operation that applies once after the restore is no proof of a replay check, because the copy holds that operation as done.
-5. `TestM11KeysetRules` and `TestM11OldBackupRefused` refuse a set and a statement with two signatures where three are needed.
+2. `TestM11KeysetRules` serves five bad sets: a lower version, a set that only `mgmtd` signs, two quorum signatures, one key twice and a skipped counter. Each cell refuses each one with its detail. A valid change reaches each cell and envd.
+3. `TestM11OldBackupRefused` restores an old backup of `mgmtd`. It stays behind, envd refuses its spec, and a forced epoch and a statement with two signatures fail. A quorum bump lets it sign.
+4. `TestM11QueueRestore` restores the gateway store while `dev-cp` is cut off from `management`. The queue epoch rises, no hello passes before `queue_restored`, and a local revocation applies a second time. An operation that applies once after the restore is no proof of a replay check. The copy holds that operation as done.
 
 `TestM11PlannedKeyRotation` rotates the key of `mgmtd` with two approvers and no cell pass.
 `TestM11QuorumKeyRemoval` removes the key with the quorum while a cell is in an island.
 `TestM11ManyNewKeysNeedApprover` changes the keys of the API server of `dev-cell-1`. It checks that more than two new keys wait for a platform approver and that an app approver gets `approval_missing: role`.
-That test restarts the API server and the control plane of `dev-cell-1` in every run, which takes 10 to 15 minutes.
+That test restarts the API server and the control plane of `dev-cell-1` in every run. This takes 10 to 15 minutes.
 
-`mise run gate:m11:repair` builds the images again with no overlay and rolls the workloads.
+`mise run gate:m11:repair` builds the images with no overlay and updates the workloads.
 It heals each cut and ends a restore with `mgmt:resume`.
-It restores the sets that `mgmtd` holds after a forced set, and it finishes a root rotation or a key rotation that is in flight.
+It restores the sets that `mgmtd` holds after a forced set. It finishes a root rotation or a key rotation that is in flight.
 It approves the held cluster keys that a test recorded and repairs the API server of `dev-cell-1`.
 It deletes the namespaces `m11-*` and waits for `harness:status`.
 `mise run gate:m11:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
@@ -1529,7 +1529,7 @@ Other answers are `unchanged`, `not_bound`, `issuer_unavailable`, `issuer_untrus
 ### Rotate the signing key of mgmtd
 
 Run `mise run mgmt -- rotate-signing-key` to replace the key that `mgmtd` signs with.
-The command has two forms. It uses the form with key sets when `mgmtd` holds a `mgmt-keys` set, and the form with cell passes when it holds none.
+The command has two forms. It uses the form with key sets when `mgmtd` holds a `mgmt-keys` set. Otherwise it uses the form with cell passes.
 [Key sets and recovery](#key-sets-and-recovery) describes the sets.
 
 #### With a held mgmt-keys set
@@ -1539,23 +1539,23 @@ A planned rotation needs the current key and two platform approvers.
 Name the approvers with `--approvers a,b` or `POC_ROTATE_APPROVERS` in `.envrc.local`. `--yes` skips the question on the terminal.
 The steps run in this order:
 
-1. `stage` makes the next key, publishes it as `next.pub`, and proposes a planned set that holds the old and the new key. The task syncs the host service and the cell controller. Then each of the two approvers signs the set with `mise run keysets -- approve --as <id>`, and `mgmtd` adopts it. The task checks that the pending set holds exactly the old and the new key before it asks for a signature.
+1. `stage` makes the next key, publishes it as `next.pub`, and proposes a planned set that holds the old and the new key. The task syncs the host service and the cell controller. Then each of the two approvers signs the set with `mise run keysets -- approve --as <id>`, and `mgmtd` adopts it. Before it asks for a signature, the task checks that the set holds exactly the old and the new key.
 2. `acks` waits until each cell acknowledges that set, because `mgmtd` refuses the commit before that.
-3. `commit` makes the staged key the signing key, signs everything again at the next counter of the same epoch, and proposes a retire set with the new key alone. The new key signs that set. The task publishes the key and syncs the host service.
+3. `commit` makes the staged key the signing key. It signs everything at the next counter of the same epoch. It proposes a retire set with the new key alone. The new key signs that set. The task publishes the key and syncs the host service.
 4. `planes` renders the new key into envd, the cell controller, the cell gateway and the link components.
 5. `retire` lets the two approvers sign the retire set. The task waits until each cell acknowledges it. The old key then signs nothing that a cell accepts.
 
 With `--emergency` and a held set, `mgmtd` stages a new key and proposes the quorum set that holds it alone.
-Three recovery signers (`POC_RECOVERY_SIGNERS`) sign exactly the payload that the task checked, each in its own pipe, and `mgmtd` switches the key when it adopts the set.
-The task waits for no acknowledgement, and a cell in an island applies the set before its first claim when it reconnects.
+Three recovery signers (`POC_RECOVERY_SIGNERS`) sign exactly the payload that the task checked, each in its own pipe. `mgmtd` switches the key when it adopts the set.
+The task waits for no acknowledgement. A cell in an island applies the set before its first claim when it reconnects.
 The steps are `emergency`, `quorum`, `publish`, `hostsvc-sync-new` and the planes.
-An answer with no `spec.pub` is the pending set, not a failure.
+An answer with no `spec.pub` means that the set waits for signatures. It is not a failure.
 A plane that signs nothing reports `signing_key_not_in_set`, and the task stops and names `mise run mgmt:resume`.
-After an emergency rotation, the output has a field `republish` with one `bundle -- publish --target <cell> --wait` for each live cell, because the removed key signed the roots of the cells. `bundle -- verify` refuses such a root until the owner reviews the cell and publishes.
+After an emergency rotation, the output has a field `republish`. It lists one `bundle -- publish --target <cell> --wait` for each live cell, because the removed key signed the roots of the cells. `bundle -- verify` refuses such a root until the owner reviews the cell and publishes.
 `--step stage|commit|planes|retire` runs one step. `--step cells` is refused while a set is held.
 A bare `mise run mgmt -- rotate-key` is refused with `keyset_held` while `mgmtd` holds a `mgmt-keys` set.
 
-Measured on 2026-12-05: a planned rotation took 5 minutes 18 seconds, and the removal of the key by the quorum with `dev-cell-2` in an island took 4 minutes 10 seconds.
+Measured on 2026-12-05: a planned rotation took 5 minutes 18 seconds. The removal of the key by the quorum with `dev-cell-2` in an island took 4 minutes 10 seconds.
 The rotation of 2026-11-15 with cell passes took 9 minutes 13 seconds.
 
 #### With no mgmt-keys set
@@ -1566,7 +1566,7 @@ The command runs these steps in order:
 1. It stages a next key with `rotate-key --stage`. `mgmtd` publishes the public half as key `next.pub` in ConfigMap `mgmt-signing-pub`. The signing key does not change.
 2. It waits until ConfigMap `mgmt-signing-pub` holds `next.pub`. Then it runs `hostsvc:serve -- sync`, so the host service trusts the staged key. It also runs `CELL=dev-cp HARNESS_ONLY=cell-controller mise run cell:up`, so the cell controller trusts it.
 3. It runs `cell:up` for each live cell. A live cell is a cluster with the `cell-identity` set whose kind cluster exists. A cell that does not exist gets no pass, and its next `cell:up` pins the live key. ConfigMap `mgmt-op-key` then holds the live key and the staged key, and each `celld` pod restarts with both.
-4. It commits with `rotate-key --commit`. `mgmtd` signs the spec, every record and every open operation again at the next counter of the same epoch. Then it publishes the new key as `spec.pub`.
+4. It commits with `rotate-key --commit`. `mgmtd` signs the spec, every record and every open operation at the next counter of the same epoch. Then it publishes the new key as `spec.pub`.
 5. It waits until ConfigMap `mgmt-signing-pub` holds the new key. Then it runs `hostsvc:serve -- sync`, so the host service trusts the new key alone.
 6. It renders the new key into `envd` and into the cell controller with `HARNESS_ONLY`, so that a step that `mgmtd` signed again reaches the host service soon. Then it runs `cell:up` for `dev-cp`, which renders the new key into the cell gateway and the SPIRE server. Then it runs `cell:link` for `management`.
 7. It runs `cell:up` for each live cell again. `mgmt-op-key` then holds the new key alone.
@@ -1723,7 +1723,7 @@ The command prints one `cell:up` for each cell that `dev-cp` lists in `SPIRE_AGE
 Each cell holds the old signing key in ConfigMap `mgmt-op-key` until its `cell:up`, and until then `celld` refuses every new operation as `signature_invalid`.
 
 The fresh state starts with a new signing key.
-The `dev-cp` render pins that key. envd and `celld` keep their marks across the new key, and the plugin, the gateway and the views start their marks again.
+The `dev-cp` render pins that key. envd and `celld` keep their marks across the new key. The plugin, the gateway and the views start new marks.
 When key sets exist, `mgmtd` stays behind, because the cells and envd report marks above its empty state.
 Run `mise run mgmt:resume` after the render of `dev-cp`, because the epoch calls need a report from envd. When a command stops with `state_behind`, run `mgmt:resume` and then that command again. [Back up and restore](#back-up-and-restore) describes the steps.
 `dev-cp` then applies the records of the new key, and no rotation is needed.
