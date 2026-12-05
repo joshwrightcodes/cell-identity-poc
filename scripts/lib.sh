@@ -1005,6 +1005,45 @@ cluster_harness() {
     done )
 }
 
+# render_commands <cell> prints the commands that render the harness components of the cell, joined on one line.
+render_commands() {
+  local comp line=""
+  for comp in $(cluster_harness "$1"); do
+    line+="${line:+ && }CELL=$1 HARNESS_ONLY=$comp mise run cell:up"
+  done
+  printf '%s\n' "$line"
+}
+
+ISLAND_RENDERS=()
+RENDER_ERROR=""
+
+# render_cells renders each harness component of each live cell that is not an island, one at a time with HARNESS_ONLY. A plain cell:up of a
+# cell would publish a signed set. A cell in an island keeps its old render until it reconnects, and ISLAND_RENDERS holds its commands. When
+# the island list is not readable, it renders nothing and fails with the commands for every live cell, because a render of an island could
+# stop the caller. A failure sets RENDER_ERROR to the reason and returns 1.
+render_cells() {
+  local live islands cell comp cmds=""
+  ISLAND_RENDERS=()
+  live="$(live_cells)" || { RENDER_ERROR="the live cells are unknown, so the cells are not rendered. Run, for each live cell: CELL=<cell> HARNESS_ONLY=<component> mise run cell:up"; return 1; }
+  [[ -n "$live" ]] || return 0
+  if ! islands="$(island_cells)"; then
+    for cell in $live; do cmds+=" $(render_commands "$cell");"; done
+    RENDER_ERROR="the gateway status is not readable, so the cells in an island are unknown and the cells are not rendered. Run:$cmds then run the step again"
+    return 1
+  fi
+  for cell in $live; do
+    if printf '%s\n' "$islands" | grep -qx -- "$cell"; then
+      ISLAND_RENDERS+=("$(render_commands "$cell")")
+      printf 'warning: the cell %s is an island, so it is not rendered. Run: %s\n' "$cell" "$(render_commands "$cell")" >&2
+      continue
+    fi
+    for comp in $(cluster_harness "$cell"); do
+      HARNESS_ONLY="$comp" CELL="$cell" mise run cell:up >&2 \
+        || { RENDER_ERROR="CELL=$cell HARNESS_ONLY=$comp mise run cell:up failed. Run it, then run the step again"; return 1; }
+    done
+  done
+}
+
 # new_ready_pods <namespace> <selector> <old UIDs> prints the UIDs of the Ready pods that are not old.
 new_ready_pods() {
   k -n "$1" get pods -l "$2" -o json | jq -r --arg old " $3 " '
