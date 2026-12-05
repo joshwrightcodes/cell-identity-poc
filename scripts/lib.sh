@@ -1286,7 +1286,7 @@ check_plane_pods() {
 # observability-system (telemetry-gateway) and mesh-view-system (mesh-view-hub), with the field manager mgmtd, no
 # harness label and the marker label poc.internal/made-by=mgmtd.
 # The fourth case: celld writes the ConfigMaps op-<id> (an operation record), demo-log and keyset-state in cell-ops-system
-# with the field manager celld and the marker label poc.internal/made-by=celld. The bundle holds neither, so
+# with the field manager celld and the marker label poc.internal/made-by=celld. The bundle holds none of them, so
 # the check skips them, and prints no delete hint for them. The ConfigMap bundle-state is a runtime object too:
 # cell:up creates it with kubectl create and the marker poc.internal/made-by=bundle-bootstrap, and celld
 # updates it and changes the marker to celld. In dev-cp, the ConfigMap envd-system/bundle-state of envd follows the same rule,
@@ -1341,28 +1341,43 @@ runtime_objects() {
   echo null
 }
 
+# trust_restart_annotations <namespace> prints one line for each trust bundle pair of the namespace whose owner Deployment carries the
+# template annotation cell.poc.internal/trust-bundle-sha256 with a value other than the SHA-256 of the live bundle.crt of the paired
+# ConfigMap, which is how celld computes it, or whose ConfigMap is missing. An owner without the annotation passes.
+trust_restart_annotations() {
+  local pair cm dep deps cms have want got
+  deps="$(k -n "$1" get Deployment -o json)" || return 1
+  cms="$(k -n "$1" get ConfigMap -o json)" || return 1
+  for pair in cell-identity-system/spire-trust-bundle/celld observability-system/spire-trust-bundle-otel-uplink/otel-uplink \
+    mesh-view-system/spire-trust-bundle-mesh-view/mesh-view argocd/spire-trust-bundle-argocd-agent/argocd-agent; do
+    [[ "${pair%%/*}" == "$1" ]] || continue
+    cm="${pair#*/}" dep="${cm#*/}" cm="${cm%%/*}"
+    want="$(jq -r --arg d "$dep" '.items[] | select(.metadata.name == $d) | .spec.template.metadata.annotations["cell.poc.internal/trust-bundle-sha256"] // empty' <<<"$deps")" || return 1
+    [[ -n "$want" ]] || continue
+    have="$(jq -r --arg c "$cm" '[.items[] | select(.metadata.name == $c)] | length' <<<"$cms")" || return 1
+    if [[ "$have" == 0 ]]; then
+      echo "Deployment/$dep in $1 carries the restart annotation $want, and ConfigMap/$cm is missing"
+      continue
+    fi
+    got="$(jq -j --arg c "$cm" '.items[] | select(.metadata.name == $c) | .data["bundle.crt"] // ""' <<<"$cms" | sha256)"
+    [[ "$got" == "$want" ]] || echo "Deployment/$dep in $1 carries the restart annotation $want, and the SHA-256 of bundle.crt of ConfigMap/$cm is $got"
+  done
+}
+
 check_harness_objects() {
   local comp="$1" ns="$2" bundle="$BUNDLES/$1/manifests.yaml" kind want got live bad owned runtime stray problems=()
   [[ -f "$bundle" ]] || { echo "no $bundle. Run: $(fix_command "$comp")"; return 1; }
   owned="$(NS="$ns" yq -N 'select(.kind == "Namespace" and .metadata.name == strenv(NS)) | .metadata.name' "$bundle")"
-  # managers_of <live list> <names> prints each field manager of the named objects other than
-  # kubectl Apply and the status writes named above. The manager harness-replicas (scripts/harness-replicas.sh)
-  # is allowed on a StatefulSet or Deployment, as an Update of the scale subresource that owns exactly spec.replicas.
-  managers_of() {
-    jq -r --arg want " $2 " --arg ns "$ns" "$celld_trust"'.items[] | .metadata.name as $name | select($want | contains(" " + $name + " "))
-      | . as $o | $o.metadata.managedFields[]? | select((.manager == "kubectl" and .operation == "Apply")
-        or celld_trust_ok($o; $ns; .)
-        or (.manager == "kube-controller-manager" and .subresource == "status")
-        or (.manager == "validatingadmissionpolicy-status" and .subresource == "status" and $o.kind == "ValidatingAdmissionPolicy")
-        or (.manager == "harness-replicas" and .operation == "Update" and .subresource == "scale"
-          and (["StatefulSet", "Deployment"] | index($o.kind) != null) and .fieldsV1 == {"f:spec": {"f:replicas": {}}}) | not)
-      | "\($o.kind)/\($name) has the field manager \(.manager) (\(.operation) \(.subresource // "object"))"' <<<"$1"
-  }
-  # celld_trust_ok($o; $ns; $f) is true for the one write that celld makes to each of the four trust bundles: an Update that owns exactly
-  # data.bundle.crt of the ConfigMap, or exactly the template annotation cell.poc.internal/trust-bundle-sha256 of the owner Deployment. It
-  # holds the pairs of the Role celld-trust-bundle (resourceNames) of each render.
-  local celld_trust='def celld_trust_ok($o; $ns; $f):
-    def bare: walk(if type == "object" then del(.["."]) else . end);
+  local trust=false
+  [[ -z "$(NS="$ns" yq -N 'select(.kind == "Role" and .metadata.name == "celld-trust-bundle" and .metadata.namespace == strenv(NS)) | .metadata.name' "$bundle")" ]] || trust=true
+  # celld_trust_ok($o; $ns; $role; $f) is true for the one write that celld makes to each of the four trust bundles: an Update that owns
+  # exactly data.bundle.crt of the ConfigMap, or exactly the template annotation cell.poc.internal/trust-bundle-sha256 of the owner
+  # Deployment. It holds the pairs of the Role celld-trust-bundle (resourceNames) of each render, and only while the bundle holds that Role.
+  local celld_trust='def celld_trust_ok($o; $ns; $role; $f):
+    def own: if $o.kind == "ConfigMap" then {"f:data": {"f:bundle.crt": {}}}
+      else {"f:spec": {"f:template": {"f:metadata": {"f:annotations": {"f:cell.poc.internal/trust-bundle-sha256": {}}}}}} end;
+    def bare: if $o.kind == "ConfigMap" then del(.["f:data"]?["."]?)
+      else del(.["f:spec"]?["f:template"]?["f:metadata"]?["f:annotations"]?["."]?) end;
     [{kind: "ConfigMap", ns: "cell-identity-system", name: "spire-trust-bundle"},
      {kind: "ConfigMap", ns: "observability-system", name: "spire-trust-bundle-otel-uplink"},
      {kind: "ConfigMap", ns: "mesh-view-system", name: "spire-trust-bundle-mesh-view"},
@@ -1371,12 +1386,23 @@ check_harness_objects() {
      {kind: "Deployment", ns: "observability-system", name: "otel-uplink"},
      {kind: "Deployment", ns: "mesh-view-system", name: "mesh-view"},
      {kind: "Deployment", ns: "argocd", name: "argocd-agent"}] as $pairs
-    | {ConfigMap: {"f:data": {"f:bundle.crt": {}}},
-       Deployment: {"f:spec": {"f:template": {"f:metadata": {"f:annotations": {"f:cell.poc.internal/trust-bundle-sha256": {}}}}}}} as $fields
-    | $f.manager == "celld" and $f.operation == "Update" and ($f.subresource // null) == null
+    | $role and $f.manager == "celld" and $f.operation == "Update" and ($f.subresource // null) == null
       and any($pairs[]; .kind == $o.kind and .ns == $ns and .name == $o.metadata.name)
-      and ($f.fieldsV1 | bare) == $fields[$o.kind];
+      and (($f.fieldsV1 // null) | bare) == own;
     '
+  # managers_of <live list> <names> <namespace> <role> prints each field manager of the named objects other than
+  # kubectl Apply and the status writes named above. The manager harness-replicas (scripts/harness-replicas.sh)
+  # is allowed on a StatefulSet or Deployment, as an Update of the scale subresource that owns exactly spec.replicas.
+  managers_of() {
+    jq -r --arg want " $2 " --arg ns "$3" --argjson role "$4" "$celld_trust"'.items[] | .metadata.name as $name | select($want | contains(" " + $name + " "))
+      | . as $o | $o.metadata.managedFields[]? | select((.manager == "kubectl" and .operation == "Apply")
+        or celld_trust_ok($o; $ns; $role; .)
+        or (.manager == "kube-controller-manager" and .subresource == "status")
+        or (.manager == "validatingadmissionpolicy-status" and .subresource == "status" and $o.kind == "ValidatingAdmissionPolicy")
+        or (.manager == "harness-replicas" and .operation == "Update" and .subresource == "scale"
+          and (["StatefulSet", "Deployment"] | index($o.kind) != null) and .fieldsV1 == {"f:spec": {"f:replicas": {}}}) | not)
+      | "\($o.kind)/\($name) has the field manager \(.manager) (\(.operation) \(.subresource // "object"))"' <<<"$1"
+  }
   # fields_ok is the one jq definition of the rule for the managed fields of a runtime object: every entry names a manager
   # of the case, and a manager with a fields rule must be an Update of the object that owns exactly those fields.
   local fields_ok='def fields_ok($o; $c): (($o.metadata.managedFields // []) | length) > 0
@@ -1418,15 +1444,19 @@ check_harness_objects() {
         [[ -z "$stray" ]] || problems+=("$ns has the runtime $kind objects '$stray' that a person or another manager wrote")
       fi
     fi
-    bad="$(managers_of "$live" "$want")" || { echo "could not read the field managers of $kind in $ns"; return 1; }
+    bad="$(managers_of "$live" "$want" "$ns" "$trust")" || { echo "could not read the field managers of $kind in $ns"; return 1; }
     [[ -z "$bad" ]] || problems+=("$bad")
   done
+  if [[ "$trust" == true ]]; then
+    bad="$(trust_restart_annotations "$ns")" || { echo "could not read the trust bundles in $ns"; return 1; }
+    [[ -z "$bad" ]] || problems+=("$bad")
+  fi
   for kind in $(yq -N -r 'select(.kind != null and (.metadata.namespace // "") == "") | .kind' "$bundle" | sort -u); do
     want="$(KIND="$kind" yq -o=json -I=0 'select(.kind == strenv(KIND) and (.metadata.namespace // "") == "") | .metadata.name' "$bundle" | jq -rs 'sort | join(" ")')"
     live="$(k get "$kind" -l "$HARNESS_LABEL=$comp" -o json --show-managed-fields)" || { echo "could not list $kind with the label $HARNESS_LABEL=$comp"; return 1; }
     got="$(jq -r '[.items[].metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects"; return 1; }
     [[ "$got" == "$want" ]] || problems+=("the cluster has the $kind objects '$got' with the label $HARNESS_LABEL=$comp, and the bundle $comp has '$want'")
-    bad="$(managers_of "$live" "$want")" || { echo "could not read the field managers of $kind"; return 1; }
+    bad="$(managers_of "$live" "$want" "" false)" || { echo "could not read the field managers of $kind"; return 1; }
     [[ -z "$bad" ]] || problems+=("$bad")
   done
   if [[ -n "$owned" ]]; then

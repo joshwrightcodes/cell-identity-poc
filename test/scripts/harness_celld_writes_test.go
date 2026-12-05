@@ -2,11 +2,14 @@ package scripts
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,6 +41,11 @@ type writer struct{ manager, operation, subresource, fields string }
 var kubectlApply = writer{manager: "kubectl", operation: "Apply"}
 
 func objectJSON(kind, name string, labels map[string]string, ws ...writer) string {
+	return objectJSONWith(kind, name, "", labels, ws...)
+}
+
+// objectJSONWith adds extra, JSON members that end with a comma, to the object.
+func objectJSONWith(kind, name, extra string, labels map[string]string, ws ...writer) string {
 	var mf []string
 	for _, w := range ws {
 		e := map[string]any{"manager": w.manager, "operation": w.operation}
@@ -51,7 +59,7 @@ func objectJSON(kind, name string, labels map[string]string, ws ...writer) strin
 		mf = append(mf, string(b))
 	}
 	l, _ := json.Marshal(labels)
-	return fmt.Sprintf(`{"kind":%q,"metadata":{"name":%q,"labels":%s,"managedFields":[%s]}}`, kind, name, l, strings.Join(mf, ","))
+	return fmt.Sprintf(`{"kind":%q,%s"metadata":{"name":%q,"labels":%s,"managedFields":[%s]}}`, kind, extra, name, l, strings.Join(mf, ","))
 }
 
 func listJSON(items ...string) string { return `{"items":[` + strings.Join(items, ",") + `]}` }
@@ -59,6 +67,7 @@ func listJSON(items ...string) string { return `{"items":[` + strings.Join(items
 type objectsCase struct {
 	comp, ns string
 	owned    bool
+	role     bool     // the bundle holds Role celld-trust-bundle
 	bundle   []string // "Kind/name" of the bundle objects in ns
 	files    map[string]string
 }
@@ -76,9 +85,17 @@ func runObjects(t *testing.T, c objectsCase) (string, error) {
 		t.Fatal(err)
 	}
 	var docs []string
+	files := map[string]string{}
+	for k, v := range c.files {
+		files[k] = v
+	}
+	c.files = files
+	if c.role {
+		docs = append(docs, "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: celld-trust-bundle\n  namespace: "+c.ns+"\n")
+		files[c.ns+".Role.json"] = listJSON(objectJSON("Role", "celld-trust-bundle", map[string]string{"cell.poc.internal/harness": c.comp}, kubectlApply))
+	}
 	if c.owned {
 		docs = append(docs, "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: "+c.ns+"\n")
-		files := c.files
 		files["namespace."+c.ns+".json"] = `{"metadata":{"name":"` + c.ns + `","managedFields":[{"manager":"kubectl","operation":"Apply"}]}}`
 		files["_.Namespace.json"] = listJSON(objectJSON("Namespace", c.ns, map[string]string{"cell.poc.internal/harness": c.comp}, kubectlApply))
 	}
@@ -126,7 +143,7 @@ var trustPairs = []struct{ comp, ns, configMap, deployment string }{
 // the writers of the ConfigMap and the Deployment, and extra adds the writers of the other ConfigMap.
 func trustCase(comp, ns, cmName, depName string, owned bool, cm, dep, extra []writer) objectsCase {
 	label := map[string]string{"cell.poc.internal/harness": comp}
-	return objectsCase{comp: comp, ns: ns, owned: owned,
+	return objectsCase{comp: comp, ns: ns, owned: owned, role: true,
 		bundle: []string{"ConfigMap/" + cmName, "ConfigMap/other-config", "Deployment/" + depName, "Deployment/other"},
 		files: map[string]string{
 			ns + ".ConfigMap.json": listJSON(objectJSON("ConfigMap", cmName, label, cm...), objectJSON("ConfigMap", "other-config", label, extra...)),
@@ -189,6 +206,22 @@ func TestHarnessObjectsRefusesOtherCelldWrites(t *testing.T) {
 				want: "ConfigMap/" + p.configMap + " has the field manager celld (Apply"},
 			{name: "celld on a subresource", dep: []writer{kubectlApply, {manager: "celld", operation: "Update", subresource: "status", fields: depFields}},
 				want: "Deployment/" + p.deployment + " has the field manager celld (Update status)"},
+			{name: "a manager that only starts with celld", cm: []writer{kubectlApply, {manager: "celld-x", operation: "Update", fields: cmFields}},
+				want: "ConfigMap/" + p.configMap + " has the field manager celld-x"},
+			{name: "a manager that ends with a space", dep: []writer{kubectlApply, {manager: "celld ", operation: "Update", fields: depFields}},
+				want: "Deployment/" + p.deployment + " has the field manager celld "},
+			{name: "celld as an Apply on the Deployment", dep: []writer{kubectlApply, {manager: "celld", operation: "Apply", fields: depFields}},
+				want: "Deployment/" + p.deployment + " has the field manager celld (Apply"},
+			{name: "the ConfigMap fields on the Deployment", dep: []writer{kubectlApply, celld(cmFields)},
+				want: "Deployment/" + p.deployment + " has the field manager celld"},
+			{name: "the Deployment fields on the ConfigMap", cm: []writer{kubectlApply, celld(depFields)},
+				want: "ConfigMap/" + p.configMap + " has the field manager celld"},
+			{name: "celld on the object and a top level dot", cm: []writer{kubectlApply, celld(`{".":{},"f:data":{"f:bundle.crt":{}}}`)},
+				want: "ConfigMap/" + p.configMap + " has the field manager celld"},
+			{name: "celld on a field below bundle.crt", cm: []writer{kubectlApply, celld(`{"f:data":{"f:bundle.crt":{".":{}}}}`)},
+				want: "ConfigMap/" + p.configMap + " has the field manager celld"},
+			{name: "celld without fields", dep: []writer{kubectlApply, celld("")},
+				want: "Deployment/" + p.deployment + " has the field manager celld"},
 			{name: "celld on another ConfigMap of the bundle", oth: []writer{kubectlApply, celld(cmFields)},
 				want: "ConfigMap/other-config has the field manager celld"},
 		} {
@@ -222,11 +255,25 @@ func TestHarnessObjectsRefusesOtherCelldWrites(t *testing.T) {
 	})
 }
 
-func opsCase(manager string, labels map[string]string) objectsCase {
+func opsCase(name, manager string, labels map[string]string) objectsCase {
 	own := map[string]string{"cell.poc.internal/harness": "cell-identity"}
 	return objectsCase{comp: "cell-identity", ns: "cell-ops-system", owned: true, bundle: []string{"ConfigMap/ops-config"},
 		files: map[string]string{"cell-ops-system.ConfigMap.json": listJSON(objectJSON("ConfigMap", "ops-config", own, kubectlApply),
-			objectJSON("ConfigMap", "keyset-state", labels, writer{manager: manager, operation: "Update"}))}}
+			objectJSON("ConfigMap", name, labels, writer{manager: manager, operation: "Update"}))}}
+}
+
+// TestHarnessObjectsRefusesOtherOpsNames: a ConfigMap whose name only starts with keyset-state is no record of celld.
+func TestHarnessObjectsRefusesOtherOpsNames(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"keyset-state-x", "xkeyset-state"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			out, err := runObjects(t, opsCase(name, "celld", map[string]string{"poc.internal/made-by": "celld"}))
+			if err == nil || !strings.Contains(out, name) || !strings.Contains(out, "that the harness or a person wrote") {
+				t.Fatalf("err %v, output %q; want a failure that names %s", err, out, name)
+			}
+		})
+	}
 }
 
 // TestHarnessObjectsAcceptsKeysetState: celld writes ConfigMap cell-ops-system/keyset-state, with the marker label of celld. Another
@@ -247,7 +294,7 @@ func TestHarnessObjectsAcceptsKeysetState(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			out, err := runObjects(t, opsCase(tc.manager, tc.labels))
+			out, err := runObjects(t, opsCase("keyset-state", tc.manager, tc.labels))
 			if tc.want == "" {
 				if err != nil || out != "" {
 					t.Fatalf("the check fails on keyset-state of celld: %v\n%s", err, out)
@@ -292,5 +339,94 @@ func TestHarnessObjectsAcceptsMgmtKeysets(t *testing.T) {
 				t.Fatalf("err %v, output %q; want a failure that holds %q", err, out, tc.want)
 			}
 		})
+	}
+}
+
+// TestHarnessObjectsAcceptsDotInTheMapOfCelld: a "." key in f:data or in f:annotations only says that the map exists.
+func TestHarnessObjectsAcceptsDotInTheMapOfCelld(t *testing.T) {
+	t.Parallel()
+	p := trustPairs[0]
+	out, err := runObjects(t, trustCase(p.comp, p.ns, p.configMap, p.deployment, false,
+		[]writer{kubectlApply, celld(`{"f:data":{".":{},"f:bundle.crt":{}}}`)},
+		[]writer{kubectlApply, celld(`{"f:spec":{"f:template":{"f:metadata":{"f:annotations":{".":{},"f:cell.poc.internal/trust-bundle-sha256":{}}}}}}`)},
+		[]writer{kubectlApply}))
+	if err != nil || out != "" {
+		t.Fatalf("the check fails on a dot in the maps of celld: %v\n%s", err, out)
+	}
+}
+
+// TestHarnessObjectsRefusesCelldWithoutTheRole: dev-cp runs otel-uplink with a trust bundle ConfigMap but renders no Role
+// celld-trust-bundle, because no celld runs there. A write of celld to those objects fails.
+func TestHarnessObjectsRefusesCelldWithoutTheRole(t *testing.T) {
+	t.Parallel()
+	p := trustPairs[1]
+	c := trustCase(p.comp, p.ns, p.configMap, p.deployment, false,
+		[]writer{kubectlApply, celld(cmFields)}, []writer{kubectlApply, celld(depFields)}, []writer{kubectlApply})
+	c.role = false
+	out, err := runObjects(t, c)
+	for _, want := range []string{"ConfigMap/" + p.configMap + " has the field manager celld", "Deployment/" + p.deployment + " has the field manager celld"} {
+		if err == nil || !strings.Contains(out, want) {
+			t.Fatalf("err %v, output %q; want a failure that holds %q", err, out, want)
+		}
+	}
+}
+
+// restartCase is a trust bundle pair as applied with the writes of celld. The Deployment carries the restart annotation ann when it is
+// not empty, and the ConfigMap holds bundle unless missing is set.
+func restartCase(p struct{ comp, ns, configMap, deployment string }, ann, bundle string, missing bool) objectsCase {
+	c := trustCase(p.comp, p.ns, p.configMap, p.deployment, false,
+		[]writer{kubectlApply, celld(cmFields)}, []writer{kubectlApply, celld(depFields)}, []writer{kubectlApply})
+	label := map[string]string{"cell.poc.internal/harness": p.comp}
+	dep := objectJSON("Deployment", "other", label, kubectlApply)
+	extra := ""
+	if ann != "" {
+		extra = `"spec":{"template":{"metadata":{"annotations":{"cell.poc.internal/trust-bundle-sha256":"` + ann + `"}}}},`
+	}
+	c.files[p.ns+".Deployment.json"] = listJSON(objectJSONWith("Deployment", p.deployment, extra, label, kubectlApply, celld(depFields)), dep)
+	other := objectJSON("ConfigMap", "other-config", label, kubectlApply)
+	if missing {
+		c.bundle = []string{"ConfigMap/other-config", "Deployment/" + p.deployment, "Deployment/other"}
+		c.files[p.ns+".ConfigMap.json"] = listJSON(other)
+	} else {
+		data := `"data":{"bundle.crt":` + strconv.Quote(bundle) + `},`
+		c.files[p.ns+".ConfigMap.json"] = listJSON(objectJSONWith("ConfigMap", p.configMap, data, label, kubectlApply, celld(cmFields)), other)
+	}
+	return c
+}
+
+func sumOf(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+
+// TestHarnessObjectsChecksTheRestartAnnotation: the restart annotation of celld is accepted only when it equals the SHA-256 of the
+// live bundle.crt of the paired ConfigMap, the bytes with the trailing line break. Any other value, or a missing ConfigMap, fails and names the pair.
+func TestHarnessObjectsChecksTheRestartAnnotation(t *testing.T) {
+	t.Parallel()
+	const bundle = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n"
+	for _, p := range trustPairs {
+		for _, tc := range []struct {
+			name, ann, bundle string
+			missing           bool
+			want              string
+		}{
+			{name: "the digest of the bundle", ann: sumOf(bundle), bundle: bundle},
+			{name: "no annotation", bundle: bundle},
+			{name: "the digest without the trailing line break", ann: sumOf(strings.TrimSuffix(bundle, "\n")), bundle: bundle, want: "Deployment/" + p.deployment + " in " + p.ns + " carries the restart annotation"},
+			{name: "a wrong digest", ann: strings.Repeat("0", 64), bundle: bundle, want: "Deployment/" + p.deployment + " in " + p.ns + " carries the restart annotation " + strings.Repeat("0", 64)},
+			{name: "the digest of another bundle", ann: sumOf(bundle), bundle: bundle + bundle, want: "ConfigMap/" + p.configMap},
+			{name: "a missing bundle", ann: sumOf(bundle), missing: true, want: "ConfigMap/" + p.configMap + " is missing"},
+		} {
+			t.Run(p.comp+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				out, err := runObjects(t, restartCase(p, tc.ann, tc.bundle, tc.missing))
+				if tc.want == "" {
+					if err != nil || out != "" {
+						t.Fatalf("the check fails: %v\n%s", err, out)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(out, tc.want) {
+					t.Fatalf("err %v, output %q; want a failure that holds %q", err, out, tc.want)
+				}
+			})
+		}
 	}
 }
