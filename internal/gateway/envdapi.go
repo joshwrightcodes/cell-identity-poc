@@ -89,6 +89,7 @@ func NewEnvdHandler(st *Store, keys []ed25519.PublicKey, envd spiffeid.ID, strea
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	st.SetPin(keys)
 	h := &envdHandler{st: st, keys: keys, envd: envd, streams: streams, lastRefusals: lastRefusals, log: log, mux: http.NewServeMux()}
 	for _, o := range opts {
 		o(h)
@@ -294,7 +295,8 @@ func refusalReason(err error) string {
 }
 
 // enqueue adds one envelope. An envelope that cannot be read, or that names no cell, is logged and
-// skipped. A done row that meets a re-signed envelope is an expected event after a key rotation.
+// skipped. A row swaps only to an envelope that verifies under the pinned spec key, as Store.Enqueue
+// describes. A done row that meets a re-signed envelope is an expected event after a key rotation.
 // Only a store failure is returned.
 func (h *envdHandler) enqueue(ctx context.Context, env json.RawMessage) error {
 	if len(env) > maxEnvelopeBytes {

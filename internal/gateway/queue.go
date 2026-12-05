@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -28,14 +29,20 @@ type Lease struct {
 }
 
 // Enqueue adds the envelope to the queue of cell. The ID and key epoch come from op.Peek, and the
-// peeked cell must equal cell. A known (cell, ID) adds nothing. An item that is not done and has a
-// lower stored key epoch takes the new bytes and keeps its lease and fence; other different bytes
-// give gwapi.ErrEnvelopeConflict. added is true only for a new row. The subscribers of cell get a
-// signal when the queue changes.
+// peeked cell must equal cell. A known (cell, ID) adds nothing. A new row takes any envelope that
+// op.Peek reads.
 //
-// A done row meets a re-signed envelope of a higher key epoch after a key rotation, when its result
-// has not yet reached the management plane. That gives ErrEnvelopeConflict for that operation. It
-// is an expected event of one operation and not a failed sync.
+// A row that is not done takes different bytes only when the new envelope verifies under the
+// pinned keys of the store, and either the stored envelope does not verify under them or the new
+// key epoch is higher. A key rotation re-signs at the same key epoch, so the first case replaces an
+// envelope of the previous key. The swap keeps the lease and the fence and sets the claim count to
+// 0. Every other case of different bytes gives gwapi.ErrEnvelopeConflict. Without pinned keys no
+// row swaps. added is true only for a new row. The subscribers of cell get a signal when the queue
+// changes.
+//
+// A done row never takes a new envelope. It meets a re-signed envelope after a key rotation when its
+// result has not yet reached the management plane. That gives ErrEnvelopeConflict for that
+// operation. It is an expected event of one operation and not a failed sync.
 func (s *Store) Enqueue(ctx context.Context, cell string, envelope []byte) (id string, added bool, err error) {
 	id, keyEpoch, err := peekFor(cell, envelope, true)
 	if err != nil {
@@ -44,7 +51,7 @@ func (s *Store) Enqueue(ctx context.Context, cell string, envelope []byte) (id s
 	var changed bool
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		var err error
-		added, changed, err = enqueue(tx, cell, id, keyEpoch, envelope)
+		added, changed, err = enqueue(tx, s.pinned(), cell, id, keyEpoch, envelope)
 		return err
 	})
 	if err == nil && changed {
@@ -66,7 +73,7 @@ func (s *Store) EnqueueReplay(ctx context.Context, cell string, envelope []byte)
 		if _, err := tx.Exec(`DELETE FROM queue WHERE cell = ? AND op_id = ?`, cell, id); err != nil {
 			return err
 		}
-		_, _, err := enqueue(tx, cell, id, keyEpoch, envelope)
+		_, _, err := enqueue(tx, s.pinned(), cell, id, keyEpoch, envelope)
 		return err
 	})
 	if err == nil {
@@ -86,7 +93,7 @@ func peekFor(cell string, envelope []byte, sameCell bool) (id string, keyEpoch u
 	return id, keyEpoch, nil
 }
 
-func enqueue(tx *sql.Tx, cell, id string, keyEpoch uint64, envelope []byte) (added, changed bool, err error) {
+func enqueue(tx *sql.Tx, pin []ed25519.PublicKey, cell, id string, keyEpoch uint64, envelope []byte) (added, changed bool, err error) {
 	var stored []byte
 	var storedEpoch uint64
 	var done bool
@@ -100,11 +107,21 @@ func enqueue(tx *sql.Tx, cell, id string, keyEpoch uint64, envelope []byte) (add
 		return false, false, err
 	case bytes.Equal(stored, envelope):
 		return false, false, nil
-	case !done && storedEpoch < keyEpoch:
-		_, err = tx.Exec(`UPDATE queue SET envelope = ?, key_epoch = ? WHERE cell = ? AND op_id = ?`, envelope, keyEpoch, cell, id)
-		return false, err == nil, err
+	case done, !verifies(envelope, pin):
+		return false, false, gwapi.ErrEnvelopeConflict
+	case verifies(stored, pin) && keyEpoch <= storedEpoch:
+		return false, false, gwapi.ErrEnvelopeConflict
 	}
-	return false, false, gwapi.ErrEnvelopeConflict
+	_, err = tx.Exec(`UPDATE queue SET envelope = ?, key_epoch = ?, claims = 0 WHERE cell = ? AND op_id = ?`, envelope, keyEpoch, cell, id)
+	return false, err == nil, err
+}
+
+func verifies(envelope []byte, pin []ed25519.PublicKey) bool {
+	if len(pin) == 0 {
+		return false
+	}
+	_, _, err := op.Verify(envelope, pin)
+	return err == nil
 }
 
 // Claim leases the oldest item of cell that is queued or whose lease has expired, for 60 s, under

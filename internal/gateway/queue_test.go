@@ -559,9 +559,9 @@ func TestClaimReadsEpochInTransaction(t *testing.T) {
 	}
 }
 
-// A key rotation re-signs an open op under a key that the cell does not pin yet. The cell refuses it
-// with an empty OpID. After the cell trusts the new key, the gateway delivers the re-signed op
-// again, and the cell verifies it and ends it.
+// A key rotation re-signs an open op at the same key epoch under a key that the cell does not pin
+// yet. The cell refuses it with an empty OpID. After the cell trusts the new key, the gateway
+// delivers the re-signed op again, and the cell verifies it and ends it.
 func TestRotationKeepsResignedOp(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
@@ -575,11 +575,11 @@ func TestRotationKeepsResignedOp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o.KeyEpoch = 2
 	newEnv, err := op.Sign(o, newPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.s.SetPin([]ed25519.PublicKey{newPub})
 	if _, _, err := f.s.Enqueue(ctx, cell1, newEnv); err != nil {
 		t.Fatal(err)
 	}
@@ -686,5 +686,160 @@ func TestForgedHoldRowThatVerifiesOnHoldTwoApplies(t *testing.T) {
 	}
 	if d, _ := f.s.Depth(ctx, cell1); d != 0 {
 		t.Fatal("the applied row is still open")
+	}
+}
+
+type rotFixture struct {
+	*fixture
+	newPriv ed25519.PrivateKey
+	newPub  ed25519.PublicKey
+}
+
+func newRotFixture(t *testing.T) *rotFixture {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &rotFixture{fixture: newFixture(t), newPriv: priv, newPub: pub}
+}
+
+// signAs signs the operation of envelope again under key at keyEpoch.
+func (f *rotFixture) signAs(envelope []byte, key ed25519.PrivateKey, pub ed25519.PublicKey, keyEpoch uint64) []byte {
+	f.t.Helper()
+	o, _, err := op.Verify(envelope, []ed25519.PublicKey{f.pub, pub})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	o.KeyEpoch = keyEpoch
+	out, err := op.Sign(o, key)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return out
+}
+
+func (f *rotFixture) row(cell, id string) QueueEntry {
+	f.t.Helper()
+	rows, err := f.s.QueueEntries(context.Background(), cell)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.OpID == id {
+			return r
+		}
+	}
+	f.t.Fatalf("no row %s", id)
+	return QueueEntry{}
+}
+
+func TestEnqueueSameEpochSwapsOldKeyToPinned(t *testing.T) {
+	f := newRotFixture(t)
+	ctx := context.Background()
+	oldEnv := f.opEnv(opID(1), cell1, 1)
+	if _, added, err := f.s.Enqueue(ctx, cell1, oldEnv); err != nil || !added {
+		t.Fatal(added, err)
+	}
+	l, _ := f.s.Claim(ctx, cell1, "pod")
+	newEnv := f.signAs(oldEnv, f.newPriv, f.newPub, 1)
+	if _, _, err := f.s.Enqueue(ctx, cell1, newEnv); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("new key before the pin moves: %v", err)
+	}
+	f.s.SetPin([]ed25519.PublicKey{f.newPub})
+	if _, added, err := f.s.Enqueue(ctx, cell1, newEnv); err != nil || added {
+		t.Fatalf("swap: added %v, %v", added, err)
+	}
+	r := f.row(cell1, opID(1))
+	if r.EnvelopeSHA256 != op.EnvelopeSHA256(newEnv) || r.Claims != 0 || r.State != StateLeased || r.Fence != l.Fence {
+		t.Fatalf("row after swap %+v: want the new digest, 0 claims, the lease and the fence", r)
+	}
+	if _, _, err := f.s.Enqueue(ctx, cell1, oldEnv); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("swap back to the old key: %v", err)
+	}
+	if got := f.row(cell1, opID(1)).EnvelopeSHA256; got != op.EnvelopeSHA256(newEnv) {
+		t.Fatalf("digest %s after a refused swap back", got)
+	}
+}
+
+func TestEnqueueRefusesUnverifiedEnvelopeAtHigherEpoch(t *testing.T) {
+	f := newRotFixture(t)
+	ctx := context.Background()
+	genuine := f.opEnv(opID(1), cell1, 1)
+	if _, _, err := f.s.Enqueue(ctx, cell1, genuine); err != nil {
+		t.Fatal(err)
+	}
+	forged := f.signAs(genuine, f.newPriv, f.newPub, 2)
+	if _, _, err := f.s.Enqueue(ctx, cell1, forged); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("forged envelope at a higher epoch: %v", err)
+	}
+	if got := f.row(cell1, opID(1)); got.EnvelopeSHA256 != op.EnvelopeSHA256(genuine) || got.KeyEpoch != 1 {
+		t.Fatalf("row %+v: the forged envelope replaced the genuine one", got)
+	}
+}
+
+func TestEnqueueOlderPinnedEnvelopeLoses(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	e1 := f.opEnv(opID(1), cell1, 1)
+	e2 := f.opEnv(opID(1), cell1, 2)
+	f.s.Enqueue(ctx, cell1, e1)
+	if _, _, err := f.s.Enqueue(ctx, cell1, e2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.Enqueue(ctx, cell1, e1); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("older envelope of the pinned key: %v", err)
+	}
+	f.s.Enqueue(ctx, cell1, e2)
+	if _, _, err := f.s.Enqueue(ctx, cell1, f.opEnv(opID(1), cell1, 2)); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("same epoch, same key, other bytes: %v", err)
+	}
+}
+
+func TestEnqueueDoneRowStaysDone(t *testing.T) {
+	f := newRotFixture(t)
+	ctx := context.Background()
+	oldEnv := f.opEnv(opID(1), cell1, 1)
+	f.s.Enqueue(ctx, cell1, oldEnv)
+	l, _ := f.s.Claim(ctx, cell1, "pod")
+	if _, err := f.s.CompleteWithItem(ctx, cell1, l.ID, resultItem(cell1, l.OpID), l.Fence); err != nil {
+		t.Fatal(err)
+	}
+	f.s.SetPin([]ed25519.PublicKey{f.newPub})
+	if _, _, err := f.s.Enqueue(ctx, cell1, f.signAs(oldEnv, f.newPriv, f.newPub, 1)); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("same epoch: %v", err)
+	}
+	if _, _, err := f.s.Enqueue(ctx, cell1, f.signAs(oldEnv, f.newPriv, f.newPub, 2)); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("higher epoch: %v", err)
+	}
+	if got := f.row(cell1, opID(1)).State; got != StateDone {
+		t.Fatalf("state %s, want done", got)
+	}
+}
+
+func TestEnqueueGenuineEnvelopeReplacesPlantedRow(t *testing.T) {
+	f := newRotFixture(t)
+	ctx := context.Background()
+	genuine := f.opEnv(opID(1), cell1, 1)
+	planted := f.signAs(genuine, f.newPriv, f.newPub, 1)
+	if _, err := f.s.EnqueueReplay(ctx, cell1, planted); err != nil {
+		t.Fatal(err)
+	}
+	if _, added, err := f.s.Enqueue(ctx, cell1, genuine); err != nil || added {
+		t.Fatalf("genuine envelope: added %v, %v", added, err)
+	}
+	if got := f.row(cell1, opID(1)).EnvelopeSHA256; got != op.EnvelopeSHA256(genuine) {
+		t.Fatalf("digest %s: the planted row stayed", got)
+	}
+}
+
+func TestEnqueueWithoutPinSwapsNothing(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	e1 := f.opEnv(opID(1), cell1, 1)
+	f.s.Enqueue(ctx, cell1, e1)
+	f.s.SetPin(nil)
+	if _, _, err := f.s.Enqueue(ctx, cell1, f.opEnv(opID(1), cell1, 2)); !errors.Is(err, gwapi.ErrEnvelopeConflict) {
+		t.Fatalf("no pin: %v", err)
 	}
 }

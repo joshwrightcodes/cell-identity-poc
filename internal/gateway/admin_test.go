@@ -60,8 +60,11 @@ func TestAdminQueueShowsState(t *testing.T) {
 	if c.State != StateQueued || c.Claims != 0 || c.Holder != "" || c.OpID != opID(3) || !c.LeaseUntil.IsZero() {
 		t.Fatalf("queued row %+v", c)
 	}
-	if strings.Contains(string(body), "envelope") {
+	if strings.Contains(string(body), `"envelope"`) {
 		t.Fatal("the listing carries an envelope")
+	}
+	if a.EnvelopeSHA256 == "" || len(a.EnvelopeSHA256) != 64 {
+		t.Fatalf("the listing has no envelope digest: %+v", a)
 	}
 	for _, q := range []string{"/queue", "/queue?cell=", "/queue?cell=a&cell=b", "/queue?cell=Bad_Name"} {
 		if code, _ := adminDo(t, h, http.MethodGet, q, nil); code != http.StatusBadRequest {

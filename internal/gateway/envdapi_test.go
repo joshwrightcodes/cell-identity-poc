@@ -3,6 +3,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/gwapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/proof"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool/kubetoken"
@@ -179,6 +182,32 @@ func TestSyncEnqueuesAndReturnsItems(t *testing.T) {
 	code, body = f.post(t, gwapi.SyncPath, bad)
 	if resp = decodeSync(t, code, body); resp.Status.Queued[cell1] != 3 {
 		t.Fatalf("queued %+v", resp.Status.Queued)
+	}
+}
+
+// A sync swaps a planted row of an unpinned key to the genuine envelope of the same operation.
+func TestSyncSwapsRowToPinnedKeyEnvelope(t *testing.T) {
+	e := newGwEnv(t)
+	f := newEnvdFixture(t, e, envdSetup{})
+	ctx := context.Background()
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	genuine := e.opEnvelope(1, cell1)
+	o, _, err := op.Verify(genuine, e.g.keys())
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted, err := op.Sign(o, otherPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.EnqueueReplay(ctx, cell1, planted); err != nil {
+		t.Fatal(err)
+	}
+	code, body := f.post(t, gwapi.SyncPath, e.syncRequest([][]byte{genuine}, nil))
+	decodeSync(t, code, body)
+	rows, err := e.st.QueueEntries(ctx, cell1)
+	if err != nil || len(rows) != 1 || rows[0].EnvelopeSHA256 != op.EnvelopeSHA256(genuine) {
+		t.Fatalf("rows %+v, %v: want the genuine envelope", rows, err)
 	}
 }
 

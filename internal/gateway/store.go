@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -74,7 +75,21 @@ type Store struct {
 	frameMu      sync.Mutex
 	frameRefused map[string]mgmtapi.FrameRefusal
 
+	// pin holds the spec keys that decide which envelope a queue row may swap to.
+	pin atomic.Pointer[[]ed25519.PublicKey]
+
 	maxItems, maxBytes, perCell, perCellBytes, maxBinds int
+}
+
+// SetPin sets the keys that an envelope must verify under to replace a stored one. NewEnvdHandler
+// sets it to the pinned spec keys.
+func (s *Store) SetPin(keys []ed25519.PublicKey) { s.pin.Store(&keys) }
+
+func (s *Store) pinned() []ed25519.PublicKey {
+	if p := s.pin.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 const schema = `
