@@ -1547,6 +1547,34 @@ const stubCurrentKey = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
 
 func stubKey(c byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{c}, 32)) }
 
+// chained sets previousSHA256 of each link to the SHA-256 of the payload before it.
+func chained(t *testing.T, links ...json.RawMessage) []json.RawMessage {
+	t.Helper()
+	var out []json.RawMessage
+	prev := ""
+	for _, l := range links {
+		var env map[string]any
+		if err := json.Unmarshal(l, &env); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := base64.StdEncoding.DecodeString(env["payload"].(string))
+		var p map[string]any
+		if err := json.Unmarshal(body, &p); err != nil {
+			t.Fatal(err)
+		}
+		if prev != "" {
+			p["previousSHA256"] = prev
+		}
+		body, _ = json.Marshal(p)
+		sum := sha256.Sum256(body)
+		prev = hex.EncodeToString(sum[:])
+		env["payload"] = base64.StdEncoding.EncodeToString(body)
+		b, _ := json.Marshal(env)
+		out = append(out, b)
+	}
+	return out
+}
+
 // chainLink makes one link of build/keysets/mgmt-keys.chain.json: a payload with the keys and the version, and signatures with the given keyids.
 func chainLink(t *testing.T, counter int, keyids []string, keys ...string) json.RawMessage {
 	t.Helper()
@@ -1578,7 +1606,7 @@ func TestBundleVerifyKeys(t *testing.T) {
 	planner := []string{"mgmtd", "approver-a", "approver-b"}
 	quorum := []string{"recovery-1", "recovery-2", "recovery-3"}
 	plannedChain := func(t *testing.T) []json.RawMessage {
-		return []json.RawMessage{chainLink(t, 1, quorum, planned), chainLink(t, 2, planner, planned, held), chainLink(t, 3, planner, held)}
+		return chained(t, chainLink(t, 1, quorum, planned), chainLink(t, 2, planner, planned, held), chainLink(t, 3, planner, held))
 	}
 	heldView := func(t *testing.T, keys ...string) string {
 		l := chainLink(t, 9, planner, keys...)
@@ -1600,13 +1628,23 @@ func TestBundleVerifyKeys(t *testing.T) {
 		{name: "planned_retired_key", only: planned, chain: plannedChain, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
 		{name: "quorum_removed_key_refused", only: removed, want: "signed only by the key",
 			chain: func(t *testing.T) []json.RawMessage {
-				return []json.RawMessage{chainLink(t, 1, quorum, removed, held), chainLink(t, 2, quorum, held)}
+				return chained(t, chainLink(t, 1, quorum, removed, held), chainLink(t, 2, quorum, held))
 			}, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
 		{name: "removed_after_planned_retire_refused", only: removed, want: "signed only by the key",
 			chain: func(t *testing.T) []json.RawMessage {
-				return []json.RawMessage{chainLink(t, 1, quorum, removed), chainLink(t, 2, planner, removed, held), chainLink(t, 3, planner, held),
-					chainLink(t, 4, planner, held, removed), chainLink(t, 5, quorum, other)}
+				return chained(t, chainLink(t, 1, quorum, removed), chainLink(t, 2, planner, removed, held), chainLink(t, 3, planner, held),
+					chainLink(t, 4, planner, held, removed), chainLink(t, 5, quorum, other))
 			}, view: func(t *testing.T) string { return heldView(t, other) }, keyss: true},
+		{name: "removed_across_a_gap_refused", only: removed, want: "signed only by the key",
+			chain: func(t *testing.T) []json.RawMessage {
+				full := chained(t, chainLink(t, 1, quorum, removed), chainLink(t, 2, quorum, planned), chainLink(t, 3, planner, planned, held), chainLink(t, 4, planner, held))
+				return []json.RawMessage{full[0], full[3]}
+			}, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
+		{name: "removed_before_the_trim_refused", only: removed, want: "signed only by the key",
+			chain: func(t *testing.T) []json.RawMessage {
+				full := chained(t, chainLink(t, 1, quorum, removed), chainLink(t, 2, quorum, planned), chainLink(t, 3, planner, planned, held), chainLink(t, 4, planner, held))
+				return []json.RawMessage{full[0], full[2], full[3]}
+			}, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
 		{name: "no_chain_current_and_held_only", only: planned, want: "does not verify the root", view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
 		{name: "an_unknown_key_fails", only: other, want: "does not verify the root", chain: plannedChain, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
 	} {

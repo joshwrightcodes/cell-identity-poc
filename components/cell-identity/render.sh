@@ -102,7 +102,7 @@ for class in recovery mgmt-keys env-roots; do
   mgmt_keyset_pin "$class" "$POC_ENV" || exit 1
   if [[ -n "$KEYSET_PIN" ]]; then
     pin_data="$(jq -c --arg k "$class.json" --arg v "$KEYSET_PIN" '. + {($k): $v}' <<<"$pin_data")"
-    keyset_chain_record "$class" "$KEYSET_PIN" 2>/dev/null || printf 'cell-identity render: the %s pin does not chain from build/keysets/%s.chain.json, so the file does not record it\n' "$class" "$class" >&2
+    keyset_chain_record "$class" "$KEYSET_PIN" || printf 'cell-identity render: build/keysets/%s.chain.json could not record the %s pin\n' "$class" "$class" >&2
   elif [[ -n "$KEYSET_SKIP" ]]; then
     printf 'cell-identity render: %s, so celld gets no %s pin. The owner creates the recovery keys with: mise run recovery:create-key\n' "$KEYSET_SKIP" "$class" >&2
   else

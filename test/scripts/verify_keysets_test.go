@@ -2,7 +2,9 @@ package scripts
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"os"
@@ -306,8 +308,22 @@ func TestVerifyKeysetsPin(t *testing.T) {
 			want: []string{"celld-0 carries the key set checksum s1", "keysets-pin has s2", "reads only at start"}},
 	})
 
-	roots := func(counter int, env string) string {
-		return keysetEnvelopeAt(t, "env-roots", env, 1, counter, "x509", "AAAA", "BBBB")
+	// roots makes the env-roots set of a counter. Each set names the SHA-256 of the payload of the set before it, so the sets of counters 1, 2, 3 are
+	// real links, and a pin at counter 1 joins the held set at counter 3 only through them.
+	var roots func(counter int, env string) string
+	roots = func(counter int, env string) string {
+		p := map[string]any{"class": "env-roots", "env": env, "version": map[string]int{"epoch": 1, "counter": counter},
+			"keys": []map[string]string{{"id": "a", "kind": "x509", "data": "AAAA"}, {"id": "b", "kind": "x509", "data": "BBBB"}}}
+		if counter > 1 {
+			var before struct{ Payload string }
+			_ = json.Unmarshal([]byte(roots(counter-1, env)), &before)
+			raw, _ := base64.StdEncoding.DecodeString(before.Payload)
+			sum := sha256.Sum256(raw)
+			p["previousSHA256"] = hex.EncodeToString(sum[:])
+		}
+		body, _ := json.Marshal(p)
+		out, _ := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(body), "signatures": []any{}})
+		return string(out)
 	}
 	const chainFile = "build/keysets/env-roots.chain.json"
 	chainOf := func(counters ...int) string {
@@ -333,7 +349,7 @@ func TestVerifyKeysetsPin(t *testing.T) {
 	heldAt := func(counter int) map[string]string { return map[string]string{"env-roots": roots(counter, "dev")} }
 	r.rows(t, "check_keysets_pin", []keysetsRow{
 		{name: "a trailing pin with a held set and no chain file fails", files: row(heldAt(3), roots(1, "dev"), ""),
-			want: []string{"neither the held set nor the render", "build/keysets/env-roots.chain.json is absent", "mise run keysets -- show --write"}},
+			want: []string{"neither the held set nor the render", "build/keysets/env-roots.chain.json is absent", "Run: CELL=dev-cell-1 mise run cell:up"}},
 		{name: "a forged pin with other roots and no chain file fails", files: row(heldAt(3), keysetEnvelopeAt(t, "env-roots", "dev", 1, 1, "x509", "AAAA", "ZZZZ"), ""),
 			want: []string{"neither the held set nor the render"}},
 		{name: "a pin at the held version with another payload and no chain file fails", files: row(heldAt(3), keysetEnvelopeAt(t, "env-roots", "dev", 1, 3, "x509", "AAAA", "ZZZZ"), ""),
@@ -348,8 +364,25 @@ func TestVerifyKeysetsPin(t *testing.T) {
 		}()},
 		{name: "a trailing pin that the chain holds passes", files: row(heldAt(3), roots(1, "dev"), chainOf(1, 2, 3))},
 		{name: "the pin equals the held set", files: row(heldAt(3), roots(3, "dev"), chainOf(2, 3))},
+		{name: "a pin at a skipped version fails when no real link reaches it", files: row(heldAt(4), roots(2, "dev"), func() string {
+			var links []json.RawMessage
+			for _, c := range []int{1, 2, 4} {
+				links = append(links, json.RawMessage(roots(c, "dev")))
+			}
+			out, _ := json.Marshal(links)
+			return string(out)
+		}()), want: []string{"joins to the held set", "Run: CELL=dev-cell-1 mise run cell:up"}},
+		{name: "a missed append: a pin at the version before the held one passes through the real link", files: row(heldAt(4), roots(3, "dev"), chainOf(1, 2, 3, 4))},
+		{name: "a pin on the chain behind a break fails", files: row(heldAt(4), roots(1, "dev"), func() string {
+			var links []json.RawMessage
+			for _, c := range []int{1, 3, 4} {
+				links = append(links, json.RawMessage(roots(c, "dev")))
+			}
+			out, _ := json.Marshal(links)
+			return string(out)
+		}()), want: []string{"joins to the held set"}},
 		{name: "a pin outside the chain cache fails", files: row(heldAt(3), roots(1, "dev"), chainOf(2, 3)),
-			want: []string{"keysets-pin of dev-cell-1 holds a env-roots set that is no link of build/keysets/env-roots.chain.json"}},
+			want: []string{"no link of build/keysets/env-roots.chain.json joins to the held set", "Run: CELL=dev-cell-1 mise run cell:up"}},
 		{name: "a pin above the held version fails", files: row(heldAt(2), roots(3, "dev"), ""),
 			want: []string{"holds the env-roots set above the held version", "celld refused the pin or has not read it"}},
 		{name: "a pin of another env fails", files: row(heldAt(3), roots(1, "prod"), ""),

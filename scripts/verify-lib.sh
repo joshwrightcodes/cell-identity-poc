@@ -514,13 +514,24 @@ keyset_pin_trails() {
     echo "keysets-pin of $CELL_NAME holds a $class set at the held version with another payload than the held set, so celld refuses the pin"
     return 1
   fi
+  if [[ "$payload" == "$held_payload" || "$pin" == "$render" ]]; then return 0; fi
   if [[ -s "$chain" ]]; then
-    jq -e --arg p "$payload" --arg h "$held_payload" 'any(.[]?; .payload == $p) or $p == $h' "$chain" >/dev/null 2>&1 \
-      || { echo "keysets-pin of $CELL_NAME holds a $class set that is no link of build/keysets/$class.chain.json"; return 1; }
-  elif [[ "$payload" != "$held_payload" && "$pin" != "$render" ]]; then
-    echo "keysets-pin of $CELL_NAME holds a $class set that is neither the held set nor the render, and build/keysets/$class.chain.json is absent, so the lineage is unknown. Run: mise run keysets -- show --write"
-    return 1
+    keyset_pin_reachable "$chain" "$held" "$payload" && return 0
+    echo "keysets-pin of $CELL_NAME holds a $class set that no link of build/keysets/$class.chain.json joins to the held set"
+  else
+    echo "keysets-pin of $CELL_NAME holds a $class set that is neither the held set nor the render, and build/keysets/$class.chain.json is absent, so the lineage is unknown"
   fi
+  return 1
+}
+
+# keyset_pin_reachable <chain file> <held envelope> <pin payload> succeeds when the payload is an entry that real links join to the held set: the
+# walk starts at the held set and goes back one entry at a time, and an entry joins the walk to the one before only when previousSHA256 names it.
+# The oldest entry of a run of links counts, and a break ends the walk.
+keyset_pin_reachable() {
+  local with
+  with="$(jq -c --argjson h "$2" 'if (.[-1].payload // "") == $h.payload then . else . + [$h] end' "$1" 2>/dev/null | keyset_chain_annotate)" || return 1
+  printf '%s' "$with" | jq -e --arg p "$3" '. as $c | [range(length - 1; -1; -1)] as $idx
+    | (reduce $idx[] as $i ({go: true, ok: false}; if .go then .ok = (.ok or $c[$i].payload == $p) | .go = $c[$i].linked else . end)) | .ok' >/dev/null 2>&1
 }
 
 # check_keysets_pin succeeds when ConfigMap cell-identity-system/keysets-pin holds, for each class, a pin that celld takes, and when each running

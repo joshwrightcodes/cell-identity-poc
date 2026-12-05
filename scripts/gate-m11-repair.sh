@@ -25,7 +25,7 @@
 #      marker with a pending set and no staged key, or an emergency marker with a planned stage, is an owner action: the script names the command, keeps the marker and ends
 #      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync. After each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
 #      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. It removes the marker only when all three equal the key.
-#      After an emergency rotation that finished (the planes hold the key), it publishes each live cell again with mise run bundle -- publish --target <cell> --wait as POC_APPROVER,
+#      After an emergency rotation that finished (the planes hold the key), it runs mise run bundle -- verify --target <cell> for each live cell and publishes again, with mise run bundle -- publish --target <cell> --wait as POC_APPROVER, each cell that fails,
 #      because the removed key signed the roots of the cells and bundle -- verify refuses such a root. A cell in an island, and a publish that fails, go to the left items and keep the marker.
 #      The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
@@ -389,6 +389,10 @@ if [[ -e "$mgmtkey_marker" ]]; then
         if grep -qx -- "$c" <<<"$islands"; then
           mgmtkey_left=1
           left+=("$c is in an island, and its root stays signed by the removed key. After it reconnects, run: mise run bundle -- publish --target $c --wait")
+          continue
+        fi
+        if mise run bundle -- verify --target "$c" >/dev/null 2>&1; then
+          log "the root of $c verifies, so the repair does not publish it again"
           continue
         fi
         require_approver

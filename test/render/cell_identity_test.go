@@ -1649,8 +1649,19 @@ func TestKeysetsPin(t *testing.T) {
 		gap, _ := json.Marshal(set)
 		gapEnv, _ := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(gap), "signatures": []any{}})
 		dir, file = chainOf(t, other)
-		if r := renderCellIdentity(t, keysetsData(t, map[string]string{"mgmt-keys": string(gapEnv)}), "POC_BUILD_ROOT="+dir); r.err != nil || len(payloads(t, file)) != 1 {
-			t.Errorf("a pin that does not chain was recorded: err %v, %d links", r.err, len(payloads(t, file)))
+		if r := renderCellIdentity(t, keysetsData(t, map[string]string{"mgmt-keys": string(gapEnv)}), "POC_BUILD_ROOT="+dir); r.err != nil || len(payloads(t, file)) != 2 {
+			t.Errorf("a pin that does not chain: err %v, %d links, want it recorded as a break", r.err, len(payloads(t, file)))
+		} else if !strings.Contains(r.stderr, "records a break") {
+			t.Errorf("no warning about the break:\n%s", r.stderr)
+		}
+		gapBody := gap
+		gapSum := sha256.Sum256(gapBody)
+		set["version"] = map[string]uint64{"epoch": 1, "counter": 5}
+		set["previousSHA256"] = hex.EncodeToString(gapSum[:])
+		after, _ := json.Marshal(set)
+		afterEnv, _ := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(after), "signatures": []any{}})
+		if r := renderCellIdentity(t, keysetsData(t, map[string]string{"mgmt-keys": string(afterEnv)}), "POC_BUILD_ROOT="+dir); r.err != nil || strings.Contains(r.stderr, "records a break") || len(payloads(t, file)) != 3 {
+			t.Errorf("a set that chains from the recorded break: err %v, %d links, stderr %s; want a third link and no warning", r.err, len(payloads(t, file)), r.stderr)
 		}
 	})
 

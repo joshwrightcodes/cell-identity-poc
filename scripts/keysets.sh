@@ -270,6 +270,7 @@ cmd_mgmt_key() {
         || fail "mgmtd refused the signature of recovery-$signer. A pending mgmt-keys set can stay. Look at: mise run keysets -- show"
     done
     keysets_view || fail "mgmtd did not answer after the signatures. Look at: mise run keysets -- show"
+    cache_adopted_view mgmt-keys
     if mgmt_key_in "$mgmt_pub"; then
       cache_put mgmt-keys "$(printf '%s' "$VIEW" | jq -c '.classes["mgmt-keys"].envelope')" || fail "mgmtd holds the key, but build/keysets could not be written"
       jq -nc --argjson v "$(printf '%s' "$VIEW" | jq -c '.classes["mgmt-keys"].version')" '{included: true, changed: true, version: $v}'
