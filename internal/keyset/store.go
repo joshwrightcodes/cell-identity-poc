@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -65,6 +66,8 @@ type Store struct {
 	mu     sync.Mutex
 	loaded bool
 	sets   map[string]*Held
+	// mgmtKeys is the key list of the held mgmt-keys set, which a reader takes with no lock.
+	mgmtKeys atomic.Pointer[[]ed25519.PublicKey]
 	// floor is the highest epoch that a statement proved. statement is the envelope of that
 	// statement, or nil while the held recovery set does not verify it.
 	floor     uint64
@@ -102,10 +105,29 @@ func statementHolds(statement []byte, env string, recovery Held, floor uint64) b
 
 // settle drops a statement that the held recovery set no longer verifies. The floor stays.
 func (s *Store) settle() {
+	s.publishMgmtKeys()
 	rec := s.sets[ClassRecovery]
 	if len(s.statement) > 0 && (rec == nil || !statementHolds(s.statement, s.Env, *rec, s.floor)) {
 		s.statement = nil
 	}
+}
+
+// publishMgmtKeys stores the keys of the held mgmt-keys set for HeldMgmtKeys.
+func (s *Store) publishMgmtKeys() {
+	var keys []ed25519.PublicKey
+	if h := s.sets[ClassMgmtKeys]; h != nil {
+		keys = MgmtKeys(*h)
+	}
+	s.mgmtKeys.Store(&keys)
+}
+
+// HeldMgmtKeys returns the keys of the held mgmt-keys set as of the last change in memory, or nil while the cell holds none. It takes no
+// lock, so the approver directory store can call it while this store calls the directory.
+func (s *Store) HeldMgmtKeys() []ed25519.PublicKey {
+	if k := s.mgmtKeys.Load(); k != nil {
+		return *k
+	}
+	return nil
 }
 
 func (s *Store) decodeStored(cm *corev1.ConfigMap) (map[string]*Held, epochDoc, error) {
@@ -488,6 +510,7 @@ func (s *Store) Pin(ctx context.Context, envelope []byte, env string, check func
 	}
 	h.Envelope = compact(h.Envelope)
 	s.sets[h.Set.Class] = &h
+	s.publishMgmtKeys()
 	return true, s.flush(ctx)
 }
 

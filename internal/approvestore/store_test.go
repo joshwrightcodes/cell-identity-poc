@@ -423,6 +423,32 @@ func TestStoreReadAdoptsOnlyAChainedDirectory(t *testing.T) {
 			t.Fatalf("log %s", logs.String())
 		}
 	})
+	// After a key rotation with no render, mgmtd signs a directory with the new key, and the pin still holds the old one.
+	t.Run("held keys check the stored directory", func(t *testing.T) {
+		stale := []ed25519.PublicKey{seedKey(7).Public().(ed25519.PublicKey)}
+		for name, tc := range map[string]struct {
+			held func() []ed25519.PublicKey
+			want uint64
+		}{
+			"held_keys_sign_it":     {func() []ed25519.PublicKey { return mgmtKeys }, 2},
+			"no_held_set":           {func() []ed25519.PublicKey { return nil }, 1},
+			"no_source":             {nil, 1},
+			"held_keys_do_not_sign": {func() []ed25519.PublicKey { return stale }, 1},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s, c := newStore()
+				s.Env, s.Keys, s.HeldKeys = "dev", stale, tc.held
+				if _, err := s.Pin(t.Context(), g, "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
+					t.Fatal(err)
+				}
+				putDirectory(t, c, next(t, g))
+				h, err := s.Held(t.Context())
+				if err != nil || h == nil || h.Directory.Version.Counter != tc.want {
+					t.Fatalf("held %+v, %v, want counter %d", h, err, tc.want)
+				}
+			})
+		}
+	})
 	t.Run("cold start in another env", func(t *testing.T) {
 		s, c := newStore()
 		s.Env, s.Keys = "dev", mgmtKeys

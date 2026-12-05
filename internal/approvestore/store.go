@@ -51,11 +51,14 @@ var ErrState = errors.New("decode the approval state")
 type Store struct {
 	Client          kubernetes.Interface
 	Namespace, Name string
-	// Env and Keys are the env of the cell and the public keys of mgmtd. A directory that a read
-	// finds above the held one replaces it only when it chains from the held directory under these
-	// checks, which are the checks of Adopt.
-	Env  string
-	Keys []ed25519.PublicKey
+	// Env and Keys are the env of the cell and the public keys of mgmtd from the pin. HeldKeys, when
+	// set, returns the keys of the held mgmt-keys set, and they replace Keys while the cell holds
+	// such a set. A directory that a read finds above the held one replaces it only when it chains
+	// from the held directory under these checks, which are the checks of Adopt. HeldKeys must not
+	// take a lock that a caller of the store can hold.
+	Env      string
+	Keys     []ed25519.PublicKey
+	HeldKeys func() []ed25519.PublicKey
 	// Log receives approvers_store_foreign. Nil logs nothing.
 	Log *slog.Logger
 
@@ -116,7 +119,13 @@ func (s *Store) read(ctx context.Context) error {
 	case s.held == nil:
 		s.held = h
 	case h.Directory.Version.Compare(s.held.Directory.Version) > 0:
-		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, approve.Signers{MgmtKeys: s.Keys}); err == nil && changed {
+		keys := s.Keys
+		if s.HeldKeys != nil {
+			if held := s.HeldKeys(); len(held) > 0 {
+				keys = held
+			}
+		}
+		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, approve.Signers{MgmtKeys: keys}); err == nil && changed {
 			s.held = &next
 		} else if s.Log != nil {
 			// A higher stored directory that does not chain under the held rules is foreign. The next

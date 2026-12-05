@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -413,5 +414,39 @@ func TestStatementBelowHeldSetEpochRefused(t *testing.T) {
 	wantDetail(t, err, DetailLower)
 	if s2.StatementMissing() {
 		t.Fatal("a cell at epoch 0 holds no statement and misses none")
+	}
+}
+
+// HeldMgmtKeys follows the held mgmt-keys set with no lock: empty with no set, the new keys after a change, and the keys of a reload.
+func TestHeldMgmtKeysFollowsTheHeldSet(t *testing.T) {
+	s, c, f := seeded(t)
+	if _, err := s.Set(t.Context(), ClassMgmtKeys); err != nil {
+		t.Fatal(err)
+	}
+	before := s.HeldMgmtKeys()
+	if len(before) == 0 {
+		t.Fatal("no keys after the set was read")
+	}
+	next := f.nextMgmt(2)
+	if ok, err := s.Adopt(t.Context(), envelope(t, next, rec(0), rec(1), rec(2)), testEnv); !ok || err != nil {
+		t.Fatalf("adopt: %v, %v", ok, err)
+	}
+	h, err := s.Set(t.Context(), ClassMgmtKeys)
+	if err != nil || h == nil {
+		t.Fatalf("set: %+v, %v", h, err)
+	}
+	after := s.HeldMgmtKeys()
+	if !slices.EqualFunc(after, MgmtKeys(*h), func(a, b ed25519.PublicKey) bool { return a.Equal(b) }) {
+		t.Errorf("keys %d, want those of the held set %d", len(after), len(MgmtKeys(*h)))
+	}
+	again := &Store{Client: c, Namespace: testNS, Name: testName, Env: testEnv}
+	if got := again.HeldMgmtKeys(); got != nil {
+		t.Errorf("a store that read nothing holds keys %v", got)
+	}
+	if _, err := again.Set(t.Context(), ClassMgmtKeys); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.EqualFunc(again.HeldMgmtKeys(), after, func(a, b ed25519.PublicKey) bool { return a.Equal(b) }) {
+		t.Error("a reload holds other keys")
 	}
 }

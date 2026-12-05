@@ -453,6 +453,7 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		ks := &keyset.Store{Client: kube, Namespace: opts.keysetNS, Name: opts.keysetName, Env: opts.env, Log: tel.Log}
 		if store != nil {
 			ks.Directory = store
+			store.HeldKeys = ks.HeldMgmtKeys
 		}
 		execCfg.Keysets = ks
 		held := &executor.HeldKeys{Store: ks, Pin: keys}
