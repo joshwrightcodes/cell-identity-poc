@@ -524,7 +524,7 @@ func m11ResetRefused(t *testing.T, backup string) {
 		kept := marks["envd_epoch"].Reported == strconv.FormatUint(held.Signed.Epoch, 10)
 		return st.Behind && envdBehind != "" && fresh && kept, fmt.Sprintf("behind %v, envd mark %q, report at %s, refusal %s", st.Behind, envdBehind, st.LastReportAt.Format(time.RFC3339), refusalText(st.LastRefusal))
 	})
-	if sp, _, err := readLiveRecords(t); err != nil || sp.Revision != held.Signed {
+	if sp, _, err := readLiveRecordsUnder(t, oldKey); err != nil || sp.Revision != held.Signed {
 		t.Errorf("cell-records holds %v (%v), want it to stay at %v", sp.Revision, err, held.Signed)
 	}
 
