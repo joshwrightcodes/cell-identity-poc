@@ -75,7 +75,14 @@ check_apps_synced() {
   apps_json | jq -e --argjson n "$((${#COMPONENTS[@]} + 1))" '
     (.items | length) == $n and
     all(.items[]; .status.sync.status == "Synced" and .status.health.status == "Healthy")' >/dev/null \
-    || { k get applications -A; return 1; }
+    || {
+      local known
+      known="$(printf '%s\n' "${COMPONENTS[@]%%:*}" root | jq -Rn '[inputs]')"
+      apps_json | jq -r --argjson n "$((${#COMPONENTS[@]} + 1))" --argjson known "$known" '
+        "\(.items | length) Applications, want \($n). Not a component: \([.items[].metadata.name | select(. as $a | $known | index($a) | not)] | join(", ") | if . == "" then "none" else . end)"'
+      k get applications -A
+      return 1
+    }
 }
 
 check_argocd_local_only() {

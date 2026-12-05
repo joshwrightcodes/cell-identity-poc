@@ -121,15 +121,18 @@ with_timeout() {
   return "$rc"
 }
 
-# applications <cluster> prints {total, bad} for the Applications of argocd.
+# applications <cluster> prints {total, bad} for the Applications of argocd. bad also names each Application that is no component of the cluster.
 applications() {
-  local out
+  local out comps=""
   if ! out="$(kubectl --context "kind-$1" -n argocd get applications -o json 2>&1)"; then
     jq -nc --arg error "$out" '{total: 0, bad: ["the Applications cannot be read: \($error)"]}'
     return
   fi
-  jq -c '{total: (.items | length), bad: [.items[] | select(.status.sync.status != "Synced" or .status.health.status != "Healthy")
-    | "\(.metadata.name): \(.status.sync.status // "no sync status") and \(.status.health.status // "no health status")"]}' <<<"$out"
+  comps="$(CELL="$1" bash -c 'source "$1/scripts/lib.sh" && printf "%s\n" ${COMPONENTS[@]+"${COMPONENTS[@]}"}' _ "$ROOT" 2>/dev/null | sed 's/:.*//')" || comps=""
+  jq -c --arg comps "$comps" '($comps | split("\n") | map(select(. != ""))) as $known
+    | {total: (.items | length), bad: ([.items[] | select(.status.sync.status != "Synced" or .status.health.status != "Healthy")
+    | "\(.metadata.name): \(.status.sync.status // "no sync status") and \(.status.health.status // "no health status")"]
+    + (if ($known | length) == 0 then [] else [.items[] | .metadata.name | . as $n | select($n != "root" and ($known | index($n) | not)) | "\($n): not a component of the cluster"] end))}' <<<"$out"
 }
 
 # run_verify <cluster> prints {ok, failed}, from the FAIL lines of cell:verify. When the task prints no FAIL line

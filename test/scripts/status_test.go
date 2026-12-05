@@ -218,7 +218,9 @@ case "$args" in
     s=Synced; h=Healthy
     [[ "$ctx" == "kind-${STUB_APP_BAD:-none}" ]] && s=OutOfSync
     [[ "$ctx" == "kind-${STUB_APP_PROGRESSING:-none}" ]] && h=Progressing
-    echo '{"items":[{"metadata":{"name":"root"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}},{"metadata":{"name":"istiod"},"status":{"sync":{"status":"'$s'"},"health":{"status":"'$h'"}}}]}' ;;
+    extra=""
+    [[ "$ctx" == "kind-${STUB_APP_EXTRA:-none}" ]] && extra=',{"metadata":{"name":"apps-sample"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}}'
+    echo '{"items":[{"metadata":{"name":"root"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}},{"metadata":{"name":"istiod"},"status":{"sync":{"status":"'$s'"},"health":{"status":"'$h'"}}}'"$extra"']}' ;;
   *" get networkpolicy -A -o json "*)
     [[ -z "${STUB_NETPOL_FAIL:-}" ]] || { echo "connection refused" >&2; exit 1; }
     var="STUB_NETPOL_${ctx#kind-}"; var="${var//-/_}"
@@ -542,6 +544,8 @@ func TestStatusReportsEachBadValue(t *testing.T) {
 			func(m map[string]any) any { return m["applications"] }, `istiod: OutOfSync and Healthy`, "Application istiod: OutOfSync"},
 		{"an Application that is not Healthy", []string{"STUB_APP_PROGRESSING=dev-cell-1"}, "dev-cell-1",
 			func(m map[string]any) any { return m["applications"] }, `istiod: Synced and Progressing`, "Application istiod: Synced and Progressing"},
+		{"an Application that is no component", []string{"STUB_APP_EXTRA=dev-cell-1"}, "dev-cell-1",
+			func(m map[string]any) any { return m["applications"] }, `apps-sample: not a component of the cluster`, "Application apps-sample: not a component of the cluster"},
 		{"a failing telemetry hop", []string{"STUB_UPLINK_BAD=dev-cp"}, "dev-cp",
 			func(m map[string]any) any { return m["telemetry"] }, `"ok":false`, "mise run obs:uplink-status dev-cp"},
 		{"an agent without a stream", []string{"STUB_PRINCIPAL=" + stubConnected + "\n" + `{"client":"dev-dev-cell-2","msg":"Closing EventStream"}`}, "management",
