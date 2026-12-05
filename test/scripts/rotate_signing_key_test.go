@@ -29,8 +29,15 @@ case "$task" in
     [[ "${1:-}" != stages ]] || true ;;
   gw)
     [[ -z "${STUB_GW_FAIL:-}" ]] || { echo '{"error":"gateway down"}'; exit 1; }
+    if [[ -e "$STUB_DIR/dev-cp-rendered" && -n "${STUB_GW_AFTER_RENDER:-}" ]]; then printf '%s\n' "$STUB_GW_AFTER_RENDER"; exit 0; fi
+    if [[ -e "$STUB_DIR/dev-cp-rendered" && -n "${STUB_GW_WARM:-}" ]]; then
+      n="$(cat "$STUB_DIR/gw-n" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$STUB_DIR/gw-n"
+      if ((n < STUB_GW_WARM)); then echo '{"streams":{}}'; exit 0; fi
+      echo '{"streams":{"dev-cell-1":1,"dev-cell-2":1}}'; exit 0
+    fi
     if [[ -n "${STUB_GW_STATUS:-}" ]]; then printf '%s\n' "$STUB_GW_STATUS"; else echo '{"streams":{"dev-cell-1":1}}'; fi ;;
   cell:up|cell:link|cell:verify)
+    [[ "${CELL:-} $task" != "dev-cp cell:up" || -n "${HARNESS_ONLY:-}" ]] || touch "$STUB_DIR/dev-cp-rendered"
     echo "$task CELL=${CELL:-} HARNESS_ONLY=${HARNESS_ONLY:-}" >>"$STUB_DIR/events" ;;
   *) echo "unexpected mise task: $task" >&2; exit 2 ;;
 esac
@@ -69,7 +76,7 @@ func (r *ksRig) eventLines() []string {
 
 func (r *ksRig) runRotate(env []string, args ...string) (stdout, stderr string, code int) {
 	r.t.Helper()
-	return r.run("mgmt-rotate-key.sh", append([]string{"MGMT_ROTATE_KEY_WAIT=10", "ROTATE_POLL=0.05"}, env...), args...)
+	return r.run("mgmt-rotate-key.sh", append([]string{"MGMT_ROTATE_KEY_WAIT=10", "ROTATE_POLL=0.05", "ISLAND_WAIT=1", "ISLAND_POLL=0.2"}, env...), args...)
 }
 
 func mgmtKeyDatas(h keyset.Held) []string {
@@ -192,7 +199,7 @@ func TestRotateSigningKeyPlanesRenderCells(t *testing.T) {
 	t.Run("an unreadable gateway fails the step", func(t *testing.T) {
 		t.Parallel()
 		r, errOut, code := run(t, []string{"STUB_GW_FAIL=1"})
-		if code == 0 || !strings.Contains(errOut, "CELL=dev-cell-1 HARNESS_ONLY=cell-identity mise run cell:up") || len(r.cellEvents(0)) != 0 {
+		if code == 0 || !strings.Contains(errOut, "CELL=dev-cell-1 HARNESS_ONLY=cell-identity mise run cell:up") || !strings.Contains(errOut, "mise run mgmt -- rotate-signing-key --step planes") || len(r.cellEvents(0)) != 0 {
 			t.Errorf("exit %d, stderr %q, renders %v; want a failure with the commands and no cell render", code, errOut, r.cellEvents(0))
 		}
 	})

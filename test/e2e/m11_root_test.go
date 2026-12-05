@@ -306,6 +306,10 @@ func TestM11RootRotationIsland(t *testing.T) {
 	cut := cutLink(t, islandCell, spireCluster, "both", ttl+m11RootHold)
 	cutAt := time.Now()
 	t.Logf("%s is cut from %s after %s", islandCell, spireCluster, cutAt.Sub(started).Round(time.Second))
+	waitFor(t, "the gateway to hold no stream of "+islandCell, 3*time.Minute, func() (bool, string) {
+		s := gwStatus(t)
+		return s.Streams[islandCell] == 0, fmt.Sprintf("streams %v", s.Streams)
+	})
 
 	if out, err := m11Rotate(t, "switch", nil); err != nil {
 		t.Fatalf("%v\n%s", err, out)

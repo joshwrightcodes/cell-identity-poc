@@ -298,6 +298,7 @@ case "$1 $2 $3" in
   "run pki:rotate-root "*|"run pki:rotate-root") [[ ! -e "$d/rotate-wait" ]] || { echo '{"msg":"pki-rotate-root waits for acknowledgements","unacked":["dev-cell-2","dev-cell-3"]}'; exit 4; }
     [[ ! -e "$d/rotate-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; }
     [[ ! -e "$d/rotate-acks" ]] || { mkdir -p "$POC_BUILD_ROOT/pki"; echo "RETIRE_ACKED=1.3" >>"$POC_BUILD_ROOT/pki/root.env"; } ;;
+  "run gw --") cat "$d/gw-status" 2>/dev/null || echo '{"streams":{"dev-cell-1":1,"dev-cell-2":1}}' ;;
   "run mgmt --")
     case "$4 $5" in
       "keys held")
@@ -692,7 +693,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 		r.write("build/gate/m11-root", "mode=planned")
 		r.write("build/pki/root.env", "ROOT_SHA256=x\nSWITCHED_AT=1700000000\n")
 		r.state("rotate-acks", "1")
-		_, errOut, code := r.run("gate-m11-repair.sh", nil)
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{"ISLAND_WAIT=1", "ISLAND_POLL=0.2"})
 		calls := r.calls()
 		if code != 0 {
 			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, calls)
@@ -704,6 +705,22 @@ func TestGateM11RepairSteps(t *testing.T) {
 					t.Errorf("no render of %s in %s after the rotation (%d, rotation at %d):\n%s", comp, cell, i, at, calls)
 				}
 			}
+		}
+	})
+	t.Run("a retire that finished keeps the marker and prints the commands of a cell that is still an island", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-root", "mode=planned")
+		r.write("build/pki/root.env", "ROOT_SHA256=x\nSWITCHED_AT=1700000000\n")
+		r.state("rotate-acks", "1")
+		r.state("gw-status", `{"streams":{"dev-cell-1":1}}`)
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{"ISLAND_WAIT=1", "ISLAND_POLL=0.2"})
+		calls := r.calls()
+		if code != 1 || !r.exists("build/gate/m11-root") || !strings.Contains(errOut, "CELL=dev-cell-2 HARNESS_ONLY=cell-identity mise run cell:up") || strings.Contains(calls, "cell=dev-cell-2 overlay=unset link= only=") {
+			t.Errorf("exit %d, stderr %s, calls %s; want status 1, the marker kept, the commands of dev-cell-2 and no render of it", code, errOut, calls)
+		}
+		if callAt(calls, "mise run cell:up", "cell=dev-cell-1", "only=mesh-view") < 0 {
+			t.Errorf("dev-cell-1 was not rendered:\n%s", calls)
 		}
 	})
 	t.Run("a retire that waits for a cell renders no cell", func(t *testing.T) {

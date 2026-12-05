@@ -3,6 +3,7 @@ package scripts
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -335,6 +336,81 @@ func TestRotateRootRendersCells(t *testing.T) {
 		_, errOut, code := r.runRoot([]string{"STUB_CELL_RENDER_FAIL=1"}, "--step", "add")
 		if code != 1 || !strings.Contains(errOut, "HARNESS_ONLY=cell-identity mise run cell:up failed") {
 			t.Errorf("exit %d, stderr %q, want status 1", code, errOut)
+		}
+	})
+}
+
+// TestRotateRootRendersWaitForStreams: a cell that has no stream right after the render of dev-cp is not an island until ISLAND_WAIT passes, so
+// the cells that reconnect are rendered. When every live cell has no stream after the wait and not every cell was an island before, the step
+// fails and renders no cell. The resume of a retire renders the cells that have a stream after the wait, and the second exit 4 line lists the
+// commands again.
+func TestRotateRootRendersWaitForStreams(t *testing.T) {
+	t.Parallel()
+	t.Run("cells that reconnect within the wait are rendered", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK([]string{"STUB_GW_WARM=3", "ISLAND_WAIT=20"}, "--step", "add")
+		if got, want := r.cellRenders(), wantRenders("dev-cell-1", "dev-cell-2"); !slices.Equal(got, want) {
+			t.Errorf("renders %q, want %q", got, want)
+		}
+	})
+	t.Run("no stream after the wait fails when the cells were connected before", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		_, errOut, code := r.runRoot([]string{`STUB_GW_AFTER_RENDER={"streams":{}}`}, "--step", "add")
+		if code != 1 || len(r.cellRenders()) != 0 || !strings.Contains(errOut, "no live cell holds a stream") || !strings.Contains(errOut, "CELL=dev-cell-1 HARNESS_ONLY=cell-identity mise run cell:up") {
+			t.Errorf("exit %d, stderr %q, renders %q; want status 1, the commands and no render", code, errOut, r.cellRenders())
+		}
+	})
+	t.Run("every cell in an island before and after is not a failure", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		_, errOut, code := r.runRoot([]string{`STUB_GW_STATUS={"streams":{}}`}, "--step", "add")
+		if code != 0 || len(r.cellRenders()) != 0 || !strings.Contains(errOut, "dev-cell-1 is an island") || !strings.Contains(errOut, "dev-cell-2 is an island") {
+			t.Errorf("exit %d, stderr %q, renders %q; want status 0, two island lines and no render", code, errOut, r.cellRenders())
+		}
+	})
+	t.Run("a failure of the harness list fails the render", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		real, err := exec.LookPath("yq")
+		if err != nil {
+			t.Skip("no yq")
+		}
+		wrapper := "#!/usr/bin/env bash\n[[ -z \"${STUB_YQ_FAIL:-}\" || ! -e \"$STUB_DIR/dev-cp-rendered\" || \"$*\" != *'select(.name =='* ]] || exit 1\nexec " + real + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(r.bin, "yq"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, errOut, code := r.runRoot([]string{"STUB_YQ_FAIL=1"}, "--step", "add")
+		if code != 1 || len(r.cellRenders()) != 0 || !strings.Contains(errOut, "harness components of dev-cell-1 are unknown") {
+			t.Errorf("exit %d, stderr %q, renders %q; want status 1 and no render", code, errOut, r.cellRenders())
+		}
+	})
+	t.Run("the resume renders the cells and the second exit 4 lists the commands", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		if _, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "retire"); code != 4 {
+			t.Fatalf("exit %d, stderr %q, want status 4", code, errOut)
+		}
+		out, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "retire")
+		var line struct {
+			Renders []string `json:"renders"`
+		}
+		if code != 4 || json.Unmarshal([]byte(strings.TrimSpace(out)), &line) != nil || len(line.Renders) != 1 || !strings.Contains(line.Renders[0], "CELL=dev-cell-2 HARNESS_ONLY=cell-identity") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want status 4 and the commands of dev-cell-2", code, out, errOut)
+		}
+		before := len(r.cellRenders())
+		if err := os.Remove(r.mgmtPath("unacked-env-roots.txt")); err != nil {
+			t.Fatal(err)
+		}
+		r.putMgmt("ack-gets", []byte("0"))
+		r.runOK(nil, "--step", "retire")
+		if got := r.cellRenders()[before:]; !slices.Equal(got, wantRenders("dev-cell-1")) {
+			t.Errorf("renders after the resume %q, want the components of dev-cell-1", got)
 		}
 	})
 }

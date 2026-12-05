@@ -37,10 +37,17 @@ case "$task" in
   pki) exec "$STUB_PKIGEN" "$@" ;;
   gw)
     [[ -z "${STUB_GW_FAIL:-}" ]] || { echo '{"error":"gateway down"}'; exit 1; }
+    if [[ -e "$STUB_DIR/dev-cp-rendered" && -n "${STUB_GW_AFTER_RENDER:-}" ]]; then printf '%s\n' "$STUB_GW_AFTER_RENDER"; exit 0; fi
+    if [[ -e "$STUB_DIR/dev-cp-rendered" && -n "${STUB_GW_WARM:-}" ]]; then
+      n="$(cat "$STUB_DIR/gw-n" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$STUB_DIR/gw-n"
+      if ((n < STUB_GW_WARM)); then echo '{"streams":{}}'; exit 0; fi
+      echo '{"streams":{"dev-cell-1":1,"dev-cell-2":1}}'; exit 0
+    fi
     if [[ -n "${STUB_GW_STATUS:-}" ]]; then printf '%s\n' "$STUB_GW_STATUS"; else echo '{"streams":{"dev-cell-1":1}}'; fi ;;
   cell:up|cell:link)
     if [[ "$task" == cell:up && "${CELL:-}" != dev-cp ]]; then echo "${CELL:-} ${HARNESS_ONLY:-plain}" >>"$STUB_DIR/cell-renders"; [[ -z "${STUB_CELL_RENDER_FAIL:-}" ]] || exit 1; exit 0; fi
     echo "render ${CELL:-} $task" >>"$STUB_DIR/calls"
+    [[ "${CELL:-} $task" != "dev-cp cell:up" ]] || touch "$STUB_DIR/dev-cp-rendered"
     [[ "$task" != cell:link ]] || echo "${CELL:-} ${LINK_ISLANDS_OK:-unset}" >>"$STUB_DIR/link-islands"
     [[ -z "${STUB_RENDER_FAIL:-}" ]] || exit 1 ;;
   *) echo "unexpected mise task: $task" >&2; exit 2 ;;
@@ -228,7 +235,7 @@ func (r *rrRig) cellsOwe(n int) {
 func (r *rrRig) runRoot(env []string, args ...string) (stdout, stderr string, code int) {
 	r.t.Helper()
 	env = append([]string{"STUB_PKIGEN=" + pkigen(r.t), "POC_ROOT_CA=vault/root-ca", "POC_ROOT_CA_ITEM=vault", "POC_SECRET_TOKEN_CMD=printf %s " + token,
-		"POC_SECRET_STORE_PROVIDER=" + provider, "ROTATE_POLL=0.05", "PKI_ROTATE_CHECK_WAIT=2", "PKI_ROTATE_ACK_WAIT=3", "PKI_ROTATE_SVID_TTL=1"}, env...)
+		"POC_SECRET_STORE_PROVIDER=" + provider, "ROTATE_POLL=0.05", "PKI_ROTATE_CHECK_WAIT=2", "PKI_ROTATE_ACK_WAIT=3", "PKI_ROTATE_SVID_TTL=1", "ISLAND_WAIT=1", "ISLAND_POLL=0.2"}, env...)
 	cmd := exec.Command("bash", append([]string{filepath.Join(r.scripts, "pki-rotate-root.sh")}, args...)...)
 	cmd.Env = r.env(append([]string{"STUB_SCRIPTS=" + r.scripts, "STUB_APPROVERCTL=" + approverctlBinary(r.t)}, env...)...)
 	var out, errBuf bytes.Buffer

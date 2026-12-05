@@ -205,7 +205,7 @@ add_planes() {
 }
 # add_cell_renders renders each harness component of each live cell that is not an island, because celld pins the key of mgmtd and the mgmt-keys set at render time.
 add_cell_renders() {
-  add cells-render "for each live cell, for each harness component: CELL=<cell> HARNESS_ONLY=<component> mise run cell:up" cell_renders
+  add cells-render "mise run mgmt -- rotate-signing-key --step planes" cell_renders
 }
 cell_renders() {
   render_cells || { STEP_REASON="$RENDER_ERROR"; return 1; }
@@ -519,6 +519,7 @@ if [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes || "$on
   new_fp="$old_fp"
 fi
 
+if [[ " ${names[*]} " == *" cells-render "* ]]; then note_islands_before; fi
 for i in "${!funcs[@]}"; do
   STEP_REASON=""
   # shellcheck disable=SC2086

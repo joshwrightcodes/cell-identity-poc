@@ -285,6 +285,10 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 	cut := cutLink(t, islandCell, spireCluster, "both", m11KeyHold)
 	cutAt := time.Now()
 	t.Logf("%s is cut from %s", islandCell, spireCluster)
+	waitFor(t, "the gateway to hold no stream of "+islandCell, 3*time.Minute, func() (bool, string) {
+		s := gwStatus(t)
+		return s.Streams[islandCell] == 0, fmt.Sprintf("streams %v", s.Streams)
+	})
 
 	oldID, oldEnvelope, err := m9SignOp(connected, "m11 old key "+randomHex(t, 3), m11OldOpTTL)
 	if err != nil {

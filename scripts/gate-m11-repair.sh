@@ -12,7 +12,7 @@
 #      the owner command and ends with status 1;
 #   5. when build/gate/m11-root exists (a test writes it before it rotates the root) and a rotation is in flight (build/pki/root-next.env exists, or
 #      build/pki/root.env has SWITCHED_AT and no RETIRE_ACKED), runs CELL=dev-cp mise run pki:rotate-root, which goes on from the step that stopped, and
-#      removes the marker. After a retire that wrote RETIRE_ACKED, it renders each harness component of each live cell with HARNESS_ONLY=<component> mise run cell:up. When the retire step exits with status 4 (a cell in an island has not acknowledged the retire set), the script starts nothing new:
+#      removes the marker. After a retire that wrote RETIRE_ACKED, it renders each harness component of each live cell with HARNESS_ONLY=<component> mise run cell:up, through render_cells: it skips a cell that is still an island, keeps the marker and reports the commands. When the retire step exits with status 4 (a cell in an island has not acknowledged the retire set), the script starts nothing new:
 #      it keeps the marker, reports the cells and ends with status 1, and a later run (after the cells reconnect) only waits for the acknowledgements. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
 #      removes the marker and logs it. Any other content stops the repair;
 #   5b. when build/gate/m11-mgmtkey exists (a test writes it before it rotates the signing key of mgmtd) the script reads mise run mgmt -- status and keysets get, and
@@ -285,13 +285,13 @@ if [[ -e "$root_marker" ]]; then
     elif ((rc != 0)); then
       die "mise run pki:rotate-root failed"
     elif grep -q '^RETIRE_ACKED=.' "$root_env" 2>/dev/null; then
-      cells="$(live_cells)" || die "the live cells are unknown, so the cells are not rendered after the retire"
-      for c in $cells; do
-        for comp in $(cluster_harness "$c"); do
-          log "rendering $comp of $c with the new roots"
-          HARNESS_ONLY="$comp" CELL="$c" mise run cell:up || die "CELL=$c HARNESS_ONLY=$comp mise run cell:up failed"
+      render_cells || die "$RENDER_ERROR"
+      if ((${#ISLAND_RENDERS[@]} > 0)); then
+        root_left=1
+        for cmd in "${ISLAND_RENDERS[@]}"; do
+          left+=("a cell is still in an island after the retire, so it holds the old roots. Run, when it is connected: $cmd")
         done
-      done
+      fi
     fi
   else
     log "the marker build/gate/m11-root exists, but no root rotation is in flight, so the script only removes the marker"
