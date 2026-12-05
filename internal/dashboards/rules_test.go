@@ -326,7 +326,7 @@ func TestRulesKeysets(t *testing.T) {
 	for uid, want := range map[string]string{
 		"poc-keyset-refused":       Born(`celld_keysets_refused_total{k8s_cluster_name!=""}`, "5m"),
 		"poc-keys-held":            Born(`mgmtd_keycheck_results_total{k8s_cluster_name="management", result="keys_held"}`, "5m"),
-		"poc-gateway-restoring":    Born(`cellgw_queue_restores_total{k8s_cluster_name="dev-cp"}`, "10m"),
+		"poc-gateway-restoring":    fresh(`cellgw_queue_restoring{k8s_cluster_name="dev-cp"}`, freshFast),
 		"poc-record-frame-refused": Born(`cellgw_record_frames_refused_total{k8s_cluster_name="dev-cp", cell!=""}`, "5m"),
 		"poc-keyset-unacked":       fresh(`mgmtd_keysets_unacked{k8s_cluster_name="management"}`, freshFast),
 		"poc-state-behind":         fresh(`mgmtd_state_behind{k8s_cluster_name="management"}`, freshFast),

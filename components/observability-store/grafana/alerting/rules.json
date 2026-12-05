@@ -894,7 +894,7 @@
                   "type": "prometheus",
                   "uid": "prometheus"
                 },
-                "expr": "label_replace(sum by (k8s_cluster_name) (((cellgw_queue_restores_total{k8s_cluster_name=\"dev-cp\"} unless cellgw_queue_restores_total{k8s_cluster_name=\"dev-cp\"} offset 10m) or increase(cellgw_queue_restores_total{k8s_cluster_name=\"dev-cp\"}[10m]))), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "expr": "label_replace(max by (k8s_cluster_name) (last_over_time(cellgw_queue_restoring{k8s_cluster_name=\"dev-cp\"}[1m])), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
                 "instant": true,
                 "intervalMs": 1000,
                 "maxDataPoints": 43200,
@@ -932,7 +932,7 @@
             "severity": "warning"
           },
           "annotations": {
-            "summary": "The gateway of {{ $labels.k8s_cluster_name }} opened its queue store as a restored copy more than 5 minutes ago."
+            "summary": "The gateway of {{ $labels.k8s_cluster_name }} has run on a restored queue store for 5 minutes without an envd sync."
           }
         },
         {

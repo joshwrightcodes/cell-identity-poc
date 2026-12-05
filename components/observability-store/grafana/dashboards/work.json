@@ -458,7 +458,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "Queue restores",
-      "description": "Opens of the queue store as a restored copy in each hour (cellgw_queue_restores_total). Reads cellgw_queue_restores_total.",
+      "description": "Opens of the queue store as a restored copy in each hour (cellgw_queue_restores_total), and 1 while the copy waits for an envd sync (cellgw_queue_restoring). Reads cellgw_queue_restores_total, cellgw_queue_restoring.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -476,6 +476,12 @@
           "range": true,
           "legendFormat": "restores",
           "eventOnly": true
+        },
+        {
+          "refId": "B",
+          "expr": "max(last_over_time(cellgw_queue_restoring{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[1m]))",
+          "range": true,
+          "legendFormat": "restoring"
         }
       ],
       "fieldConfig": {

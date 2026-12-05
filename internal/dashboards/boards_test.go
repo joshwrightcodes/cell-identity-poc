@@ -242,7 +242,7 @@ func TestVanishingGaugesAreFresh(t *testing.T) {
 		"trust_ca_not_after_seconds": "2m", "bundle_set_applied_seconds": "2m", "cellctl_steps_open": "2m",
 		"celld_approvers_version": "2m", "mgmtd_approvers_version": "1m",
 		"celld_keysets_version": "2m", "mgmtd_keysets_version": "1m", "celld_epoch": "2m", "mgmtd_epoch": "1m",
-		"mgmtd_keysets_unacked": "1m", "mgmtd_state_behind": "1m", "cellgw_queue_epoch": "1m",
+		"mgmtd_keysets_unacked": "1m", "mgmtd_state_behind": "1m", "cellgw_queue_epoch": "1m", "cellgw_queue_restoring": "1m",
 	}
 	seen := map[string]int{}
 	for _, q := range promQueries(Boards(), Rules()) {
@@ -591,7 +591,7 @@ func TestBoardsKeysetPanels(t *testing.T) {
 		{"poc-refusals", "Epoch refusals", []string{"envd_epoch_refused_total{", "sum by (detail)", " unless ", " offset "}},
 		{"poc-refusals", "Record frames refused", []string{"cellgw_record_frames_refused_total{", "sum by (cell)", " unless ", " offset "}},
 		{"poc-work", "Queue epoch", []string{"last_over_time(cellgw_queue_epoch{"}},
-		{"poc-work", "Queue restores", []string{"cellgw_queue_restores_total{", " unless ", " offset "}},
+		{"poc-work", "Queue restores", []string{"cellgw_queue_restores_total{", "last_over_time(cellgw_queue_restoring{", " unless ", " offset "}},
 		{"poc-cell-health", "Cells", []string{"last_over_time(celld_keysets_version{", "last_over_time(mgmtd_keysets_version{"}},
 	} {
 		e := exprs(panelByTitle(t, boardByUID(t, c.board), c.title))

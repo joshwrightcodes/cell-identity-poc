@@ -390,23 +390,33 @@ func TestQueueRestoreMetrics(t *testing.T) {
 	if err := RegisterGauges(mp.Meter("test"), r, nil); err != nil {
 		t.Fatal(err)
 	}
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(context.Background(), &rm); err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]int64{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			switch d := m.Data.(type) {
-			case metricdata.Gauge[int64]:
-				got[m.Name] = d.DataPoints[0].Value
-			case metricdata.Sum[int64]:
-				got[m.Name] = d.DataPoints[0].Value
+	collect := func() map[string]int64 {
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &rm); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]int64{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				switch d := m.Data.(type) {
+				case metricdata.Gauge[int64]:
+					got[m.Name] = d.DataPoints[0].Value
+				case metricdata.Sum[int64]:
+					got[m.Name] = d.DataPoints[0].Value
+				}
 			}
 		}
+		return got
 	}
-	if got["cellgw.queue.epoch"] != int64(r.Epoch()) || got["cellgw.queue.restores"] != 1 {
+	got := collect()
+	if got["cellgw.queue.epoch"] != int64(r.Epoch()) || got["cellgw.queue.restores"] != 1 || got["cellgw.queue.restoring"] != 1 {
 		t.Fatalf("metrics %v, epoch %d", got, r.Epoch())
+	}
+	if _, ended, err := r.EndRestoring(context.Background()); err != nil || !ended {
+		t.Fatalf("end restoring: %v %v", ended, err)
+	}
+	if got := collect(); got["cellgw.queue.restoring"] != 0 || got["cellgw.queue.restores"] != 1 {
+		t.Fatalf("metrics after the sync %v", got)
 	}
 }
 
