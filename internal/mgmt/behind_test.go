@@ -340,3 +340,48 @@ func TestBehindGatewayRecordOfUnheldCell(t *testing.T) {
 		t.Fatal("a record above the signed revision raised no mark")
 	}
 }
+
+// TestBehindBundleEpoch: a bundle version that a cell reports from an epoch below the epoch of the plane does not hold the plane back,
+// because the next set is signed above it. A report from the same epoch or a higher one does.
+func TestBehindBundleEpoch(t *testing.T) {
+	report := func(k *ksRig, v bundle.Version) {
+		k.statusWith(cell1, func(s *op.Status) { s.Bundle = &op.BundleStatus{Version: v, State: "healthy"} })
+	}
+	t.Run("before_bump", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		report(k, bundle.Version{Epoch: 1, Counter: 9})
+		if !k.plane.Behind().Behind {
+			t.Fatal("not behind with a higher counter of the current epoch")
+		}
+	})
+	t.Run("old_epoch_after_bump", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		report(k, bundle.Version{Epoch: 1, Counter: 9})
+		k.bump(t, 2)
+		if v := k.plane.Behind(); v.Behind {
+			t.Fatalf("behind on a report of epoch 1 after the bump to epoch 2: %+v", v)
+		}
+		if _, err := k.plane.SignBundle(t.Context(), cell1, cellComps(), 0, false, "", false); err != nil {
+			t.Fatalf("sign after the bump: %v", err)
+		}
+	})
+	t.Run("same_epoch_after_bump", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		k.bump(t, 2)
+		report(k, bundle.Version{Epoch: 2, Counter: 9})
+		if !k.plane.Behind().Behind {
+			t.Fatal("not behind with a higher counter of the new epoch")
+		}
+	})
+	t.Run("higher_epoch", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		report(k, bundle.Version{Epoch: 3, Counter: 1})
+		if !k.plane.Behind().Behind {
+			t.Fatal("not behind with a report of a higher epoch")
+		}
+	})
+}

@@ -38,9 +38,15 @@ type mark struct {
 	// floor marks the report mark: held is the count of reports that the plane needs, and the plane
 	// is behind while fewer arrived.
 	floor bool
+	// stale marks a report from an epoch below the epoch of the plane. The next set of the plane is
+	// signed above it, so the report holds nothing back.
+	stale bool
 }
 
 func (m mark) behind() bool {
+	if m.stale {
+		return false
+	}
 	if m.floor {
 		return m.reported.Compare(m.held) < 0
 	}
@@ -143,7 +149,8 @@ func (p *Plane) marks(st *State) []mark {
 			continue
 		}
 		if c.bundle != nil {
-			out = append(out, mark{name: markBundle + "/" + name, held: heldBundle(st, name), reported: c.bundle.Version})
+			out = append(out, mark{name: markBundle + "/" + name, held: heldBundle(st, name), reported: c.bundle.Version,
+				stale: c.bundle.Version.Epoch < st.Last.Epoch})
 		}
 		out = append(out, mark{name: markDirectory + "/" + name, held: dir, reported: c.approvers})
 		for _, class := range sortedKeys(c.keysets) {
