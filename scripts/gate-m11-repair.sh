@@ -20,7 +20,7 @@
 #      mise run mgmt -- rotate-signing-key --yes (plus --emergency), which goes on from the step that stopped. With mode=planned, no staged key and a held mgmt-keys set of
 #      two keys (the commit went through), it runs hostsvc:serve -- sync, then the steps planes and retire of rotate-signing-key, in the order of that script. A planned
 #      marker with a pending set and no staged key, or an emergency marker with a planned stage, is an owner action: the script names the command, keeps the marker and ends
-#      with status 1. In every other case, and after each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
+#      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync and the step planes, which renders the cells. In every case, after each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
 #      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. It removes the marker only when all three equal the key.
 #      The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
@@ -360,6 +360,7 @@ if [[ -e "$mgmtkey_marker" ]]; then
     none)
       log "the marker build/gate/m11-mgmtkey exists, but no rotation of the signing key is in flight"
       mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
+      mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
       ;;
   esac
   if [[ -z "$mgmtkey_left" ]]; then

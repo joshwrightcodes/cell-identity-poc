@@ -849,9 +849,22 @@ func TestGateM11RepairSteps(t *testing.T) {
 			r.write("build/gate/m11-mgmtkey", mode)
 			r.m11MgmtKeys(1, false, false, false)
 			_, errOut, code := r.run("gate-m11-repair.sh", nil)
-			if code != 0 || strings.Contains(r.calls(), "rotate-signing-key") || strings.Count(r.calls(), "mise run hostsvc:serve -- sync") != 1 || r.exists("build/gate/m11-mgmtkey") {
-				t.Errorf("%s: exit %d, stderr %s, calls %s; want no rotation, one sync and no marker", mode, code, errOut, r.calls())
+			calls := r.calls()
+			sync, planes := callAt(calls, "mise run hostsvc:serve -- sync"), callAt(calls, "rotate-signing-key --step planes")
+			if code != 0 || sync < 0 || planes < sync || strings.Count(calls, "rotate-signing-key") != 1 || strings.Count(calls, "mise run hostsvc:serve -- sync") != 1 || r.exists("build/gate/m11-mgmtkey") {
+				t.Errorf("%s: exit %d, stderr %s, calls %s; want one sync, one planes step after it and no marker", mode, code, errOut, calls)
 			}
+		}
+	})
+	t.Run("a mgmtkey marker with nothing in flight keeps the marker when the planes step fails", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-mgmtkey", "mode=planned")
+		r.m11MgmtKeys(1, false, false, false)
+		r.state("mgmtkey-fail", "1")
+		_, errOut, code := r.run("gate-m11-repair.sh", nil)
+		if code != 1 || !strings.Contains(errOut, "rotate-signing-key --step planes failed") || !r.exists("build/gate/m11-mgmtkey") {
+			t.Errorf("exit %d, stderr %s, calls %s; want status 1 and the marker kept", code, errOut, r.calls())
 		}
 	})
 	t.Run("a mgmtkey marker with another content fails", func(t *testing.T) {
