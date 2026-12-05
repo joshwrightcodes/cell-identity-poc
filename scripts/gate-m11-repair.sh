@@ -6,7 +6,10 @@
 #      workload runs an image with no overlay again. The script writes build/gate/m11-roll before the build and removes it after the roll, so a stopped
 #      roll goes on in the next run. A failed read of the live cells stops the repair;
 #   2. heals every cut of the partition tool (scripts/partition.sh heal --all), because an M11 test cuts links with the helpers of M9. A failed list stops it;
-#   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker;
+#   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker. A line "reset <backup name>" in the marker
+#      means that a test reset the state of mgmtd, which then holds a new key and an empty state. The script first runs mise run mgmt:restore-state -- --from <backup name>
+#      (the name must match state.json.backup-<UTC time>), and CELL=dev-cp mise run cell:up when envd or the gateway does not pin the key of mgmtd, and then resumes. A forced epoch and a pending
+#      epoch statement end at the epoch bump of mgmt:resume, so the marker covers them;
 #   4. for each class in build/gate/m11-served (one class on each line, written before a test serves a forced set), puts the envelope that mgmtd holds for the class back with mise run mgmt -- keysets restore, confirms that no class has a forced envelope any more, and removes the marker. The script never
 #      serves a set from build/keysets. A forced class that the marker does not name is an owner action: the script never restores it, reports it with
 #      the owner command and ends with status 1;
@@ -235,8 +238,27 @@ if [[ -n "$out" ]]; then
   "$ROOT/scripts/partition.sh" heal --all >/dev/null || die "the partition tool could not heal every cut"
 fi
 
+# planes_hold_key succeeds when the published key and the pinned keys of envd and of the gateway equal the key that mgmtd signs with.
+planes_hold_key() {
+  local live published envd_key gw_key
+  live="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed"
+  published="$(kubectl --context kind-management -n mgmt-system get configmap mgmt-signing-pub -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || published=""
+  envd_key="$(kubectl --context kind-dev-cp -n envd-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || envd_key=""
+  gw_key="$(kubectl --context kind-dev-cp -n gateway-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || gw_key=""
+  [[ "$published" == "$live" && "$envd_key" == "$live" && "$gw_key" == "$live" ]]
+}
 # Step 3: a restore of mgmtd.
 if [[ -e "$restore_marker" ]]; then
+  reset_backup="$(sed -n 's/^reset //p' "$restore_marker" | tail -n 1)" || die "could not read build/gate/m11-restore"
+  if [[ -n "$reset_backup" ]]; then
+    [[ "$reset_backup" =~ ^state\.json\.backup-[0-9A-Za-z.-]+$ ]] || die "build/gate/m11-restore names '$reset_backup', which is no state backup. Fix the file"
+    log "the marker build/gate/m11-restore names a reset, so mgmtd restores $reset_backup"
+    mise run mgmt:restore-state -- --from "$reset_backup" || die "mise run mgmt:restore-state failed"
+    if ! planes_hold_key; then
+      log "envd or the gateway does not pin the key of mgmtd, so dev-cp renders again"
+      CELL=dev-cp mise run cell:up || die "CELL=dev-cp mise run cell:up failed"
+    fi
+  fi
   log "the marker build/gate/m11-restore exists, so mgmtd resumes"
   mise run mgmt:resume || die "mise run mgmt:resume failed"
   rm -f "$restore_marker"
@@ -300,15 +322,6 @@ if [[ -e "$root_marker" ]]; then
 fi
 
 # Step 5b: a rotation of the signing key of mgmtd.
-# planes_hold_key succeeds when the published key and the pinned keys of envd and of the gateway equal the key that mgmtd signs with.
-planes_hold_key() {
-  local live published envd_key gw_key
-  live="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed"
-  published="$(kubectl --context kind-management -n mgmt-system get configmap mgmt-signing-pub -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || published=""
-  envd_key="$(kubectl --context kind-dev-cp -n envd-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || envd_key=""
-  gw_key="$(kubectl --context kind-dev-cp -n gateway-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || gw_key=""
-  [[ "$published" == "$live" && "$envd_key" == "$live" && "$gw_key" == "$live" ]]
-}
 if [[ -e "$mgmtkey_marker" ]]; then
   mode="$(cat "$mgmtkey_marker")" || die "could not read build/gate/m11-mgmtkey"
   args=()

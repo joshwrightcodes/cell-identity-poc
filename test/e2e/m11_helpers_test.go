@@ -189,6 +189,12 @@ func m11Propose(t *testing.T, s keyset.Set, emergency bool) json.RawMessage {
 // the set, and the seed moves only through the pipe of the script.
 func m11Sign(t *testing.T, index int, envelope []byte, s keyset.Set) m11Sig {
 	t.Helper()
+	return m11SignExpect(t, index, envelope, m11Line(t, s))
+}
+
+// m11SignExpect signs the payload of the envelope as recovery-<index>, and only when the payload equals the line in expect.
+func m11SignExpect(t *testing.T, index int, envelope, expect []byte) m11Sig {
+	t.Helper()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +202,7 @@ func m11Sign(t *testing.T, index int, envelope []byte, s keyset.Set) m11Sig {
 	ctx, cancel := context.WithTimeout(context.Background(), m10Bound)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "-c", m11SignScript, "_", root, fmt.Sprint(index),
-		m11File(t, "sign.env", envelope), m11File(t, "sign.expect", m11Line(t, s)))
+		m11File(t, "sign.env", envelope), m11File(t, "sign.expect", expect))
 	cmd.Dir = root
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

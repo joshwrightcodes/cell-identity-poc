@@ -21,7 +21,7 @@
 # harness/versions.env, and scans the logs of the M5 components for a token afterwards.
 # m11 runs the checks of m6 to m8, gate-m9-repair.sh --check, gate-m10-repair.sh --check and gate-m11-repair.sh --check, then the image check of m8. Like m10, it
 # needs POC_APPROVER and exits with status 3 without it. It then runs the tests that match ^TestM11 with the timeout of harness/versions.env, and scans the logs of
-# the M5 components for a token afterwards. It skips TestM11RootRotationIsland unless GATE_M11_ROOT=1, and TestM11PlannedKeyRotation and TestM11QuorumKeyRemoval unless GATE_M11_MGMTKEY=1. GATE_M11_BUDGET_MINUTES and GATE_M11_TEST_TIMEOUT_MINUTES are provisional until the live part.
+# the M5 components for a token afterwards. It skips TestM11RootRotationIsland unless GATE_M11_ROOT=1, and TestM11PlannedKeyRotation and TestM11QuorumKeyRemoval unless GATE_M11_MGMTKEY=1, and TestM11OldBackupRefused unless GATE_M11_RESTORE=1. GATE_M11_BUDGET_MINUTES and GATE_M11_TEST_TIMEOUT_MINUTES are provisional until the live part.
 # m8, m9, m10, m11 and m15 export POC_APPROVER in the same way, because the Go helpers approve cell sets as that approver.
 # m9 runs the slow tier of "The slow tier" in the M9 plan. Phase 0: gate-m6-repair.sh, gate-m7-repair.sh,
 # gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in spire-server-0 of dev-cp, cell-proxy of the
@@ -88,7 +88,7 @@ if [[ "$milestone" == m11 ]]; then
   done
   m11_run="${m11_run%%/*}"
   if [[ -n "$m11_run" ]]; then
-    for _gated in "GATE_M11_ROOT TestM11RootRotationIsland" "GATE_M11_MGMTKEY TestM11PlannedKeyRotation" "GATE_M11_MGMTKEY TestM11QuorumKeyRemoval"; do
+    for _gated in "GATE_M11_ROOT TestM11RootRotationIsland" "GATE_M11_MGMTKEY TestM11PlannedKeyRotation" "GATE_M11_MGMTKEY TestM11QuorumKeyRemoval" "GATE_M11_RESTORE TestM11OldBackupRefused"; do
       _flag="${_gated%% *}" _name="${_gated##* }"
       if [[ "${!_flag:-}" != 1 ]] && printf '%s\n' "$_name" | grep -Eq -- "$m11_run"; then
         die "-run selects $_name, and that test runs only with $_flag=1, so the gate would skip it. Set $_flag=1, or change -run"
@@ -423,14 +423,16 @@ status=0
 test_timeout="$(gate_test_timeout "$budget_minutes" "${!timeout_var:-}")"
 # The long tests of M8 run only with GATE_M8_LONG=1.
 [[ "$milestone" != m8 || "${GATE_M8_LONG:-}" == 1 ]] || set -- -short "$@"
-# The root rotation test of M11 runs only with GATE_M11_ROOT=1, and the two rotations of the mgmtd key only with GATE_M11_MGMTKEY=1.
+# The root rotation test of M11 runs only with GATE_M11_ROOT=1, the two rotations of the mgmtd key only with GATE_M11_MGMTKEY=1, and the restore of an old backup only with GATE_M11_RESTORE=1.
 if [[ "$milestone" == m11 ]]; then
   m11_skips=()
   [[ "${GATE_M11_ROOT:-}" == 1 ]] || m11_skips+=(TestM11RootRotationIsland)
   [[ "${GATE_M11_MGMTKEY:-}" == 1 ]] || m11_skips+=(TestM11PlannedKeyRotation TestM11QuorumKeyRemoval)
-  # The tests of the flags that are set add their worst case to the timeout: 250 minutes for the root rotation (four runs of pki:rotate-root and the waits after the heal), 210 for the two rotations of the mgmtd key.
+  [[ "${GATE_M11_RESTORE:-}" == 1 ]] || m11_skips+=(TestM11OldBackupRefused)
+  # The tests of the flags that are set add their worst case to the timeout: 250 minutes for the root rotation (four runs of pki:rotate-root and the waits after the heal), 210 for the two rotations of the mgmtd key, 150 for the restore of an old backup (two restores of mgmtd, two resumes, two forced serves and the cell:up of dev-cp).
   [[ "${GATE_M11_ROOT:-}" != 1 ]] || test_timeout=$((test_timeout + 250))
   [[ "${GATE_M11_MGMTKEY:-}" != 1 ]] || test_timeout=$((test_timeout + 210))
+  [[ "${GATE_M11_RESTORE:-}" != 1 ]] || test_timeout=$((test_timeout + 150))
   if ((${#m11_skips[@]} > 0)); then
     m11_pattern="$(IFS='|'; printf '%s' "${m11_skips[*]}")"
     set -- -skip "^($m11_pattern)\$" "$@"
