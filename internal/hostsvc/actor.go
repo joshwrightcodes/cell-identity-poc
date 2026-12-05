@@ -305,9 +305,9 @@ func (a *Actor) Statuses() []mgmtapi.StepStatus {
 // Another envelope of the same step under the same epoch is a re-sign at a key rotation. When the
 // newest spec was signed by a key that the verifier still trusts, the journal envelope takes the new
 // bytes if they verify under that key and the journal bytes do not. If both verify under that key, it
-// is ErrConflict. If the new bytes do not verify under that key, or the signer of the spec left the
-// trusted keys, it is ErrSpecBehind, because the spec has not caught up. Without a spec it is
-// ErrConflict.
+// is ErrConflict. If the new bytes verify under another trusted key and not under that key, or the
+// signer of the spec left the trusted keys, it is ErrSpecBehind, because the spec has not caught up.
+// New bytes that no trusted key signed are ErrConflict. Without a spec it is ErrConflict.
 func (a *Actor) Submit(envelope []byte, s step.Step) (mgmtapi.StepStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

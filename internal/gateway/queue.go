@@ -37,8 +37,8 @@ type Lease struct {
 // key epoch is higher. A key rotation re-signs at the same key epoch, so the first case replaces an
 // envelope of the previous key. The swap keeps the lease and the fence and sets the claim count to
 // 0. A forged hold of the old row stays until it ends. Every other case of different bytes gives
-// gwapi.ErrEnvelopeConflict. Without pinned keys no row swaps. added is true only for a new row. The subscribers of cell get a signal when the queue
-// changes.
+// gwapi.ErrEnvelopeConflict. Without pinned keys no row swaps. added is true only for a new row. The
+// subscribers of cell get a signal when the queue changes.
 //
 // A done row never takes a new envelope. It meets a re-signed envelope after a key rotation when its
 // result has not yet reached the management plane. That gives ErrEnvelopeConflict for that
