@@ -24,7 +24,8 @@
 #         indices sign it, each in its own pipe, and the new key signs as recovery-<n>. Each signs only a payload that equals the
 #         build output (sign --expect). The three come from POC_RECOVERY_SIGNERS
 #         without n, and then from the other indices of keys.env. keys.env changes when mgmtd holds the new key. The old seed stays in
-#         the secret manager. Delete it there by hand.
+#         the secret manager. Delete it there by hand. After keys.env changes, rotate waits until ConfigMap mgmt-system/keysets carries the
+#         new set (RECOVERY_KEY_PUBLISH_WAIT seconds, default 60), and then runs hostsvc:serve -- sync, so that the host service holds it.
 #
 # A failure prints one JSON error line on standard output. No error line holds the output of the read command.
 export CELL=management
@@ -205,6 +206,20 @@ read_view() {
   printf '%s' "$VIEW" | jq -e 'type == "object"' >/dev/null 2>&1
 }
 
+# wait_published waits until ConfigMap mgmt-system/keysets carries the version of the recovery set that mgmtd holds, up to RECOVERY_KEY_PUBLISH_WAIT seconds.
+wait_published() {
+  local want got end=$((SECONDS + ${RECOVERY_KEY_PUBLISH_WAIT:-60}))
+  want="$(printf '%s' "$VIEW" | jq -c '.classes.recovery.envelope.payload | @base64d | fromjson | .version')" || return 1
+  while :; do
+    if mgmt_keysets_load 2>/dev/null; then
+      got="$(jq -c '(.data["recovery.json"] // "") | fromjson | .payload | @base64d | fromjson | .version' <<<"$MGMT_KEYSETS_CM" 2>/dev/null)" || got=""
+      [[ "$got" != "$want" ]] || return 0
+    fi
+    ((SECONDS < end)) || return 1
+    sleep "${RECOVERY_KEY_POLL:-2}"
+  done
+}
+
 cmd_check() {
   (($# == 0)) || fail "check takes no argument"
   need_settings POC_SECRET_READ_CMD
@@ -291,6 +306,7 @@ cmd_rotate() {
   env_put "$index" "$new_name" "$new_sha" "$NEW_PUB" \
     || fail "mgmtd holds the new key of the index $index, but build/recovery/keys.env could not be written. Write it by hand from the remote key $new_name"
   log "rotated the recovery key of the index $index to $new_sha. Delete the old seed at the remote key ${old_name:-of that key} by hand"
+  wait_published || fail "mgmtd holds the new key of the index $index, and the rotation is done, but ConfigMap mgmt-system/keysets does not carry the new recovery set after ${RECOVERY_KEY_PUBLISH_WAIT:-60}s, so the host service cannot take it. Run: mise run hostsvc:serve -- sync"
   mise run hostsvc:serve -- sync >&2 || log "warning: the host service did not take the new recovery set. Run: mise run hostsvc:serve -- sync"
   jq -nc --argjson index "$index" --arg oldName "$old_name" --arg newName "$new_name" --arg new "$new_sha" --arg signers "${sigs[*]}" \
     '{rotated: true, index: $index, oldKeyName: $oldName, newKeyName: $newName, newKeySHA256: $new, signedBy: ($signers | split(" "))}'

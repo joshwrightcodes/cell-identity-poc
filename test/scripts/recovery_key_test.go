@@ -199,6 +199,16 @@ case "$task" in
 esac
 `
 
+// rcKubectl answers the read of ConfigMap mgmt-system/keysets with the recovery set that mgmtd holds. While stub/cm-lag holds a number above
+// 0, each read lowers it and prints nothing, as a ConfigMap that mgmtd has not published yet.
+const rcKubectl = `#!/usr/bin/env bash
+echo "kubectl $*" >>"$STUB_DIR/calls"
+[[ " $* " == *" get configmap keysets "* ]] || { echo "unexpected kubectl call: $*" >&2; exit 2; }
+n="$(cat "$STUB_DIR/cm-lag" 2>/dev/null || echo 0)"
+if ((n > 0)); then echo $((n - 1)) >"$STUB_DIR/cm-lag"; exit 0; fi
+jq -nc --rawfile e "$STUB_DIR/mgmt/held.env" '{data: {"recovery.json": $e}}'
+`
+
 type rcKey struct {
 	index int
 	key   ed25519.PrivateKey
@@ -234,7 +244,7 @@ func newRcRig(t *testing.T) *rcRig {
 			t.Fatal(err)
 		}
 	}
-	for name, body := range map[string]string{"mise": rcMise, "secret-read": opSecretRead, "secret-write": opSecretWrite} {
+	for name, body := range map[string]string{"mise": rcMise, "kubectl": rcKubectl, "secret-read": opSecretRead, "secret-write": opSecretWrite} {
 		if err := os.WriteFile(filepath.Join(r.bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -616,6 +626,46 @@ func TestRecoveryKeyCheckFindsSwappedKey(t *testing.T) {
 	}
 	if o, _, code := r3.run([]string{"STUB_MGMT_FAIL=1"}, "check"); code != 1 || !strings.Contains(o, "mgmtd did not answer") {
 		t.Fatalf("check with mgmtd down: exit %d, %s", code, o)
+	}
+}
+
+// TestRecoveryKeyRotateWaitsForPublish: rotate runs the host service sync only after ConfigMap mgmt-system/keysets carries the new set. A ConfigMap
+// that never carries it fails the rotation report, and the sync does not run.
+func TestRecoveryKeyRotateWaitsForPublish(t *testing.T) {
+	t.Parallel()
+	r := newRcRig(t)
+	r.install(true)
+	if err := os.WriteFile(filepath.Join(r.stub, "cm-lag"), []byte("2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := r.run([]string{"RECOVERY_KEY_POLL=0.1"}, "rotate", "--index", "2")
+	calls := r.calls()
+	if code != 0 || oneJSON(t, out)["rotated"] != true {
+		t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if n := len(callsWith(calls, "kubectl --context kind-management -n mgmt-system get configmap keysets")); n != 3 {
+		t.Errorf("rotate read the ConfigMap %d times, want 3 (two empty reads and one that carries the set)", n)
+	}
+	lastRead, sync := -1, -1
+	for i, c := range calls {
+		if strings.HasPrefix(c, "kubectl ") {
+			lastRead = i
+		}
+		if strings.HasPrefix(c, "mise run hostsvc:serve -- sync") && sync < 0 {
+			sync = i
+		}
+	}
+	if lastRead < 0 || sync < lastRead {
+		t.Errorf("the sync (call %d) ran before the last read of the ConfigMap (call %d):\n%s", sync, lastRead, strings.Join(calls, "\n"))
+	}
+	r2 := newRcRig(t)
+	r2.install(true)
+	if err := os.WriteFile(filepath.Join(r2.stub, "cm-lag"), []byte("1000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code = r2.run([]string{"RECOVERY_KEY_POLL=0.1", "RECOVERY_KEY_PUBLISH_WAIT=1"}, "rotate", "--index", "2")
+	if code != 1 || !strings.Contains(out, "does not carry the new recovery set") || len(callsWith(r2.calls(), "hostsvc:serve -- sync")) > 0 {
+		t.Errorf("rotate with an unpublished set: exit %d\nstdout %s\nstderr %s\ncalls %s", code, out, errOut, r2.calls())
 	}
 }
 
