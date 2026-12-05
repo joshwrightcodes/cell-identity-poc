@@ -116,7 +116,7 @@ func TestGateM11Pattern(t *testing.T) {
 			env  []string
 			want string
 		}{{nil, " -timeout 240m "}, {[]string{"GATE_M11_ROOT=1"}, " -timeout 490m "}, {[]string{"GATE_M11_MGMTKEY=1"}, " -timeout 450m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1"}, " -timeout 700m "},
-			{[]string{"GATE_M11_RESTORE=1"}, " -timeout 390m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1", "GATE_M11_RESTORE=1"}, " -timeout 850m "}} {
+			{[]string{"GATE_M11_RESTORE=1"}, " -timeout 510m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1", "GATE_M11_RESTORE=1"}, " -timeout 970m "}} {
 			r := newGateM11Rig(t)
 			_, errOut, code := r.run("gate.sh", append([]string{m10Approver}, tc.env...), "m11")
 			runs := goRuns(r.calls())
@@ -966,7 +966,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 		t.Parallel()
 		const backup = "state.json.backup-20261205T101500.000Z"
 		r := newRepairM11Rig(t)
-		r.write("build/gate/m11-restore", "restore\nreset "+backup+"\n")
+		r.write("build/gate/m11-restore", "restore\nreset "+backup+" OLDKEY\n")
 		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 {
 			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
 		}
@@ -980,7 +980,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 		t.Parallel()
 		const backup = "state.json.backup-20261205T101500.000Z"
 		r := newRepairM11Rig(t)
-		r.write("build/gate/m11-restore", "restore\nreset "+backup+"\n")
+		r.write("build/gate/m11-restore", "restore\nreset "+backup+" OLDKEY\n")
 		r.state("plane-key", "OLD\n")
 		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 {
 			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
@@ -989,6 +989,22 @@ func TestGateM11RepairSteps(t *testing.T) {
 		order := []int{callAt(calls, "mise run mgmt:restore-state"), callAt(calls, "mise run cell:up", "cell=dev-cp"), callAt(calls, "mise run mgmt:resume")}
 		if order[0] < 0 || order[1] < order[0] || order[2] < order[1] {
 			t.Errorf("want restore-state, the cell:up of dev-cp and the resume in this order (%v):\n%s", order, calls)
+		}
+	})
+	t.Run("a reset line with the live key means no reset took place", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z KEY1\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(r.calls(), "mgmt:restore-state") || !strings.Contains(r.calls(), "mise run mgmt:resume") || r.exists("build/gate/m11-restore") {
+			t.Errorf("exit %d, stderr %s, calls %s; want the resume, no restore-state and no marker", code, errOut, r.calls())
+		}
+	})
+	t.Run("a reset line with no key restores", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z\n")
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || !strings.Contains(r.calls(), "mgmt:restore-state -- --from state.json.backup-20261205T101500.000Z") {
+			t.Errorf("exit %d, stderr %s, calls %s; want restore-state", code, errOut, r.calls())
 		}
 	})
 	t.Run("a marker with no reset line only resumes", func(t *testing.T) {
@@ -1001,9 +1017,9 @@ func TestGateM11RepairSteps(t *testing.T) {
 	})
 	t.Run("a reset line with a bad name stops the repair", func(t *testing.T) {
 		t.Parallel()
-		for _, name := range []string{"../state.json", "state.json", "state.json.backup-a b", "state.json.backup-$(id)"} {
+		for _, name := range []string{"../state.json", "state.json", "state.json.backup-$(id)"} {
 			r := newRepairM11Rig(t)
-			r.write("build/gate/m11-restore", "restore\nreset "+name+"\n")
+			r.write("build/gate/m11-restore", "restore\nreset "+name+" OLDKEY\n")
 			_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
 			if code != 1 || !strings.Contains(errOut, "is no state backup") || strings.Contains(r.calls(), "mgmt:restore-state") || strings.Contains(r.calls(), "mgmt:resume") || !r.exists("build/gate/m11-restore") {
 				t.Errorf("%q: exit %d, stderr %q, calls %s; want a stop before any call, with the marker kept", name, code, errOut, r.calls())
@@ -1013,7 +1029,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 	t.Run("a failed restore-state keeps the marker and does not resume", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)
-		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z\n")
+		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z OLDKEY\n")
 		r.state("restore-state-fail", "")
 		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
 		if code != 1 || !strings.Contains(errOut, "mgmt:restore-state failed") || strings.Contains(r.calls(), "mgmt:resume") || !r.exists("build/gate/m11-restore") {

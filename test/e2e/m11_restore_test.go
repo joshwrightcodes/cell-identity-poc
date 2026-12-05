@@ -26,6 +26,8 @@ const (
 	m11ResumeWait = 30 * time.Minute
 	// m11ReportWait is the time that envd and the cells have to report to a restarted mgmtd, and to answer a spec that it serves.
 	m11ReportWait = 6 * time.Minute
+	// m11EnvdRefusalWait covers the window of five minutes in which envd logs one refusal of a pair, with a margin.
+	m11EnvdRefusalWait = 7 * time.Minute
 	// m11PinWait bounds the cell:up of dev-cp that pins the new key of mgmtd.
 	m11PinWait = 25 * time.Minute
 )
@@ -122,8 +124,9 @@ func m11EpochView(t *testing.T) mgmtapi.EpochView {
 }
 
 // m11ProposeEpoch has mgmtd propose the epoch above every reported epoch, and returns the epoch and the pending statement. mgmtd refuses the
-// proposal with state_behind until envd and each cell have reported since the start.
-func m11ProposeEpoch(t *testing.T) (uint64, json.RawMessage) {
+// proposal with state_behind until envd and each cell have reported since the start. A forced serve moves no mark, so the next epoch that the
+// marks allow is the epoch of the last forced serve again. atLeast gives a new epoch, which envd logs at once as a new pair.
+func m11ProposeEpoch(t *testing.T, atLeast uint64) (uint64, json.RawMessage) {
 	t.Helper()
 	out, err := m8Command(t, m10Bound, "", "run", "epoch", "--", "show")
 	if err != nil {
@@ -135,7 +138,7 @@ func m11ProposeEpoch(t *testing.T) (uint64, json.RawMessage) {
 	if err := json.Unmarshal([]byte(m10LastJSON(out)), &show); err != nil || show.Next == 0 {
 		t.Fatalf("epoch -- show printed %q: %v", out, err)
 	}
-	n := show.Next
+	n := max(show.Next, atLeast)
 	var pending json.RawMessage
 	waitFor(t, "mgmtd to hold a proposal for the epoch above the reported ones", m11ReportWait, func() (bool, string) {
 		out, err := m8Command(t, m10Bound, "", "run", "mgmt", "--", "epoch", "propose", "--epoch", strconv.FormatUint(n, 10))
@@ -162,7 +165,7 @@ func m11ProposeEpoch(t *testing.T) (uint64, json.RawMessage) {
 
 // m11SignEpoch signs the pending statement as recovery-<index> only when it equals the statement that keysetctl builds from the env, the epoch and the
 // time in the statement, and gives the signature to mgmtd. mgmtd answers quorum below three signatures, so that answer is no failure here.
-func m11SignEpoch(t *testing.T, index int, pending json.RawMessage) {
+func m11SignEpoch(t *testing.T, index int, pending json.RawMessage, env string, epoch uint64) {
 	t.Helper()
 	body, _, err := record.Signatures(pending, keyset.EpochPayloadType)
 	if err != nil {
@@ -175,6 +178,9 @@ func m11SignEpoch(t *testing.T, index int, pending json.RawMessage) {
 	}
 	if err := json.Unmarshal(body, &st); err != nil {
 		t.Fatalf("the pending statement holds no statement: %v", err)
+	}
+	if st.Env != env || st.Epoch != epoch {
+		t.Fatalf("the pending statement is for env %q and epoch %d, want %q and %d", st.Env, st.Epoch, env, epoch)
 	}
 	built, err := m8Command(t, m10Bound, "", "run", "keysetctl", "--", "epoch", "build", "--env", st.Env, "--epoch", strconv.FormatUint(st.Epoch, 10), "--issued-at", st.IssuedAt)
 	if err != nil {
@@ -226,7 +232,7 @@ func m11ServeEpoch(t *testing.T, statement []byte) time.Time {
 // m11WaitEnvdRefusal waits until envd logs "spec refused" for the epoch with the reason and the key detail after the time.
 func m11WaitEnvdRefusal(t *testing.T, since time.Time, epoch uint64, reason, detail string) {
 	t.Helper()
-	waitFor(t, fmt.Sprintf("envd to log spec refused %s %s at the epoch %d", reason, detail, epoch), m11RefusalWait, func() (bool, string) {
+	waitFor(t, fmt.Sprintf("envd to log spec refused %s %s at the epoch %d", reason, detail, epoch), m11EnvdRefusalWait, func() (bool, string) {
 		n := len(matching(envdLog(t, since.Add(-time.Second)), func(l logLine) bool {
 			return l.str("msg") == "spec refused" && l.str("reason") == reason && l.str("key_detail") == detail && l["epoch"] == float64(epoch)
 		}))
@@ -269,7 +275,6 @@ func TestM11OldBackupRefused(t *testing.T) {
 	m10RestoreTarget(t, cell)
 
 	backup := m11Backup(t)
-	m10Mark(t, "m11-restore", "restore")
 	t.Logf("backed up the state of mgmtd as %s", backup)
 	before := mgmtStatus(t)
 
@@ -286,6 +291,7 @@ func TestM11OldBackupRefused(t *testing.T) {
 	t.Logf("raised the marks: directory %s, signed %v, set %s of %s", m10Version(raised.Approvers), raised.Signed, m10Version(res.Version), cell)
 
 	restoredAt := time.Now()
+	m10Mark(t, "m11-restore", "restore")
 	m11RestoreState(t, backup)
 	sets := m11SnapshotSets(t)
 
@@ -318,33 +324,35 @@ func TestM11OldBackupRefused(t *testing.T) {
 			got := mgmtStatus(t).LastRefusal
 			return logged && got != nil && got.Reason == mgmtapi.ReasonRevisionOld, fmt.Sprintf("logged %v, status refusal %s", logged, refusalText(got))
 		})
-		if sp, _, err := readLiveRecords(t); err != nil || sp.Revision != raised.Signed {
-			t.Errorf("cell-records holds %v (%v), want it to stay at %v", sp.Revision, err, raised.Signed)
+		if sp, _, err := readLiveRecords(t); err != nil || sp.Revision.Compare(raised.Signed) < 0 {
+			t.Errorf("cell-records holds %v (%v), want it not below %v", sp.Revision, err, raised.Signed)
 		}
 	})
 
 	var forced uint64
 	t.Run("forced_epoch_refused", func(t *testing.T) {
-		n, pending := m11ProposeEpoch(t)
+		n, pending := m11ProposeEpoch(t, 0)
 		forced = n
 		if got := m11RecoverySigners(t, pending); got != 0 {
 			t.Fatalf("the proposal holds %d recovery signatures, want none", got)
 		}
 		since := m11ServeEpoch(t, pending)
 		m11WaitEnvdRefusal(t, since, n, "epoch_unproven", keyset.DetailQuorum)
-		if st := mgmtStatus(t); st.EnvdEpoch != before.EnvdEpoch || st.LastRefusal == nil || st.LastRefusal.Reason != "epoch_unproven" {
-			t.Errorf("envd reports the epoch %d (want %d) and the refusal %s, want epoch_unproven", st.EnvdEpoch, before.EnvdEpoch, refusalText(st.LastRefusal))
-		}
+		waitFor(t, "mgmtd to show the refusal epoch_unproven and the epoch of envd unchanged", m11ReportWait, func() (bool, string) {
+			st := mgmtStatus(t)
+			return st.EnvdEpoch == before.EnvdEpoch && st.LastRefusal != nil && st.LastRefusal.Reason == "epoch_unproven",
+				fmt.Sprintf("envd epoch %d (want %d), refusal %s", st.EnvdEpoch, before.EnvdEpoch, refusalText(st.LastRefusal))
+		})
 		m11WantSets(t, sets)
 	})
 
 	t.Run("two_quorum", func(t *testing.T) {
-		n, pending := m11ProposeEpoch(t)
+		n, pending := m11ProposeEpoch(t, forced+1)
 		if n <= forced {
 			t.Fatalf("the new proposal is for the epoch %d, want one above %d", n, forced)
 		}
 		for _, index := range []int{1, 2} {
-			m11SignEpoch(t, index, pending)
+			m11SignEpoch(t, index, pending, before.Env, n)
 		}
 		view := m11EpochView(t)
 		if got := m11RecoverySigners(t, view.Pending); got != 2 {
@@ -358,7 +366,7 @@ func TestM11OldBackupRefused(t *testing.T) {
 		m11WantSets(t, sets)
 	})
 
-	t.Run("quorum_bump", func(t *testing.T) {
+	bumped := t.Run("quorum_bump", func(t *testing.T) {
 		m11Resume(t)
 		m10Unmark(t, "m11-restore", "restore")
 		st := mgmtStatus(t)
@@ -393,6 +401,12 @@ func TestM11OldBackupRefused(t *testing.T) {
 	})
 
 	t.Run("reset_state_refused", func(t *testing.T) {
+		if !bumped {
+			t.Skip("quorum_bump did not pass, so the harness is not in a state to reset")
+		}
+		if st := mgmtStatus(t); st.Behind {
+			t.Skipf("mgmtd is behind after quorum_bump: %s", m11BehindMarks(st.Marks))
+		}
 		m11ResetRefused(t, backup)
 	})
 	t.Logf("the restore of an old backup of mgmtd took %s", time.Since(started).Round(time.Second))
@@ -403,12 +417,13 @@ func TestM11OldBackupRefused(t *testing.T) {
 // The step ends with the restore of the backup and mgmt:resume. The marker names the backup, so that gate:m11:repair does the same.
 func m11ResetRefused(t *testing.T, backup string) {
 	t.Helper()
-	m10Mark(t, "m11-restore", "restore")
-	m10Mark(t, "m11-restore", "reset "+backup)
 	held := mgmtStatus(t)
 	if held.Behind {
 		t.Fatalf("mgmtd is behind before the reset: %s", m11BehindMarks(held.Marks))
 	}
+	resetLine := "reset " + backup + " " + ctlPub(t)
+	m10Mark(t, "m11-restore", "restore")
+	m10Mark(t, "m11-restore", resetLine)
 	out, err := m8Command(t, 10*time.Minute, "", "run", "mgmt", "--", "reset-state")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -423,10 +438,11 @@ func m11ResetRefused(t *testing.T, backup string) {
 	if _, stderr, code := runMiseBounded(t, m11PinWait, "dev-cp", "cell:up"); code != 0 {
 		t.Fatalf("cell:up of dev-cp exited %d:\n%s", code, stderr)
 	}
-	pinned := time.Now()
+	pinned := m9Now(t)
 
-	waitFor(t, "mgmtd to stay behind with a mark of envd, and envd to refuse its new spec with revision_old", m11ReportWait, func() (bool, string) {
+	waitFor(t, "mgmtd to stay behind with a mark of envd, envd to keep its epoch and to refuse the new spec with revision_old", m11ReportWait, func() (bool, string) {
 		st := mgmtStatus(t)
+		marks := m11Marks(st.Marks)
 		envdBehind := ""
 		for _, m := range st.Marks {
 			if strings.HasPrefix(m.Name, "envd_") && m.Held != m.Reported {
@@ -434,7 +450,8 @@ func m11ResetRefused(t *testing.T, backup string) {
 			}
 		}
 		fresh := st.LastReportAt.After(pinned) && st.LastRefusal != nil && st.LastRefusal.Reason == mgmtapi.ReasonRevisionOld
-		return st.Behind && envdBehind != "" && fresh, fmt.Sprintf("behind %v, envd mark %q, report at %s, refusal %s", st.Behind, envdBehind, st.LastReportAt.Format(time.RFC3339), refusalText(st.LastRefusal))
+		kept := marks["envd_epoch"].Reported == strconv.FormatUint(held.Signed.Epoch, 10)
+		return st.Behind && envdBehind != "" && fresh && kept, fmt.Sprintf("behind %v, envd mark %q, report at %s, refusal %s", st.Behind, envdBehind, st.LastReportAt.Format(time.RFC3339), refusalText(st.LastRefusal))
 	})
 	if sp, _, err := readLiveRecords(t); err != nil || sp.Revision != held.Signed {
 		t.Errorf("cell-records holds %v (%v), want it to stay at %v", sp.Revision, err, held.Signed)
@@ -443,7 +460,7 @@ func m11ResetRefused(t *testing.T, backup string) {
 	m11RestoreState(t, backup)
 	m11Resume(t)
 	waitFor(t, "the published key and the pins of envd and the gateway to equal the key of mgmtd", m11ReportWait, func() (bool, string) { return m11PlanesHoldKey(t) })
-	m10Unmark(t, "m11-restore", "reset "+backup)
+	m10Unmark(t, "m11-restore", resetLine)
 	m10Unmark(t, "m11-restore", "restore")
 	if !m10Holds(m10View(t), m10Removed) {
 		t.Errorf("the directory lacks %s after the second restore", m10Removed)

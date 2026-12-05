@@ -6,8 +6,8 @@
 #      workload runs an image with no overlay again. The script writes build/gate/m11-roll before the build and removes it after the roll, so a stopped
 #      roll goes on in the next run. A failed read of the live cells stops the repair;
 #   2. heals every cut of the partition tool (scripts/partition.sh heal --all), because an M11 test cuts links with the helpers of M9. A failed list stops it;
-#   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker. A line "reset <backup name>" in the marker
-#      means that a test reset the state of mgmtd, which then holds a new key and an empty state. The script first runs mise run mgmt:restore-state -- --from <backup name>
+#   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker. A line "reset <backup name> <public key>" in the marker
+#      is written just before a test resets the state of mgmtd, which then holds a new key and an empty state. When mgmtd still signs with the recorded key, no reset took place and the script only resumes. Otherwise it first runs mise run mgmt:restore-state -- --from <backup name>
 #      (the name must match state.json.backup-<UTC time>), and CELL=dev-cp mise run cell:up when envd or the gateway does not pin the key of mgmtd, and then resumes. A forced epoch and a pending
 #      epoch statement end at the epoch bump of mgmt:resume, so the marker covers them;
 #   4. for each class in build/gate/m11-served (one class on each line, written before a test serves a forced set), puts the envelope that mgmtd holds for the class back with mise run mgmt -- keysets restore, confirms that no class has a forced envelope any more, and removes the marker. The script never
@@ -249,14 +249,20 @@ planes_hold_key() {
 }
 # Step 3: a restore of mgmtd.
 if [[ -e "$restore_marker" ]]; then
-  reset_backup="$(sed -n 's/^reset //p' "$restore_marker" | tail -n 1)" || die "could not read build/gate/m11-restore"
-  if [[ -n "$reset_backup" ]]; then
+  reset_line="$(grep '^reset ' "$restore_marker" | tail -n 1)" || reset_line=""
+  if [[ -n "$reset_line" ]]; then
+    read -r _ reset_backup reset_key _ <<<"$reset_line"
     [[ "$reset_backup" =~ ^state\.json\.backup-[0-9A-Za-z.-]+$ ]] || die "build/gate/m11-restore names '$reset_backup', which is no state backup. Fix the file"
-    log "the marker build/gate/m11-restore names a reset, so mgmtd restores $reset_backup"
-    mise run mgmt:restore-state -- --from "$reset_backup" || die "mise run mgmt:restore-state failed"
-    if ! planes_hold_key; then
-      log "envd or the gateway does not pin the key of mgmtd, so dev-cp renders again"
-      CELL=dev-cp mise run cell:up || die "CELL=dev-cp mise run cell:up failed"
+    live_key="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed"
+    if [[ -n "$reset_key" && "$reset_key" == "$live_key" ]]; then
+      log "mgmtd signs with the key that the marker recorded before the reset, so no reset took place and the script keeps the state"
+    else
+      log "the marker build/gate/m11-restore names a reset, so mgmtd restores $reset_backup"
+      mise run mgmt:restore-state -- --from "$reset_backup" || die "mise run mgmt:restore-state failed"
+      if ! planes_hold_key; then
+        log "envd or the gateway does not pin the key of mgmtd, so dev-cp renders again"
+        CELL=dev-cp mise run cell:up || die "CELL=dev-cp mise run cell:up failed"
+      fi
     fi
   fi
   log "the marker build/gate/m11-restore exists, so mgmtd resumes"
