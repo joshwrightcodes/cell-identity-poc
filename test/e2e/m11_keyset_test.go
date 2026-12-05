@@ -3,11 +3,12 @@
 package e2e
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
-
-	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 )
 
 const (
@@ -88,46 +89,48 @@ func TestM11KeysetRules(t *testing.T) {
 	})
 }
 
-// TestM11RepairEnvRoots puts mgmtd on the env-roots set that the cells hold after a mutated celld adopted the set of same_key_twice. It proposes
-// the same set again, signs it with three recovery keys and lets mgmtd adopt it, so that the payload of mgmtd and of the cells is one. It runs
-// only with GATE_M11_REPAIR_ENVROOTS=1. It refuses to run unless a cell holds the env-roots set one counter above mgmtd, with the payload that
-// the proposal would have, and no cell holds another payload above mgmtd.
+// TestM11RepairEnvRoots resets the cells that hold an env-roots set above mgmtd, which a mutated celld adopted in same_key_twice. mgmtd signs
+// nothing while a cell reports a higher version (state_behind), so no proposal can repair it. The test deletes ConfigMap keyset-state in exactly
+// those cells and restarts celld there: celld takes env-roots 1.1 from its pin and the newer sets from the records. It runs only with
+// GATE_M11_REPAIR_ENVROOTS=1, and it refuses to run when no cell holds env-roots above mgmtd.
 func TestM11RepairEnvRoots(t *testing.T) {
 	if os.Getenv("GATE_M11_REPAIR_ENVROOTS") != "1" {
-		t.Skip("set GATE_M11_REPAIR_ENVROOTS=1 to repair the env-roots set after a mutated run")
+		t.Skip("set GATE_M11_REPAIR_ENVROOTS=1 to reset the key sets of the cells after a mutated run")
 	}
 	m11Need(t)
-	held, base := m11Held(t, "env-roots")
-	change := m11Next(t, held)
-	want := m11Digest(t, change)
-	above := 0
+	_, base := m11Held(t, "env-roots")
+	var ahead []string
 	for _, cell := range m11Cells {
-		h, ok := m11CellHeld(t, cell)["env-roots"]
-		if !ok || h.Set.Version.Compare(base.Version) <= 0 {
-			continue
-		}
-		above++
-		if h.Set.Version != change.Version || h.PayloadSHA256 != want {
-			t.Fatalf("%s holds the env-roots set %s with the digest %s, and the proposal would be %s with %s: nothing was proposed",
-				cell, m10Version(h.Set.Version), h.PayloadSHA256, m10Version(change.Version), want)
+		if v, ok := m11CellSets(t, cell)["env-roots"]; ok && v.Compare(base.Version) > 0 {
+			ahead = append(ahead, cell)
 		}
 	}
-	if above == 0 {
-		t.Fatalf("no cell holds an env-roots set above %s of mgmtd: nothing to repair", m10Version(base.Version))
+	if len(ahead) == 0 {
+		t.Fatalf("no cell holds an env-roots set above %s of mgmtd: nothing to reset", m10Version(base.Version))
 	}
-	t.Cleanup(func() { m11Unserve(t, "env-roots") })
-	pending := m11Propose(t, change, true)
-	for _, i := range []int{1, 2, 3} {
-		m11Post(t, "env-roots", m11Sign(t, i, pending, change))
-	}
-	now, set := m11Held(t, "env-roots")
-	if h, _, err := keyset.Parse(now); err != nil || h.PayloadSHA256 != want {
-		t.Fatalf("mgmtd holds the env-roots set %s with another digest than the proposal", m10Version(set.Version))
-	}
-	m11WaitVersion(t, "env-roots", set.Version, m11AppliedWait)
-	for _, cell := range m11Cells {
-		if h := m11CellHeld(t, cell)["env-roots"]; h.PayloadSHA256 != want {
-			t.Errorf("%s holds the env-roots digest %s, want %s", cell, h.PayloadSHA256, want)
+	for _, cell := range ahead {
+		if _, err := kubectl(t, cell, "", "-n", m11OpsNamespace, "delete", "configmap", m11KeysetState, "--ignore-not-found"); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		cmd := exec.CommandContext(ctx, "mise", "run", "cell:restart")
+		cmd.Env = append(os.Environ(), "HARNESS_ONLY=cell-identity", "CELL="+cell)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			t.Fatalf("cell:restart of %s: %v\n%s", cell, err, out)
 		}
 	}
+	waitFor(t, "each reset cell to hold env-roots "+m10Version(base.Version)+" and mgmtd to be no longer behind", m11AppliedWait, func() (bool, string) {
+		seen := ""
+		for _, cell := range ahead {
+			got := m11CellSets(t, cell)["env-roots"]
+			seen += cell + "=" + m10Version(got) + " "
+			if got != base.Version {
+				return false, seen
+			}
+		}
+		behind := mgmtStatus(t).Behind
+		return !behind, seen + "behind=" + fmt.Sprint(behind)
+	})
 }
