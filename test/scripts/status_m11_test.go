@@ -125,8 +125,8 @@ func TestStatusKeysetsConditions(t *testing.T) {
 		name  string
 		lag   map[string]time.Duration // the first sight of a gap, before the run
 		plane func() string
-		gw    string
-		want  []string // empty: the run passes
+		gw    func() string // built in the subtest: the time of a parallel subtest is its start, not the build of the table
+		want  []string      // empty: the run passes
 		deny  []string
 	}{
 		{name: "a connected cell lags for 11 minutes", lag: map[string]time.Duration{"dev-cell-2 env-roots": 11 * time.Minute},
@@ -157,14 +157,20 @@ func TestStatusKeysetsConditions(t *testing.T) {
 			return keysetsPlane(cellAtMgmtd(nil), cellAtMgmtd(nil), map[string]any{"behind": true, "marks": []any{map[string]any{"name": "env-roots", "held": "1.3", "reported": "1.4"}}})
 		}, want: []string{"mgmtd is behind and signs nothing", "env-roots: held 1.3, reported 1.4", "mise run mgmt:resume"}},
 		{name: "the gateway restores for 6 minutes", plane: func() string { return keysetsPlane(cellAtMgmtd(nil), cellAtMgmtd(nil), nil) },
-			gw:   healthyGateway(func(m map[string]any) { m["restoring"] = true; m["restoredAt"] = timeAgo(6 * time.Minute) }),
+			gw: func() string {
+				return healthyGateway(func(m map[string]any) { m["restoring"] = true; m["restoredAt"] = timeAgo(6 * time.Minute) })
+			},
 			want: []string{"the gateway runs on a restored store", "more than 5 minutes"}},
 		{name: "the gateway restores for 2 minutes", plane: func() string { return keysetsPlane(cellAtMgmtd(nil), cellAtMgmtd(nil), nil) },
-			gw: healthyGateway(func(m map[string]any) { m["restoring"] = true; m["restoredAt"] = timeAgo(2 * time.Minute) }), deny: []string{"restored store"}},
+			gw: func() string {
+				return healthyGateway(func(m map[string]any) { m["restoring"] = true; m["restoredAt"] = timeAgo(2 * time.Minute) })
+			}, deny: []string{"restored store"}},
 		{name: "the gateway names a cell in recordFramesRefused", plane: func() string { return keysetsPlane(cellAtMgmtd(nil), cellAtMgmtd(nil), nil) },
-			gw: healthyGateway(func(m map[string]any) {
-				m["recordFramesRefused"] = map[string]any{"dev-cell-2": map[string]any{"at": timeAgo(time.Minute), "revision": dirVersion(1, 9), "bytes": 70000}}
-			}),
+			gw: func() string {
+				return healthyGateway(func(m map[string]any) {
+					m["recordFramesRefused"] = map[string]any{"dev-cell-2": map[string]any{"at": timeAgo(time.Minute), "revision": dirVersion(1, 9), "bytes": 70000}}
+				})
+			},
 			want: []string{"the record frame 1.9 of dev-cell-2", "70000 bytes", "frame limit"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,8 +181,8 @@ func TestStatusKeysetsConditions(t *testing.T) {
 			}
 			_, buildEnv := statusRoot(t, files)
 			args := []string{buildEnv, "STUB_EPOCH={\"epoch\":4}", "STUB_MGMT_STATUS=" + tc.plane()}
-			if tc.gw != "" {
-				args = append(args, "STUB_GW_STATUS="+tc.gw)
+			if tc.gw != nil {
+				args = append(args, "STUB_GW_STATUS="+tc.gw())
 			}
 			byName, _, _, code := runStatus(t, args...)
 			all := problemsOf(byName["management"]) + "\n" + problemsOf(byName["dev-cp"])

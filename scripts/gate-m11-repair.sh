@@ -7,9 +7,9 @@
 #      roll goes on in the next run. A failed read of the live cells stops the repair;
 #   2. heals every cut of the partition tool (scripts/partition.sh heal --all), because an M11 test cuts links with the helpers of M9. A failed list stops it;
 #   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker;
-#   4. for each class in build/gate/m11-served (one class on each line, written before a test serves a forced set) and each class with a forced envelope in
-#      mgmtd, puts the envelope that mgmtd holds for the class back with mise run mgmt -- keysets restore, confirms that no class has a forced envelope any more, and removes the marker. The script never
-#      serves a set from build/keysets;
+#   4. for each class in build/gate/m11-served (one class on each line, written before a test serves a forced set), puts the envelope that mgmtd holds for the class back with mise run mgmt -- keysets restore, confirms that no class has a forced envelope any more, and removes the marker. The script never
+#      serves a set from build/keysets. A forced class that the marker does not name is an owner action: the script never restores it, reports it with
+#      the owner command and ends with status 1;
 #   5. when build/gate/m11-root exists (a test writes it before it rotates the root) and a rotation is in flight (build/pki/root-next.env exists, or
 #      build/pki/root.env has SWITCHED_AT and no RETIRE_ACKED), runs CELL=dev-cp mise run pki:rotate-root, which goes on from the step that stopped, and
 #      removes the marker. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
@@ -40,6 +40,7 @@ case "${1:-}" in
 esac
 ((${#} <= 1)) || die "usage: gate-m11-repair.sh [--check]"
 repair="mise run gate:m11:repair"
+forced_command="mise run mgmt -- keysets restore (the held envelope of the class from mise run mgmt -- keysets get, in a JSON array on standard input)"
 test_label="cell.poc.internal/e2e"
 restore_marker="$BUILD_ROOT/gate/m11-restore"
 served_marker="$BUILD_ROOT/gate/m11-served"
@@ -133,9 +134,14 @@ traces() {
   for c in $out; do
     echo "build/gate/m11-served names the class $c, so mgmtd may serve a set that no quorum signed"
   done
+  marked="$(served_classes)" || exit 1
   out="$(forced_classes)" || exit 1
   for c in $out; do
-    echo "mgmtd serves a forced envelope for the class $c, so it may serve a set that no quorum signed"
+    if grep -qx -- "$c" <<<"$marked"; then
+      echo "mgmtd serves a forced envelope for the class $c, so it may serve a set that no quorum signed"
+    else
+      echo "mgmtd serves a forced envelope for the class $c, and build/gate/m11-served does not name it. The owner restores it with: $forced_command"
+    fi
   done
   if [[ -e "$root_marker" ]]; then
     echo "build/gate/m11-root exists, so a root rotation did not end"
@@ -223,8 +229,6 @@ fi
 
 # Step 4: forced sets.
 ids="$(served_classes)" || exit 1
-forced="$(forced_classes)" || exit 1
-ids="$(printf '%s\n%s\n' "$ids" "$forced" | sed '/^$/d' | sort -u)"
 if [[ -n "$ids" ]]; then
   view="$(mise run mgmt -- keysets get)" || die "mise run mgmt -- keysets get failed"
   for c in $ids; do
@@ -234,9 +238,15 @@ if [[ -n "$ids" ]]; then
     printf '[%s]' "$envelope" | mise run mgmt -- keysets restore >/dev/null || die "mise run mgmt -- keysets restore for $c failed"
   done
   forced="$(forced_classes)" || exit 1
-  [[ -z "$forced" ]] || die "mgmtd still serves a forced envelope for $(paste -sd' ' - <<<"$forced") after the restore"
+  for c in $ids; do
+    ! grep -qx -- "$c" <<<"$forced" || die "mgmtd still serves a forced envelope for $c after the restore"
+  done
   rm -f "$served_marker"
 fi
+forced="$(forced_classes)" || exit 1
+for c in $forced; do
+  left+=("mgmtd serves a forced envelope for the class $c, and build/gate/m11-served does not name it. The owner restores it with: $forced_command")
+done
 
 # Step 5: a root rotation.
 if [[ -e "$root_marker" ]]; then

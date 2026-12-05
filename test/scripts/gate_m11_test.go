@@ -238,7 +238,7 @@ case "$1 $2 $3" in
         [[ ! -e "$d/restore-fail" ]] || { echo '{"error":"mgmtd refused"}'; exit 1; }
         printf '%s\n' "$body" >>"$d/restored"
         if [[ ! -e "$d/restore-keeps-forced" && -f "$d/keysets.json" ]]; then
-          jq -c --argjson b "$body" '.classes |= with_entries(if ([$b[] | .payload | @base64d | fromjson | .class] | index(.key)) != null then .value.forced = null else . end)' "$d/keysets.json" >"$d/keysets.new"
+          jq -c --argjson b "$body" '.classes |= with_entries(.key as $k | if ([$b[] | .payload | @base64d | fromjson | .class] | index($k)) != null then .value.forced = null else . end)' "$d/keysets.json" >"$d/keysets.new"
           mv "$d/keysets.new" "$d/keysets.json"
         fi
         echo '{"restored":true}' ;;
@@ -516,12 +516,26 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Errorf("exit %d, stderr %q; want a stop that names the class", code, errOut)
 		}
 	})
-	t.Run("a forced envelope with no marker is restored", func(t *testing.T) {
+	t.Run("a forced class with no marker is not restored and fails with the owner command", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)
 		r.m11Keysets("mgmt-keys")
-		if _, errOut, code := r.run("gate-m11-repair.sh", nil); code != 0 || !strings.Contains(r.read("stub/restored"), "["+m11Env("mgmt-keys", "held")+"]") {
-			t.Errorf("exit %d, stderr %s, restored %q; want the held envelope of mgmt-keys posted", code, errOut, r.read("stub/restored"))
+		_, errOut, code := r.run("gate-m11-repair.sh", nil)
+		if code != 1 || r.exists("stub/restored") || strings.Contains(r.calls(), "keysets restore") ||
+			!strings.Contains(errOut, "forced envelope for the class mgmt-keys, and build/gate/m11-served does not name it") || !strings.Contains(errOut, "mise run mgmt -- keysets restore") {
+			t.Errorf("exit %d, stderr %q, calls %s; want a failure with the owner command and no restore", code, errOut, r.calls())
+		}
+	})
+	t.Run("a marked class is restored and an unmarked forced class is left", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.m11Keysets("recovery", "mgmt-keys")
+		r.write("build/gate/m11-served", "recovery\n")
+		_, errOut, code := r.run("gate-m11-repair.sh", nil)
+		restored := r.read("stub/restored")
+		if code != 1 || !strings.Contains(restored, "["+m11Env("recovery", "held")+"]") || strings.Contains(restored, "mgmt-keys") || r.exists("build/gate/m11-served") ||
+			!strings.Contains(errOut, "forced envelope for the class mgmt-keys") || strings.Contains(errOut, "for the class recovery") {
+			t.Errorf("exit %d, stderr %q, restored %q; want recovery restored, mgmt-keys reported, exit 1", code, errOut, restored)
 		}
 	})
 	t.Run("a served marker with another word", func(t *testing.T) {
@@ -740,7 +754,7 @@ func TestGateM11RepairCheck(t *testing.T) {
 		{"a cut", "gate-m9-cut-0a1b2c3d", func(r *m9Rig) { r.state("cuts", "dev-cell-2-control-plane gate-m9-cut-0a1b2c3d\n") }},
 		{"a restore", "m11-restore exists", func(r *m9Rig) { r.write("build/gate/m11-restore", "x\n") }},
 		{"a forced class", "m11-served names the class env-roots", func(r *m9Rig) { r.write("build/gate/m11-served", "env-roots\n") }},
-		{"a forced envelope of mgmtd", "mgmtd serves a forced envelope for the class env-roots", func(r *m9Rig) { r.m11Keysets("env-roots") }},
+		{"a forced envelope of mgmtd", "forced envelope for the class env-roots, and build/gate/m11-served does not name it. The owner restores it with: mise run mgmt -- keysets restore", func(r *m9Rig) { r.m11Keysets("env-roots") }},
 		{"a roll", "build/gate/m11-roll exists", func(r *m9Rig) { r.write("build/gate/m11-roll", "roll\n") }},
 		{"a root rotation", "m11-root exists", func(r *m9Rig) { r.write("build/gate/m11-root", "mode=planned") }},
 		{"held keys", "mgmtd holds cluster keys for dev-cell-2 (key set x) that no M11 test recorded. The owner releases them with: mise run approve -- keys --cell dev-cell-2",
