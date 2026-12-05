@@ -1569,7 +1569,8 @@ dependents_of() {
       echo "CELL=management LINK_ONLY=mgmt-api mise run cell:link"
       echo "CELL=dev-cp mise run cell:up"
       # A new mgmtd holds no approver directory, and each cell publish needs it. Restore it before a cell takes the pin again.
-      echo "mise run approvers -- restore"
+      # With held key sets, mgmt:resume restores the key sets and the directory.
+      if [[ -s "$BUILD_ROOT/keysets/recovery.json" ]]; then echo "mise run mgmt:resume"; else echo "mise run approvers -- restore"; fi
       # A new mgmtd has no request. A request for a cell whose cluster exists skips the creation, and its bind proves the cell to the new plane.
       for cell in $live; do args+=" --cell $cell"; done
       if [[ -n "$args" ]]; then
