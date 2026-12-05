@@ -15,6 +15,10 @@
 #      removes the marker. When the retire step exits with status 4 (a cell in an island has not acknowledged the retire set), the script starts nothing new:
 #      it keeps the marker, reports the cells and ends with status 1, and a later run (after the cells reconnect) only waits for the acknowledgements. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
 #      removes the marker and logs it. Any other content stops the repair;
+#   5b. when build/gate/m11-mgmtkey exists (a test writes it before it rotates the signing key of mgmtd) the script reads mise run mgmt -- status and keysets get.
+#      With a staged key, or a pending mgmt-keys set that no second key backs, it runs mise run mgmt -- rotate-signing-key --yes (plus --emergency for mode=emergency), which goes on
+#      from the step that stopped. With mode=planned, no staged key and a held mgmt-keys set of two keys (the commit went through), it runs the steps retire and planes of
+#      rotate-signing-key. With nothing in flight it only removes the marker. The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
 #      build/gate/m11-held has a line "<cell> <key-sha256>" that names the cell and the jwksSHA256 of the hold (a test writes the line before it makes the
 #      hold), and removes that line. A line with no matching hold is pruned and logged. Any other hold stays, and the repair fails with the owner command mise run approve -- keys --cell <cell>. The hold of
@@ -47,6 +51,7 @@ restore_marker="$BUILD_ROOT/gate/m11-restore"
 served_marker="$BUILD_ROOT/gate/m11-served"
 roll_marker="$BUILD_ROOT/gate/m11-roll"
 root_marker="$BUILD_ROOT/gate/m11-root"
+mgmtkey_marker="$BUILD_ROOT/gate/m11-mgmtkey"
 held_marker="$BUILD_ROOT/gate/m11-held"
 images_env="$BUILD_ROOT/images.env"
 root_env="$BUILD_ROOT/pki/root.env"
@@ -146,6 +151,9 @@ traces() {
   done
   if [[ -e "$root_marker" ]]; then
     echo "build/gate/m11-root exists, so a root rotation did not end"
+  fi
+  if [[ -e "$mgmtkey_marker" ]]; then
+    echo "build/gate/m11-mgmtkey exists, so a rotation of the signing key of mgmtd did not end"
   fi
   out="$(held_cells)" || exit 1
   while read -r c sha; do
@@ -276,6 +284,33 @@ if [[ -e "$root_marker" ]]; then
     log "the marker build/gate/m11-root exists, but no root rotation is in flight, so the script only removes the marker"
   fi
   if [[ -z "$root_left" ]]; then rm -f "$root_marker"; fi
+fi
+
+# Step 5b: a rotation of the signing key of mgmtd.
+if [[ -e "$mgmtkey_marker" ]]; then
+  mode="$(cat "$mgmtkey_marker")" || die "could not read build/gate/m11-mgmtkey"
+  args=()
+  case "$mode" in
+    mode=planned) ;;
+    mode=emergency) args=(--emergency) ;;
+    *) die "build/gate/m11-mgmtkey holds '$mode', which is neither mode=planned nor mode=emergency. Fix the file" ;;
+  esac
+  key_view="$(mise run mgmt -- keysets get)" || die "mise run mgmt -- keysets get failed"
+  key_status="$(mise run mgmt -- status)" || die "mise run mgmt -- status failed"
+  staged_key="$(jq -r '.stagedKey // ""' <<<"$key_status")" || die "mise run mgmt -- status printed no status"
+  pending_set="$(jq -r 'if (.pending["mgmt-keys"] // null) != null then "yes" else "" end' <<<"$key_view")" || die "mise run mgmt -- keysets get printed no key sets"
+  held_keys="$(jq -r '(.classes["mgmt-keys"].envelope.payload // empty) | @base64d | fromjson | .keys | length' <<<"$key_view")" || die "mise run mgmt -- keysets get printed no mgmt-keys set"
+  if [[ -n "$staged_key" || ( -n "$pending_set" && "${held_keys:-0}" -le 1 ) ]]; then
+    log "the marker build/gate/m11-mgmtkey exists and a rotation of the signing key is in flight, so it goes on ($mode)"
+    mise run mgmt -- rotate-signing-key --yes ${args[@]+"${args[@]}"} || die "mise run mgmt -- rotate-signing-key failed"
+  elif [[ "$mode" == mode=planned && "${held_keys:-0}" -gt 1 ]]; then
+    log "the marker build/gate/m11-mgmtkey exists and the commit went through, so the retire and planes steps run"
+    mise run mgmt -- rotate-signing-key --yes --step retire || die "mise run mgmt -- rotate-signing-key --step retire failed"
+    mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
+  else
+    log "the marker build/gate/m11-mgmtkey exists, but no rotation of the signing key is in flight, so the script only removes the marker"
+  fi
+  rm -f "$mgmtkey_marker"
 fi
 
 # Step 6: held cluster keys, then the API server of dev-cell-1.

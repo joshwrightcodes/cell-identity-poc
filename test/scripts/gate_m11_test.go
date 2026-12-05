@@ -37,18 +37,27 @@ func TestGateM11Pattern(t *testing.T) {
 			t.Errorf("no token scan:\n%s", r.calls())
 		}
 	})
-	t.Run("the root rotation test needs GATE_M11_ROOT=1", func(t *testing.T) {
+	t.Run("the disruptive tests need their variable", func(t *testing.T) {
 		t.Parallel()
-		skip := "-skip ^TestM11RootRotationIsland$"
+		const (
+			root = "TestM11RootRotationIsland"
+			key  = "TestM11PlannedKeyRotation|TestM11QuorumKeyRemoval"
+		)
 		for _, tc := range []struct {
 			env  []string
-			skip bool
-		}{{nil, true}, {[]string{"GATE_M11_ROOT=0"}, true}, {[]string{"GATE_M11_ROOT="}, true}, {[]string{"GATE_M11_ROOT=1"}, false}} {
+			skip string
+		}{
+			{nil, "-skip ^(" + root + "|" + key + ")$"},
+			{[]string{"GATE_M11_ROOT=0", "GATE_M11_MGMTKEY="}, "-skip ^(" + root + "|" + key + ")$"},
+			{[]string{"GATE_M11_ROOT=1"}, "-skip ^(" + key + ")$"},
+			{[]string{"GATE_M11_MGMTKEY=1"}, "-skip ^(" + root + ")$"},
+			{[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1"}, ""},
+		} {
 			r := newGateM11Rig(t)
 			_, errOut, code := r.run("gate.sh", append([]string{m10Approver}, tc.env...), "m11")
 			runs := goRuns(r.calls())
-			if code != 0 || len(runs) != 1 || strings.Contains(runs[0], skip) != tc.skip {
-				t.Errorf("env %v: exit %d, runs %q, stderr %s; want the skip flag %v", tc.env, code, runs, errOut, tc.skip)
+			if code != 0 || len(runs) != 1 || (tc.skip == "" && strings.Contains(runs[0], "-skip")) || (tc.skip != "" && !strings.HasSuffix(runs[0], tc.skip)) {
+				t.Errorf("env %v: exit %d, runs %q, stderr %s; want the flag %q", tc.env, code, runs, errOut, tc.skip)
 			}
 		}
 	})
@@ -208,6 +217,7 @@ func TestPocGateSlowIncludesM11(t *testing.T) {
 //   - keysets.json: the answer of mgmt -- keysets get. keysets restore keeps each envelope that it receives in restored, and clears forced for its class.
 //   - images-keep-overlay: mise run images leaves the overlay line in build/images.env. Without it the run writes a file with no overlay line.
 //   - cellup-fail: mise run cell:up fails for the cell that the file names, or for every cell when the file is empty.
+//   - status.json: the answer of mgmt -- status. mgmtkey-fail: mgmt -- rotate-signing-key fails.
 //   - <name>-fail: the call fails, for images, resume, restore, rotate and approve. restore-keeps-forced: a restore leaves forced in place.
 const m11Mise = `#!/usr/bin/env bash
 d="$STUB_DIR"
@@ -234,6 +244,8 @@ case "$1 $2 $3" in
         jq -Rnc '[inputs | select(length > 0) | split(" ") | {cell: .[0], jwksSHA256: (.[1] // "x")}]' "$d/held" 2>/dev/null || echo '[]'
         [[ ! -e "$d/held-swap" ]] || mv "$d/held-swap" "$d/held" ;;
       "keysets get") cat "$d/keysets.json" 2>/dev/null || echo '{"classes":{}}' ;;
+      "status "*) cat "$d/status.json" 2>/dev/null || echo '{}' ;;
+      "rotate-signing-key "*) [[ ! -e "$d/mgmtkey-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; } ;;
       "keysets restore")
         body="$(cat)"
         [[ ! -e "$d/restore-fail" ]] || { echo '{"error":"mgmtd refused"}'; exit 1; }
@@ -336,6 +348,35 @@ func (r *m9Rig) m11Keysets(forced ...string) {
 	r.state("keysets.json", string(b)+"\n")
 }
 
+// m11MgmtKeys writes the state of the mgmtd key for gate-m11-repair.sh: the held mgmt-keys set has the number of keys, a pending set exists
+// when pending is true, and mgmt -- status shows a staged key when staged is true.
+func (r *m9Rig) m11MgmtKeys(keys int, pending, staged bool) {
+	r.t.Helper()
+	var list []map[string]string
+	for i := 0; i < keys; i++ {
+		list = append(list, map[string]string{"id": "k" + string(rune('a'+i)), "data": "x"})
+	}
+	payload, err := json.Marshal(map[string]any{"class": "mgmt-keys", "keys": list})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	env := `{"payloadType":"x","payload":"` + base64.StdEncoding.EncodeToString(payload) + `","signatures":[]}`
+	view := map[string]any{"classes": map[string]any{"mgmt-keys": map[string]any{"envelope": json.RawMessage(env)}}}
+	if pending {
+		view["pending"] = map[string]any{"mgmt-keys": json.RawMessage(env)}
+	}
+	b, err := json.Marshal(view)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.state("keysets.json", string(b)+"\n")
+	status := `{}`
+	if staged {
+		status = `{"stagedKey":"abcd"}`
+	}
+	r.state("status.json", status+"\n")
+}
+
 // m11Traces writes every trace that a stopped run can leave: an overlay line, a cut, a restore, two forced classes (with an older cached set), a root
 // rotation in flight, held keys of dev-cell-1 and dev-cell-2, a trace of the key rotation test and a namespace m11- in dev-cell-1 and in dev-cp.
 func (r *m9Rig) m11Traces() {
@@ -348,6 +389,7 @@ func (r *m9Rig) m11Traces() {
 	r.write("build/keysets/recovery.json", m11Env("recovery", "cached")+"\n")
 	r.write("build/keysets/env-roots.json", m11Env("env-roots", "cached")+"\n")
 	r.write("build/gate/m11-root", "mode=emergency")
+	r.write("build/gate/m11-mgmtkey", "mode=emergency")
 	r.write("build/pki/root-next.env", "NEW_SHA256=x\n")
 	r.state("held", "dev-cell-1\ndev-cell-2 "+m11Sha+"\n")
 	r.write("build/gate/m11-held", "dev-cell-2 "+m11Sha+"\n")
@@ -360,7 +402,7 @@ func (r *m9Rig) m11Traces() {
 const m11Sha = "abababababababababababababababababababababababababababababababab"
 
 // m11Mutations are the call log parts of a repair that changes something.
-var m11Mutations = []string{"partition heal", "mise run images", "cell:up", "cell:link", "mgmt:resume", "keysets restore", "keysets -- serve", "pki:rotate-root", "approve -- keys", "delete namespace"}
+var m11Mutations = []string{"partition heal", "mise run images", "cell:up", "cell:link", "mgmt:resume", "keysets restore", "keysets -- serve", "pki:rotate-root", "rotate-signing-key", "approve -- keys", "delete namespace"}
 
 // TestGateM11RepairOrder: gate-m11-repair.sh runs, in this order: a full images run with no overlay and the roll of the cells, dev-cp and the management
 // workloads, the heal of the cuts, mgmt:resume, the restore of the held sets of mgmtd, pki:rotate-root, the approval of the held keys of dev-cell-2,
@@ -402,7 +444,7 @@ func TestGateM11RepairOrder(t *testing.T) {
 		if strings.Contains(calls, "m10-keep") || strings.Contains(calls, "approve -- keys --cell dev-cell-1") {
 			t.Errorf("the repair touched a namespace of another prefix, or approved the keys of dev-cell-1:\n%s", calls)
 		}
-		for _, rel := range []string{"build/gate/m11-restore", "build/gate/m11-served", "build/gate/m11-root", "build/gate/m11-roll"} {
+		for _, rel := range []string{"build/gate/m11-restore", "build/gate/m11-served", "build/gate/m11-root", "build/gate/m11-mgmtkey", "build/gate/m11-roll"} {
 			if r.exists(rel) {
 				t.Errorf("%s is still there", rel)
 			}
@@ -484,6 +526,10 @@ func TestGateM11RepairSteps(t *testing.T) {
 		{"rotate fails", "rotate-fail", "build/gate/m11-root", "pki:rotate-root failed", func(r *m9Rig) {
 			r.write("build/gate/m11-root", "mode=planned")
 			r.write("build/pki/root-next.env", "NEW_SHA256=x\n")
+		}},
+		{"mgmt key rotation fails", "mgmtkey-fail", "build/gate/m11-mgmtkey", "rotate-signing-key failed", func(r *m9Rig) {
+			r.write("build/gate/m11-mgmtkey", "mode=emergency")
+			r.m11MgmtKeys(1, true, true)
 		}},
 		{"a forced envelope that stays", "restore-keeps-forced", "build/gate/m11-served", "still serves a forced envelope for recovery", func(r *m9Rig) {
 			r.write("build/gate/m11-served", "recovery\n")
@@ -609,6 +655,64 @@ func TestGateM11RepairSteps(t *testing.T) {
 			r.write("build/pki/root-next.env", "NEW_SHA256=x\n")
 			_, errOut, code := r.run("gate-m11-repair.sh", nil)
 			if code != 1 || !strings.Contains(errOut, "neither mode=planned nor mode=emergency") || strings.Contains(r.calls(), "pki:rotate-root") || !r.exists("build/gate/m11-root") {
+				t.Errorf("marker %q: exit %d, stderr %q, calls %s; want a stop that keeps the marker", content, code, errOut, r.calls())
+			}
+		}
+	})
+	t.Run("a rotation of the mgmtd key in flight continues", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name, mode, want string
+			keys             int
+			pending, staged  bool
+		}{
+			{"planned, staged", "mode=planned", "mise run mgmt -- rotate-signing-key --yes approver=", 1, true, true},
+			{"planned, pending set of one key", "mode=planned", "mise run mgmt -- rotate-signing-key --yes approver=", 1, true, false},
+			{"emergency, staged", "mode=emergency", "mise run mgmt -- rotate-signing-key --yes --emergency approver=", 1, true, true},
+		} {
+			r := newRepairM11Rig(t)
+			r.write("build/gate/m11-mgmtkey", tc.mode)
+			r.m11MgmtKeys(tc.keys, tc.pending, tc.staged)
+			_, errOut, code := r.run("gate-m11-repair.sh", nil)
+			calls := r.calls()
+			if code != 0 || strings.Count(calls, "rotate-signing-key") != 1 || !strings.Contains(calls, tc.want) || strings.Contains(calls, "--step") || r.exists("build/gate/m11-mgmtkey") {
+				t.Errorf("%s: exit %d, stderr %s, calls %s; want one run of rotate-signing-key (%q) and no marker", tc.name, code, errOut, calls, tc.want)
+			}
+		}
+	})
+	t.Run("a planned rotation after the commit runs retire and planes", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-mgmtkey", "mode=planned")
+		r.m11MgmtKeys(2, true, false)
+		_, errOut, code := r.run("gate-m11-repair.sh", nil)
+		calls := r.calls()
+		retire := callAt(calls, "rotate-signing-key --yes --step retire")
+		planes := callAt(calls, "rotate-signing-key --step planes")
+		if code != 0 || retire < 0 || planes < retire || strings.Count(calls, "rotate-signing-key") != 2 || r.exists("build/gate/m11-mgmtkey") {
+			t.Errorf("exit %d, stderr %s, calls %s; want the steps retire and planes in this order and no marker", code, errOut, calls)
+		}
+	})
+	t.Run("a mgmtkey marker with nothing in flight is removed with a log line", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"mode=planned", "mode=emergency"} {
+			r := newRepairM11Rig(t)
+			r.write("build/gate/m11-mgmtkey", mode)
+			r.m11MgmtKeys(1, false, false)
+			_, errOut, code := r.run("gate-m11-repair.sh", nil)
+			if code != 0 || strings.Contains(r.calls(), "rotate-signing-key") || r.exists("build/gate/m11-mgmtkey") || !strings.Contains(errOut, "no rotation of the signing key is in flight") {
+				t.Errorf("%s: exit %d, stderr %s, calls %s; want no rotation, a log line and no marker", mode, code, errOut, r.calls())
+			}
+		}
+	})
+	t.Run("a mgmtkey marker with another content fails", func(t *testing.T) {
+		t.Parallel()
+		for _, content := range []string{"emergency\n", "mode=Planned", "mode=planned extra", "\n", ""} {
+			r := newRepairM11Rig(t)
+			r.write("build/gate/m11-mgmtkey", content)
+			r.m11MgmtKeys(1, true, true)
+			_, errOut, code := r.run("gate-m11-repair.sh", nil)
+			if code != 1 || !strings.Contains(errOut, "neither mode=planned nor mode=emergency") || strings.Contains(r.calls(), "rotate-signing-key") || !r.exists("build/gate/m11-mgmtkey") {
 				t.Errorf("marker %q: exit %d, stderr %q, calls %s; want a stop that keeps the marker", content, code, errOut, r.calls())
 			}
 		}
@@ -779,6 +883,7 @@ func TestGateM11RepairCheck(t *testing.T) {
 		{"a forced envelope of mgmtd", "forced envelope for the class env-roots, and build/gate/m11-served does not name it. The owner restores it with: mise run mgmt -- keysets restore", func(r *m9Rig) { r.m11Keysets("env-roots") }},
 		{"a roll", "build/gate/m11-roll exists", func(r *m9Rig) { r.write("build/gate/m11-roll", "roll\n") }},
 		{"a root rotation", "m11-root exists", func(r *m9Rig) { r.write("build/gate/m11-root", "mode=planned") }},
+		{"a rotation of the mgmtd key", "m11-mgmtkey exists", func(r *m9Rig) { r.write("build/gate/m11-mgmtkey", "mode=emergency") }},
 		{"held keys", "mgmtd holds cluster keys for dev-cell-2 (key set x) that no M11 test recorded. The owner releases them with: mise run approve -- keys --cell dev-cell-2",
 			func(r *m9Rig) { r.state("held", "dev-cell-2\n") }},
 		{"a recorded hold", "that an M11 test recorded", func(r *m9Rig) { r.state("held", "dev-cell-2 x\n"); r.write("build/gate/m11-held", "dev-cell-2 x\n") }},
@@ -811,7 +916,7 @@ func TestGateM11RepairCheck(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("exit %d, want 1", code)
 		}
-		for _, want := range []string{"# overlay", "gate-m9-cut-", "m11-restore", "forced envelope for the class recovery", "m11-served names the class recovery", "m11-served names the class env-roots", "m11-root",
+		for _, want := range []string{"# overlay", "gate-m9-cut-", "m11-restore", "forced envelope for the class recovery", "m11-served names the class recovery", "m11-served names the class env-roots", "m11-root", "m11-mgmtkey",
 			"cluster keys for dev-cell-1", "cluster keys for dev-cell-2", "the node names the test key", "m11-ab12cd", "m11-ef34ab"} {
 			if !strings.Contains(errOut, want) {
 				t.Errorf("stderr lacks %q:\n%s", want, errOut)
@@ -845,7 +950,7 @@ func TestGateM11RepairDescription(t *testing.T) {
 		return ""
 	}
 	repair := desc("gate:m11:repair")
-	for _, want := range []string{"management workloads", "put the sets that mgmtd holds back", "in flight", "a test recorded"} {
+	for _, want := range []string{"management workloads", "put the sets that mgmtd holds back", "in flight", "a test recorded", "mgmt -- rotate-signing-key"} {
 		if !strings.Contains(repair, want) {
 			t.Errorf("the description of gate:m11:repair lacks %q", want)
 		}
@@ -853,7 +958,9 @@ func TestGateM11RepairDescription(t *testing.T) {
 	if strings.Contains(repair, "cached") {
 		t.Errorf("the description of gate:m11:repair still names the cache: %s", repair)
 	}
-	if !strings.Contains(desc("gate:m11"), "GATE_M11_ROOT=1") {
-		t.Error("the description of gate:m11 does not name GATE_M11_ROOT=1")
+	for _, want := range []string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1"} {
+		if !strings.Contains(desc("gate:m11"), want) {
+			t.Errorf("the description of gate:m11 does not name %s", want)
+		}
 	}
 }
