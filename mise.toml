@@ -36,13 +36,8 @@ DOCKER_HOST = "unix://{{env.HOME}}/.colima/poc/docker.sock"
 KO_DEFAULTPLATFORMS = "linux/arm64"
 
 [tasks."vm:up"]
-description = "Start the Colima VM that runs the kind clusters"
-run = [
-  "colima start --profile poc --vm-type vz --cpu 14 --memory 40 --disk 120 --runtime docker",
-  # Five kind nodes need more inotify instances than the default of 128. The setting resets on VM restart.
-  "colima ssh --profile poc -- sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=1048576",
-  "scripts/readdress.sh --check --advise || true",
-]
+description = "Start the Colima VM that runs the kind clusters. When it starts the VM, it prints the repair command when a node address moved"
+run = "scripts/vm-up.sh"
 
 [tasks."vm:down"]
 description = "Stop the Colima VM. kind clusters stop with it"
@@ -210,7 +205,7 @@ env = { CELL = "management" }
 run = "scripts/status.sh"
 
 [tasks."harness:readdress"]
-description = "Repair the harness after the kind node addresses move (for example after a VM restart): build the images when their stamp is older than the code, apply the NetworkPolicies of the fresh render of management, run cell:up and cell:link of management, render and apply the late harness components of dev-cp, run cell:up of dev-cp, refresh the harness components of each live cell, then run harness:status. With --check, only print one JSON line with the moved clusters and the stale NetworkPolicy rules, and exit 1 when something moved. Reads no secret and approves nothing. Safe to run again"
+description = "Repair the harness after the kind node addresses move (for example after a VM restart): build the images when their stamp is older than the code, apply the NetworkPolicies of the fresh render of management, publish, apply and run cell:up of management, apply the late harness components of dev-cp, run cell:up of dev-cp, refresh the harness components of each live cell, then run harness:status. Every cell:up runs with no secret manager command. With --check, only print one JSON line with the moved clusters and the stale NetworkPolicy rules, and exit 1 when something moved. Approves nothing. Safe to run again"
 run = "scripts/readdress.sh"
 
 [tasks."harness:logs"]

@@ -220,6 +220,7 @@ case "$args" in
     [[ "$ctx" == "kind-${STUB_APP_PROGRESSING:-none}" ]] && h=Progressing
     echo '{"items":[{"metadata":{"name":"root"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}},{"metadata":{"name":"istiod"},"status":{"sync":{"status":"'$s'"},"health":{"status":"'$h'"}}}]}' ;;
   *" get networkpolicy -A -o json "*)
+    [[ -z "${STUB_NETPOL_FAIL:-}" ]] || { echo "connection refused" >&2; exit 1; }
     var="STUB_NETPOL_${ctx#kind-}"; var="${var//-/_}"
     if [[ -n "${!var+x}" ]]; then printf '%s' "${!var}"; else echo '{"items":[]}'; fi ;;
   *" logs deploy/argocd-agent-principal "*) printf '%s\n' "${STUB_PRINCIPAL:-}" ;;

@@ -13,6 +13,7 @@
 | Task | Command |
 | --- | --- |
 | Start or stop the Colima VM | `mise run vm:up`, `mise run vm:down` |
+| Repair the NetworkPolicies after the kind node addresses move (see README "Restart of the VM"). `--check` only reports | `mise run harness:readdress` |
 | Create `management`, `dev-cp` and `rogue`, build the images, set up each cluster with components, and create the two cells through the portal (see README "Provisioning") | `mise run harness:up` |
 | Report whether the PoC is healthy: one JSON object for each cluster (see README "Operator status and logs") | `mise run harness:status` |
 | Run `cell:verify` on every cluster with components | `mise run harness:verify` |

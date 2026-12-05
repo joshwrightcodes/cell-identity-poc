@@ -6,16 +6,19 @@
 #   --check    reads the node address of each cluster (docker inspect of <cluster>-control-plane), compares it with build/<cluster>/facts.env, and lists
 #              every live NetworkPolicy ipBlock /32 that names an address that is not a current node address (scripts/readdress-lib.sh). It prints one
 #              JSON line {moved, stale, foreign}, exits 1 when a cluster moved or a policy is stale, and changes nothing.
-#              With --advise it also prints the repair command on standard error, and always exits 0.
-#   (no flag)  repairs, in this order. Each step is safe to run again.
+#              With --advise it also prints the repair command on standard error, and always exits 0. When it cannot read the policies, it still
+#              advises when a node moved.
+#   (no flag)  repairs, in this order. Each step is safe to run again. It first records the old address of each moved cluster in
+#              build/status/readdress-moved.json, and it removes the record when a scan finds no stale rule.
 #     1. mise run images, when the image stamp is older than the code (ko_image of scripts/ko-image.sh).
-#     2. management: facts and a full render, kubectl apply of the NetworkPolicy objects of the render only, then cell:up and cell:link.
-#     3. dev-cp: facts, the render of the late harness components, harness_apply of each, then cell:up.
-#     4. each live cell: facts, then render and harness_apply of each harness component. Their renders read the node address of
-#        SPIRE_SERVER_CLUSTER (dev-cp) from the host service, as components/cell-identity, argocd-agent, mesh-view and otel-uplink do.
-#     5. mise run harness:status.
-# The script reads no secret, approves nothing and changes no key set. The NetworkPolicies that a cell receives in its signed set change only with
-# a publish: bundle -- publish --target <cell>.
+#     2. management: facts and a render, cell:publish (role open), kubectl apply of the NetworkPolicy objects of the bundles of the render, then cell:up,
+#        which runs the link phase.
+#     3. dev-cp: cell:up with HARNESS_ONLY for each late harness component, then cell:up.
+#     4. each live cell: cell:up with HARNESS_ONLY for each harness component. Their renders read the node address of SPIRE_SERVER_CLUSTER (dev-cp)
+#        from the host service, as components/cell-identity, argocd-agent, mesh-view and otel-uplink do.
+#     5. mise run harness:status, then the owner command for each cluster that takes its NetworkPolicies only in a signed set.
+# Every cell:up runs with no secret manager command (POC_SECRET_TOKEN_CMD unset and POC_ENVRC_LOCAL=/dev/null, as a step of the host service does).
+# A cell:up that needs the secret store then fails, and the script prints the command for the owner.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
 source "$ROOT/scripts/ko-image.sh"
@@ -34,7 +37,14 @@ repair="mise run harness:readdress"
 
 if ((check)); then
   if ! scan="$(readdress_scan)"; then
-    ((advise)) && exit 0
+    if ((advise)); then
+      if addrs="$(readdress_addrs 2>/dev/null)" && moved="$(readdress_moved "$addrs" 2>/dev/null)" && [[ "$(jq length <<<"$moved")" -gt 0 ]]; then
+        log "the node of $(jq -r 'map(.cluster) | join(" and ")' <<<"$moved") moved. Run: $repair"
+      else
+        log "the node addresses and the NetworkPolicies could not be read. Later, run: $repair --check"
+      fi
+      exit 0
+    fi
     json_fail harness:readdress "could not read the node addresses or the NetworkPolicies. Run: mise run harness:status"
   fi
   printf '%s\n' "$scan"
@@ -67,17 +77,20 @@ cluster_harness() {
     done )
 }
 
-# apply_cluster_harness <cluster> <component>... runs harness_apply for each component in the context of the cluster.
-apply_cluster_harness() {
-  local cluster="$1" comp
-  shift
-  for comp in "$@"; do
-    ( export CELL="$cluster"; source "$ROOT/scripts/lib.sh"; harness_apply "$comp" )
-  done
+# cell_up <cluster> [component] runs cell:up of the cluster, for one harness component when it is named, with no secret manager command.
+cell_up() {
+  local cluster="$1" only=() command="CELL=$1 mise run cell:up"
+  [[ -z "${2:-}" ]] || { only=(HARNESS_ONLY="$2"); command="CELL=$1 HARNESS_ONLY=$2 mise run cell:up"; }
+  env -u POC_SECRET_TOKEN_CMD POC_ENVRC_LOCAL=/dev/null CELL="$cluster" ${only[@]+"${only[@]}"} mise run cell:up \
+    || die "cell:up of $cluster failed${2:+ for $2}, and the repair stops. Fix the cause. If the secret store needs a token, run secrets:connect first. Run: $command"
 }
 
 existing="$(existing_clusters)" || die "could not list the clusters. Run: docker ps"
 cluster_exists() { grep -qx -- "$1" <<<"$existing"; }
+
+addrs="$(readdress_addrs)" || die "could not read the node addresses. Run: docker ps"
+moved="$(readdress_moved "$addrs")" || die "could not read build/<cluster>/facts.env"
+readdress_record "$moved" || die "could not write $READDRESS_RECORD"
 
 log "step 1: images"
 if images_stale; then
@@ -90,36 +103,53 @@ if cluster_exists management; then
   log "step 2: management"
   CELL=management "$ROOT/scripts/facts.sh"
   CELL=management "$ROOT/scripts/hydrate.sh"
-  policies="$(for f in "$BUILD_ROOT"/management/bundles/*/manifests.yaml; do [[ -f "$f" ]] && yq 'select(.kind == "NetworkPolicy")' "$f"; done)"
+  files=()
+  for entry in "${COMPONENTS[@]}"; do
+    [[ -f "$BUILD_ROOT/management/bundles/${entry%%:*}/manifests.yaml" ]] && files+=("$BUILD_ROOT/management/bundles/${entry%%:*}/manifests.yaml")
+  done
+  ((${#files[@]} > 0)) || die "the render of management holds no bundle"
+  policies=""
+  for f in "${files[@]}"; do
+    chunk="$(yq 'select(.kind == "NetworkPolicy")' "$f")"
+    [[ -z "$chunk" ]] || policies+="---"$'\n'"$chunk"$'\n'
+  done
   [[ -n "$policies" ]] || die "the render of management holds no NetworkPolicy"
+  env -u POC_SECRET_TOKEN_CMD POC_ENVRC_LOCAL=/dev/null CELL=management mise run cell:publish \
+    || die "cell:publish of management failed, and the repair stops. Fix the cause, then run: $repair"
   kubectl --context kind-management apply --server-side --force-conflicts -f - >/dev/null <<<"$policies"
   log "applied the NetworkPolicies of the render of management"
-  CELL=management mise run cell:up
-  CELL=management mise run cell:link
+  cell_up management
 fi
 
 if cluster_exists dev-cp; then
   log "step 3: dev-cp"
-  CELL=dev-cp "$ROOT/scripts/facts.sh"
-  late="$(cluster_harness dev-cp late)"
-  CELL=dev-cp HYDRATE_ONLY=late "$ROOT/scripts/hydrate.sh"
-  # shellcheck disable=SC2086
-  apply_cluster_harness dev-cp $late
-  CELL=dev-cp mise run cell:up
+  for comp in $(cluster_harness dev-cp late); do
+    cell_up dev-cp "$comp"
+  done
+  cell_up dev-cp
 fi
 
 log "step 4: the live cells"
 live="$(live_cells)" || die "could not list the live cells. Run: docker ps"
 for cell in $live; do
-  harness="$(cluster_harness "$cell")"
-  [[ -n "$harness" ]] || continue
-  log "refreshing the harness components of $cell"
-  CELL="$cell" "$ROOT/scripts/facts.sh"
-  for comp in $harness; do
-    CELL="$cell" HARNESS_ONLY="$comp" "$ROOT/scripts/hydrate.sh"
-    apply_cluster_harness "$cell" "$comp"
+  for comp in $(cluster_harness "$cell"); do
+    cell_up "$cell" "$comp"
   done
 done
 
 log "step 5: harness:status"
-mise run harness:status
+status=0
+mise run harness:status || status=$?
+
+if scan="$(readdress_scan)"; then
+  while IFS=$'\t' read -r role cluster; do
+    [[ "$role" != open ]] || continue
+    log "the NetworkPolicies of $cluster change only in a signed set. Run: $(readdress_fix "$role" "$cluster")"
+  done < <(jq -r '[.stale[] | [.role, .cluster]] | unique[] | @tsv' <<<"$scan")
+  if jq -e '(.moved | length) == 0 and (.stale | length) == 0' >/dev/null <<<"$scan"; then
+    rm -f "$READDRESS_RECORD"
+  fi
+else
+  log "the final scan could not read the NetworkPolicies. Run: $repair --check"
+fi
+exit "$status"

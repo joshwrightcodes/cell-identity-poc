@@ -2338,6 +2338,18 @@ The `gate:m1` step is expected to fail after a restart, and a pass does not show
 Rebuild with `harness:down` and `harness:up`.
 A run of `CELL=dev-cp mise run cell:up` alone does not repair the policies of `management`.
 
+`mise run harness:readdress --check` lists each cluster whose node address moved and each NetworkPolicy rule that names an old address.
+It changes nothing and exits with status 1 when something moved.
+`mise run vm:up` runs this check when it starts the VM, and it prints the repair command.
+`mise run harness:status` reports each stale rule.
+`mise run harness:readdress` repairs the case where only the addresses moved and the clusters recovered.
+It builds the images when they are old, publishes and applies the NetworkPolicies of `management`, runs `cell:up` of `management` and `dev-cp`, and refreshes the harness components of each live cell.
+It runs each `cell:up` with no secret manager command, and it never approves a set.
+A cell or `dev-cp` takes its own NetworkPolicies only in a signed set.
+For a rule that stays there, the script prints `CELL=<cluster> mise run cell:hydrate && mise run bundle -- publish --target <cluster> --wait`.
+A cell needs `POC_APPROVER` for this publish.
+The repair is new, and no live run has shown it yet.
+
 ## How a change reaches the cell
 
 1. Change a component under `components/`. After a change under `cmd/` or `internal/`, run `mise run images` first.

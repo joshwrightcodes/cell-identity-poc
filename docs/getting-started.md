@@ -248,6 +248,11 @@ Then continue as [The operator key](#the-operator-key) describes.
 The approver directory comes back from `build/approvers/directory.json`, as [The approver keys](#the-approver-keys) describes.
 [Restart of the VM](../README.md#restart-of-the-vm) explains why the clusters do not recover.
 
+If the clusters did recover and only the node addresses moved, run `mise run harness:readdress --check`.
+`mise run vm:up` runs this check when it starts the VM.
+When the check exits with status 1, run `mise run harness:readdress`.
+[Restart of the VM](../README.md#restart-of-the-vm) describes what the repair does.
+
 A Mac sleep of more than about 30 seconds lets the agent SVIDs expire, because their lifetime is 1 minute.
 Keep the Mac awake while you use the PoC. [SVID lifetimes and sleep](../README.md#svid-lifetimes-and-sleep) gives the repair steps.
 
