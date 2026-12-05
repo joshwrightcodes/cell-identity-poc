@@ -221,6 +221,7 @@ func m11ServeEpoch(t *testing.T, statement []byte) time.Time {
 		time.Sleep(wait)
 	}
 	since := m9Now(t)
+	m11HostServeStart = time.Now()
 	out, err := m8Command(t, m10Bound, string(statement), "run", "mgmt", "--", "epoch", "serve", "--force")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -239,6 +240,36 @@ func m11WaitEnvdRefusal(t *testing.T, since time.Time, epoch uint64, reason, det
 		return n > 0, fmt.Sprintf("%d lines", n)
 	})
 	m11LastRefusal = time.Now()
+}
+
+// m11HostServeStart is the time on this Mac before the last forced serve of the restore test, for the log of the host service.
+var m11HostServeStart time.Time
+
+// m11WaitHostDenial waits for the host service to log spec_denied with the reason after the last forced serve, and checks that its spec revision
+// stays below the served epoch. The host service holds no epoch mark of its own over the recovery set, so a forced epoch must not reach it.
+func m11WaitHostDenial(t *testing.T, reason string, epoch uint64) {
+	t.Helper()
+	waitFor(t, "the host service to log spec_denied "+reason+" after the forced serve", m11EnvdRefusalWait, func() (bool, string) {
+		data, err := os.ReadFile(hostsvcLogFile)
+		if err != nil {
+			t.Fatalf("read the host service log: %v", err)
+		}
+		n := 0
+		for line := range strings.SplitSeq(string(data), "\n") {
+			var rec struct {
+				Time   time.Time `json:"time"`
+				Msg    string    `json:"msg"`
+				Reason string    `json:"reason"`
+			}
+			if json.Unmarshal([]byte(line), &rec) == nil && rec.Msg == "spec_denied" && rec.Reason == reason && !rec.Time.Before(m11HostServeStart) {
+				n++
+			}
+		}
+		return n > 0, fmt.Sprintf("%d lines", n)
+	})
+	if got := hostSpecRevision(t); got != nil && got.Epoch >= epoch {
+		t.Errorf("the host service holds the spec revision %v, want an epoch below the forced epoch %d", *got, epoch)
+	}
 }
 
 // m11PlanesHoldKey reports whether the published key and the pinned keys of envd and of the gateway equal the key that mgmtd signs with.
@@ -338,6 +369,7 @@ func TestM11OldBackupRefused(t *testing.T) {
 		}
 		since := m11ServeEpoch(t, pending)
 		m11WaitEnvdRefusal(t, since, n, "epoch_unproven", keyset.DetailQuorum)
+		m11WaitHostDenial(t, "epoch_unproven", n)
 		waitFor(t, "mgmtd to show the refusal epoch_unproven and the epoch of envd unchanged", m11ReportWait, func() (bool, string) {
 			st := mgmtStatus(t)
 			return st.EnvdEpoch == before.EnvdEpoch && st.LastRefusal != nil && st.LastRefusal.Reason == "epoch_unproven",
@@ -357,6 +389,7 @@ func TestM11OldBackupRefused(t *testing.T) {
 		}
 		since := m11ServeEpoch(t, view.Pending)
 		m11WaitEnvdRefusal(t, since, n, "epoch_unproven", keyset.DetailQuorum)
+		m11WaitHostDenial(t, "epoch_unproven", n)
 		waitFor(t, "mgmtd to show the epoch of envd unchanged", m11ReportWait, func() (bool, string) {
 			st := mgmtStatus(t)
 			return st.EnvdEpoch == before.EnvdEpoch, fmt.Sprintf("envd epoch %d (want %d)", st.EnvdEpoch, before.EnvdEpoch)
@@ -383,6 +416,11 @@ func TestM11OldBackupRefused(t *testing.T) {
 				ok = ok && found && m.Held == want && m.Reported == want
 			}
 			return ok, fmt.Sprintf("behind %v, applied %v, signed %v, refusal %s, %s", st.Behind, st.Applied, st.Signed, refusalText(st.LastRefusal), seen)
+		})
+		waitFor(t, "the host service to hold the spec revision that mgmtd signed", m11ReportWait, func() (bool, string) {
+			signed := mgmtStatus(t).Signed
+			got := hostSpecRevision(t)
+			return got != nil && *got == signed, fmt.Sprintf("host service %v, mgmtd signed %v", got, signed)
 		})
 		deadline := time.Now().Add(statusRetryWindow)
 		for {
