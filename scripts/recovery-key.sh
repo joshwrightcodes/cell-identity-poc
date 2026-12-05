@@ -291,6 +291,7 @@ cmd_rotate() {
   env_put "$index" "$new_name" "$new_sha" "$NEW_PUB" \
     || fail "mgmtd holds the new key of the index $index, but build/recovery/keys.env could not be written. Write it by hand from the remote key $new_name"
   log "rotated the recovery key of the index $index to $new_sha. Delete the old seed at the remote key ${old_name:-of that key} by hand"
+  mise run hostsvc:serve -- sync >&2 || log "warning: the host service did not take the new recovery set. Run: mise run hostsvc:serve -- sync"
   jq -nc --argjson index "$index" --arg oldName "$old_name" --arg newName "$new_name" --arg new "$new_sha" --arg signers "${sigs[*]}" \
     '{rotated: true, index: $index, oldKeyName: $oldName, newKeyName: $newName, newKeySHA256: $new, signedBy: ($signers | split(" "))}'
 }

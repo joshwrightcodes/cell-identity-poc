@@ -194,6 +194,7 @@ task="$2"; shift 2
 case "$task" in
   keysetctl) exec "$STUB_KEYSETCTL" "$@" ;;
   mgmt) RECOVERY_FAKE_MGMT=1 exec "$STUB_TESTBIN" "$@" ;;
+  hostsvc:serve) exit 0 ;;
   *) echo "unexpected mise task: $task" >&2; exit 2 ;;
 esac
 `
@@ -630,6 +631,9 @@ func TestRecoveryKeyRotateUsesThreeOthers(t *testing.T) {
 	signedBy, _ := json.Marshal(res["signedBy"])
 	if res["rotated"] != true || string(signedBy) != `["recovery-1","recovery-3","recovery-4","recovery-2"]` {
 		t.Fatalf("rotate printed %v", res)
+	}
+	if n := len(callsWith(r.calls(), "mise run hostsvc:serve -- sync")); n != 1 {
+		t.Errorf("rotate ran hostsvc:serve -- sync %d times, want once after the adoption", n)
 	}
 	var signIDs []string
 	for _, c := range callsWith(r.calls(), "mgmt keysets sign ") {

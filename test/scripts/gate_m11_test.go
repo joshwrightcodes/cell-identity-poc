@@ -797,7 +797,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 		sync := callAt(calls, "mise run hostsvc:serve -- sync")
 		planes := callAt(calls, "rotate-signing-key --step planes")
 		retire := callAt(calls, "rotate-signing-key --yes --step retire")
-		if code != 0 || sync < 0 || planes < sync || retire < planes || strings.Count(calls, "rotate-signing-key") != 2 || strings.Count(calls, "hostsvc:serve -- sync") != 1 || r.exists("build/gate/m11-mgmtkey") {
+		if code != 0 || sync < 0 || planes < sync || retire < planes || strings.Count(calls, "rotate-signing-key") != 2 || strings.Count(calls, "hostsvc:serve -- sync") != 2 || r.exists("build/gate/m11-mgmtkey") {
 			t.Errorf("exit %d, stderr %s, calls %s; want sync, planes and retire once each in this order and no marker", code, errOut, calls)
 		}
 	})
@@ -915,7 +915,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 			r.write("build/gate/m11-mgmtkey", mode)
 			r.m11MgmtKeys(1, false, false, false)
 			_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
-			if code != 0 || strings.Contains(r.calls(), "rotate-signing-key") || strings.Count(r.calls(), "mise run hostsvc:serve -- sync") != 1 || r.exists("build/gate/m11-mgmtkey") {
+			if code != 0 || strings.Contains(r.calls(), "rotate-signing-key") || strings.Count(r.calls(), "mise run hostsvc:serve -- sync") != 2 || r.exists("build/gate/m11-mgmtkey") {
 				t.Errorf("%s: exit %d, stderr %s, calls %s; want no rotation, one sync and no marker", mode, code, errOut, r.calls())
 			}
 		}
@@ -1019,6 +1019,18 @@ func TestGateM11RepairSteps(t *testing.T) {
 		order := []int{callAt(calls, "mise run mgmt:restore-state"), callAt(calls, "mise run cell:up", "cell=dev-cp"), callAt(calls, "mise run mgmt:resume")}
 		if order[0] < 0 || order[1] < order[0] || order[2] < order[1] {
 			t.Errorf("want restore-state, the cell:up of dev-cp and the resume in this order (%v):\n%s", order, calls)
+		}
+	})
+	t.Run("the host service syncs before harness:status", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 {
+			t.Fatalf("exit %d, stderr %s, calls %s", code, errOut, r.calls())
+		}
+		calls := r.calls()
+		sync, status := callAt(calls, "mise run hostsvc:serve -- sync"), callAt(calls, "mise run harness:status")
+		if sync < 0 || status < sync {
+			t.Errorf("sync at %d and harness:status at %d; want the sync first:\n%s", sync, status, calls)
 		}
 	})
 	t.Run("a host service spec above mgmtd is reset after the resume", func(t *testing.T) {

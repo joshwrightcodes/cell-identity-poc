@@ -465,7 +465,8 @@ no_namespaces() {
 }
 wait_until "$wait_seconds" "no test namespace m11-* is left" no_namespaces || die "a test namespace m11-* is still there after ${wait_seconds}s"
 
-# Step 8: harness:status.
+# Step 8: harness:status. The host service takes the recovery set that mgmtd holds first.
+mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
 harness_status_settled || die "harness:status reports a bad value after the repair. Read its problems"
 if ((${#left[@]} > 0)); then
   printf 'error: %s\n' "${left[@]}" >&2
