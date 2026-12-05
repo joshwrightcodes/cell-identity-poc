@@ -490,11 +490,12 @@ check_op_key_pinned() {
   fi
 }
 
-# keyset_pin_trails <class> <pin> <held envelope> succeeds when the pin is a set of the class and env of the cell, at or below the version of the
-# held envelope, and a link of build/keysets/<class>.chain.json when that file exists. The held envelope itself also counts as a link. Otherwise it
-# prints the reason and fails. A pin only seeds a class that the cell holds no set of, so a pin that trails the held set is no fault.
+# keyset_pin_trails <class> <pin> <held envelope> <render> succeeds when the pin is a set of the class and env of the cell, at or below the version of
+# the held envelope, with the held payload when it is at the held version, and a link of build/keysets/<class>.chain.json (the held envelope also
+# counts as a link). Without that file only a pin that equals the held payload or the bytes of the render counts. Otherwise it prints the reason and
+# fails. A pin only seeds a class that the cell holds no set of, so a pin that trails the held set is no fault.
 keyset_pin_trails() {
-  local class="$1" pin="$2" held="$3" pv hv pclass penv chain="$BUILD_ROOT/keysets/$1.chain.json" payload
+  local class="$1" pin="$2" held="$3" render="${4:-}" pv hv pclass penv chain="$BUILD_ROOT/keysets/$1.chain.json" payload held_payload
   read -r pclass penv pv < <(jq -r '(.payload | @base64d | fromjson) | "\(.class) \(.env) \((.version.epoch * 1000000000) + .version.counter)"' <<<"$pin" 2>/dev/null) \
     || { echo "keysets-pin of $CELL_NAME holds no $class set that parses"; return 1; }
   hv="$(jq -r '.payload | @base64d | fromjson | (.version.epoch * 1000000000) + .version.counter' <<<"$held" 2>/dev/null)" \
@@ -507,16 +508,24 @@ keyset_pin_trails() {
     echo "keysets-pin of $CELL_NAME holds the $class set above the held version, so celld refused the pin or has not read it"
     return 1
   fi
+  payload="$(jq -r '.payload' <<<"$pin")"
+  held_payload="$(jq -r '.payload' <<<"$held")"
+  if ((pv == hv)) && [[ "$payload" != "$held_payload" ]]; then
+    echo "keysets-pin of $CELL_NAME holds a $class set at the held version with another payload than the held set, so celld refuses the pin"
+    return 1
+  fi
   if [[ -s "$chain" ]]; then
-    payload="$(jq -r '.payload' <<<"$pin")"
-    jq -e --arg p "$payload" --arg h "$(jq -r '.payload' <<<"$held")" 'any(.[]?; .payload == $p) or $p == $h' "$chain" >/dev/null 2>&1 \
+    jq -e --arg p "$payload" --arg h "$held_payload" 'any(.[]?; .payload == $p) or $p == $h' "$chain" >/dev/null 2>&1 \
       || { echo "keysets-pin of $CELL_NAME holds a $class set that is no link of build/keysets/$class.chain.json"; return 1; }
+  elif [[ "$payload" != "$held_payload" && "$pin" != "$render" ]]; then
+    echo "keysets-pin of $CELL_NAME holds a $class set that is neither the held set nor the render, and build/keysets/$class.chain.json is absent, so the lineage is unknown. Run: mise run keysets -- show --write"
+    return 1
   fi
 }
 
 # check_keysets_pin succeeds when ConfigMap cell-identity-system/keysets-pin holds, for each class, a pin that celld takes, and when each running
 # celld pod carries the checksum of the pin. For a class that the cell holds a set of (ConfigMap cell-ops-system/keyset-state), the pin must be a
-# set of the same class and env at or below the held version and, with build/keysets/<class>.chain.json, a link of it: the pin only seeds the
+# set of the same class and env at or below the held version, a link of build/keysets/<class>.chain.json (with no file, the held set or the render), and the held payload at the held version: the pin only seeds the
 # class, and a key set change needs no render. For any other class the pin equals the bytes that the render of cell-identity prints
 # (mgmt_keyset_pin: the key <class>.json of ConfigMap mgmt-system/keysets in management, and no recovery pin while build/recovery/keys.env is
 # absent), so a set that management holds and the pin lacks waits for a render.
@@ -536,7 +545,7 @@ check_keysets_pin() {
     held="$(held_keyset_envelope "$class")" || { rm -f "$errf"; echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
     live="$(jq -j --arg k "$class.json" '.data[$k] // ""' <<<"${got:-null}" 2>/dev/null)"
     if [[ -n "$held" && -n "$live" ]]; then
-      why="$(keyset_pin_trails "$class" "$live" "$held")" || problems+=("$why")
+      why="$(keyset_pin_trails "$class" "$live" "$held" "$KEYSET_PIN")" || problems+=("$why")
       continue
     fi
     sums_want="$(printf '%s' "$KEYSET_PIN" | shasum -a 256 | cut -d' ' -f1)"

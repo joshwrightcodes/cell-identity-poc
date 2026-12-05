@@ -58,6 +58,7 @@ quorum_sign() {
       || fail "mgmtd refused the signature of recovery-$signer. A pending $class set can stay. Look at: mise run keysets -- show"
   done
   keysets_view || fail "mgmtd did not answer after the signatures. Look at: mise run keysets -- show"
+  cache_adopted_view "$class"
 }
 
 # wait_acks <class> <epoch.counter> <seconds> waits until mgmtd holds the class at that version or higher, and each cell of the ack set

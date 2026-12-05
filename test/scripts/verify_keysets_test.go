@@ -332,7 +332,20 @@ func TestVerifyKeysetsPin(t *testing.T) {
 	}
 	heldAt := func(counter int) map[string]string { return map[string]string{"env-roots": roots(counter, "dev")} }
 	r.rows(t, "check_keysets_pin", []keysetsRow{
-		{name: "a trailing pin with a held set passes", files: row(heldAt(3), roots(1, "dev"), "")},
+		{name: "a trailing pin with a held set and no chain file fails", files: row(heldAt(3), roots(1, "dev"), ""),
+			want: []string{"neither the held set nor the render", "build/keysets/env-roots.chain.json is absent", "mise run keysets -- show --write"}},
+		{name: "a forged pin with other roots and no chain file fails", files: row(heldAt(3), keysetEnvelopeAt(t, "env-roots", "dev", 1, 1, "x509", "AAAA", "ZZZZ"), ""),
+			want: []string{"neither the held set nor the render"}},
+		{name: "a pin at the held version with another payload and no chain file fails", files: row(heldAt(3), keysetEnvelopeAt(t, "env-roots", "dev", 1, 3, "x509", "AAAA", "ZZZZ"), ""),
+			want: []string{"at the held version with another payload"}},
+		{name: "a pin at the held version with another payload fails with a chain file", files: row(heldAt(3), keysetEnvelopeAt(t, "env-roots", "dev", 1, 3, "x509", "AAAA", "ZZZZ"), chainOf(1, 2, 3)),
+			want: []string{"at the held version with another payload"}},
+		{name: "the pin equals the held set and the render with no chain file", files: row(heldAt(3), roots(3, "dev"), "")},
+		{name: "a trailing pin that equals the render passes with no chain file", files: func() map[string]string {
+			f := row(heldAt(3), roots(1, "dev"), "")
+			f["mgmt-keysets.json"] = keysetsConfigMap(with("env-roots", roots(1, "dev")), "")
+			return f
+		}()},
 		{name: "a trailing pin that the chain holds passes", files: row(heldAt(3), roots(1, "dev"), chainOf(1, 2, 3))},
 		{name: "the pin equals the held set", files: row(heldAt(3), roots(3, "dev"), chainOf(2, 3))},
 		{name: "a pin outside the chain cache fails", files: row(heldAt(3), roots(1, "dev"), chainOf(2, 3)),

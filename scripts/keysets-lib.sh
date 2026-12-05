@@ -4,6 +4,7 @@
 # scripts/recovery-seed.sh. The caller defines fail <message>, which prints one JSON error line and exits.
 
 source "$ROOT/scripts/script-lib.sh"
+source "$ROOT/components/lib/keysets.sh"
 
 rk_keys_env="$BUILD_ROOT/recovery/keys.env"
 ks_cache="$BUILD_ROOT/keysets"
@@ -67,6 +68,25 @@ cache_put() {
   printf '%s' "$chain" | jq -c --argjson e "$env" '(. + [$e]) | def rank: .payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter;
       sort_by(rank) | (map(select(rank == 1000000001)) + (map(select(rank != 1000000001)) | .[-16:]))' \
     >"$ks_cache/$class.chain.json.new" && mv "$ks_cache/$class.chain.json.new" "$ks_cache/$class.chain.json"
+}
+
+# cache_adopted_view <class>... records the set that mgmtd holds for each class, taken from VIEW, in build/keysets/<class>.chain.json and refreshes
+# build/keysets/<class>.json. Each new link must chain from the last entry (keyset_chain_record). Without a chain file it records nothing, and the
+# checks of the pins stay strict. A link that does not chain gives a warning, and the run goes on. cache_adopted reads the key sets first.
+cache_adopted_view() {
+  local class env
+  for class in "$@"; do
+    env="$(printf '%s' "$VIEW" | jq -c --arg c "$class" '.classes[$c].envelope // empty')"
+    [[ -n "$env" && -s "$ks_cache/$class.chain.json" ]] || continue
+    keyset_chain_record "$class" "$env" || { echo "warning: build/keysets/$class.chain.json does not chain to the adopted $class set" >&2; continue; }
+    [[ "$(jq -r '.[-1].payload' "$ks_cache/$class.chain.json")" == "$(printf '%s' "$env" | jq -r '.payload')" ]] || continue
+    printf '%s\n' "$env" >"$ks_cache/$class.json.new" && mv "$ks_cache/$class.json.new" "$ks_cache/$class.json" || return 1
+  done
+}
+
+cache_adopted() {
+  keysets_view || { echo "warning: mgmtd did not answer, so build/keysets was not updated. Run: mise run keysets -- show --write" >&2; return 0; }
+  cache_adopted_view "$@"
 }
 
 # epoch_floor <status json> <keysets json> prints the highest epoch that mgmtd holds or that a component reported: the epoch of the

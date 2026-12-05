@@ -324,6 +324,7 @@ cmd_approve() {
     || fail "$as could not sign ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true))"
   printf '%s' "$sig" | jq -er .sig | mise run mgmt -- keysets sign --class mgmt-keys --id "$as" \
     || fail "mgmtd refused the approval of $as"
+  cache_adopted mgmt-keys
 }
 
 case "${1:-}" in

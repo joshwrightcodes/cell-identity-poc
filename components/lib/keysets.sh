@@ -15,6 +15,9 @@
 # cell_trust_bundle <cell> <server cluster> <trust domain> sets CELL_TRUST_BUNDLE to the held set, else to the live bundle without the
 # roots that $POC_BUILD_ROOT/pki/retired-roots.env lists, because the server bundle keeps a retired root and the env-roots pin of the
 # retire set does not hold it. Both end with one line break, like the PEM that celld writes, so the checksums of the renders and of celld agree.
+# keyset_chain_record <class> <envelope> appends the envelope to the cache build/keysets/<class>.chain.json when that file exists and does not hold
+# the set yet. The new link must chain from the last entry: a higher version, and previousSHA256 equal to the SHA-256 of the last payload. Without
+# the file, or with a link that does not chain, it appends nothing and fails with a reason on standard error only for the second case.
 # trust_bundle_role <configmap> <deployment> <namespace> prints Role and RoleBinding celld-trust-bundle.
 
 KEYSETS_LIB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -83,6 +86,23 @@ env_roots_match_bundle() {
       "$(tr '\n' ' ' <<<"$pin" | sed 's/ $//')" "$(tr '\n' ' ' <<<"$bundle" | sed 's/ $//')" >&2
     return 1
   fi
+}
+
+keyset_chain_record() {
+  local class="$1" env="$2" file="${POC_BUILD_ROOT:-$KEYSETS_LIB_ROOT/build}/keysets/$1.chain.json" payload last prev
+  [[ -s "$file" ]] || return 0
+  payload="$(jq -r '.payload // empty' <<<"$env" 2>/dev/null)" || return 1
+  [[ -n "$payload" ]] || { echo "error: the $class envelope has no payload" >&2; return 1; }
+  if jq -e --arg p "$payload" 'any(.[]?; .payload == $p)' "$file" >/dev/null 2>&1; then return 0; fi
+  last="$(jq -j '.[-1].payload | @base64d' "$file" | shasum -a 256 | cut -d' ' -f1)" || return 1
+  prev="$(jq -r '.payload | @base64d | fromjson | .previousSHA256 // ""' <<<"$env" 2>/dev/null)" || return 1
+  if [[ "$prev" != "$last" ]]; then
+    echo "error: the adopted $class set does not chain from the last link of build/keysets/$class.chain.json, so it was not recorded" >&2
+    return 1
+  fi
+  jq -c --argjson e "$env" 'def rank: .payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter;
+    if ($e | rank) > (.[-1] | rank) then (. + [$e]) | (map(select(rank == 1000000001)) + (map(select(rank != 1000000001)) | .[-16:])) else . end' "$file" >"$file.new" \
+    && mv "$file.new" "$file"
 }
 
 mgmt_keysets_load() {

@@ -1578,6 +1578,82 @@ func TestKeysetsPin(t *testing.T) {
 		}
 	})
 
+	t.Run("the pin joins the chain file when it chains from the last link", func(t *testing.T) {
+		genesis := genesisSet(t, "mgmt-keys", "dev")
+		var env struct {
+			Payload string `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(genesis), &env); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := base64.StdEncoding.DecodeString(env.Payload)
+		var set map[string]any
+		if err := json.Unmarshal(body, &set); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(body)
+		set["version"] = map[string]uint64{"epoch": 1, "counter": 2}
+		set["previousSHA256"] = hex.EncodeToString(sum[:])
+		next, _ := json.Marshal(set)
+		nextEnv, _ := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(next), "signatures": []any{}})
+		chainOf := func(t *testing.T, links ...string) (string, string) {
+			dir := recoveryRoot(t)
+			if err := os.MkdirAll(filepath.Join(dir, "keysets"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, "keysets", "mgmt-keys.chain.json")
+			raw, _ := json.Marshal(func() []json.RawMessage {
+				var out []json.RawMessage
+				for _, l := range links {
+					out = append(out, json.RawMessage(l))
+				}
+				return out
+			}())
+			if err := os.WriteFile(file, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir, file
+		}
+		payloads := func(t *testing.T, file string) []string {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var links []struct {
+				Payload string `json:"payload"`
+			}
+			if err := json.Unmarshal(raw, &links); err != nil {
+				t.Fatal(err)
+			}
+			var out []string
+			for _, l := range links {
+				out = append(out, l.Payload)
+			}
+			return out
+		}
+		dir, file := chainOf(t, genesis)
+		r := renderCellIdentity(t, keysetsData(t, map[string]string{"mgmt-keys": string(nextEnv)}), "POC_BUILD_ROOT="+dir)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		if got := payloads(t, file); len(got) != 2 || got[1] != base64.StdEncoding.EncodeToString(next) {
+			t.Errorf("the chain file holds %d links, want the genesis and the pin", len(got))
+		}
+		dir, file = chainOf(t, genesis, string(nextEnv))
+		if r := renderCellIdentity(t, keysetsData(t, map[string]string{"mgmt-keys": string(nextEnv)}), "POC_BUILD_ROOT="+dir); r.err != nil || len(payloads(t, file)) != 2 {
+			t.Errorf("a pin that the file holds changed it: err %v, %d links", r.err, len(payloads(t, file)))
+		}
+		other := genesisSet(t, "mgmt-keys", "dev")
+		set["keys"] = []map[string]string{{"id": "x", "kind": "ed25519", "data": pinKeyPub}}
+		set["previousSHA256"] = "00"
+		gap, _ := json.Marshal(set)
+		gapEnv, _ := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(gap), "signatures": []any{}})
+		dir, file = chainOf(t, other)
+		if r := renderCellIdentity(t, keysetsData(t, map[string]string{"mgmt-keys": string(gapEnv)}), "POC_BUILD_ROOT="+dir); r.err != nil || len(payloads(t, file)) != 1 {
+			t.Errorf("a pin that does not chain was recorded: err %v, %d links", r.err, len(payloads(t, file)))
+		}
+	})
+
 	t.Run("recovery keys differ from keys.env", func(t *testing.T) {
 		pubs := recoveryPubs()
 		pubs[2] = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x7f}, 32))
