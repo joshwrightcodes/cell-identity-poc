@@ -1083,6 +1083,27 @@ func TestServeKeysetForce(t *testing.T) {
 	}
 }
 
+func TestServeKeysetLowerEndsChain(t *testing.T) {
+	r := boundKsRig(t)
+	k := r.initKeysets(t)
+	k.quorumChain(t, 2)
+	if got := r.chainOfClass(cell1, keyset.ClassMgmtKeys); got[len(got)-1] != ver(1, 2) {
+		t.Fatalf("chain %v", got)
+	}
+	if err := r.plane.ServeKeyset(t.Context(), keyset.ClassMgmtKeys, k.genM); err != nil {
+		t.Fatal(err)
+	}
+	got := r.chainOfClass(cell1, keyset.ClassMgmtKeys)
+	if len(got) == 0 || got[len(got)-1] != ver(1, 1) {
+		t.Fatalf("the chain with a lower forced set %v, want it to end at 1.1", got)
+	}
+	for _, v := range got {
+		if v.Compare(ver(1, 1)) > 0 {
+			t.Fatalf("the chain holds %v above the forced set: %v", v, got)
+		}
+	}
+}
+
 func TestOnKeysetsCallback(t *testing.T) {
 	var got []map[string][]byte
 	r := newRig(t)

@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -12,8 +13,6 @@ const (
 	m11RefusalWait = 4 * time.Minute
 	// m11AppliedWait is the time that each cell and envd have to hold a valid change.
 	m11AppliedWait = 3 * time.Minute
-	// m11Soak is the time that a set with no refusal line stays served before the test reads the cells.
-	m11Soak = 90 * time.Second
 )
 
 // TestM11KeysetRules serves sets that the rules of the key sets refuse, with --force, which models a compromised mgmtd, so that each cell decides
@@ -48,23 +47,18 @@ func TestM11KeysetRules(t *testing.T) {
 		}
 		sets := m11SnapshotSets(t)
 		served := m11Serve(t, "recovery", before)
-		time.Sleep(m11Soak)
+		m11WaitRefusal(t, served, "recovery", "version", m11RefusalWait)
 		m11WantSets(t, sets)
 		for _, cell := range m11Cells {
 			if n := len(m11CelldLines(t, cell, served, "keyset_adopted", "recovery", "")); n != 0 {
 				t.Errorf("%s adopted a recovery set after the lower set was served", cell)
 			}
-			for _, l := range m11Refusals(t, cell, served, "recovery", "") {
-				if l.str("detail") != "version" {
-					t.Errorf("%s refused the lower recovery set with detail %q, want version", cell, l.str("detail"))
-				}
-			}
 		}
 		m11Unserve(t, "recovery")
 	})
 
-	held, roots := m11Held(t, "env-roots")
-	change := m11Build(t, "env-roots", held, "--add", m11Root(t, roots.Env))
+	held, _ := m11Held(t, "env-roots")
+	change := m11Next(t, held)
 	pending := m11Propose(t, change, true)
 	s1 := m11Sign(t, 1, pending, change)
 	s2 := m11Sign(t, 2, pending, change)
@@ -82,12 +76,30 @@ func TestM11KeysetRules(t *testing.T) {
 
 	t.Run("two_quorum", func(t *testing.T) { refused(t, m11Assemble(t, change, s1, s2), "signers") })
 
-	t.Run("same_key_twice", func(t *testing.T) { refused(t, m11Assemble(t, change, s1, s1, s2), "signers") })
-
 	t.Run("skipped_counter", func(t *testing.T) {
 		skipped := change
 		skipped.Version.Counter++
 		envelope := m11Assemble(t, skipped, m11Sig{ID: "recovery-1", Sig: m11Unsigned})
 		refused(t, m11Assemble(t, skipped, m11Sign(t, 1, envelope, skipped), m11Sign(t, 2, envelope, skipped), m11Sign(t, 3, envelope, skipped)), "version")
 	})
+
+	t.Run("same_key_twice", func(t *testing.T) { refused(t, m11Assemble(t, change, s1, s1, s2), "signers") })
+}
+
+// TestM11RepairEnvRoots puts mgmtd on the env-roots set that a cell holds after a mutated celld adopted the set of same_key_twice. It proposes the
+// same set again, signs it with three recovery keys and lets mgmtd adopt it, so that the payload of mgmtd and of the cells is one. It runs only
+// with GATE_M11_REPAIR_ENVROOTS=1, and it needs the held set of mgmtd to be the one below the set that the cells hold.
+func TestM11RepairEnvRoots(t *testing.T) {
+	if os.Getenv("GATE_M11_REPAIR_ENVROOTS") != "1" {
+		t.Skip("set GATE_M11_REPAIR_ENVROOTS=1 to repair the env-roots set after a mutated run")
+	}
+	m11Need(t)
+	held, _ := m11Held(t, "env-roots")
+	change := m11Next(t, held)
+	pending := m11Propose(t, change, true)
+	for _, i := range []int{1, 2, 3} {
+		m11Post(t, "env-roots", m11Sign(t, i, pending, change))
+	}
+	_, now := m11Held(t, "env-roots")
+	m11WaitVersion(t, "env-roots", now.Version, m11AppliedWait)
 }

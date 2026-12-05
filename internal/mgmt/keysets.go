@@ -150,7 +150,7 @@ func unackedNames(members []ackMember, v bundle.Version) []string {
 
 // recordChain returns the envelopes of a class that a record carries: the held envelopes above the
 // lowest version that every member of the ack set acknowledged, and always the latest. It keeps at
-// most keyset.MaxChain envelopes and leaves out the oldest. A forced envelope goes last.
+// most keyset.MaxChain envelopes and leaves out the oldest. A forced envelope goes last, and no held envelope above its version stays, so a lower forced envelope is the newest of the chain.
 func (p *Plane) recordChain(st *State, class string, ks *KeysetState) []json.RawMessage {
 	var out []json.RawMessage
 	if n := len(ks.Envelopes); n > 0 {
@@ -180,6 +180,12 @@ func (p *Plane) recordChain(st *State, class string, ks *KeysetState) []json.Raw
 		out = out[len(out)-limit:]
 	}
 	if len(ks.Forced) > 0 {
+		if f, _, err := keyset.Parse(ks.Forced); err == nil {
+			out = slices.DeleteFunc(out, func(env json.RawMessage) bool {
+				h, _, err := keyset.Parse(env)
+				return err == nil && h.Set.Version.Compare(f.Set.Version) > 0
+			})
+		}
 		out = append(out, ks.Forced)
 	}
 	return out

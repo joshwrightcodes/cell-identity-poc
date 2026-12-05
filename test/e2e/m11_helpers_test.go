@@ -4,16 +4,9 @@ package e2e
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"math/big"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -127,44 +120,28 @@ func m11Line(t *testing.T, s keyset.Set) []byte {
 	return append(b, '\n')
 }
 
-// m11Root returns a new CA certificate of the trust domain of env, as standard base64 of its DER. No key of it is kept.
-func m11Root(t *testing.T, env string) string {
+// m11Next returns the set that follows the held envelope with the same keys: the next counter and the digest of the held payload. A cell that
+// adopts it changes no key, so a wrongly adopted set leaves the trust of the class as it is.
+func m11Next(t *testing.T, held json.RawMessage) keyset.Set {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	h, _, err := keyset.Parse(held)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("the held envelope is no key set: %v", err)
 	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	tmpl := &x509.Certificate{
-		SerialNumber: serial, Subject: pkix.Name{CommonName: "m11 test root"},
-		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
-		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		URIs: []*url.URL{{Scheme: "spiffe", Host: env + ".env.poc.internal"}},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return base64.StdEncoding.EncodeToString(der)
+	next := h.Set
+	next.Version.Counter++
+	next.PreviousSHA256 = h.PayloadSHA256
+	next.Keys = slices.Clone(h.Set.Keys)
+	return next
 }
 
-// m11Build returns the next set of the class that keysetctl build makes from the held envelope, with the flags that follow --class and --from.
-func m11Build(t *testing.T, class string, held json.RawMessage, change ...string) keyset.Set {
+// m11Post gives mgmtd the signature of a recovery key over the pending set of the class.
+func m11Post(t *testing.T, class string, sig m11Sig) {
 	t.Helper()
-	args := append([]string{"run", "keysetctl", "--", "build", "--class", class, "--from", m11File(t, "held.env", held)}, change...)
-	out, err := m8Command(t, m10Bound, "", args...)
+	out, err := m8Command(t, m10Bound, sig.Sig, "run", "mgmt", "--", "keysets", "sign", "--class", class, "--id", sig.ID)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	var s keyset.Set
-	if err := json.Unmarshal([]byte(m10LastJSON(out)), &s); err != nil {
-		t.Fatalf("keysetctl build printed %q: %v", out, err)
-	}
-	return s
 }
 
 // m11Propose has mgmtd sign the set and hold it as pending, and returns the pending envelope. With emergency it skips the change gate.
