@@ -77,7 +77,7 @@ description = "Start the sidecars of the cluster CELL again: delete the pods of 
 run = "scripts/restart-mesh.sh"
 
 [tasks."cell:link"]
-description = "Run the link phase of the cluster CELL (default management): render each link component with the live facts of the other clusters, apply it, run its Jobs and wait for its rollouts"
+description = "Run the link phase of the cluster CELL (default management): render each link component with the live facts of the other clusters, apply it, run its Jobs and wait for its rollouts. LINK_ISLANDS_OK=1 skips the hub tunnel wait for a cell that the gateway holds no stream for"
 env = { CELL = "{{get_env(name='CELL', default='management')}}" }
 run = "scripts/link.sh"
 

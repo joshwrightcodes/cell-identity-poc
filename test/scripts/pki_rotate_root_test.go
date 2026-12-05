@@ -40,6 +40,7 @@ case "$task" in
     if [[ -n "${STUB_GW_STATUS:-}" ]]; then printf '%s\n' "$STUB_GW_STATUS"; else echo '{"streams":{"dev-cell-1":1}}'; fi ;;
   cell:up|cell:link)
     echo "render ${CELL:-} $task" >>"$STUB_DIR/calls"
+    [[ "$task" != cell:link ]] || echo "${CELL:-} ${LINK_ISLANDS_OK:-unset}" >>"$STUB_DIR/link-islands"
     [[ -z "${STUB_RENDER_FAIL:-}" ]] || exit 1 ;;
   *) echo "unexpected mise task: $task" >&2; exit 2 ;;
 esac

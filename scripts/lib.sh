@@ -988,6 +988,15 @@ hub_cell_state() {
   k --request-timeout=20s -n mesh-view-system logs deploy/mesh-view-hub -c cell-proxy 2>/dev/null | hub_cell_up "$1"
 }
 
+# island_cells prints each live cell that the gateway holds no stream for. It fails when the status of the gateway is not readable.
+island_cells() {
+  local gw live
+  gw="$(mise run gw -- status 2>/dev/null)" || return 1
+  live="$(live_cells)" || return 1
+  jq -e 'type == "object" and has("streams")' >/dev/null 2>&1 <<<"$gw" || return 1
+  jq -r --arg live "$live" '. as $g | $live | split("\n")[] | select(length > 0) | select(($g.streams[.] // 0) < 1)' <<<"$gw"
+}
+
 # new_ready_pods <namespace> <selector> <old UIDs> prints the UIDs of the Ready pods that are not old.
 new_ready_pods() {
   k -n "$1" get pods -l "$2" -o json | jq -r --arg old " $3 " '

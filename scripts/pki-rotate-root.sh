@@ -221,7 +221,7 @@ restart_server() {
 # renders gives the new roots to the dev-cp renders and to the management copies.
 renders() {
   CELL=dev-cp mise run cell:up >&2 || fail "CELL=dev-cp mise run cell:up failed. Run it, then run the step again"
-  CELL=management mise run cell:link >&2 || fail "CELL=management mise run cell:link failed. Run it, then run the step again"
+  CELL=management LINK_ISLANDS_OK=1 mise run cell:link >&2 || fail "CELL=management mise run cell:link failed. Run it, then run the step again"
 }
 
 # await_acks <epoch.counter> waits for the cells to acknowledge the env-roots set, unless the run is an emergency.

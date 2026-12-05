@@ -220,3 +220,22 @@ func TestRotateRootSvidLifetimeSources(t *testing.T) {
 		}
 	})
 }
+
+// TestRotateRootRendersAllowIslands: the renders of retire run the link phase of management with LINK_ISLANDS_OK=1, so a cell in an island
+// does not stop it. The render of dev-cp gets no flag.
+func TestRotateRootRendersAllowIslands(t *testing.T) {
+	t.Parallel()
+	r := newRRRig(t)
+	r.runOK(nil, "--step", "add")
+	r.runOK(nil, "--step", "switch")
+	r.runOK(nil, "--step", "retire")
+	b, err := os.ReadFile(filepath.Join(r.stub, "link-islands"))
+	if err != nil {
+		t.Fatalf("no management link ran: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line != "management 1" {
+			t.Errorf("link run %q, want %q", line, "management 1")
+		}
+	}
+}
