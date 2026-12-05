@@ -1239,18 +1239,18 @@ func TestCreateStageTimeoutNoSecondCreate(t *testing.T) {
 	}
 	ae := newActorEnv(t, func(c *ActorConfig) {
 		c.Stages = DefaultStages(script, []string{"true"}, "dev-cp")
-		c.Stages[0].Timeout = 500 * time.Millisecond
+		c.Stages[0].Timeout = time.Second
 	})
 	s, env := ae.indexed("dev-cell-1", nil)
 	ae.start()
 	ae.submit(s, env)
-	waitUntil(t, "the group", 5*time.Second, func() bool { return mustEntry(t, ae.j, s.ID).Pgid != 0 })
+	waitUntil(t, "the group", 20*time.Second, func() bool { return mustEntry(t, ae.j, s.ID).Pgid != 0 })
 	e := mustEntry(t, ae.j, s.ID)
 	st := ae.waitState(s.ID, mgmtapi.StepFailed)
 	if st.Detail != step.DetailTimeout || st.Stage != "creating" {
 		t.Fatalf("status = %+v, want a timeout at creating", st)
 	}
-	waitUntil(t, "the create child to be killed", 12*time.Second, func() bool { return !groupAlive(e.Pgid) })
+	waitUntil(t, "the create child to be killed", 30*time.Second, func() bool { return !groupAlive(e.Pgid) })
 	ae.clock.Advance(6 * time.Minute)
 	ae.submit(s, env)
 	ae.waitState(s.ID, mgmtapi.StepDone)

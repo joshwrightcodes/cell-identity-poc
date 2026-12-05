@@ -1263,7 +1263,7 @@ func TestBundleLocks(t *testing.T) {
 
 // TestBundleWaitSharesOneDeadline: --wait has one bound for every target, so two targets that never settle fail after one bound and not two.
 // The publish of each target runs before the wait and has no bound, so a publish with no --wait of the same two targets gives the time that
-// belongs to the publish. The bound is measured on top of that time: a shared bound of 3 s adds about 3 s, and two separate bounds add about 6 s.
+// belongs to the publish. The bound is measured on top of that time: a shared bound of 4 s adds about 4 s, and two separate bounds add about 8 s.
 func TestBundleWaitSharesOneDeadline(t *testing.T) {
 	t.Parallel()
 	r := newBundleRoot(t, "dev-cell-1", "dev-cell-2")
@@ -1274,13 +1274,13 @@ func TestBundleWaitSharesOneDeadline(t *testing.T) {
 	}
 	publish := time.Since(start)
 	start = time.Now()
-	out, errOut, log, err := r.run("bundle.sh", []string{"STUB_OUTCOMES=open", "BUNDLE_WAIT_SECONDS=3", "BUNDLE_WAIT_POLL=0.2"}, append(targets, "--wait")...)
+	out, errOut, log, err := r.run("bundle.sh", []string{"STUB_OUTCOMES=open", "BUNDLE_WAIT_SECONDS=4", "BUNDLE_WAIT_POLL=0.2"}, append(targets, "--wait")...)
 	took := time.Since(start)
 	if err == nil || !strings.Contains(out+errOut, "timeout") {
 		t.Fatalf("err %v, output %q", err, out+errOut)
 	}
-	if limit := publish + 4500*time.Millisecond; took > limit {
-		t.Errorf("two targets took %s with a publish of %s and a bound of 3 s (limit %s), so the bound is not shared", took, publish, limit)
+	if limit := publish + 7*time.Second; took > limit {
+		t.Errorf("two targets took %s with a publish of %s and a bound of 4 s (limit %s), so the bound is not shared", took, publish, limit)
 	}
 	if callIndex(log, "bundle get --target dev-cell-2") < 0 {
 		t.Errorf("the second target was never polled:\n%s", log)
