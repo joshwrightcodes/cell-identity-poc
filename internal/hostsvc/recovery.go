@@ -1,6 +1,7 @@
 package hostsvc
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,39 +20,45 @@ const (
 	RecoveryPinFile = "recovery.json"
 	// RecoveryChainFile holds a JSON array of the recovery set envelopes, oldest first.
 	RecoveryChainFile = "recovery.chain.json"
+	// RecoveryCurrentFile holds the newest recovery set that sync checked against the recovery keys of the owner.
+	RecoveryCurrentFile = "recovery.current.json"
 )
 
-// RecoverySource supplies the recovery genesis and the later recovery sets. It returns a nil pin
-// and no error while the host holds no recovery set.
-type RecoverySource func() (pin []byte, chain [][]byte, err error)
+// RecoverySource supplies the recovery genesis, the newest pinned set (nil when sync wrote none) and
+// the later recovery sets. It returns a nil pin and no error while the host holds no recovery set.
+type RecoverySource func() (pin, current []byte, chain [][]byte, err error)
 
 // RecoveryFromDir reads the pin and the chain from dir at each call, so that a sync takes effect
 // with no restart. An absent chain file means no later set.
 func RecoveryFromDir(dir string) RecoverySource {
-	return func() ([]byte, [][]byte, error) {
+	return func() ([]byte, []byte, [][]byte, error) {
 		pin, err := os.ReadFile(filepath.Join(dir, RecoveryPinFile))
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("read recovery pin: %w", err)
+			return nil, nil, nil, fmt.Errorf("read recovery pin: %w", err)
+		}
+		current, err := os.ReadFile(filepath.Join(dir, RecoveryCurrentFile))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil, fmt.Errorf("read current recovery set: %w", err)
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, RecoveryChainFile))
 		if errors.Is(err, os.ErrNotExist) {
-			return pin, nil, nil
+			return pin, current, nil, nil
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("read recovery chain: %w", err)
+			return nil, nil, nil, fmt.Errorf("read recovery chain: %w", err)
 		}
 		var list []json.RawMessage
 		if err := json.Unmarshal(raw, &list); err != nil {
-			return nil, nil, fmt.Errorf("recovery chain: %w", err)
+			return nil, nil, nil, fmt.Errorf("recovery chain: %w", err)
 		}
 		chain := make([][]byte, 0, len(list))
 		for _, e := range list {
 			chain = append(chain, e)
 		}
-		return pin, chain, nil
+		return pin, current, chain, nil
 	}
 }
 
@@ -76,14 +83,16 @@ func parseRecoveryPin(raw []byte, env string) (keyset.Held, error) {
 	return h, nil
 }
 
-// heldRecovery returns the recovery set that applies to sp: the pin, then each later set of the
-// chain that the keyset rules adopt. A link that fails ends the adoption, so a statement of a
-// later set does not verify. It returns nil while the host holds no pin.
+// heldRecovery returns the recovery set that applies to sp. The base is the newer of the genesis
+// and the current pin: sync checked both against the recovery keys of the owner, so a key that an
+// older set held does not count once a newer pinned set is held. Each later link of the chain
+// then has to pass keyset.Adopt from the held set. A link that fails is skipped, so a forged or
+// non-chaining link adds no key. It returns nil while the host holds no pin.
 func (s *SpecStore) heldRecovery(sp spec.Spec) (*keyset.Held, error) {
 	if s.recovery == nil {
 		return nil, nil
 	}
-	rawPin, rawChain, err := s.recovery()
+	rawPin, rawCurrent, rawChain, err := s.recovery()
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +104,15 @@ func (s *SpecStore) heldRecovery(sp spec.Spec) (*keyset.Held, error) {
 		return nil, err
 	}
 	held := &pin
+	if len(bytes.TrimSpace(rawCurrent)) > 0 {
+		cur, _, err := keyset.Parse(rawCurrent)
+		if err != nil || cur.Set.Class != keyset.ClassRecovery || cur.Set.Env != s.env {
+			return nil, errors.New("current recovery set: not a recovery set of this env")
+		}
+		if cur.Set.Version.Compare(held.Set.Version) > 0 {
+			held = &cur
+		}
+	}
 	var chain []keyset.Held
 	for _, raw := range rawChain {
 		h, _, err := keyset.Parse(raw)
@@ -114,31 +132,41 @@ func (s *SpecStore) heldRecovery(sp spec.Spec) (*keyset.Held, error) {
 		}
 		next, _, err := keyset.Adopt(held, h.Envelope, s.env, t, keyset.Quorum)
 		if err != nil {
-			break
+			continue
 		}
 		held = &next
 	}
 	return held, nil
 }
 
+// revisionError is a refusal that names the revision of the spec, for the log of the handler.
+type revisionError struct {
+	err *step.Error
+	rev spec.Revision
+}
+
+func (e *revisionError) Error() string { return e.err.Error() }
+func (e *revisionError) Unwrap() error { return e.err }
+
 // checkEpoch refuses sp with epoch_unproven when its epoch is above both the epoch that the store
 // holds and the epoch of the held recovery set, and no statement of three recovery keys for that
 // epoch comes with it. The statement is part of the signed spec. The caller holds s.mu.
 func (s *SpecStore) checkEpoch(sp spec.Spec, curEpoch uint64) error {
+	if s.recovery == nil || sp.Revision.Epoch <= max(curEpoch, 1) {
+		return nil
+	}
+	refuse := &revisionError{err: &step.Error{Detail: step.DetailEpochUnproven}, rev: sp.Revision}
 	held, err := s.heldRecovery(sp)
 	if err != nil {
 		s.log.Warn("spec_recovery_unreadable", "error", err.Error())
-		return &step.Error{Detail: step.DetailEpochUnproven}
+		return refuse
 	}
-	if held == nil {
-		return nil
-	}
-	if sp.Revision.Epoch <= max(curEpoch, held.Set.Version.Epoch) {
+	if held == nil || sp.Revision.Epoch <= held.Set.Version.Epoch {
 		return nil
 	}
 	st, err := keyset.ParseStatement(sp.EpochProof, s.env, *held)
 	if err != nil || st.Epoch < sp.Revision.Epoch {
-		return &step.Error{Detail: step.DetailEpochUnproven}
+		return refuse
 	}
 	return nil
 }

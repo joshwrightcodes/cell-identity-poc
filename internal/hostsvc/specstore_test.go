@@ -309,6 +309,24 @@ func signSpecProof(t *testing.T, priv ed25519.PrivateKey, epoch, counter uint64,
 	return out
 }
 
+// writeCurrent writes the current pin into dir.
+func (r *recoveryFx) writeCurrent(dir string, current []byte) {
+	r.t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, RecoveryCurrentFile), current, 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func openIn(t *testing.T, e *stepEnv, dir string) *SpecStore {
+	t.Helper()
+	s, err := OpenSpecStore(e.dir, e.getKeys, "dev", WithRecovery(RecoveryFromDir(dir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetLogger(discardLog())
+	return s
+}
+
 // openWithRecovery replaces the store of the fixture with one that holds the genesis of r.
 func (e *stepEnv) openWithRecovery(r *recoveryFx, chain ...[]byte) {
 	e.t.Helper()
@@ -410,18 +428,62 @@ func TestSpecStoreEpochNeedsStatement(t *testing.T) {
 	t.Run("reopen_keeps_floor", func(t *testing.T) {
 		e := newStepEnv(t)
 		e.openWithRecovery(r)
-		e.spec.Put(signSpecAt(t, e.priv, "dev", 1, 5, 0))
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 3, 1, r.statement("dev", 3, three...))); got != "" {
+			t.Fatalf("proven epoch 3: %q", got)
+		}
+		s2 := openIn(t, e, r.writeDir(r.genesis()))
+		if cur, ok := s2.Current(); !ok || cur.Revision != (spec.Revision{Epoch: 3, Counter: 1}) {
+			t.Fatalf("after reopen: %v %v, want 3.1", cur.Revision, ok)
+		}
+		if got := putDetail(t, s2, signSpecProof(t, e.priv, 2, 9, r.statement("dev", 2, three...))); got != step.DetailRevisionOld {
+			t.Fatalf("a lower proven epoch after reopen: %q, want revision_old", got)
+		}
+		if got := putDetail(t, s2, signSpecProof(t, e.priv, 4, 1, r.statement("dev", 4, r.by(0), r.by(1)))); got != step.DetailEpochUnproven {
+			t.Fatalf("a forced epoch after reopen: %q", got)
+		}
+	})
+	t.Run("chain_with_a_gap_keeps_the_held_set", func(t *testing.T) {
+		gap := r.envelope(r.set(keyset.Version{Epoch: 1, Counter: 3}, strings.Repeat("0", 64), true), r.by(0), r.by(1), r.by(2), r.replaced())
+		e := newStepEnv(t)
+		e.openWithRecovery(r, r.genesis(), gap)
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 2, 1, r.statement("dev", 2, r.by(0), r.by(1), r.replaced()))); got != step.DetailEpochUnproven {
+			t.Fatalf("a key of a set behind a gap: %q", got)
+		}
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 2, 1, r.statement("dev", 2, three...))); got != "" {
+			t.Fatalf("the held set after a gap: %q", got)
+		}
+	})
+	t.Run("forged_link_before_the_real_link", func(t *testing.T) {
+		forged := other.envelope(other.set(keyset.Version{Epoch: 1, Counter: 2}, hostGenesisSHA(t, r), true), other.by(0), other.by(1), other.by(2), other.replaced())
+		e := newStepEnv(t)
+		e.openWithRecovery(r, r.genesis(), forged, r.next(r.genesis()))
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 2, 1, other.statement("dev", 2, other.by(0), other.by(1), other.by(2)))); got != step.DetailEpochUnproven {
+			t.Fatalf("a statement of the forged set: %q", got)
+		}
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 2, 1, r.statement("dev", 2, r.by(0), r.by(1), r.replaced()))); got != "" {
+			t.Fatalf("the real link after a forged one: %q", got)
+		}
+	})
+	t.Run("current_pin_retires_the_old_key", func(t *testing.T) {
 		dir := r.writeDir(r.genesis())
-		s2, err := OpenSpecStore(e.dir, e.getKeys, "dev", WithRecovery(RecoveryFromDir(dir)))
-		if err != nil {
-			t.Fatal(err)
+		r.writeCurrent(dir, r.next(r.genesis()))
+		e := newStepEnv(t)
+		e.spec = openIn(t, e, dir)
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 2, 1, r.statement("dev", 2, r.by(0), r.by(1), r.by(4)))); got != step.DetailEpochUnproven {
+			t.Fatalf("a retired key: %q", got)
 		}
-		s2.SetLogger(discardLog())
-		if cur, ok := s2.Current(); !ok || cur.Revision.Counter != 5 {
-			t.Fatalf("after reopen: %v %v", cur.Revision, ok)
+		if got := putDetail(t, e.spec, signSpecProof(t, e.priv, 2, 1, r.statement("dev", 2, r.by(0), r.by(1), r.replaced()))); got != "" {
+			t.Fatalf("the current key: %q", got)
 		}
-		if got := putDetail(t, s2, signSpecProof(t, e.priv, 2, 1, r.statement("dev", 2, r.by(0), r.by(1)))); got != step.DetailEpochUnproven {
-			t.Fatalf("after reopen: %q", got)
+	})
+	t.Run("broken_pin_refuses_only_a_rise", func(t *testing.T) {
+		e := newStepEnv(t)
+		e.spec = openIn(t, e, r.writeDir([]byte("{")))
+		if got := putDetail(t, e.spec, signSpecAt(t, e.priv, "dev", 1, 5, 0)); got != "" {
+			t.Fatalf("a spec at the base epoch: %q", got)
+		}
+		if got := putDetail(t, e.spec, signSpecAt(t, e.priv, "dev", 1, 5, 0)); got != "" {
+			t.Fatalf("a repush of the stored spec: %q", got)
 		}
 	})
 	t.Run("reopen_drops_unproven_epoch", func(t *testing.T) {
@@ -479,4 +541,13 @@ func TestSpecStoreReset(t *testing.T) {
 	if moved, err := e.spec.Reset(now.Add(2 * time.Second)); err != nil || moved != "" {
 		t.Errorf("Reset of an empty store = %q, %v", moved, err)
 	}
+}
+
+func hostGenesisSHA(t *testing.T, r *recoveryFx) string {
+	t.Helper()
+	h, _, err := keyset.Parse(r.genesis())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.PayloadSHA256
 }

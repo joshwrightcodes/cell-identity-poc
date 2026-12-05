@@ -182,6 +182,10 @@ func (s *SpecStore) Reset(now time.Time) (string, error) {
 	defer s.mu.Unlock()
 	from := filepath.Join(s.dir, specFile)
 	to := from + "." + now.UTC().Format("20060102T150405Z")
+	var old *spec.Revision
+	if s.cur != nil {
+		old = &s.cur.Revision
+	}
 	if err := os.Rename(from, to); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.cur, s.sha, s.signer = nil, "", ""
@@ -190,6 +194,7 @@ func (s *SpecStore) Reset(now time.Time) (string, error) {
 		return "", fmt.Errorf("move spec aside: %w", err)
 	}
 	s.cur, s.sha, s.signer = nil, "", ""
+	s.log.Warn("spec_reset", "reason", "admin", "from", old, "movedTo", filepath.Base(to))
 	return filepath.Base(to), nil
 }
 
