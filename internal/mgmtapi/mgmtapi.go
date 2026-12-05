@@ -201,7 +201,8 @@ type KeysetsView struct {
 	Epoch     uint64                     `json:"epoch"`
 	Statement json.RawMessage            `json:"statement,omitempty"`
 	Pending   map[string]json.RawMessage `json:"pending,omitempty"`
-	// QuorumOnly is true for a pending class that only three recovery signatures adopt, so an approver signature counts for nothing.
+	// QuorumOnly is true for a pending class that adopts only through three recovery signatures: an emergency proposal, a mgmt-keys
+	// proposal in the quorum mode, and every env-roots change. An approver signature counts for nothing on such a set.
 	QuorumOnly map[string]bool `json:"quorumOnly,omitempty"`
 }
 

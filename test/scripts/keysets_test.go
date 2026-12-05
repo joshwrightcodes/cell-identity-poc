@@ -182,11 +182,10 @@ func fakeKS(args []string, in io.Reader, out io.Writer) int {
 		fmt.Fprintf(out, "{\"restored\":true}\n")
 		return 0
 	case "keysets get":
-		if n := ksNumber(dir, "gets") + 1; true {
-			ksSetNumber(dir, "gets", n)
-			if swap, err := os.ReadFile(filepath.Join(dir, "swap-pending.env")); err == nil && n >= 2 {
-				put("pending-", keyset.ClassMgmtKeys, swap)
-			}
+		n := ksNumber(dir, "gets") + 1
+		ksSetNumber(dir, "gets", n)
+		if swap, err := os.ReadFile(filepath.Join(dir, "swap-pending.env")); err == nil && n >= 2 {
+			put("pending-", keyset.ClassMgmtKeys, swap)
 		}
 		return view()
 	case "keysets init":
@@ -855,7 +854,7 @@ func TestScriptsKeepSeedsInPipes(t *testing.T) {
 	rootLine := regexp.MustCompile(`^\s*bash -c "\$POC_SECRET_READ_CMD" _ "\$root_name" \| pem_to_b64 >"\$WORK/roots.b64" \|\| fail "the read of the remote key \$root_name failed"$`)
 	settingsLine := regexp.MustCompile(`^\s*(load_local_settings|need_settings) |^\s*for name in`)
 	seedVerb := regexp.MustCompile(`keysetctl\s+--\s+(sign|pop|genesis|pub|keygen)\b`)
-	for _, f := range []string{"keysets.sh", "epoch.sh", "mgmt-resume.sh", "keysets-lib.sh", "recovery-seed.sh", "approvers.sh", "approve.sh"} {
+	for _, f := range []string{"keysets.sh", "epoch.sh", "mgmt-resume.sh", "keysets-lib.sh", "recovery-seed.sh", "approvers.sh", "approve.sh", "script-lib.sh", "approver-lib.sh"} {
 		b, err := os.ReadFile(filepath.Join("../../scripts", f))
 		if err != nil {
 			t.Fatal(err)

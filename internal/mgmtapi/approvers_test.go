@@ -67,7 +67,7 @@ func TestAdminTypesStrict(t *testing.T) {
 		body string
 		into any
 	}{
-		"keysets": {`{"classes":{"recovery":{"version":{"epoch":1,"counter":1},"envelope":{},"keys":[],"acked":[],"unacked":[]}},"epoch":1}`, &KeysetsView{}},
+		"keysets": {`{"classes":{"recovery":{"version":{"epoch":1,"counter":1},"envelope":{},"keys":[],"acked":[],"unacked":[]}},"epoch":1,"quorumOnly":{"mgmt-keys":true}}`, &KeysetsView{}},
 		"epoch":   {`{"epoch":1}`, &EpochView{}},
 		"marks":   {`{"behind":true,"marks":[{"name":"n","held":"a","reported":"b"}]}`, &MarksView{}},
 		"held":    {`{"cell":"c","jwksSHA256":"x","added":"2026-01-01T00:00:00Z","fetchedAt":"2026-01-01T00:00:00Z"}`, &HeldKeysView{}},

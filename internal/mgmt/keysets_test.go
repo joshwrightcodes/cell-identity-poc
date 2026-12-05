@@ -1400,3 +1400,36 @@ func TestQuorumModeIsQuorumOnly(t *testing.T) {
 		t.Fatalf("version %v", view.Classes[keyset.ClassMgmtKeys].Version)
 	}
 }
+
+func TestKeysetsViewQuorumOnly(t *testing.T) {
+	r := boundKsRig(t)
+	root := newRoot(t)
+	k := r.initKeysets(t, root)
+	r.ackAll(map[string]bundle.Version{keyset.ClassRecovery: ver(1, 1), keyset.ClassMgmtKeys: ver(1, 1), keyset.ClassEnvRoots: ver(1, 1)})
+	genM := heldOfSet(t, k.genM)
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	mk := mgmtSet(ver(1, 2), genM.PayloadSHA256, r.pubOfPlane(), other.Public().(ed25519.PublicKey))
+
+	view, err := r.plane.ProposeKeyset(t.Context(), mk, keyset.Planned, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := view.QuorumOnly[keyset.ClassMgmtKeys]; ok || len(view.QuorumOnly) != 0 {
+		t.Fatalf("a planned mgmt-keys set: quorumOnly %v, want absent", view.QuorumOnly)
+	}
+	view, err = r.plane.ProposeKeyset(t.Context(), mk, keyset.Quorum, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.QuorumOnly[keyset.ClassMgmtKeys] {
+		t.Fatalf("an emergency mgmt-keys set: quorumOnly %v, want true", view.QuorumOnly)
+	}
+	two := rootSet(ver(1, 2), heldOfSet(t, signedBy(t, rootSet(ver(1, 1), "", root), k.rec[0])).PayloadSHA256, root, newRoot(t))
+	view, err = r.plane.ProposeKeyset(t.Context(), two, keyset.Planned, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.QuorumOnly[keyset.ClassEnvRoots] {
+		t.Fatalf("an env-roots set: quorumOnly %v, want true", view.QuorumOnly)
+	}
+}
