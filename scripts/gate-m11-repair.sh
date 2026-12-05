@@ -253,7 +253,7 @@ if [[ -e "$restore_marker" ]]; then
   if [[ -n "$reset_line" ]]; then
     read -r _ reset_backup reset_key _ <<<"$reset_line"
     [[ "$reset_backup" =~ ^state\.json\.backup-[0-9A-Za-z.-]+$ ]] || die "build/gate/m11-restore names '$reset_backup', which is no state backup. Fix the file"
-    live_key="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed"
+    live_key="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed. When mgmtd is down after a reset-state, bring it up with: mise run gate:m4:repair, then run: $repair again"
     if [[ -n "$reset_key" && "$reset_key" == "$live_key" ]]; then
       log "mgmtd signs with the key that the marker recorded before the reset, so no reset took place and the script keeps the state"
     else

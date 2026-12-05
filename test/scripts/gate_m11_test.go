@@ -116,7 +116,7 @@ func TestGateM11Pattern(t *testing.T) {
 			env  []string
 			want string
 		}{{nil, " -timeout 240m "}, {[]string{"GATE_M11_ROOT=1"}, " -timeout 490m "}, {[]string{"GATE_M11_MGMTKEY=1"}, " -timeout 450m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1"}, " -timeout 700m "},
-			{[]string{"GATE_M11_RESTORE=1"}, " -timeout 510m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1", "GATE_M11_RESTORE=1"}, " -timeout 970m "}} {
+			{[]string{"GATE_M11_RESTORE=1"}, " -timeout 540m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1", "GATE_M11_RESTORE=1"}, " -timeout 1000m "}} {
 			r := newGateM11Rig(t)
 			_, errOut, code := r.run("gate.sh", append([]string{m10Approver}, tc.env...), "m11")
 			runs := goRuns(r.calls())
@@ -310,7 +310,7 @@ case "$1 $2 $3" in
         [[ ! -e "$d/held-swap" ]] || mv "$d/held-swap" "$d/held" ;;
       "keysets get") cat "$d/keysets.json" 2>/dev/null || echo '{"classes":{}}' ;;
       "status "*) cat "$d/status.json" 2>/dev/null || echo '{}' ;;
-      "pubkey "*|"pubkey") echo '{"spec.pub":"KEY1"}' ;;
+      "pubkey "*|"pubkey") [[ ! -e "$d/pubkey-fail" ]] || { echo '{"error":"mgmtd is down"}' >&2; exit 1; }; echo '{"spec.pub":"KEY1"}' ;;
       "rotate-signing-key "*)
         [[ ! -e "$d/mgmtkey-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; }
         if [[ " $* " == *" --step planes "* && ! -e "$d/planes-noop" ]]; then rm -f "$d/plane-key"; fi ;;
@@ -935,6 +935,16 @@ func TestGateM11RepairSteps(t *testing.T) {
 		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z KEY1\n")
 		if _, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(r.calls(), "mgmt:restore-state") || !strings.Contains(r.calls(), "mise run mgmt:resume") || r.exists("build/gate/m11-restore") {
 			t.Errorf("exit %d, stderr %s, calls %s; want the resume, no restore-state and no marker", code, errOut, r.calls())
+		}
+	})
+	t.Run("a reset line with mgmtd down names the next step", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z OLDKEY\n")
+		r.state("pubkey-fail", "")
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+		if code != 1 || !strings.Contains(errOut, "mise run gate:m4:repair") || strings.Contains(r.calls(), "mgmt:restore-state") || !r.exists("build/gate/m11-restore") {
+			t.Errorf("exit %d, stderr %q, calls %s; want a stop that names gate:m4:repair, with the marker kept", code, errOut, r.calls())
 		}
 	})
 	t.Run("a reset line with no key restores", func(t *testing.T) {

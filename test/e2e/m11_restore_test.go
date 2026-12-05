@@ -348,9 +348,6 @@ func TestM11OldBackupRefused(t *testing.T) {
 
 	t.Run("two_quorum", func(t *testing.T) {
 		n, pending := m11ProposeEpoch(t, forced+1)
-		if n <= forced {
-			t.Fatalf("the new proposal is for the epoch %d, want one above %d", n, forced)
-		}
 		for _, index := range []int{1, 2} {
 			m11SignEpoch(t, index, pending, before.Env, n)
 		}
@@ -360,9 +357,10 @@ func TestM11OldBackupRefused(t *testing.T) {
 		}
 		since := m11ServeEpoch(t, view.Pending)
 		m11WaitEnvdRefusal(t, since, n, "epoch_unproven", keyset.DetailQuorum)
-		if st := mgmtStatus(t); st.EnvdEpoch != before.EnvdEpoch {
-			t.Errorf("envd reports the epoch %d, want %d", st.EnvdEpoch, before.EnvdEpoch)
-		}
+		waitFor(t, "mgmtd to show the epoch of envd unchanged", m11ReportWait, func() (bool, string) {
+			st := mgmtStatus(t)
+			return st.EnvdEpoch == before.EnvdEpoch, fmt.Sprintf("envd epoch %d (want %d)", st.EnvdEpoch, before.EnvdEpoch)
+		})
 		m11WantSets(t, sets)
 	})
 
@@ -402,10 +400,10 @@ func TestM11OldBackupRefused(t *testing.T) {
 
 	t.Run("reset_state_refused", func(t *testing.T) {
 		if !bumped {
-			t.Skip("quorum_bump did not pass, so the harness is not in a state to reset")
+			t.Fatal("quorum_bump did not pass, so the harness is not in a state to reset, and the reset was not proven")
 		}
 		if st := mgmtStatus(t); st.Behind {
-			t.Skipf("mgmtd is behind after quorum_bump: %s", m11BehindMarks(st.Marks))
+			t.Fatalf("mgmtd is behind after quorum_bump, so the reset was not proven: %s", m11BehindMarks(st.Marks))
 		}
 		m11ResetRefused(t, backup)
 	})

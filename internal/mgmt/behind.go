@@ -29,7 +29,8 @@ const (
 )
 
 // mark is one pair that the behind rule compares. A mark is behind when the reported version is
-// above the held one.
+// above the held one, unless the mark is stale: the marks of the bundle versions ignore a report
+// from an epoch below the epoch of the plane.
 type mark struct {
 	name           string
 	held, reported bundle.Version
@@ -39,7 +40,8 @@ type mark struct {
 	// is behind while fewer arrived.
 	floor bool
 	// stale marks a report from an epoch below the epoch of the plane. The next set of the plane is
-	// signed above it, so the report holds nothing back.
+	// signed above it, so the report holds nothing back. The view still lists the held and the
+	// reported value.
 	stale bool
 }
 
@@ -126,7 +128,8 @@ func (p *Plane) marks(st *State) []mark {
 		out = append(out, mark{name: markEnvdKeysets, reported: p.rep.keySets})
 	}
 	if b := p.rep.planeBundle; b != nil {
-		out = append(out, mark{name: markPlaneBundle, held: heldBundle(st, p.cfg.Intent.ControlPlaneName()), reported: b.Version})
+		out = append(out, mark{name: markPlaneBundle, held: heldBundle(st, p.cfg.Intent.ControlPlaneName()), reported: b.Version,
+			stale: b.Version.Epoch < st.Last.Epoch})
 	}
 	if g := p.rep.gateway; g != nil {
 		for _, cell := range sortedKeys(g.Records) {
@@ -183,7 +186,7 @@ func viewOf(ms []mark) (mgmtapi.MarksView, string) {
 
 // Behind reports each mark of the behind rule and whether the plane is behind. The plane is behind
 // from its start until the first report of envd, and while any reported version is above what the
-// plane holds.
+// plane holds. A bundle version from an epoch below the epoch of the plane does not count.
 func (p *Plane) Behind() mgmtapi.MarksView {
 	v, _ := viewOf(p.marks(p.snap.Load().st))
 	return v

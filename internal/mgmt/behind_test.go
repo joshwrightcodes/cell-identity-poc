@@ -385,3 +385,45 @@ func TestBehindBundleEpoch(t *testing.T) {
 		}
 	})
 }
+
+// TestBehindPlaneBundleEpoch: the bundle version that envd reports for the control plane follows the same epoch rule as the bundle version of a cell.
+func TestBehindPlaneBundleEpoch(t *testing.T) {
+	report := func(k *ksRig, v bundle.Version) {
+		k.plane.Report(mgmtapi.StatusReport{Applied: k.status().Signed, PlaneBundleStatus: &op.BundleStatus{Version: v, State: "healthy"}})
+	}
+	behind := func(k *ksRig) bool {
+		for _, m := range k.plane.Behind().Marks {
+			if m.Name == markPlaneBundle && m.Held != m.Reported {
+				return k.plane.Behind().Behind
+			}
+		}
+		return false
+	}
+	t.Run("before_bump", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		report(k, bundle.Version{Epoch: 1, Counter: 9})
+		if !behind(k) {
+			t.Fatal("not behind with a higher counter of the current epoch")
+		}
+	})
+	t.Run("old_epoch_after_bump", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		report(k, bundle.Version{Epoch: 1, Counter: 9})
+		k.bump(t, 2)
+		report(k, bundle.Version{Epoch: 1, Counter: 9})
+		if v := k.plane.Behind(); v.Behind {
+			t.Fatalf("behind on a report of epoch 1 after the bump to epoch 2: %+v", v)
+		}
+	})
+	t.Run("same_epoch_after_bump", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		k.bump(t, 2)
+		report(k, bundle.Version{Epoch: 2, Counter: 9})
+		if !behind(k) {
+			t.Fatal("not behind with a higher counter of the new epoch")
+		}
+	})
+}
