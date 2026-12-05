@@ -191,6 +191,7 @@ wait_until() {
 }
 
 left=()
+held_left="" forced_left=""
 
 # Step 1: an image build with an overlay, and the roll after it.
 if has_overlay && [[ ! -e "$roll_marker" ]]; then
@@ -245,6 +246,7 @@ if [[ -n "$ids" ]]; then
 fi
 forced="$(forced_classes)" || exit 1
 for c in $forced; do
+  forced_left=1
   left+=("mgmtd serves a forced envelope for the class $c, and build/gate/m11-served does not name it. The owner restores it with: $forced_command")
 done
 
@@ -295,6 +297,7 @@ fi
 held="$(held_cells)" || exit 1
 while read -r c sha; do
   [[ -n "$c" ]] || continue
+  held_left=1
   left+=("mgmtd still holds cluster keys for $c (key set $sha). The owner releases them with: mise run approve -- keys --cell $c")
 done <<<"$held"
 [[ -s "$held_marker" || ! -e "$held_marker" ]] || rm -f "$held_marker"
@@ -319,6 +322,9 @@ wait_until "$wait_seconds" "no test namespace m11-* is left" no_namespaces || di
 harness_status_settled || die "harness:status reports a bad value after the repair. Read its problems"
 if ((${#left[@]} > 0)); then
   printf 'error: %s\n' "${left[@]}" >&2
-  die "the repair left held cluster keys"
+  what=()
+  [[ -z "$held_left" ]] || what+=("held cluster keys")
+  [[ -z "$forced_left" ]] || what+=("forced key set classes")
+  die "the repair left $(printf '%s\n' "${what[@]}" | paste -sd' ' - | sed 's/ forced/ and forced/')"
 fi
 log "every trace of a run of gate:m11 is repaired"

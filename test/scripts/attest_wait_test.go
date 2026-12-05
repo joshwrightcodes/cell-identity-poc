@@ -172,7 +172,7 @@ func TestAttestWaitStages(t *testing.T) {
 				files[k] = v
 			}
 			for k, v := range tc.change {
-				files[k] = v
+				files[k] = strings.ReplaceAll(v, "@290S_AGO@", time.Now().Add(-290*time.Second).UTC().Format(time.RFC3339))
 			}
 			for _, f := range []string{"calls", "deleted", "no-peer-root", "envd.log"} {
 				_ = os.Remove(filepath.Join(stub, f))

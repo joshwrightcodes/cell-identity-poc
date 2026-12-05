@@ -522,8 +522,18 @@ func TestGateM11RepairSteps(t *testing.T) {
 		r.m11Keysets("mgmt-keys")
 		_, errOut, code := r.run("gate-m11-repair.sh", nil)
 		if code != 1 || r.exists("stub/restored") || strings.Contains(r.calls(), "keysets restore") ||
-			!strings.Contains(errOut, "forced envelope for the class mgmt-keys, and build/gate/m11-served does not name it") || !strings.Contains(errOut, "mise run mgmt -- keysets restore") {
+			!strings.Contains(errOut, "the repair left forced key set classes") || !strings.Contains(errOut, "forced envelope for the class mgmt-keys, and build/gate/m11-served does not name it") || !strings.Contains(errOut, "mise run mgmt -- keysets restore") {
 			t.Errorf("exit %d, stderr %q, calls %s; want a failure with the owner command and no restore", code, errOut, r.calls())
+		}
+	})
+	t.Run("the final message names both leftovers", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.m11Keysets("mgmt-keys")
+		r.state("held", "dev-cell-2 "+m11Sha+"\n")
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+		if code != 1 || !strings.Contains(errOut, "the repair left held cluster keys and forced key set classes") {
+			t.Errorf("exit %d, stderr %q; want a message that names both", code, errOut)
 		}
 	})
 	t.Run("a marked class is restored and an unmarked forced class is left", func(t *testing.T) {
@@ -683,7 +693,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 		r := newRepairM11Rig(t)
 		r.state("held", "dev-cell-2 "+m11Sha+"\n")
 		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
-		if code != 1 || strings.Contains(r.calls(), "approve -- keys") || !strings.Contains(errOut, "mise run approve -- keys --cell dev-cell-2") {
+		if code != 1 || strings.Contains(r.calls(), "approve -- keys") || !strings.Contains(errOut, "mise run approve -- keys --cell dev-cell-2") || !strings.Contains(errOut, "the repair left held cluster keys") {
 			t.Errorf("exit %d, stderr %q, calls %s; want a failure with the owner command and no approval", code, errOut, r.calls())
 		}
 	})

@@ -233,6 +233,8 @@ func TestVerifyOpKeyFromHeldSet(t *testing.T) {
 		{name: "no cell pass: the held set holds both keys", files: with(map[string]string{"op-key.json": opKey(old), "keyset-state.json": held(old, live)})},
 		{name: "a stray key in the mount while the held set holds the live key", files: with(map[string]string{"op-key.json": opKey(live, stray), "keyset-state.json": held(live), chainFile: chain([]string{old}, []string{live})}),
 			want: []string{"op.next.pub = " + stray, "neither the live key of mgmtd, nor its staged key, nor a key of an earlier mgmt-keys set", "Run: CELL=dev-cell-1 mise run cell:up"}},
+		{name: "an empty key in the mount", files: with(map[string]string{"op-key.json": opKey(live, ""), "keyset-state.json": held(live), chainFile: chain([]string{old}, []string{live})}),
+			want: []string{"mgmt-op-key holds an empty op.next.pub"}},
 		{name: "the old key is in no chain, and the held set holds the live key", files: with(map[string]string{"op-key.json": opKey(old), "keyset-state.json": held(live), chainFile: chain([]string{live})}),
 			want: []string{"op.pub = " + old, "nor a key of an earlier mgmt-keys set"}},
 		{name: "the mount holds a key that nobody staged, and the held set lacks the live key", files: with(map[string]string{"op-key.json": opKey(live, stray), "keyset-state.json": held(old)}),

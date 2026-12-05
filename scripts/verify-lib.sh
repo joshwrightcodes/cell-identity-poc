@@ -449,9 +449,13 @@ check_op_key_pinned() {
     chain="$(jq -r '.[]? | .payload | @base64d | fromjson | .keys[].data' "$BUILD_ROOT/keysets/mgmt-keys.chain.json" 2>/dev/null)" \
       || { echo "build/keysets/mgmt-keys.chain.json is no chain of key sets."; echo "Run: mise run keysets -- restore"; return 1; }
   fi
-  earlier="$held"$'\n'"$chain"
+  earlier="$(printf '%s\n%s\n' "$held" "$chain" | sed '/^$/d')"
   while IFS=$'\t' read -r name value; do
     [[ -n "$name" ]] || continue
+    if [[ -z "$value" ]]; then
+      problems+=("mgmt-op-key holds an empty $name, which is no key")
+      continue
+    fi
     fp="$(printf '%s' "$value" | base64 -d 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
     if [[ "$value" == "$live" ]]; then
       found=1
