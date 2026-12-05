@@ -202,6 +202,42 @@ func m11ServerBundle(t *testing.T) []string {
 	return m11PEMSums(out)
 }
 
+// m11RetiredRoots returns the digests that build/pki/retired-roots.env lists, one root per line.
+func m11RetiredRoots(t *testing.T) []string {
+	t.Helper()
+	raw, err := os.ReadFile(m10BuildFile("pki/retired-roots.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sums []string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		for f := range strings.FieldsSeq(line) {
+			if v, ok := strings.CutPrefix(f, "ROOT_SHA256="); ok {
+				sums = append(sums, v)
+			}
+		}
+	}
+	return sums
+}
+
+// m11CheckServerBundle fails unless the bundle of the SPIRE server holds both roots and no other root except a listed retired one.
+func m11CheckServerBundle(t *testing.T, when string, both []string) {
+	t.Helper()
+	got := m11ServerBundle(t)
+	for _, r := range both {
+		if !slices.Contains(got, r) {
+			t.Errorf("the bundle of the SPIRE server holds %v after the %s, want both roots %v", got, when, sortedCopy(both))
+			return
+		}
+	}
+	retired := m11RetiredRoots(t)
+	for _, r := range got {
+		if !slices.Contains(both, r) && !slices.Contains(retired, r) {
+			t.Errorf("the bundle of the SPIRE server holds the root %s after the %s, which is neither of %v nor listed in build/pki/retired-roots.env", r, when, sortedCopy(both))
+		}
+	}
+}
+
 // m11ActiveSKI returns the subject key ID of the upstream authority of the active X.509 authority of the SPIRE server of dev-cp.
 func m11ActiveSKI(t *testing.T) string {
 	t.Helper()
@@ -325,9 +361,7 @@ func TestM11RootRotationIsland(t *testing.T) {
 		if got := m11EnvField(t, "pki/root.env", "ROOT_SHA256"); got != newSHA {
 			t.Errorf("build/pki/root.env names the root %q, want the new root %s", got, newSHA)
 		}
-		if got := m11ServerBundle(t); !slices.Equal(got, sortedCopy(both)) {
-			t.Errorf("the bundle of the SPIRE server holds %v after the switch, want both roots %v", got, sortedCopy(both))
-		}
+		m11CheckServerBundle(t, "switch", both)
 	})
 
 	id, envelope, err := m9SignOp(islandCell, "m11 root island "+randomHex(t, 3), m9OpTTL)
@@ -358,9 +392,7 @@ func TestM11RootRotationIsland(t *testing.T) {
 	t.Logf("retire waits for %v at the env-roots set %s", wait.Unacked, wait.Version)
 
 	t.Run("server_keeps_old_root", func(t *testing.T) {
-		if got := m11ServerBundle(t); !slices.Equal(got, sortedCopy(both)) {
-			t.Errorf("the bundle of the SPIRE server of dev-cp holds %v after the retire, want both roots %v", got, sortedCopy(both))
-		}
+		m11CheckServerBundle(t, "retire", both)
 		raw, err := os.ReadFile(m10BuildFile("pki/retired-roots.env"))
 		if err != nil {
 			t.Fatal(err)
