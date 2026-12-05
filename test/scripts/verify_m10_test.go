@@ -162,7 +162,10 @@ echo "kubectl $*" >>"$STUB_DIR/calls"
 d="$STUB_DIR"
 sorted() { yq -P 'sort_keys(..)' "$1"; }
 case " $* " in
-  *" get configmap approvers-pin "*) yq -o=json 'select(.kind == "ConfigMap" and .metadata.name == "approvers-pin")' "$d/live.yaml" | jq -c . ;;
+  *" get configmap keyset-state "*) [[ -s "$d/keyset-state.json" ]] && cat "$d/keyset-state.json"; exit 0 ;;
+  *" get configmap "*)
+    name=""; for a in "$@"; do [[ "$prev" == configmap ]] && name="$a"; prev="$a"; done
+    NAME="$name" yq -o=json 'select(.kind == "ConfigMap" and .metadata.name == strenv(NAME))' "$d/live.yaml" | jq -c . ;;
   *" get deployment celld "*) yq -o=json 'select(.kind == "Deployment" and .metadata.name == "celld")' "$d/live.yaml" | jq -c . ;;
   *" diff --server-side "*)
     file="${*: -1}"
@@ -253,5 +256,133 @@ func TestVerifyObjectsFollowTheLivePin(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// anchorsBundle is a render of cell-identity with the three pins, the trust bundle and the celld Deployment. Each argument is a
+// variable part: the env-roots pin, the key of mgmtd, the PEM of the trust bundle, and the digest of the three pin annotations.
+func anchorsBundle(pin, opKey, bundle, sum string) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keysets-pin
+  namespace: cell-identity-system
+  annotations:
+    poc.internal/keysets-pin-sha256: %[4]s
+data:
+  env-roots.json: '%[1]s'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-op-key
+  namespace: cell-identity-system
+  annotations:
+    poc.internal/op-key-sha256: %[4]s
+data:
+  op.pub: '%[2]s'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle
+  namespace: cell-identity-system
+data:
+  bundle.crt: '%[3]s'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celld
+  namespace: cell-identity-system
+spec:
+  template:
+    metadata:
+      annotations:
+        poc.internal/keysets-pin-sha256: %[4]s
+        poc.internal/op-key-sha256: %[4]s
+    spec:
+      containers:
+        - name: celld
+          image: celld:1
+`, pin, opKey, bundle, sum)
+}
+
+// TestVerifyObjectsFollowTheLiveAnchors: the objects check of cell-identity also leaves out the data and the digest annotations of keysets-pin and
+// mgmt-op-key, and the bundle.crt of ConfigMap spire-trust-bundle while the cell holds an env-roots set. A cell with no such set keeps the
+// bundle strict, and every other field stays strict.
+func TestVerifyObjectsFollowTheLiveAnchors(t *testing.T) {
+	t.Parallel()
+	const held = `{"data":{"keysets.json":"{\"env-roots\":{\"payload\":\"eyJrZXlzIjpbeyJkYXRhIjoiQUFBQSJ9XX0=\"}}"}}`
+	render := anchorsBundle("pin3", "key2", "roots-old", "sum3")
+	for _, tc := range []struct {
+		name  string
+		live  string
+		state string // keyset-state of the cell
+		want  []string
+	}{
+		{name: "the live objects equal the render", live: render},
+		{name: "a lagging keysets-pin and its annotations", live: anchorsBundle("pin1", "key2", "roots-old", "sum1")},
+		{name: "a lagging mgmt-op-key", live: anchorsBundle("pin3", "key1", "roots-old", "sum3")},
+		{name: "a trust bundle that celld wrote, with a held set", live: anchorsBundle("pin3", "key2", "roots-new", "sum3"), state: held},
+		{name: "a trust bundle that celld wrote, with no held set", live: anchorsBundle("pin3", "key2", "roots-new", "sum3"), want: []string{"roots-new"}},
+		{name: "another key in keysets-pin", live: strings.Replace(render, "  env-roots.json: 'pin3'", "  env-roots.json: 'pin3'\n  extra: x", 1), want: []string{"extra"}},
+		{name: "another key in mgmt-op-key", live: strings.Replace(render, "  op.pub: 'key2'", "  op.pub: 'key2'\n  extra: x", 1), want: []string{"extra"}},
+		{name: "another image in celld", live: strings.Replace(render, "celld:1", "celld:2", 1), want: []string{"celld:2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newM9Rig(t)
+			r.write("bin/kubectl", driftKubectl)
+			r.write("build/dev-cell-1/bundles/cell-identity/manifests.yaml", render)
+			r.state("live.yaml", tc.live)
+			if tc.state != "" {
+				r.state("keyset-state.json", tc.state)
+			}
+			out, errOut, code := r.lib("dev-cell-1", nil, `source "$ROOT/scripts/verify-lib.sh"; set +e; check_harness_drift cell-identity`)
+			text := out + errOut
+			if len(tc.want) == 0 {
+				if code != 0 {
+					t.Fatalf("exit %d, output %q; want a pass", code, text)
+				}
+				return
+			}
+			if code == 0 {
+				t.Fatalf("the check passed, want a failure that shows %v", tc.want)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("output lacks %q:\n%s", w, text)
+				}
+			}
+		})
+	}
+}
+
+// TestVerifyTrustBundlesFollowTheLiveSet: the objects check of otel-uplink, mesh-view and argocd-agent follows the bundle.crt that celld wrote while
+// the cell holds an env-roots set, and keeps it strict otherwise.
+func TestVerifyTrustBundlesFollowTheLiveSet(t *testing.T) {
+	t.Parallel()
+	const held = `{"data":{"keysets.json":"{\"env-roots\":{\"payload\":\"eyJrZXlzIjpbeyJkYXRhIjoiQUFBQSJ9XX0=\"}}"}}`
+	doc := func(comp, pem string) string {
+		return fmt.Sprintf("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: spire-trust-bundle-%s\n  namespace: %s-system\ndata:\n  bundle.crt: '%s'\n", comp, comp, pem)
+	}
+	for _, comp := range []string{"otel-uplink", "mesh-view", "argocd-agent"} {
+		for _, withSet := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s with a held set %v", comp, withSet), func(t *testing.T) {
+				t.Parallel()
+				r := newM9Rig(t)
+				r.write("bin/kubectl", driftKubectl)
+				r.write("build/dev-cell-1/bundles/"+comp+"/manifests.yaml", doc(comp, "roots-old"))
+				r.state("live.yaml", doc(comp, "roots-new"))
+				if withSet {
+					r.state("keyset-state.json", held)
+				}
+				_, _, code := r.lib("dev-cell-1", nil, `source "$ROOT/scripts/verify-lib.sh"; set +e; check_harness_drift `+comp)
+				if withSet != (code == 0) {
+					t.Errorf("exit %d with a held set %v; want a pass only with a held set", code, withSet)
+				}
+			})
+		}
 	}
 }

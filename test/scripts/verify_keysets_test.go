@@ -45,19 +45,25 @@ esac
 // keysetEnvelope is the envelope of a key set of one class, with the keys of one kind and the given data.
 func keysetEnvelope(t *testing.T, class, kind string, data ...string) string {
 	t.Helper()
+	return keysetEnvelopeAt(t, class, "dev", 1, 1, kind, data...)
+}
+
+// keysetEnvelopeAt is keysetEnvelope for an env and a version.
+func keysetEnvelopeAt(t *testing.T, class, env string, epoch, counter int, kind string, data ...string) string {
+	t.Helper()
 	var keys []map[string]string
 	for i, d := range data {
 		keys = append(keys, map[string]string{"id": string(rune('a' + i)), "kind": kind, "data": d})
 	}
-	payload, err := json.Marshal(map[string]any{"class": class, "env": "dev", "version": map[string]int{"epoch": 1, "counter": 1}, "keys": keys})
+	payload, err := json.Marshal(map[string]any{"class": class, "env": env, "version": map[string]int{"epoch": epoch, "counter": counter}, "keys": keys})
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": []any{}})
+	out, err := json.Marshal(map[string]any{"payloadType": "x", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": []any{}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(env)
+	return string(out)
 }
 
 // keysetState is ConfigMap cell-ops-system/keyset-state with the held envelopes by class.
@@ -298,6 +304,46 @@ func TestVerifyKeysetsPin(t *testing.T) {
 			want: []string{"holds the recovery set", "holds the mgmt-keys set", "holds the env-roots set"}},
 		{name: "a pod started with another pin", files: map[string]string{keysFile: keysEnv, "mgmt-keysets.json": mgmt, "keysets-pin.json": keysetsConfigMap(sets, "s2"), "celld-pods.json": pods("s1")},
 			want: []string{"celld-0 carries the key set checksum s1", "keysets-pin has s2", "reads only at start"}},
+	})
+
+	roots := func(counter int, env string) string { return keysetEnvelopeAt(t, "env-roots", env, 1, counter, "x509", "AAAA", "BBBB") }
+	const chainFile = "build/keysets/env-roots.chain.json"
+	chainOf := func(counters ...int) string {
+		var links []json.RawMessage
+		for _, c := range counters {
+			links = append(links, json.RawMessage(roots(c, "dev")))
+		}
+		out, _ := json.Marshal(links)
+		return string(out)
+	}
+	with := func(class, env string) map[string]string {
+		m := map[string]string{}
+		for k, v := range sets {
+			m[k] = v
+		}
+		m[class+".json"] = env
+		return m
+	}
+	row := func(held map[string]string, pin string, chain string) map[string]string {
+		return map[string]string{keysFile: keysEnv, "mgmt-keysets.json": keysetsConfigMap(with("env-roots", roots(3, "dev")), ""),
+			"keyset-state.json": keysetState(t, held), "keysets-pin.json": keysetsConfigMap(with("env-roots", pin), "s1"), "celld-pods.json": pods("s1"), chainFile: chain}
+	}
+	heldAt := func(counter int) map[string]string { return map[string]string{"env-roots": roots(counter, "dev")} }
+	r.rows(t, "check_keysets_pin", []keysetsRow{
+		{name: "a trailing pin with a held set passes", files: row(heldAt(3), roots(1, "dev"), "")},
+		{name: "a trailing pin that the chain holds passes", files: row(heldAt(3), roots(1, "dev"), chainOf(1, 2, 3))},
+		{name: "the pin equals the held set", files: row(heldAt(3), roots(3, "dev"), chainOf(2, 3))},
+		{name: "a pin outside the chain cache fails", files: row(heldAt(3), roots(1, "dev"), chainOf(2, 3)),
+			want: []string{"keysets-pin of dev-cell-1 holds a env-roots set that is no link of build/keysets/env-roots.chain.json"}},
+		{name: "a pin above the held version fails", files: row(heldAt(2), roots(3, "dev"), ""),
+			want: []string{"holds the env-roots set above the held version", "celld refused the pin or has not read it"}},
+		{name: "a pin of another env fails", files: row(heldAt(3), roots(1, "prod"), ""),
+			want: []string{"of env prod", "the cell is in env dev"}},
+		{name: "a class that the cell does not hold: the pin must equal the render", files: row(map[string]string{"mgmt-keys": sets["mgmt-keys.json"]}, roots(1, "dev"), ""),
+			want: []string{"keysets-pin of dev-cell-1 holds the env-roots set", "a newer set waits for a render"}},
+		{name: "a class that the cell does not hold: the pin equals the render", files: row(map[string]string{"mgmt-keys": sets["mgmt-keys.json"]}, roots(3, "dev"), "")},
+		{name: "a held set and a pod with another checksum fails", files: func() map[string]string { f := row(heldAt(3), roots(1, "dev"), ""); f["celld-pods.json"] = pods("s2"); return f }(),
+			want: []string{"celld-0 carries the key set checksum s2"}},
 	})
 }
 
