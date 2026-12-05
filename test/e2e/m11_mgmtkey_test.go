@@ -374,6 +374,13 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 		t.Fatalf("mgmtd holds the mgmt-keys set %s after the quorum, want above %s", m10Version(want), m10Version(heldBefore.Version))
 	}
 
+	// The commit of the quorum signed the open operation again under the new key, so celld verifies this envelope and answers expired.
+	if v := opGet(t, oldID); v.State == "open" && len(v.Envelope) > 0 {
+		closer.addForged(connected, oldID, []byte(v.Envelope))
+	} else {
+		t.Errorf("the operation %s is %s after the quorum, want open with an envelope of the new key", oldID, v.State)
+	}
+
 	t.Run("connected_cell", func(t *testing.T) {
 		m11WaitCellKey(t, connected, newPub, m11KeySetWait)
 		before := demoLog(t, connected)
