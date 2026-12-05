@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -53,16 +54,19 @@ func cellVerify(t *testing.T, cell string) {
 	}
 }
 
-// rotateStep runs `mise run mgmt -- rotate-signing-key --step <name> --yes` and returns the one JSON line that it prints.
-func rotateStep(t *testing.T, name string) (out struct {
+// rotateOut is the JSON line that rotate-signing-key --step prints.
+type rotateOut struct {
 	Rotated bool   `json:"rotated"`
 	Staged  bool   `json:"staged"`
 	Old     string `json:"old_key_sha256"`
 	New     string `json:"new_key_sha256"`
 	Epoch   uint64 `json:"epoch"`
 	Seconds int    `json:"seconds"`
-}) {
-	t.Helper()
+}
+
+// rotateStepErr runs `mise run mgmt -- rotate-signing-key --step <name> --yes` and returns the one JSON line that it prints. It never
+// stops the test, so a goroutine can call it.
+func rotateStepErr(t *testing.T, name string) (out rotateOut, err error) {
 	started := time.Now()
 	res, err := cmdrun.Run(rotateWait, "", nil, "mise", "run", "mgmt", "--", "rotate-signing-key", "--step", name, "--yes")
 	if err == nil && res.Code != 0 {
@@ -70,12 +74,40 @@ func rotateStep(t *testing.T, name string) (out struct {
 	}
 	t.Logf("rotate-signing-key --step %s took %s", name, time.Since(started).Round(time.Second))
 	if err != nil {
-		t.Fatalf("mise run mgmt -- rotate-signing-key --step %s: %v\nstdout: %s\nstderr (the remaining commands):\n%s", name, err, res.Stdout, res.Stderr)
+		return out, fmt.Errorf("mise run mgmt -- rotate-signing-key --step %s: %w\nstdout: %s\nstderr (the remaining commands):\n%s", name, err, res.Stdout, res.Stderr)
 	}
 	if strings.Count(res.Stdout, "\n") != 1 || json.Unmarshal([]byte(res.Stdout), &out) != nil {
-		t.Fatalf("standard output of --step %s is %q, want one JSON line. stderr:\n%s", name, res.Stdout, res.Stderr)
+		return out, fmt.Errorf("standard output of --step %s is %q, want one JSON line. stderr:\n%s", name, res.Stdout, res.Stderr)
+	}
+	return out, nil
+}
+
+func rotateStep(t *testing.T, name string) rotateOut {
+	t.Helper()
+	out, err := rotateStepErr(t, name)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return out
+}
+
+// rotateApproversReady fails the test when the approvers of a planned rotation are not set up.
+func rotateApproversReady(t *testing.T) {
+	t.Helper()
+	list := os.Getenv("POC_ROTATE_APPROVERS")
+	if local, err := os.ReadFile("../../.envrc.local"); list == "" && err == nil {
+		for line := range strings.SplitSeq(string(local), "\n") {
+			if strings.Contains(line, "POC_ROTATE_APPROVERS=") {
+				list = line
+			}
+		}
+	}
+	if list == "" {
+		t.Fatal("POC_ROTATE_APPROVERS is not set, and mgmtd holds a mgmt-keys set, so --step stage needs two approvers. Set it in .envrc.local, for example POC_ROTATE_APPROVERS=<id>,<id>")
+	}
+	if _, err := os.Stat(m10BuildFile("approvers/keys.env")); err != nil {
+		t.Fatalf("build/approvers/keys.env is missing: %v. Check it with: mise run approver:check-key", err)
+	}
 }
 
 // opKeys returns the keys of ConfigMap mgmt-op-key in a cell, by file name.
@@ -110,33 +142,20 @@ func celldReplicas(t *testing.T, cell string) string {
 	return strings.TrimSpace(out)
 }
 
-// TestRotationSigningKey runs the overlap rotation of `mise run mgmt -- rotate-signing-key` step by step, because each cell:up pass
-// takes the replica field of celld back. A rotation keeps the epoch, so the epoch of the operation, the open step and the records is the
-// same before and after, and the step envelope and the records show the re-sign through their signature.
+// TestRotationSigningKey rotates the signing key of mgmtd step by step (mise run mgmt -- rotate-signing-key --step), while celld of one
+// cell is down and an operation X waits in the gateway. The epoch stays the same. After the commit and the planes, the queue row of X
+// holds the latest envelope of mgmtd for X with no claim, ConfigMap cell-steps holds the open step re-signed, and the host service
+// holds the new key alone. Then celld applies X once, no celld log line refuses X, and mgmt-signing-pub, the SPIRE server, envd and
+// cell-records hold the new key. The test logs the attestation gap. The name is outside the pattern of gate:m4.
 //
-// When mgmtd holds a mgmt-keys set, the cells take the key through the set. The script runs the approvals of the staged set inside
-// --step stage (POC_ROTATE_APPROVERS) and refuses --step cells. The test then runs no cell pass: the pins in mgmt-op-key stay as they
-// are, celld of the cell comes back before --step retire, and that step has the approvers sign the retire set, which each cell must
-// acknowledge. The steps below that read "cells" apply to a plane without a set alone. (1) --step stage, then --step cells: mgmt-op-key of each cell holds the live key and the
-// staged key. (2) celld of dev-cell-1 goes to no replica. (3) An operation X is signed, and the queue of the gateway holds X. (4) --step commit and --step planes: the queue still holds X at the same epoch. (5) --step cells again drops the old
-// key and restores celld. Then mgmt-op-key holds only the new key, celld applies X once, mgmtd shows X as applied, and a new operation
-// applies. If the re-sign or the envelope swap is skipped, celld sees only the old-key envelope, refuses it with signature_invalid, and
-// X stays open. Afterwards mgmt-signing-pub, record_public_keys of the SPIRE server and mgmt-spec-key of envd hold the new key,
-// cell-records verifies under it at the same epoch, a new celld pod in each cell attests, and cell:verify passes for management and
-// dev-cp. The test logs the time of each step and the attestation gap: the time from the start of the SPIRE server container to the
-// first log line with the records of the epoch. In that time the plugin holds no records, so a new pod cannot attest. The name is
-// outside the pattern of gate:m4.
+// When mgmtd holds a mgmt-keys set, --step stage includes the approvals of the staged set (POC_ROTATE_APPROVERS) and no cell pass
+// runs. celld of the cell stays down until mgmtd holds the retire set with the new key alone. It then starts and adopts the set before its
+// first claim, so only the re-signed envelope can apply. Each cell must hold that set, and mgmt-op-key must not change. A marker in
+// build/gate lets gate:m11:repair resume a stopped run. A plane with no set runs --step cells twice, and mgmt-op-key holds the live and
+// the staged key between them, then the new key alone.
 //
-// M6 adds an open step. Before the stage, the cell controller goes to no replica, and a step of dev-cell-2 with step.TestDigest opens
-// through mgmtCtl portal recreate, never through scripts/portal.sh. The stage syncs the staged key to the host service: its keys hold
-// the old and the new fingerprint. The commit syncs again: the keys hold the new fingerprint alone, which fails when the sync after the
-// commit is missing, because the host service then still holds the old key too. After the planes, ConfigMap cell-steps holds the step
-// with the same ID at the same keyEpoch, and the host service holds the new spec revision. Each stage and each render of the rotation
-// scales the cell controller back to 1 (the harness apply sets the replicas), so the test scales it down after the stage, and the
-// renders of the planes bring it back. The stage pass still lets the controller send the old-epoch step once, and the host refuses it
-// with bootstrap_mismatch. That line does not prove delivery of the re-signed step, so only records with a time after the commit count.
-// Within 120 s the log of the host service for the step ID then holds bootstrap_mismatch in that window, and neither signature_invalid
-// nor step_unindexed. The cleanup cancels the step.
+// The cell controller is down while the step of dev-cell-2 is re-signed. After the planes, the host service refuses the old-epoch step
+// with bootstrap_mismatch only, and never with signature_invalid or step_unindexed. The cleanup cancels the step.
 func TestRotationSigningKey(t *testing.T) {
 	const cell = rejectCell
 	closer := newOpCloser(t)
@@ -144,6 +163,11 @@ func TestRotationSigningKey(t *testing.T) {
 	oldPub := mgmtSigningPub(t)
 	started := time.Now()
 	setMode := len(m11View(t).Classes["mgmt-keys"].Envelope) > 0
+	if setMode {
+		m11KeyStateClean(t)
+		rotateApproversReady(t)
+		m10Mark(t, "m11-mgmtkey", "mode=planned")
+	}
 	pins := map[string]map[string]string{}
 	for _, c := range clustersWith(t, agentCellSet) {
 		pins[c] = opKeys(t, c)
@@ -185,15 +209,17 @@ func TestRotationSigningKey(t *testing.T) {
 	line := "m5 rotation " + randomHex(t, 4)
 	id := opCreate(t, cell, line, 30*time.Minute)
 	closer.add(id)
-	if v := opGet(t, id); v.KeyEpoch != before.Signed.Epoch {
-		t.Fatalf("the operation %s has the key epoch %d, want %d", id, v.KeyEpoch, before.Signed.Epoch)
+	created := opGet(t, id)
+	if created.KeyEpoch != before.Signed.Epoch {
+		t.Fatalf("the operation %s has the key epoch %d, want %d", id, created.KeyEpoch, before.Signed.Epoch)
 	}
-	waitFor(t, "the queue of the gateway to hold "+id+" at the key epoch of the plane", 3*time.Minute, func() (bool, string) {
+	oldDigest := op.EnvelopeSHA256(created.Envelope)
+	waitFor(t, "the queue of the gateway to hold "+id+" with the first envelope", 3*time.Minute, func() (bool, string) {
 		row := queueRow(t, cell, id)
-		return row.OpID == id && row.KeyEpoch == before.Signed.Epoch, fmt.Sprintf("row %+v", row)
+		return row.OpID == id && row.EnvelopeSHA256 == oldDigest, fmt.Sprintf("row %+v", row)
 	})
 
-	// (4) The commit and the planes: the re-sign gives X an envelope under the new key at the same epoch, and the gateway swaps the row.
+	// The commit and the planes: the re-sign gives X an envelope under the new key at the same epoch, and the gateway swaps the row.
 	// The stage pass has let the controller send the old-epoch step already, and the host logged bootstrap_mismatch for it. Only a line
 	// after this time shows that the re-signed envelope reached the host service.
 	commitAt := time.Now()
@@ -228,22 +254,43 @@ func TestRotationSigningKey(t *testing.T) {
 			t.Errorf("the log of the host service for step %s holds the reason %s, want bootstrap_mismatch alone: %v", openStep, r, reasons)
 		}
 	}
-	waitFor(t, "the queue of the gateway to hold "+id+" at the key epoch "+fmt.Sprint(commit.Epoch), 5*time.Minute, func() (bool, string) {
+	waitFor(t, "the queue of the gateway to swap the row of "+id+" to the latest envelope of mgmtd", 5*time.Minute, func() (bool, string) {
+		latest := op.EnvelopeSHA256(opGet(t, id).Envelope)
 		row := queueRow(t, cell, id)
-		return row.OpID == id && row.KeyEpoch == commit.Epoch, fmt.Sprintf("row %+v", row)
+		return latest != oldDigest && row.OpID == id && row.EnvelopeSHA256 == latest && row.Claims == 0,
+			fmt.Sprintf("row %s with %d claims, latest %s, first %s", row.EnvelopeSHA256, row.Claims, latest, oldDigest)
 	})
 
-	// (5) The second cell pass drops the old key and restores celld. With a key set, celld comes back first, and the retire step has
-	// the approvers sign the set that holds the new key alone, which each cell acknowledges.
+	newPub := mgmtSigningPub(t)
 	if setMode {
+		// The retire step runs while celld is down, so celld adopts the retire set before its first claim.
+		retired := make(chan error, 1)
+		go func() {
+			_, err := rotateStepErr(t, "retire")
+			retired <- err
+		}()
+		joined := false
+		t.Cleanup(func() {
+			if !joined {
+				<-retired
+			}
+		})
+		waitFor(t, "mgmtd to hold the retire mgmt-keys set with the new key alone", 20*time.Minute, func() (bool, string) {
+			_, set := m11Held(t, "mgmt-keys")
+			return len(set.Keys) == 1 && set.Keys[0].Data == newPub, fmt.Sprintf("%d keys at %s", len(set.Keys), m10Version(set.Version))
+		})
 		setReplicas(t, cell, celldNamespace, "deployment/"+celldDeployment, 1)
-		rotateStep(t, "retire")
+		err := <-retired
+		joined = true
+		if err != nil {
+			t.Fatal(err)
+		}
+		m10Unmark(t, "m11-mgmtkey", "mode=planned")
 	} else {
 		rotateStep(t, "cells")
 	}
 	took := time.Since(started)
 	t.Logf("the rotation took %s in all", took.Round(time.Second))
-	newPub := mgmtSigningPub(t)
 	if newPub == oldPub || newPub != ctlPub(t) {
 		t.Errorf("mgmt-signing-pub holds %q, mgmtd holds %q, and the old key was %q", newPub, ctlPub(t), oldPub)
 	}
@@ -256,10 +303,25 @@ func TestRotationSigningKey(t *testing.T) {
 			t.Errorf("after the second cell pass mgmt-op-key of %s holds %v, want only op.pub = the new key", c, keys)
 		}
 	}
-	if got := celldReplicas(t, cell); got != "1" {
+	if setMode {
+		_, held := m11Held(t, "mgmt-keys")
+		for _, c := range m11Cells {
+			m11WaitCellKey(t, c, newPub, m11KeySetWait)
+			if _, v := m11CellMgmtKeys(t, c); v != held.Version {
+				t.Errorf("%s holds the mgmt-keys set %s, want %s", c, m10Version(v), m10Version(held.Version))
+			}
+		}
+	} else if got := celldReplicas(t, cell); got != "1" {
 		t.Errorf("the second cell pass left %s replicas of celld in %s, want 1", got, cell)
 	}
 	waitOpReported(t, cell, id, opWait)
+	seen := map[string]m11CelldEvent{}
+	m11CelldEvents(t, cell, started, seen)
+	for _, e := range seen {
+		if e.Line.str("msg") == "operation result" && (e.Line.str("op_id") == id || e.Line.str("peeked_id") == id) && e.Line.str("outcome") == "refused" {
+			t.Errorf("celld of %s refused the operation %s at %s (pod %s, reason %s), want no refusal", cell, id, e.At.Format(time.RFC3339Nano), e.Pod, e.Line.str("reason"))
+		}
+	}
 	if n := demoLogCount(t, cell, id); n != 1 {
 		t.Errorf("demo-log in %s holds %d lines of %s, want 1", cell, n, id)
 	}
@@ -287,7 +349,7 @@ func TestRotationSigningKey(t *testing.T) {
 		if err != nil {
 			return false, err.Error()
 		}
-		return sp.Revision.Epoch == commit.Epoch, fmt.Sprintf("cell-records at %+v", sp.Revision)
+		return sp.Revision.Epoch == commit.Epoch && sp.Revision.Counter > before.Signed.Counter, fmt.Sprintf("cell-records at %+v", sp.Revision)
 	})
 
 	for _, cell := range clustersWith(t, agentCellSet) {
@@ -299,6 +361,10 @@ func TestRotationSigningKey(t *testing.T) {
 
 	// The attestation gap.
 	start := serverStart(t)
+	if start.Before(commitAt) {
+		t.Logf("the SPIRE server container started at %s, before the commit at %s, so the planes did not restart it and no attestation gap is measured", start.Format(time.RFC3339), commitAt.Format(time.RFC3339))
+		return
+	}
 	logs, err := serverLog(t, start.Add(-logMargin))
 	if err != nil {
 		t.Fatal(err)

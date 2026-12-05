@@ -61,13 +61,19 @@ func m11MgmtKeyClean(t *testing.T) {
 		t.Skip("GATE_M11_MGMTKEY is not 1")
 	}
 	m11Need(t)
+	if len(m11View(t).Classes["mgmt-keys"].Envelope) == 0 {
+		t.Skip("mgmtd holds no mgmt-keys set")
+	}
+	m11KeyStateClean(t)
+}
+
+// m11KeyStateClean fails the test when the marker of a rotation exists, a mgmt-keys set is pending, a key is staged, or the held set does not hold one key.
+func m11KeyStateClean(t *testing.T) {
+	t.Helper()
 	if _, err := os.Stat(m10GateFile("m11-mgmtkey")); err == nil {
 		t.Fatal("build/gate/m11-mgmtkey exists. Run: mise run gate:m11:repair")
 	}
 	v := m11View(t)
-	if len(v.Classes["mgmt-keys"].Envelope) == 0 {
-		t.Skip("mgmtd holds no mgmt-keys set")
-	}
 	if len(v.Pending["mgmt-keys"]) > 0 {
 		t.Fatal("mgmtd holds a pending mgmt-keys set, so a rotation is under way. Run: mise run gate:m11:repair")
 	}
