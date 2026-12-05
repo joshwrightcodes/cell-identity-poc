@@ -463,16 +463,35 @@ func TestM11OldBackupRefused(t *testing.T) {
 	t.Logf("the restore of an old backup of mgmtd took %s", time.Since(started).Round(time.Second))
 }
 
-// m11ResetRefused resets the state of mgmtd while envd holds a higher mark. mgmtd then has a new key and an empty state at epoch 1. After the
-// cell:up of dev-cp pins the new key, envd keeps its mark over the new key and refuses the new spec with revision_old, so mgmtd stays behind.
-// The step ends with the restore of the backup and mgmt:resume. The marker names the backup, so that gate:m11:repair does the same.
+// m11UndoReset puts back the state and the key from before the reset with mgmt:restore-state --undo-reset.
+func m11UndoReset(t *testing.T, key string) {
+	t.Helper()
+	out, err := m8Command(t, m11RestoreStateWait, "", "run", "mgmt:restore-state", "--", "--undo-reset", key)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// m11RenderEnvd renders envd of dev-cp with no signature, so that it pins the published key of mgmtd.
+func m11RenderEnvd(t *testing.T) {
+	t.Helper()
+	if out, err := miseRun(t, m11PinWait, []string{"CELL=dev-cp", "HARNESS_ONLY=envd"}, "cell:up"); err != nil {
+		t.Fatalf("the envd render of dev-cp failed: %v\n%s", err, out)
+	}
+}
+
+// m11ResetRefused resets the state of mgmtd while envd holds a higher mark. mgmtd then has a new key and an empty state at epoch 1. The full cell:up
+// of dev-cp exits non-zero with state_behind, because mgmtd is behind and refuses to sign. The envd render of dev-cp pins the new key, and envd then
+// keeps its mark over it and refuses the new spec with revision_old, so mgmtd stays behind. The step ends with the undo of the reset, an envd render
+// that pins the old key again, and the wait until the planes hold that key. The marker names the backup and the old key, so that gate:m11:repair undoes the reset.
 func m11ResetRefused(t *testing.T, backup string) {
 	t.Helper()
 	held := mgmtStatus(t)
 	if held.Behind {
 		t.Fatalf("mgmtd is behind before the reset: %s", m11BehindMarks(held.Marks))
 	}
-	resetLine := "reset " + backup + " " + ctlPub(t)
+	oldKey := ctlPub(t)
+	resetLine := "reset " + backup + " " + oldKey
 	m10Mark(t, "m11-restore", "restore")
 	m10Mark(t, "m11-restore", resetLine)
 	out, err := m8Command(t, 10*time.Minute, "", "run", "mgmt", "--", "reset-state")
@@ -483,12 +502,14 @@ func m11ResetRefused(t *testing.T, backup string) {
 		Reset bool     `json:"reset"`
 		Next  []string `json:"next"`
 	}
-	if err := json.Unmarshal([]byte(m10LastJSON(out)), &res); err != nil || !res.Reset || len(res.Next) == 0 || res.Next[0] != "CELL=dev-cp mise run cell:up" {
-		t.Fatalf("reset-state printed %q, want reset true and the cell:up of dev-cp first: %v", out, err)
+	wantNext := []string{"mise run mgmt:resume", "CELL=dev-cp HARNESS_ONLY=envd mise run cell:up", "CELL=dev-cp HARNESS_ONLY=cell-controller mise run cell:up", "CELL=dev-cp mise run cell:up"}
+	if err := json.Unmarshal([]byte(m10LastJSON(out)), &res); err != nil || !res.Reset || len(res.Next) < len(wantNext) || !slices.Equal(res.Next[:len(wantNext)], wantNext) {
+		t.Fatalf("reset-state printed %q, want reset true and the next commands to start with %v: %v", out, wantNext, err)
 	}
-	if _, stderr, code := runMiseBounded(t, m11PinWait, "dev-cp", "cell:up"); code != 0 {
-		t.Fatalf("cell:up of dev-cp exited %d:\n%s", code, stderr)
+	if stdout, stderr, code := runMiseBounded(t, m11PinWait, "dev-cp", "cell:up"); code == 0 || !strings.Contains(stdout+stderr, "state_behind") {
+		t.Fatalf("the full cell:up of dev-cp exited %d, want non-zero with state_behind:\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
+	m11RenderEnvd(t)
 	pinned := m9Now(t)
 
 	waitFor(t, "mgmtd to stay behind with a mark of envd, envd to keep its epoch and to refuse the new spec with revision_old", m11ReportWait, func() (bool, string) {
@@ -508,13 +529,16 @@ func m11ResetRefused(t *testing.T, backup string) {
 		t.Errorf("cell-records holds %v (%v), want it to stay at %v", sp.Revision, err, held.Signed)
 	}
 
-	m11RestoreState(t, backup)
-	m11Resume(t)
+	m11UndoReset(t, oldKey)
+	if got := ctlPub(t); got != oldKey {
+		t.Fatalf("mgmtd signs with %s after the undo, want the key from before the reset %s", got, oldKey)
+	}
+	m11RenderEnvd(t)
 	waitFor(t, "the published key and the pins of envd and the gateway to equal the key of mgmtd", m11ReportWait, func() (bool, string) { return m11PlanesHoldKey(t) })
 	m10Unmark(t, "m11-restore", resetLine)
 	m10Unmark(t, "m11-restore", "restore")
 	if !m10Holds(m10View(t), m10Removed) {
-		t.Errorf("the directory lacks %s after the second restore", m10Removed)
+		t.Errorf("the directory lacks %s after the undo of the reset", m10Removed)
 	}
 }
 
