@@ -64,10 +64,14 @@ cache_put() {
   if [[ -s "$ks_cache/$class.json" ]]; then have="$(rank_of "$(cat "$ks_cache/$class.json")")" || have=0; fi
   ((rank > have)) || return 0
   [[ ! -s "$ks_cache/$class.chain.json" ]] || chain="$(cat "$ks_cache/$class.chain.json")"
+  if printf '%s' "$chain" | jq -e --arg p "$(printf '%s' "$env" | jq -r .payload)" 'any(.[]?; .payload == $p)' >/dev/null 2>&1; then
+    write_cache_file "$ks_cache/$class.json" "$env"
+    return
+  fi
   tmp="$ks_cache/$class.chain.json.$$.new"
   printf '%s' "$chain" | jq -c --argjson e "$env" '(. + [$e]) | def rank: .payload | @base64d | fromjson | .version | .epoch * 1000000000 + .counter;
       sort_by(rank) | (map(select(rank == 1000000001)) + (map(select(rank != 1000000001)) | .[-16:]))' \
-    >"$tmp" && mv "$tmp" "$ks_cache/$class.chain.json" || { rm -f "$tmp"; return 1; }
+    >"$tmp" && chmod 644 "$tmp" && mv "$tmp" "$ks_cache/$class.chain.json" || { rm -f "$tmp"; return 1; }
   write_cache_file "$ks_cache/$class.json" "$env"
 }
 

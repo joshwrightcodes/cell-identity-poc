@@ -297,10 +297,12 @@ cmd_rotate() {
   done
   read_view || step "mgmtd did not answer after the signatures"
   [[ "$(held_pub "$index")" == "$NEW_PUB" ]] || step "mgmtd does not hold the new key of the index $index after the signatures" "A pending recovery set stays in mgmtd. Look at: mise run keysets -- show"
-  keyset_chain_record recovery "$(printf '%s' "$VIEW" | jq -c '.classes.recovery.envelope')" \
-    || log "warning: build/keysets/recovery.chain.json could not record the adopted recovery set"
-  mkdir -p "$BUILD_ROOT/keysets" && printf '%s\n' "$(printf '%s' "$VIEW" | jq -c '.classes.recovery.envelope')" >"$BUILD_ROOT/keysets/recovery.json.new" \
-    && mv "$BUILD_ROOT/keysets/recovery.json.new" "$BUILD_ROOT/keysets/recovery.json" \
+  if keyset_chain_record recovery "$(printf '%s' "$VIEW" | jq -c '.classes.recovery.envelope')"; then
+    mkdir -p "$BUILD_ROOT/keysets" && printf '%s\n' "$(printf '%s' "$VIEW" | jq -c '.classes.recovery.envelope')" >"$BUILD_ROOT/keysets/recovery.json.$$.new" \
+      && chmod 644 "$BUILD_ROOT/keysets/recovery.json.$$.new" && mv "$BUILD_ROOT/keysets/recovery.json.$$.new" "$BUILD_ROOT/keysets/recovery.json"
+  else
+    log "warning: build/keysets/recovery.chain.json could not record the adopted recovery set, so build/keysets/recovery.json stays as it was"
+  fi \
     || fail "mgmtd holds the new key of the index $index, but build/keysets/recovery.json could not be written. Write it with: mise run keysets -- show --write"
   rm -rf "$work"
   env_put "$index" "$new_name" "$new_sha" "$NEW_PUB" \

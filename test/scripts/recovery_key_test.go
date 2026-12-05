@@ -200,12 +200,16 @@ esac
 `
 
 // rcKubectl answers the read of ConfigMap mgmt-system/keysets with the recovery set that mgmtd holds. While stub/cm-lag holds a number above
-// 0, each read lowers it and prints nothing, as a ConfigMap that mgmtd has not published yet.
+// 0, each read lowers it and prints the set of stub/mgmt/held.orig when that file exists, else nothing, as a ConfigMap that mgmtd has not published yet.
 const rcKubectl = `#!/usr/bin/env bash
 echo "kubectl $*" >>"$STUB_DIR/calls"
 [[ " $* " == *" get configmap keysets "* ]] || { echo "unexpected kubectl call: $*" >&2; exit 2; }
 n="$(cat "$STUB_DIR/cm-lag" 2>/dev/null || echo 0)"
-if ((n > 0)); then echo $((n - 1)) >"$STUB_DIR/cm-lag"; exit 0; fi
+if ((n > 0)); then
+  echo $((n - 1)) >"$STUB_DIR/cm-lag"
+  [[ ! -s "$STUB_DIR/mgmt/held.orig" ]] || jq -nc --rawfile e "$STUB_DIR/mgmt/held.orig" '{data: {"recovery.json": $e}}'
+  exit 0
+fi
 jq -nc --rawfile e "$STUB_DIR/mgmt/held.env" '{data: {"recovery.json": $e}}'
 `
 
@@ -638,6 +642,9 @@ func TestRecoveryKeyRotateWaitsForPublish(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.stub, "cm-lag"), []byte("2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(r.stub, "mgmt", "held.orig"), mustRead(t, filepath.Join(r.stub, "mgmt", "held.env")), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	out, errOut, code := r.run([]string{"RECOVERY_KEY_POLL=0.1"}, "rotate", "--index", "2")
 	calls := r.calls()
 	if code != 0 || oneJSON(t, out)["rotated"] != true {
@@ -666,6 +673,27 @@ func TestRecoveryKeyRotateWaitsForPublish(t *testing.T) {
 	out, errOut, code = r2.run([]string{"RECOVERY_KEY_POLL=0.1", "RECOVERY_KEY_PUBLISH_WAIT=1"}, "rotate", "--index", "2")
 	if code != 1 || !strings.Contains(out, "does not carry the new recovery set") || len(callsWith(r2.calls(), "hostsvc:serve -- sync")) > 0 {
 		t.Errorf("rotate with an unpublished set: exit %d\nstdout %s\nstderr %s\ncalls %s", code, out, errOut, r2.calls())
+	}
+}
+
+// TestRecoveryKeyRotateKeepsCacheWhenChainFails: when the chain file cannot record the adopted set, rotate warns and writes no recovery.json.
+func TestRecoveryKeyRotateKeepsCacheWhenChainFails(t *testing.T) {
+	t.Parallel()
+	r := newRcRig(t)
+	r.install(true)
+	dir := filepath.Join(r.build, "keysets")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "recovery.chain.json"), []byte("not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := r.run(nil, "rotate", "--index", "2")
+	if code != 0 || oneJSON(t, out)["rotated"] != true || !strings.Contains(errOut, "could not record the adopted recovery set") {
+		t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "recovery.json")); err == nil {
+		t.Error("recovery.json was written although the chain could not record the set")
 	}
 }
 
