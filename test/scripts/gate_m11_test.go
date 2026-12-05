@@ -274,7 +274,7 @@ func TestPocGateSlowIncludesM11(t *testing.T) {
 		t.Errorf("slow gates %v, want gate:m9 and then gate:m11", got)
 	}
 	calls := r.calls()
-	for gate, want := range map[string]string{"gate:m9": "ROOT= MGMTKEY= RESTORE=", "gate:m11": "ROOT=1 MGMTKEY=1 RESTORE=1"} {
+	for gate, want := range map[string]string{"gate:m9": "ROOT= MGMTKEY= RESTORE=", "gate:m11": "ROOT= MGMTKEY=1 RESTORE=1"} {
 		if !strings.Contains(calls, "env "+gate+" "+want+"\n") {
 			t.Errorf("the slow tier ran %s without %q:\n%s", gate, want, calls)
 		}
