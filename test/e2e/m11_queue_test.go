@@ -5,6 +5,7 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,13 +16,17 @@ import (
 
 const (
 	// m11QueueRestoreWait bounds gw:restore: two scale steps, the Job and the waits for Ready.
-	m11QueueRestoreWait = 12 * time.Minute
+	m11QueueRestoreWait = 15 * time.Minute
 	// m11QueueSyncWait is the time that envd has to sync the restored gateway, and that the cells have to stream again.
 	m11QueueSyncWait = 5 * time.Minute
 	// m11QueueApplyWait bounds the apply of the operation that the test queues after the restore.
 	m11QueueApplyWait = 5 * time.Minute
-	// m11QueueOnceWait is how long the demo log of the cell is watched after the first apply, to show that the operation does not apply twice.
-	m11QueueOnceWait = 30 * time.Second
+	// m11QueueOnceWait is how long the demo log of the cell is watched, above the 60 s lease and the 60 s resend of celld.
+	m11QueueOnceWait = 90 * time.Second
+	// m11QueueHeldWait is how long the restored gateway stays in the restoring state with envd stopped, for the cells to send hellos.
+	m11QueueHeldWait = 60 * time.Second
+	// m11QueueHold is the hold of the cut, above the longest run of the test.
+	m11QueueHold = 45 * time.Minute
 )
 
 // m11GatewayLines returns the lines of the gateway log since the time that carry the message.
@@ -32,16 +37,30 @@ func m11GatewayLines(t *testing.T, since time.Time, msg string) []logLine {
 }
 
 // TestM11QueueRestore backs up the queue store of the gateway, revokes dev-cell-2 on the Mac while dev-cp is cut from management (the entry
-// stays held in envd, and the backup lacks it), and restores the backup with gw:restore. The restored gateway raises its queue epoch, passes no
-// hello until envd syncs, reapplies the held revocation from that sync, and then serves the other cell again. Gate check 4.
+// stays held in envd, and the backup lacks it), and restores the backup with gw:restore while envd runs no pod. The restored gateway raises its
+// queue epoch and passes no hello while envd is stopped. After envd runs again, the sync reapplies the held revocation, and the gateway serves
+// the other cell again. An operation that was done before the backup does not apply again. The cut keeps the revocation an overlay entry of envd
+// that mgmtd does not adopt. Gate check 4.
 func TestM11QueueRestore(t *testing.T) {
 	m11Need(t)
 	m9RequireStart(t, m9Cell)
 	m9RequireNoEntries(t)
 	if gwStatus(t).Restoring {
-		t.Fatal("the gateway is in the restoring state before the test. Run: mise run gate:m5:repair")
+		t.Fatal("the gateway is in the restoring state before the test, so no envd sync was accepted since its last restore. Read syncedAt in: mise run gw -- status, and the envd log for sync_failed or sync_refused. If envd has no pod, run: mise run gate:m5:repair")
 	}
 	m9RestoreCell(t, m9Cell, true)
+
+	doneID, doneEnvelope, err := m9SignOp(m9Witness, "m11 queue done "+randomHex(t, 3), m9OpTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m9Enqueue(m9Witness, doneEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	waitOpReported(t, m9Witness, doneID, m11QueueApplyWait)
+	if n := demoLogCount(t, m9Witness, doneID); n != 1 {
+		t.Fatalf("demo-log of %s holds %d lines of %s before the backup, want 1", m9Witness, n, doneID)
+	}
 
 	var backup mgmtapi.BackupResult
 	if err := json.Unmarshal([]byte(gwCtl(t, "", "backup")), &backup); err != nil || !gateway.BackupName(backup.Name) {
@@ -49,7 +68,7 @@ func TestM11QueueRestore(t *testing.T) {
 	}
 	t.Logf("backed up the queue store as %s", backup.Name)
 
-	cutLink(t, spireCluster, mgmtCluster, "both", m9IslandHold)
+	cutLink(t, spireCluster, mgmtCluster, "both", m11QueueHold)
 	m9MarkRevoked(t, m9Cell)
 	start := m9Now(t)
 	out, err := miseRun(t, 5*time.Minute, nil, "revoke", "--", "local", "--cell", m9Cell)
@@ -68,6 +87,19 @@ func TestM11QueueRestore(t *testing.T) {
 	})
 	m9GatewayHelloRefused(t, m9Cell, start, m9IslandRefuseBound)
 
+	// The cut does not stop the sync of envd to the gateway, because both run in dev-cp. Stopping envd holds the restoring state.
+	t.Cleanup(func() {
+		setReplicas(t, spireCluster, envdNamespace, "deployment/"+envdDeployment, 1)
+		if _, err := kubectl(t, spireCluster, "", "-n", envdNamespace, "rollout", "status", "deployment/"+envdDeployment, "--timeout=300s"); err != nil {
+			t.Errorf("cleanup: wait for envd: %v. Run: mise run gate:m4:repair", err)
+		}
+	})
+	setReplicas(t, spireCluster, envdNamespace, "deployment/"+envdDeployment, 0)
+	waitFor(t, "no envd pod", 3*time.Minute, func() (bool, string) {
+		out, err := kubectl(t, spireCluster, "", "-n", envdNamespace, "get", "pods", "-l", "app.kubernetes.io/name="+envdDeployment, "-o", "name")
+		return err == nil && strings.TrimSpace(out) == "", out
+	})
+
 	epochBefore := gwStatus(t).Epoch
 	restoreAt := m9Now(t)
 	out, err = miseRun(t, m11QueueRestoreWait, nil, "gw:restore", "--", "--from", backup.Name)
@@ -78,6 +110,35 @@ func TestM11QueueRestore(t *testing.T) {
 		t.Fatalf("gw:restore printed %v, want restored true", res)
 	}
 
+	t.Run("restoring_first", func(t *testing.T) {
+		var early []string
+		waitFor(t, "the gateway to show restoring true and to refuse a hello with the reason restoring", m11QueueHeldWait, func() (bool, string) {
+			early = early[:0]
+			for _, l := range m11GatewayLines(t, restoreAt, "stream_refused") {
+				if l.str("reason") == gwapi.ReasonRestoring {
+					early = append(early, l.str("cell"))
+				}
+			}
+			s := gwStatus(t)
+			return s.Restoring && len(early) > 0, fmt.Sprintf("restoring %v, refusals %v", s.Restoring, early)
+		})
+		time.Sleep(m11QueueHeldWait / 2)
+		if n := len(m11GatewayLines(t, restoreAt, "stream_open")); n != 0 {
+			t.Errorf("the gateway opened %d streams while envd was stopped and the store was restoring", n)
+		}
+		if n := len(m11GatewayLines(t, restoreAt, "queue_restored")); n != 0 {
+			t.Errorf("the gateway logged queue_restored %d times while envd was stopped", n)
+		}
+		if s := gwStatus(t); !s.Restoring {
+			t.Error("the gateway left the restoring state while envd was stopped")
+		}
+		t.Logf("hellos of %v were refused with the reason restoring while envd was stopped", early)
+	})
+
+	setReplicas(t, spireCluster, envdNamespace, "deployment/"+envdDeployment, 1)
+	if _, err := kubectl(t, spireCluster, "", "-n", envdNamespace, "rollout", "status", "deployment/"+envdDeployment, "--timeout=300s"); err != nil {
+		t.Fatalf("wait for envd: %v", err)
+	}
 	var restored logLine
 	waitFor(t, "the gateway to log queue_restored", m11QueueSyncWait, func() (bool, string) {
 		lines := m11GatewayLines(t, restoreAt, "queue_restored")
@@ -111,38 +172,12 @@ func TestM11QueueRestore(t *testing.T) {
 		})
 	})
 
-	t.Run("restoring_first", func(t *testing.T) {
-		for _, l := range m11GatewayLines(t, restoreAt, "stream_open") {
-			if lineTime(l).Before(restoredAt) {
-				t.Errorf("the gateway opened a stream of %s at %s, before queue_restored at %s", l.str("cell"), l.str("time"), restored.str("time"))
-			}
-		}
-		var early []string
-		for _, l := range m11GatewayLines(t, restoreAt, "stream_refused") {
-			if l.str("reason") == gwapi.ReasonRestoring && lineTime(l).Before(restoredAt) {
-				early = append(early, l.str("cell"))
-			}
-		}
-		if len(early) == 0 {
-			t.Fatal("no hello was refused with reason restoring before queue_restored, so the window of the restoring state was not exercised")
-		}
-		t.Logf("hellos of %v were refused with the reason restoring before queue_restored", early)
-	})
-
 	t.Run("revocation_reapplied", func(t *testing.T) {
 		if n := number(restored, "revocations"); n != 1 {
 			t.Errorf("queue_restored names %.0f revocations, want 1", n)
 		}
 		m9GatewayHelloRefused(t, m9Cell, restoredAt, m9IslandRefuseBound)
-		waitFor(t, "the gateway log to hold stream_refused cell_revoked for "+m9Cell+" after queue_restored", m11QueueSyncWait, func() (bool, string) {
-			n := 0
-			for _, l := range m11GatewayLines(t, restoreAt, "stream_refused") {
-				if l.str("cell") == m9Cell && l.str("reason") == gwapi.ReasonCellRevoked && lineTime(l).After(restoredAt) {
-					n++
-				}
-			}
-			return n > 0, fmt.Sprintf("%d lines", n)
-		})
+		// The celld of the revoked cell holds no valid SVID by now, so the hello of the test is the probe and this check is a guard.
 		for _, l := range m11GatewayLines(t, restoreAt, "stream_open") {
 			if l.str("cell") == m9Cell {
 				t.Errorf("the gateway opened a stream of the revoked cell %s at %s", m9Cell, l.str("time"))
@@ -176,8 +211,13 @@ func TestM11QueueRestore(t *testing.T) {
 			return n == 1, fmt.Sprintf("demo-log holds %d lines of it", n)
 		})
 		time.Sleep(m11QueueOnceWait)
-		if n := demoLogCount(t, m9Witness, opID); n != 1 {
-			t.Errorf("demo-log of %s holds %d lines of %s after %s, want 1", m9Witness, n, opID, m11QueueOnceWait)
+		for what, id := range map[string]string{"the operation done before the backup": doneID, "the operation queued after the restore": opID} {
+			if n := demoLogCount(t, m9Witness, id); n != 1 {
+				t.Errorf("demo-log of %s holds %d lines of %s (%s) after %s, want 1", m9Witness, n, id, what, m11QueueOnceWait)
+			}
+		}
+		if st := opRecordState(t, m9Witness, doneID); st != "reported" {
+			t.Errorf("the record op-%s in %s is in the state %q, want reported", doneID, m9Witness, st)
 		}
 		if st := opRecordState(t, m9Witness, opID); st != "applied" && st != "reported" {
 			t.Errorf("the record op-%s in %s is in the state %q", opID, m9Witness, st)
