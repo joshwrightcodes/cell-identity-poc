@@ -39,8 +39,8 @@
 // takes the envelope of the held set, gives the next counter of the same epoch and the digest of the held payload, and applies one
 // change. A key is the standard base64 of a public key for the recovery and mgmt-keys classes, and the standard base64 of a DER
 // certificate for env-roots. The recovery class takes only --replace. The mgmt-keys and env-roots classes take --add and --remove.
-// An env-roots set drops each held root that has expired, because the check of the built set refuses an expired root that no held set vouches for, and a held root that a
-// cell still needs is never past its end. With --genesis, build prints version 1.1 with the keys in the order given.
+// An env-roots set drops each held root that has expired. canonical checks the built set with no held set, so it refuses each root that has
+// expired. A held root that a cell still needs is never past its end. With --genesis, build prints version 1.1 with the keys in the order given.
 //
 // epoch build prints the unsigned statement of an epoch as one line of JSON. With --issued-at it uses that time, cut to whole
 // seconds, so a caller can rebuild the bytes of a statement that mgmtd proposed and sign it only when they equal that build. epoch show decodes a statement envelope and prints the

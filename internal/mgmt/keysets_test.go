@@ -1487,7 +1487,7 @@ func TestKeysetsViewQuorumOnly(t *testing.T) {
 	}
 }
 
-// TestProposeKeepsExpiredHeldRoot: a successor of the held env-roots set may keep a root that has expired since its intake, and may not add one.
+// TestProposeKeepsExpiredHeldRoot: a successor of the held env-roots set may keep a root that has expired since its intake.
 func TestProposeKeepsExpiredHeldRoot(t *testing.T) {
 	r := boundKsRig(t)
 	soon := newRootUntil(t, time.Now().Add(2*time.Second))
