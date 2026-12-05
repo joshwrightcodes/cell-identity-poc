@@ -260,15 +260,18 @@ func m11WaitHostDenial(t *testing.T, reason string, epoch uint64) {
 				Time   time.Time `json:"time"`
 				Msg    string    `json:"msg"`
 				Reason string    `json:"reason"`
+				Rev    struct {
+					Epoch uint64 `json:"epoch"`
+				} `json:"revision"`
 			}
-			if json.Unmarshal([]byte(line), &rec) == nil && rec.Msg == "spec_denied" && rec.Reason == reason && !rec.Time.Before(m11HostServeStart) {
+			if json.Unmarshal([]byte(line), &rec) == nil && rec.Msg == "spec_denied" && rec.Reason == reason && rec.Rev.Epoch == epoch && !rec.Time.Before(m11HostServeStart) {
 				n++
 			}
 		}
 		return n > 0, fmt.Sprintf("%d lines", n)
 	})
-	if got := hostSpecRevision(t); got != nil && got.Epoch >= epoch {
-		t.Errorf("the host service holds the spec revision %v, want an epoch below the forced epoch %d", *got, epoch)
+	if got := hostSpecRevision(t); got == nil || got.Epoch >= epoch {
+		t.Errorf("the host service holds the spec revision %v, want a revision with an epoch below the forced epoch %d", got, epoch)
 	}
 }
 

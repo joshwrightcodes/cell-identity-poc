@@ -1410,8 +1410,9 @@ After a restore, envd refuses the old spec with `revision_old`, and a spec at a 
 The detail is `missing` for a spec with no statement, and `quorum` for a statement with fewer than three signatures.
 The host service refuses a spec at a higher epoch with `epoch_unproven` in the same way, and logs `spec_denied`.
 `mise run hostsvc:serve -- sync` gives it the recovery set, which is public data.
-A host service that took a forced epoch before this rule keeps that revision after the bump.
-When its revision is above the one that `mgmtd` signed, run `mise run hostsvc:serve -- spec --reset`. The command moves `spec.json` aside and refuses while a step runs a stage.
+A host service with the old binary keeps the revision of a forced epoch after the bump.
+A restart with the new binary drops that spec. Run `mise run hostsvc:serve -- spec --reset` when its revision is above the one that `mgmtd` signed.
+`hostsvc:serve -- status` shows `recovery_version`. A status problem names a version that differs from `mgmtd` or envd. The command moves `spec.json` aside and refuses while a step runs a stage.
 A restored `mgmtd` stays refused until the quorum bumps the epoch.
 
 A restored gateway gets a new store ID, so each lease of the copy fails with `lease_other_store`.
