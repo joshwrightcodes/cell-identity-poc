@@ -29,7 +29,7 @@ func ruleExpr(r Rule) string {
 	return ""
 }
 
-func TestElevenRules(t *testing.T) {
+func TestRulesListed(t *testing.T) {
 	f := Rules()
 	if f.APIVersion != 1 || len(f.Groups) != 1 {
 		t.Fatalf("file = %+v", f)
@@ -53,6 +53,12 @@ func TestElevenRules(t *testing.T) {
 		{"poc-root-tag-restored", "Root tag restored", "0s", "warning", "gt", 0},
 		{"poc-approvers-lag", "Approvers behind mgmtd", "10m", "warning", "gt", 0},
 		{"poc-tunnel-down", "Kiali tunnel down", "5m", "warning", "lt", 1},
+		{"poc-keyset-refused", "Key set refused", "0s", "warning", "gt", 0},
+		{"poc-keyset-unacked", "Key set unacknowledged", "30m", "warning", "gt", 0},
+		{"poc-state-behind", "State behind", "2m", "warning", "gt", 0},
+		{"poc-keys-held", "Held keys", "0s", "warning", "gt", 0},
+		{"poc-gateway-restoring", "Gateway restoring", "5m", "warning", "gt", 0},
+		{"poc-record-frame-refused", "Record frame refused", "0s", "warning", "gt", 0},
 	}
 	if len(g.Rules) != len(want) {
 		t.Fatalf("%d rules, want %d", len(g.Rules), len(want))
@@ -119,6 +125,8 @@ var ruleGroupLabels = map[string]string{
 	"poc-attest-refusals": "k8s_cluster_name", "poc-set-not-applied": "k8s_cluster_name", "poc-collector-queue": "k8s_cluster_name",
 	"poc-tag-overwrite": "k8s_cluster_name", "poc-tunnel-down": "k8s_cluster_name",
 	"poc-approval-refused": "k8s_cluster_name", "poc-root-tag-restored": "k8s_cluster_name", "poc-approvers-lag": "platform_cell",
+	"poc-keyset-refused": "k8s_cluster_name", "poc-keyset-unacked": "class", "poc-state-behind": "k8s_cluster_name",
+	"poc-keys-held": "k8s_cluster_name", "poc-gateway-restoring": "k8s_cluster_name", "poc-record-frame-refused": "cell",
 }
 
 func TestRuleSelectorsNameEmitterOrGroupLabel(t *testing.T) {
@@ -153,7 +161,7 @@ func TestRuleFileParses(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 11 {
+	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 17 {
 		t.Errorf("round trip lost rules: %+v", back)
 	}
 	seen := map[string]bool{}
@@ -172,6 +180,7 @@ func TestEventRulesCountANewSeries(t *testing.T) {
 		"poc-tag-overwrite":     Born(`cellproxy_gateway_attribute_overwrites_total{k8s_cluster_name="management", sender_cluster!=""}`, "5m"),
 		"poc-approval-refused":  Born(`bundle_approval_checks_total{outcome="refused", k8s_cluster_name!=""}`, "5m"),
 		"poc-root-tag-restored": Born(`bundle_root_restores_total{outcome="restored", k8s_cluster_name!=""}`, "5m"),
+		"poc-keyset-refused":    Born(`celld_keysets_refused_total{k8s_cluster_name!=""}`, "5m"),
 	} {
 		if expr := ruleExpr(ruleByUID(t, uid)); !strings.Contains(expr, born) || !strings.Contains(born, " unless ") || !strings.Contains(born, " offset ") {
 			t.Errorf("%s lacks the new-series term: %s", uid, expr)
@@ -310,5 +319,27 @@ func TestRulesApproval(t *testing.T) {
 	}
 	if r := ruleByUID(t, "poc-approvers-lag"); r.For != "10m" {
 		t.Errorf("poc-approvers-lag holds %s", r.For)
+	}
+}
+
+func TestRulesKeysets(t *testing.T) {
+	for uid, want := range map[string]string{
+		"poc-keyset-refused":       Born(`celld_keysets_refused_total{k8s_cluster_name!=""}`, "5m"),
+		"poc-keys-held":            Born(`mgmtd_keycheck_results_total{k8s_cluster_name="management", result="keys_held"}`, "5m"),
+		"poc-gateway-restoring":    Born(`cellgw_queue_restores_total{k8s_cluster_name="dev-cp"}`, "10m"),
+		"poc-record-frame-refused": Born(`cellgw_record_frames_refused_total{k8s_cluster_name="dev-cp", cell!=""}`, "5m"),
+		"poc-keyset-unacked":       fresh(`mgmtd_keysets_unacked{k8s_cluster_name="management"}`, freshFast),
+		"poc-state-behind":         fresh(`mgmtd_state_behind{k8s_cluster_name="management"}`, freshFast),
+	} {
+		t.Run(uid, func(t *testing.T) {
+			if e := ruleExpr(ruleByUID(t, uid)); !strings.Contains(e, want) {
+				t.Errorf("lacks %s: %s", want, e)
+			}
+		})
+	}
+	for uid, hold := range map[string]string{"poc-keyset-unacked": "30m", "poc-state-behind": "2m", "poc-gateway-restoring": "5m"} {
+		if r := ruleByUID(t, uid); r.For != hold {
+			t.Errorf("%s holds %s", uid, r.For)
+		}
 	}
 }

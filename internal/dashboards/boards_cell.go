@@ -16,6 +16,13 @@ func cellCount(matchers ...string) string {
 // orZero keeps a count that has no series at 0, with the labels of the grouping.
 func orZero(count, all string) string { return count + " or 0 * " + all }
 
+// keySetsBehind counts the key set classes where a cell holds an older counter than mgmtd. A cell that is current reads 0.
+func keySetsBehind() string {
+	celld := fresh(S("celld_keysets_version", cellRe), freshSlow)
+	mgmtd := "max by (class) (" + fresh(S("mgmtd_keysets_version", pinMgmt), freshFast) + ")"
+	return "count by (platform_cell) (" + celld + " < on(class) group_left() " + mgmtd + ") or 0 * max by (platform_cell) (" + celld + ")"
+}
+
 func cellHealthBoard() Dashboard {
 	b := newBoard("cell-health.json", "poc-cell-health", "Cell health overview", "6h", clusterVar("Cluster"), cellVar())
 	s := func(i int, title, desc, unit string, th *Thresholds, ts ...Target) {
@@ -59,11 +66,13 @@ func cellHealthBoard() Dashboard {
 		tableColumn{Title: "Last telemetry", Unit: "s", Expr: byCell(`time() - max by (sender_cluster) (`+gw(`sender_cluster=~"$cluster"`)+`)`, "sender_cluster")},
 		tableColumn{Title: "Approvers", Expr: one(fresh(S("celld_approvers_version", cellRe), freshSlow), "platform_cell")},
 		tableColumn{Title: "Approvers lag", Expr: one("scalar(max("+fresh(S("mgmtd_approvers_version", pinMgmt), freshFast)+")) - "+fresh(S("celld_approvers_version", cellRe), freshSlow), "platform_cell")},
+		tableColumn{Title: "Key sets", Expr: one(keySetsBehind(), "platform_cell"),
+			Map: valueMap("value", [3]string{"0", "current", colGood})},
 		tableColumn{Title: "Mesh tunnel", Expr: one(S("cell_proxy_tunnel_up", pinMgmt, `side="hub"`, `cell=~"$cell"`), "cell"),
 			Map: valueMap("value", [3]string{"0", "down", colCrit}, [3]string{"1", "up", colGood})},
 	)
 	b.add(widths(cells, map[string]int{"Cell": 100, "State": 90, "SVID left": 100, "Upstream age": 110, "Stream": 70, "Apps synced": 100,
-		"Apps total": 90, "Bundle version": 120, "Bundle digest": 120, "Bundle applied": 120, "Last telemetry": 120, "Approvers": 100, "Approvers lag": 110, "Mesh tunnel": 100}))
+		"Apps total": 90, "Bundle version": 120, "Bundle digest": 120, "Bundle applied": 120, "Last telemetry": 120, "Approvers": 100, "Approvers lag": 110, "Key sets": 90, "Mesh tunnel": 100}))
 
 	svid := coloured(timeSeries("celld SVID remaining", "Time left on the SVID of each celld. The dashed line is a quarter of the SVID lifetime.", 0, 13, 12, 8, "s",
 		series(S("celld_svid_remaining_seconds", cellRe), "{{platform_cell}}"),

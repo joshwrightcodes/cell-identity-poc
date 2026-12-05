@@ -44,6 +44,14 @@ func spiffeBoard() Dashboard {
 		tableColumn{Title: "Expires", Unit: "s", Expr: anchors, Labels: [][2]string{
 			{"trust_domain", "Trust domain"}, {"ca", "CA"}, {"sha256", "Root"}, {"k8s_cluster_name", "Pinned by"}}},
 	)
+	b.add(timeSeries("Key set versions", "Counter of the key set of each class that mgmtd (mgmtd_keysets_version) and each celld (celld_keysets_version) hold.", 0, 24, 8, 8, "none",
+		series("max by (class) ("+fresh(S("mgmtd_keysets_version", pinMgmt), freshFast)+")", "mgmtd {{class}}"),
+		series("max by (platform_cell, class) ("+fresh(S("celld_keysets_version", cellRe), freshSlow)+")", "{{platform_cell}} {{class}}")))
+	b.add(coloured(timeSeries("Roots per cell", "Distinct root certificates in the bundle of each cell (trust_ca_not_after_seconds, ca root, source bundle), counted by sha256. More than one means a root overlap.", 8, 24, 8, 8, "none",
+		series("count by (k8s_cluster_name) (count by (k8s_cluster_name, sha256) ("+fresh(S("trust_ca_not_after_seconds", clusterRe, `ca="root"`, `source="bundle"`), freshSlow)+"))", "{{k8s_cluster_name}}"))))
+	b.add(coloured(timeSeries("Epoch", "Epoch that mgmtd (mgmtd_epoch) and each celld (celld_epoch) hold. Only a statement of the recovery quorum raises it.", 16, 24, 8, 8, "none",
+		series("max("+fresh(S("mgmtd_epoch", pinMgmt), freshFast)+")", "mgmtd"),
+		series("max by (platform_cell) ("+fresh(S("celld_epoch", cellRe), freshSlow)+")", "{{platform_cell}}"))))
 	b.add(setOrder(trust, "Trust domain", "CA", "Expires", "Root", "Pinned by"))
 	return b.d
 }
