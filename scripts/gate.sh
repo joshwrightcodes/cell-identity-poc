@@ -430,9 +430,10 @@ if [[ "$milestone" == m11 ]]; then
   [[ "${GATE_M11_MGMTKEY:-}" == 1 ]] || m11_skips+=(TestM11PlannedKeyRotation TestM11QuorumKeyRemoval)
   [[ "${GATE_M11_RESTORE:-}" == 1 ]] || m11_skips+=(TestM11OldBackupRefused)
   # The tests of the flags that are set add their worst case to the timeout: 250 minutes for the root rotation (four runs of pki:rotate-root and the waits after the heal), 210 for the two rotations of the mgmtd key, 300 for the restore of an old backup (two restores of mgmtd, two resumes, two forced serves, the reset and the cell:up of dev-cp).
-  [[ "${GATE_M11_ROOT:-}" != 1 ]] || test_timeout=$((test_timeout + 250))
-  [[ "${GATE_M11_MGMTKEY:-}" != 1 ]] || test_timeout=$((test_timeout + 210))
-  [[ "${GATE_M11_RESTORE:-}" != 1 ]] || test_timeout=$((test_timeout + 300))
+  # The budget takes the same minutes, so a run with flags is judged against the tests that it runs.
+  [[ "${GATE_M11_ROOT:-}" != 1 ]] || { test_timeout=$((test_timeout + 250)); budget_minutes=$((budget_minutes + 250)); }
+  [[ "${GATE_M11_MGMTKEY:-}" != 1 ]] || { test_timeout=$((test_timeout + 210)); budget_minutes=$((budget_minutes + 210)); }
+  [[ "${GATE_M11_RESTORE:-}" != 1 ]] || { test_timeout=$((test_timeout + 300)); budget_minutes=$((budget_minutes + 300)); }
   if ((${#m11_skips[@]} > 0)); then
     m11_pattern="$(IFS='|'; printf '%s' "${m11_skips[*]}")"
     set -- -skip "^($m11_pattern)\$" "$@"

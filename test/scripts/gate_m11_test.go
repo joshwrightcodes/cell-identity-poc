@@ -125,6 +125,20 @@ func TestGateM11Pattern(t *testing.T) {
 			}
 		}
 	})
+	t.Run("the budget covers the tests of the flags that are set", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			env  []string
+			pass bool
+		}{{nil, false}, {[]string{"GATE_M11_RESTORE=1"}, true}} {
+			r := newGateM11Rig(t)
+			r.setVersion("GATE_M11_BUDGET_MINUTES", "0")
+			_, errOut, code := r.run("gate.sh", append([]string{m10Approver, "STUB_TEST_SLEEP=2"}, tc.env...), "m11")
+			if (code == 0) != tc.pass || (!tc.pass && !strings.Contains(errOut, "over the budget of 0 minutes")) || (tc.pass && strings.Contains(errOut, "over the budget")) {
+				t.Errorf("env %v: exit %d, stderr %q; want pass %v", tc.env, code, errOut, tc.pass)
+			}
+		}
+	})
 	t.Run("the arguments after the milestone", func(t *testing.T) {
 		t.Parallel()
 		r := newGateM11Rig(t)

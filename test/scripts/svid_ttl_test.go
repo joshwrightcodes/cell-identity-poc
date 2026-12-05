@@ -270,6 +270,7 @@ done
 name="${pat#^}"
 name="${name%\$}"
 echo $(($(cat "$d/now") + ${STUB_TEST_SECONDS:-0})) >"$d/now"
+/bin/sleep "${STUB_TEST_SLEEP:-0}"
 printf '{"Action":"run","Test":"%s"}\n{"Action":"output","Test":"%s","Output":"=== RUN   %s\\n"}\n' "$name" "$name" "$name"
 [[ "${STUB_WRITE_MARKER:-}" != 1 ]] || { mkdir -p "$POC_BUILD_ROOT/gate"; echo 1h >"$POC_BUILD_ROOT/gate/m9-svid-ttl"; }
 if [[ " ${STUB_INTERRUPT_TESTS:-} " == *" $name "* ]]; then trap - INT; kill -INT 0; sleep 5; exit 3; fi
