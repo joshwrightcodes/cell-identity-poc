@@ -52,7 +52,11 @@ func TestResumeOrder(t *testing.T) {
 		}
 		calls := r.calls()
 		bump := indexOfCall(calls, "mise run epoch -- bump", 0)
-		restore := indexOfCall(calls, "mgmt keysets restore", bump+1)
+		early := indexOfCall(calls, "mgmt keysets restore", 0)
+		if early < 0 || early > bump {
+			t.Errorf("mgmtd held no recovery set, so a keysets restore comes before the bump: restore at %d, bump at %d\n%s", early, bump, strings.Join(calls, "\n"))
+		}
+		restore := indexOfCall(calls, "mise run keysets -- restore", bump+1)
 		approvers := indexOfCall(calls, "mise run approvers -- restore", restore+1)
 		keyCheck := indexOfCall(calls, "mgmt pubkey", approvers+1)
 		status := indexOfCall(calls, "mgmt status", keyCheck+1)
@@ -82,8 +86,26 @@ func TestResumeOrder(t *testing.T) {
 			t.Fatalf("resume: exit %d, %s", code, out)
 		}
 		oneJSONLast(t, out)
-		if got := callsWith(r.calls(), "mgmt "); len(got) != 0 {
+		calls := r.calls()
+		bump := indexOfCall(calls, "mise run epoch -- bump", 0)
+		if bump < 0 {
+			t.Fatalf("no bump:\n%s", strings.Join(calls, "\n"))
+		}
+		if got := callsWith(calls[bump+1:], "mgmt "); len(got) != 0 {
 			t.Errorf("a step ran after the failed bump: %v", got)
+		}
+	})
+	t.Run("a held recovery set causes no restore before the bump", func(t *testing.T) {
+		t.Parallel()
+		r := heldRig(t)
+		out, errOut, code := r.run("mgmt-resume.sh", []string{"STUB_EPOCH_STUB=1"})
+		if code != 0 {
+			t.Fatalf("resume: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+		}
+		calls := r.calls()
+		bump := indexOfCall(calls, "mise run epoch -- bump", 0)
+		if early := indexOfCall(calls, "mgmt keysets restore", 0); early >= 0 && early < bump {
+			t.Errorf("a keysets restore at %d comes before the bump at %d though mgmtd holds a recovery set\n%s", early, bump, strings.Join(calls, "\n"))
 		}
 	})
 	t.Run("the wait ends", func(t *testing.T) {
@@ -209,3 +231,11 @@ func oneJSONLast(t *testing.T, out string) {
 }
 
 func (r *ksRig) heldEpoch() int { return ksNumber(r.stub+"/mgmt", "epoch") }
+
+// heldRig is a rig whose mgmtd holds the genesis sets.
+func heldRig(t *testing.T) *ksRig {
+	t.Helper()
+	r := newKsRig(t)
+	r.holdGenesis(ksRoot(t))
+	return r
+}

@@ -2,7 +2,8 @@
 # Bring mgmtd back after a restore of its state: mise run mgmt:resume [-- --signers a,b,c] [--wait <seconds>].
 #
 # A restored mgmtd stays behind: it signs nothing while a component reports a mark above its state. The script runs these steps in
-# order, and each step is safe to run again:
+# order, and each step is safe to run again. When mgmtd holds no recovery set (an empty state after reset-state), a keysets restore runs
+# before step 1, because the epoch bump needs that set:
 #   1. epoch bump       The recovery quorum raises the epoch above every reported epoch. The epoch calls need a report since the
 #                       start from envd and from every bound cell, so the script repeats the step until those reports arrive.
 #   2. keysets restore  The key sets come back from build/keysets or from a cell, link by link.
@@ -64,6 +65,11 @@ bump() {
   done
 }
 
+held_recovery="$(mise run mgmt -- keysets get)" || fail "mgmtd did not answer the keysets call"
+if ! jq -e '(.classes.recovery.envelope // empty) != null' >/dev/null 2>&1 <<<"$held_recovery"; then
+  log "resume: mgmtd holds no recovery set, so the key sets come back before the epoch bump"
+  step "keysets restore before the epoch bump" mise run keysets -- restore
+fi
 step "epoch bump" bump
 step "keysets restore" mise run keysets -- restore
 step "approvers restore" mise run approvers -- restore

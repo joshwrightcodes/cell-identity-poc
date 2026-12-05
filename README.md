@@ -1436,7 +1436,7 @@ A gateway keeps the answer `restoring` while envd does not run.
 | `not_acknowledged` from `mgmtd` | A live cell has not acknowledged the held version. Run `mise run keysets -- show`. A cell in an island acknowledges after its heal |
 | `state_behind` from `mgmtd` | A reported mark is above the state of `mgmtd`. Run `mise run mgmt -- status`, read `marks`, and run `mise run mgmt:resume` |
 | `keyset_held` from `mise run mgmt -- rotate-key` | A `mgmt-keys` set is held, and a key outside it makes each cell refuse records. Use `mise run mgmt -- rotate-signing-key` |
-| `signing_key_not_in_set` in the log of `mgmtd` | The signing key file is not in the held `mgmt-keys` set. A replaced key file blocks the plane. Run `mise run mgmt:resume`, which lets the quorum add the key |
+| `signing_key_not_in_set` in the log of `mgmtd` | The signing key file is not in the held `mgmt-keys` set. A replaced key file blocks the plane, and `mgmt:resume` does not unblock it, because the quorum calls refuse while the plane is blocked. A blocked plane recovers only with a key from its set. After a `reset-state`, run `mise run mgmt:restore-state -- --undo-reset <public key>`, which puts the old key and state back |
 | `keys_held` from `mise run mgmt -- keycheck` | A cluster has more than two new keys. A platform approver runs `mise run approve -- keys --cell <cell>` within 1 hour. An approver with another role gets `approval_missing: role` |
 | A cell in `recordFramesRefused` of `mgmt -- status` | The record frame of that cell passed 64 KiB, so the cell gets no key sets. A cell that lags keeps long chains. Make it acknowledge, or revoke or retire it |
 | The server bundle of `dev-cp` holds an old root after `retire` | Expected. See [Rotate the root of dev-cp](#rotate-the-root-of-dev-cp) |
@@ -1719,19 +1719,26 @@ An invalid `MGMT_RESET_WAIT` prints one JSON error line.
 Run the printed commands in this order:
 
 ```sh
+mise run mgmt:resume
+CELL=dev-cp HARNESS_ONLY=envd mise run cell:up
+CELL=dev-cp HARNESS_ONLY=cell-controller mise run cell:up
 CELL=dev-cp mise run cell:up
 CELL=dev-cell-1 mise run cell:up
 CELL=dev-cell-2 mise run cell:up
 CELL=management mise run cell:link
 ```
 
+The full `cell:up` of `dev-cp` signs a bundle set.
+`mgmtd` refuses that signature with `state_behind` while it is behind, so the resume and the two renders without a signature come first.
 The command prints one `cell:up` for each cell that `dev-cp` lists in `SPIRE_AGENT_CELLS`.
 Each cell holds the old signing key in ConfigMap `mgmt-op-key` until its `cell:up`, and until then `celld` refuses every new operation as `signature_invalid`.
 
 The fresh state starts with a new signing key.
 The `dev-cp` render pins that key. envd, `celld` and the host service refuse a spec at a higher epoch that has no recovery statement. envd and `celld` keep their marks across the new key. The plugin, the gateway and the views start new marks.
 When key sets exist, `mgmtd` stays behind, because the cells and envd report marks above its empty state.
-Run `mise run mgmt:resume` after the render of `dev-cp`, because the epoch calls need a report from envd. When a command stops with `state_behind`, run `mgmt:resume` and then that command a second time. [Back up and restore](#back-up-and-restore) describes the steps.
+Run `mise run mgmt:resume` first.
+The epoch calls need a report from envd, and envd reports before it pins the new key.
+When a command stops with `state_behind`, run `mgmt:resume` and then that command a second time. [Back up and restore](#back-up-and-restore) describes the steps.
 `dev-cp` then applies the records of the new key, and no rotation is needed.
 Each cell binds again on its own, because `celld` repeats its bind until `mgmtd` holds a record.
 In the drill, both cells bound again and `harness:status` passed.
@@ -1740,6 +1747,19 @@ Then run `CELL=management mise run cell:verify` and `CELL=dev-cp mise run cell:v
 When `mgmtd-0` is not Ready, a `dev-cp` render refuses a `mgmt-signing-pub` key that differs from the key that `dev-cp` pins.
 The error prints the command that starts `mgmtd`.
 To accept a deliberate change of the key, set `MGMT_KEY_ACCEPT_CHANGE=1` for that `cell:up`.
+
+### Undo a reset
+
+A `reset-state` leaves the old state and key on the volume as `state.json.reset-<unix time>` and `ed25519.key.reset-<unix time>`.
+To put them back, run `mise run mgmt:restore-state -- --undo-reset <base64 public key>`.
+The public key is the old key from `mise run mgmt -- pubkey` before the reset.
+The Job finds the one key file with that public key, and refuses when none or several match.
+It also refuses when the reset state does not name that key.
+It moves the live `state.json`, `ed25519.key` and `ed25519.next.key` to `<name>.replaced-<UTC time>`, and moves the reset files back.
+It refuses when a target name exists, puts back what moved when a rename fails, and deletes nothing.
+Files named `ed25519.next.key.stale-<unix time>` stay as they are.
+The old state is the state from before the reset, so `mgmt:resume` is not needed.
+After the undo, run `CELL=dev-cp HARNESS_ONLY=envd mise run cell:up` when envd pins the new key.
 
 ## Central Argo CD view
 
