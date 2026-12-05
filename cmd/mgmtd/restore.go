@@ -16,7 +16,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmt"
 )
 
-const restoreUsage = "usage: mgmtd restore-state --from <backup name> --dir <data directory>"
+const restoreUsage = "usage: mgmtd restore-state --from <backup name> --dir <data directory> | --undo-reset --key <base64 public key> --dir <data directory>"
 
 // maxBackupBytes bounds the read of a backup. A state far above it is not a state of this plane.
 const maxBackupBytes = 256 << 20
@@ -123,13 +123,28 @@ func readBackup(path string) ([]byte, error) {
 func restoreCommand(args []string, stdout io.Writer, now func() time.Time) int {
 	fl := newFlags("restore-state")
 	from := fl.String("from", "", "name of the backup in the data directory")
+	undo := fl.Bool("undo-reset", false, "put back the state and the key files that one reset-state moved aside")
+	key := fl.String("key", "", "base64 public key of the signing key that the reset moved aside")
 	dir := fl.String("dir", "/var/lib/mgmtd", "data directory of the signing key and the state")
 	if err := parseFlags(fl, args); err != nil {
 		cli.Fail(stdout, name, fmt.Errorf("%w; %s", err, restoreUsage))
 		return exitConfig
 	}
-	if *from == "" {
-		cli.Fail(stdout, name, fmt.Errorf("restore-state needs --from; %s", restoreUsage))
+	if *undo {
+		if *from != "" || *key == "" {
+			cli.Fail(stdout, name, fmt.Errorf("--undo-reset takes --key and no --from; %s", restoreUsage))
+			return exitConfig
+		}
+		return cli.Run(stdout, name, func(out io.Writer) error {
+			res, err := undoReset(*dir, *key, now())
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(out).Encode(res)
+		})
+	}
+	if *from == "" || *key != "" {
+		cli.Fail(stdout, name, fmt.Errorf("restore-state needs --from and no --key; %s", restoreUsage))
 		return exitConfig
 	}
 	return cli.Run(stdout, name, func(out io.Writer) error {

@@ -6,6 +6,7 @@
 //	mgmtd serve --intent <file> --peer-bundle <file> --peer-trust-domain <td> --allow-id <id> --hostsvc-addr <host:port> --hostsvc-server-name <name> --hostsvc-pin <file> --public-configmap <ns>/<name> [--data-dir /var/lib/mgmtd] [--api-listen :8446] [--health-listen :8080] [--admin-socket /run/mgmtd/ctl/admin.sock] [--hostsvc-timeout 10s] [--check-every 15m] [--registry-namespaces <ns>,<ns>] [--operator-key-file <file>] [--approvers-configmap <ns>/<name>] [--keysets-configmap <ns>/<name>]
 //	mgmtd reset-state [--data-dir /var/lib/mgmtd]
 //	mgmtd restore-state --from <backup name> --dir <data directory>
+//	mgmtd restore-state --undo-reset --key <base64 public key> --dir <data directory>
 //	mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key --stage|--commit|--emergency | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign
 //
 // serve takes its SVID from the Workload API at SPIFFE_ENDPOINT_SOCKET. Every log line is compact
@@ -14,6 +15,7 @@
 // directory, so the next serve starts fresh under a new key. The signing key stays in the data
 // directory and never reaches logs, arguments or the environment. restore-state moves the live
 // state aside and copies a backup of the state in its place. It never touches a key file.
+// restore-state --undo-reset puts back the state, the key and the staged key that one reset-state moved aside.
 package main
 
 import (

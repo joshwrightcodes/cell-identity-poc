@@ -53,6 +53,12 @@ func loadKey(path string) (ed25519.PrivateKey, error) {
 	return readKey(f)
 }
 
+// LoadKey reads the Ed25519 signing key at path. A missing file is an error.
+func LoadKey(path string) (ed25519.PrivateKey, error) { return loadKey(path) }
+
+// KeyFingerprint is the lowercase hex SHA-256 of the raw public key bytes.
+func KeyFingerprint(pub ed25519.PublicKey) string { return fingerprint(pub) }
+
 func readKey(f *os.File) (ed25519.PrivateKey, error) {
 	info, err := f.Stat()
 	if err != nil {

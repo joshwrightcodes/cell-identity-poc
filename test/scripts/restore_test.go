@@ -397,3 +397,59 @@ func TestRestoreNotReadySkipsListing(t *testing.T) {
 		})
 	}
 }
+
+const undoTestKey = "lA8WrwSqNY4oep8OJ7UEjuFfM1eYrWjOrtA3QRpopu0="
+
+// --undo-reset passes the key to the Job as --key, skips the listing of the backups, and prints no next command.
+func TestMgmtRestoreUndoReset(t *testing.T) {
+	t.Parallel()
+	r := mgmtRestoreRig
+	dir := t.TempDir()
+	env := []string{"STUB_DIR=" + dir, "STUB_BACKUPS=" + r.list, "STUB_FROM=" + r.from, "MGMT_RESTORE_WAIT=4"}
+	out, _, code := runScript(t, r.script, map[string]string{"kubectl": r.kubectl}, env, "--undo-reset", undoTestKey)
+	if code != 0 {
+		t.Fatalf("exit %d, stdout %s", code, out)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "job.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat := strings.Join(strings.Fields(string(b)), " ")
+	if !strings.Contains(flat, `args: [restore-state, --undo-reset, "--key=`+undoTestKey+`", --dir=/var/lib/mgmtd]`) || strings.Contains(flat, "--from") {
+		t.Errorf("the Job runs the wrong command:\n%s", b)
+	}
+	calls := strings.Split(strings.TrimSpace(string(readFileT(t, filepath.Join(dir, "calls")))), "\n")
+	if indexOf(calls, "ctl backups") >= 0 {
+		t.Errorf("the script listed the backups:\n%s", strings.Join(calls, "\n"))
+	}
+	for _, want := range []string{`image: "registry.test/mgmtd@sha256:abc"`, "claimName: state-mgmtd-0", "runAsNonRoot: true", "readOnlyRootFilesystem: true"} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("the Job lacks %q:\n%s", want, b)
+		}
+	}
+	lines := jsonLines(t, out)
+	if len(lines) != 1 || lines[0]["restored"] != true {
+		t.Fatalf("stdout %q, want one JSON line with restored true", out)
+	}
+	if next, _ := lines[0]["next"].([]any); len(next) != 0 {
+		t.Errorf("next %v, want none", next)
+	}
+	for name, args := range map[string][]string{
+		"bad key": {"--undo-reset", "short"}, "no key": {"--undo-reset"},
+		"with from": {"--undo-reset", undoTestKey, "--from", r.from},
+	} {
+		out, _, code := runScript(t, r.script, map[string]string{"kubectl": r.kubectl}, env, args...)
+		if lines := jsonLines(t, out); code != 1 || len(lines) != 1 || lines[0]["step"] != "read-args" {
+			t.Errorf("%s: exit %d, stdout %q, want one read-args error line", name, code, out)
+		}
+	}
+}
+
+func readFileT(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

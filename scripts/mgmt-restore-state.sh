@@ -6,6 +6,9 @@
 #   3. Run a one-shot Job with the mgmtd image. Its command mgmtd restore-state moves state.json to state.json.replaced-<UTC time>
 #      and copies the backup to state.json. It deletes nothing and moves no key file.
 #   4. Delete the Job, scale mgmtd to 1 and wait until mgmtd-0 is Ready.
+# mise run mgmt:restore-state -- --undo-reset <base64 public key> undoes one reset-state. Step 1 is skipped. The Job command mgmtd restore-state --undo-reset finds the one
+# ed25519.key.reset-<time> with that public key, moves the live state.json, ed25519.key and ed25519.next.key to <name>.replaced-<UTC time>, and moves the reset files back.
+# It deletes nothing. The state and the key are the ones from before the reset, so mgmtd does not start behind because of the restore and the answer lists no next command.
 # A restored mgmtd starts behind and signs nothing until: mise run mgmt:resume.
 # The script prints one JSON line with the moved files and the next command. A failure prints one JSON error line on standard output.
 # After a failure and after an interrupt, the script scales mgmtd back to 1. MGMT_RESTORE_WAIT bounds each wait in seconds (default 180).
@@ -21,18 +24,32 @@ fail() {
   json_fail mgmt-restore-state "$reason" step="$step" next="$hint"
 }
 
-from=""
+from="" undo_key=""
+usage="usage: mise run mgmt:restore-state -- --from <name> | --undo-reset <base64 public key>. List the names with: mise run mgmt -- backups"
 while (($#)); do
   case "$1" in
+    --undo-reset) undo_key="${2:-}"; shift 2 || fail read-args "--undo-reset needs a public key" ;;
+    --undo-reset=*) undo_key="${1#--undo-reset=}"; shift ;;
     --from) from="${2:-}"; shift 2 || fail read-args "--from needs a value" ;;
     --from=*) from="${1#--from=}"; shift ;;
-    *) fail read-args "usage: mise run mgmt:restore-state -- --from <name>. List the names with: mise run mgmt -- backups" ;;
+    *) fail read-args "$usage" ;;
   esac
 done
-[[ -n "$from" ]] || fail read-args "usage: mise run mgmt:restore-state -- --from <name>. List the names with: mise run mgmt -- backups" "mise run mgmt -- backups"
-[[ "$from" =~ ^state\.json\.backup-[0-9A-Za-z.-]+$ ]] || fail read-args "'$from' is not the name of a state backup. List the names with: mise run mgmt -- backups" "mise run mgmt -- backups"
+if [[ -n "$undo_key" ]]; then
+  [[ -z "$from" ]] || fail read-args "--undo-reset and --from exclude each other"
+  [[ "$undo_key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || fail read-args "--undo-reset takes the base64 public key of the signing key before the reset (44 characters)"
+  job_args="--undo-reset, \"--key=$undo_key\""
+  what="undo of the reset for key $undo_key"
+else
+  [[ -n "$from" ]] || fail read-args "$usage" "mise run mgmt -- backups"
+  [[ "$from" =~ ^state\.json\.backup-[0-9A-Za-z.-]+$ ]] || fail read-args "'$from' is not the name of a state backup. List the names with: mise run mgmt -- backups" "mise run mgmt -- backups"
+  job_args="\"--from=$from\""
+  what="$from"
+fi
 
-if [[ "$(k -n "$ns" get pod mgmtd-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; then
+if [[ -n "$undo_key" ]]; then
+  log "pod mgmtd-0 may be down or blocked, so the Job checks the key"
+elif [[ "$(k -n "$ns" get pod mgmtd-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" == True ]]; then
   list="$("$ROOT/scripts/mgmt.sh" backups 2>/dev/null)" || list=""
   jq -e --arg n "$from" 'type == "array" and any(.[]; .name == $n)' >/dev/null 2>&1 <<<"$list" ||
     fail check-name "mgmt -- backups does not list $from. Nothing moved" "mise run mgmt -- backups"
@@ -99,7 +116,7 @@ down=1
 scale 0 || { restore; fail scale-down "could not scale mgmtd to 0. $restore_msg" "mise run harness:status"; }
 poll "$wait_seconds" pod_gone || { restore; fail wait-stop "mgmtd-0 did not stop in ${wait_seconds}s. Nothing moved. $restore_msg" "mise run harness:status"; }
 
-log "restore $from with Job $job"
+log "restore $what with Job $job"
 job_created=1
 kubectl --context "kind-$CELL_NAME" -n "$ns" create -f - >/dev/null <<YAML || { restore; fail create-job "could not create the Job. $restore_msg"; }
 apiVersion: batch/v1
@@ -129,7 +146,7 @@ spec:
       containers:
         - name: restore
           image: "$image"
-          args: [restore-state, "--from=$from", --dir=/var/lib/mgmtd]
+          args: [restore-state, $job_args, --dir=/var/lib/mgmtd]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -174,4 +191,8 @@ down=0
 poll "$wait_seconds" pod_ready ||
   fail wait-ready "mgmtd-0 is not Ready. The state is restored" "mise run harness:status"
 
-jq -nc --argjson moved "$moved" '{restored: true, moved: $moved, next: ["mise run mgmt:resume"]}'
+if [[ -n "$undo_key" ]]; then
+  jq -nc --argjson moved "$moved" '{restored: true, moved: $moved, next: []}'
+else
+  jq -nc --argjson moved "$moved" '{restored: true, moved: $moved, next: ["mise run mgmt:resume"]}'
+fi
