@@ -879,3 +879,62 @@ func TestRotateRootKeepsRootInPipes(t *testing.T) {
 		t.Error("the trace run printed nothing")
 	}
 }
+
+// TestRotateRootRetireWaitsForIsland: a cell that does not acknowledge the retire set stops the step with status 4, one JSON line that names the
+// cell, the version and the resume command, and no RETIRE_ACKED. The same command after the acknowledgement signs and renders nothing again and
+// writes RETIRE_ACKED. Any other failure of the step exits with status 1.
+func TestRotateRootRetireWaitsForIsland(t *testing.T) {
+	t.Parallel()
+	t.Run("timeout then resume", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		r.putMgmt("cells", []byte("dev-cell-2\n"))
+		r.putMgmt("ack-delay", []byte("100000"))
+		out, errOut, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "retire")
+		var line struct {
+			Step    string   `json:"step"`
+			Version string   `json:"version"`
+			Unacked []string `json:"unacked"`
+			Resume  string   `json:"resume"`
+		}
+		if code != 4 || json.Unmarshal([]byte(strings.TrimSpace(out)), &line) != nil {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want status 4 and one JSON line", code, out, errOut)
+		}
+		if line.Step != "retire" || line.Version != "1.3" || !slices.Equal(line.Unacked, []string{"dev-cell-2"}) || line.Resume != "mise run pki:rotate-root -- --step retire" {
+			t.Errorf("line %+v, want the retire step, version 1.3, the cell dev-cell-2 and the resume command", line)
+		}
+		if got := envValue(r.pkiFile("root.env"), "RETIRE_ACKED"); got != "" {
+			t.Errorf("RETIRE_ACKED is %q after the timeout, want none", got)
+		}
+		proposals := len(callsWith(r.calls(), "mise run mgmt -- keysets propose"))
+		renders := len(callsWith(r.calls(), "render "))
+		if err := os.Remove(r.mgmtPath("unacked-env-roots.txt")); err != nil {
+			t.Fatal(err)
+		}
+		r.putMgmt("ack-gets", []byte("0"))
+		r.runOK(nil, "--step", "retire")
+		if got := envValue(r.pkiFile("root.env"), "RETIRE_ACKED"); got != "1.3" {
+			t.Errorf("RETIRE_ACKED is %q after the resume, want 1.3", got)
+		}
+		if n := len(callsWith(r.calls(), "mise run mgmt -- keysets propose")); n != proposals {
+			t.Errorf("%d proposals after the resume, want the %d before", n, proposals)
+		}
+		if n := len(callsWith(r.calls(), "render ")); n != renders {
+			t.Errorf("%d renders after the resume, want the %d before", n, renders)
+		}
+	})
+	t.Run("another failure exits 1", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		if _, _, code := r.runRoot([]string{"STUB_RENDER_FAIL=1"}, "--step", "retire"); code != 1 {
+			t.Errorf("exit %d, want 1 for a failed render", code)
+		}
+		if got := envValue(r.pkiFile("root.env"), "RETIRE_SET"); got != "" {
+			t.Errorf("RETIRE_SET is %q after a failed render, want none", got)
+		}
+	})
+}

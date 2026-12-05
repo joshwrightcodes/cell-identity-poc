@@ -25,13 +25,18 @@
 #           build/pki/root.env), because an SVID that the old root signed must expire before the cells drop that root. The lifetime is
 #           the larger of SPIRE_SVID_TTL (cells/dev-cp.env, or the slow-tier marker) and agent_ttl of the live server config.
 #           PKI_ROTATE_SVID_TTL (in seconds) overrides it. The step writes RETIRE_ACKED to root.env after the acknowledgements, so a run that stops earlier
-#           redoes the renders and the wait. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
+#           redoes the renders and the wait. The step writes RETIRE_SET (the version of the set) to root.env after the renders. When
+#           the wait for acknowledgements times out, the step exits with status 4, writes no RETIRE_ACKED and prints one JSON line with the
+#           cells that did not acknowledge, the version and the resume command. This is the state of a cell in an island, and it is no failure of
+#           the rotation. The same command later only waits for the acknowledgements, with no new signature or render, and then writes
+#           RETIRE_ACKED. Any other failure exits with status 1. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
 #           bundle until the root expires.
 #
 # With no --step the script runs the three steps in order. Each step reads the held env-roots set, build/pki/root.env,
 # build/pki/root-next.env and the active authority, and skips what they show as done. A run that stops goes on from its step when it
 # runs again. --emergency makes each proposal an emergency change, which skips the change gate of mgmtd, and skips each wait for
 # acknowledgements. A cell in an island trusts the old root until it reconnects.
+# Exit status: 0 done, 1 failure, 2 usage, 4 retire waits for the acknowledgement of a cell (resume with the same command).
 # The script prints one JSON line on standard output: the digests of the old and the new root, the versions of the env-roots set after
 # each step and the seconds of each step. A failure prints one JSON error line with the commands that are left.
 #
@@ -226,6 +231,26 @@ await_acks() {
   WAIT_REASON=""
   wait_acks env-roots "$1" "$ack_wait" || fail "the cells did not acknowledge the env-roots set $1: $WAIT_REASON. Look at: mise run keysets -- show"
   log "each cell acknowledged the env-roots set $1"
+}
+
+# retire_wait <epoch.counter> waits for the acknowledgements of the retire set. On a timeout with a reachable mgmtd it prints one JSON line
+# with the cells that did not acknowledge, the version and the resume command, and exits with status 4.
+retire_wait() {
+  local unacked names
+  if ((emergency)); then await_acks "$1"; return 0; fi
+  WAIT_REASON=""
+  if wait_acks env-roots "$1" "$ack_wait"; then
+    log "each cell acknowledged the env-roots set $1"
+    return 0
+  fi
+  keysets_view || fail "the cells did not acknowledge the env-roots set $1: $WAIT_REASON"
+  unacked="$(printf '%s' "$VIEW" | jq -c '(.classes["env-roots"].unacked // [])')"
+  [[ "$unacked" != "[]" ]] || fail "the cells did not acknowledge the env-roots set $1: $WAIT_REASON. Look at: mise run keysets -- show"
+  names="$(printf '%s' "$unacked" | jq -r 'join(",")')"
+  printf 'warning: the retire step waits for the cells that did not acknowledge the env-roots set %s: %s\n' "$1" "$names" >&2
+  jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg version "$1" --argjson unacked "$unacked" \
+    '{time: $time, level: "WARN", msg: "pki-rotate-root waits for acknowledgements", step: "retire", version: $version, unacked: $unacked, resume: "mise run pki:rotate-root -- --step retire"}'
+  exit 4
 }
 
 # propose_roots <change file> proposes the change, and has the quorum sign it. It leaves the adopted set in VIEW.
@@ -454,13 +479,21 @@ svid_wait() {
 }
 
 step_retire() {
-  local st old_id old_b64 not_after
+  local st old_id old_b64 not_after waiting
   st="$(state)"
   if [[ "$st" == staged ]]; then fail "a new root is staged and not switched. Run: mise run pki:rotate-root -- --step switch"; fi
   if [[ "$st" == fresh ]]; then SKIPPED+=(retire); log "no root waits for its retirement"; return 0; fi
   load_view
   OLD_SHA="$(env_field "$root_env" OLD_ROOT_SHA256)"
   NEW_SHA="$(env_field "$root_env" ROOT_SHA256)"
+  waiting="$(env_field "$root_env" RETIRE_SET)"
+  if [[ -n "$waiting" ]]; then
+    log "the retire set $waiting is held and rendered, so the step only waits for the acknowledgements"
+    VERSIONS+=("retire=$waiting")
+    retire_wait "$waiting"
+    printf 'RETIRE_ACKED=%s\n' "$waiting" >>"$root_env"
+    return 0
+  fi
   not_after="$(env_field "$root_env" OLD_ROOT_NOT_AFTER)"
   old_b64="$(find_held "$OLD_SHA")"
   if [[ -n "$old_b64" ]]; then
@@ -481,7 +514,8 @@ step_retire() {
     printf 'ROOT_SHA256=%s NOT_AFTER=%s RETIRED_AT=%s\n' "$OLD_SHA" "${not_after:-unknown}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$retired_env"
   fi
   renders
-  await_acks "$(set_version env-roots)"
+  if ((!emergency)); then printf 'RETIRE_SET=%s\n' "$(set_version env-roots)" >>"$root_env"; fi
+  retire_wait "$(set_version env-roots)"
   if ((emergency)); then printf 'RETIRE_ACKED=emergency-%s\n' "$(set_version env-roots)" >>"$root_env"; else printf 'RETIRE_ACKED=%s\n' "$(set_version env-roots)" >>"$root_env"; fi
 }
 

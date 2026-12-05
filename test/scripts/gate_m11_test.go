@@ -226,7 +226,8 @@ case "$1 $2 $3" in
     fi ;;
   "run cell:link "*|"run cell:link") [[ ! -e "$d/celllink-fail" ]] || { echo "error: cell:link failed" >&2; exit 1; } ;;
   "run mgmt:resume "*|"run mgmt:resume") [[ ! -e "$d/resume-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; } ;;
-  "run pki:rotate-root "*|"run pki:rotate-root") [[ ! -e "$d/rotate-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; } ;;
+  "run pki:rotate-root "*|"run pki:rotate-root") [[ ! -e "$d/rotate-wait" ]] || { echo '{"msg":"waits"}'; exit 4; }
+    [[ ! -e "$d/rotate-fail" ]] || { echo '{"error":"the step failed"}'; exit 1; } ;;
   "run mgmt --")
     case "$4 $5" in
       "keys held")
@@ -569,6 +570,17 @@ func TestGateM11RepairSteps(t *testing.T) {
 			if code != 0 || strings.Contains(r.calls(), "--emergency") || !strings.Contains(r.calls(), "mise run pki:rotate-root approver= cell=dev-cp") || r.exists("build/gate/m11-root") {
 				t.Errorf("%s: exit %d, stderr %s, calls %s; want a plain rotation in dev-cp and no marker", name, code, errOut, r.calls())
 			}
+		}
+	})
+	t.Run("a retire that waits for a cell keeps the marker and starts nothing new", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-root", "mode=planned")
+		r.write("build/pki/root.env", "ROOT_SHA256=x\nSWITCHED_AT=1700000000\nRETIRE_SET=1.3\n")
+		r.state("rotate-wait", "1")
+		_, errOut, code := r.run("gate-m11-repair.sh", nil)
+		if code != 1 || !r.exists("build/gate/m11-root") || !strings.Contains(errOut, "waits for a cell to acknowledge") || strings.Contains(r.calls(), "--emergency") {
+			t.Errorf("exit %d, stderr %s, calls %s; want status 1, the marker kept and a plain rotate call", code, errOut, r.calls())
 		}
 	})
 	t.Run("a stale root marker is removed with a log line", func(t *testing.T) {

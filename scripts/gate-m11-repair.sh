@@ -12,7 +12,8 @@
 #      the owner command and ends with status 1;
 #   5. when build/gate/m11-root exists (a test writes it before it rotates the root) and a rotation is in flight (build/pki/root-next.env exists, or
 #      build/pki/root.env has SWITCHED_AT and no RETIRE_ACKED), runs CELL=dev-cp mise run pki:rotate-root, which goes on from the step that stopped, and
-#      removes the marker. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
+#      removes the marker. When the retire step exits with status 4 (a cell in an island has not acknowledged the retire set), the script starts nothing new:
+#      it keeps the marker, reports the cells and ends with status 1, and a later run (after the cells reconnect) only waits for the acknowledgements. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
 #      removes the marker and logs it. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
 #      build/gate/m11-held has a line "<cell> <key-sha256>" that names the cell and the jwksSHA256 of the hold (a test writes the line before it makes the
@@ -191,7 +192,7 @@ wait_until() {
 }
 
 left=()
-held_left="" forced_left=""
+held_left="" forced_left="" root_left=""
 
 # Step 1: an image build with an overlay, and the roll after it.
 if has_overlay && [[ ! -e "$roll_marker" ]]; then
@@ -261,11 +262,18 @@ if [[ -e "$root_marker" ]]; then
   esac
   if root_in_flight; then
     log "the marker build/gate/m11-root exists and a root rotation is in flight, so it goes on ($mode)"
-    CELL=dev-cp mise run pki:rotate-root ${args[@]+"${args[@]}"} || die "mise run pki:rotate-root failed"
+    rc=0
+    CELL=dev-cp mise run pki:rotate-root ${args[@]+"${args[@]}"} || rc=$?
+    if ((rc == 4)); then
+      root_left=1
+      left+=("the retire step of the root rotation waits for a cell to acknowledge the retire set. Run the repair again when the cells are connected, or: mise run pki:rotate-root -- --step retire")
+    elif ((rc != 0)); then
+      die "mise run pki:rotate-root failed"
+    fi
   else
     log "the marker build/gate/m11-root exists, but no root rotation is in flight, so the script only removes the marker"
   fi
-  rm -f "$root_marker"
+  if [[ -z "$root_left" ]]; then rm -f "$root_marker"; fi
 fi
 
 # Step 6: held cluster keys, then the API server of dev-cell-1.
@@ -325,6 +333,7 @@ if ((${#left[@]} > 0)); then
   what=()
   [[ -z "$held_left" ]] || what+=("held cluster keys")
   [[ -z "$forced_left" ]] || what+=("forced key set classes")
+  [[ -z "$root_left" ]] || what+=("a retire that waits for the acknowledgement of a cell")
   die "the repair left $(printf '%s\n' "${what[@]}" | paste -sd' ' - | sed 's/ forced/ and forced/')"
 fi
 log "every trace of a run of gate:m11 is repaired"

@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -25,6 +27,7 @@ const (
 	// m11RootBundleWait is the time that a cell has to write its trust bundles after it adopts a set.
 	m11RootBundleWait = 5 * time.Minute
 	// m11RootAckWait is PKI_ROTATE_ACK_WAIT of the retire step during the island, in seconds. The island cannot acknowledge.
+	m11RetireWaits = 4 // the exit status of pki:rotate-root --step retire while a cell has not acknowledged
 	m11RootAckWait = "30"
 )
 
@@ -319,13 +322,19 @@ func TestM11RootRotationIsland(t *testing.T) {
 	t.Logf("queued the operation %s for %s", id, islandCell)
 
 	out, retireErr := m11Rotate(t, "retire", []string{"PKI_ROTATE_ACK_WAIT=" + m11RootAckWait})
-	if retireErr != nil && !strings.Contains(out, "did not acknowledge it are: "+islandCell+".") {
-		t.Fatalf("the retire step failed, and not only because %s did not acknowledge: %v\n%s", islandCell, retireErr, out)
+	var ee *exec.ExitError
+	if !errors.As(retireErr, &ee) || ee.ExitCode() != m11RetireWaits {
+		t.Fatalf("the retire step ended with %v, want exit status %d (a cell in an island has not acknowledged)\n%s", retireErr, m11RetireWaits, out)
 	}
-	t.Logf("retire during the island ended with error %v (the island cell cannot acknowledge)", retireErr)
-	if retireErr == nil {
-		t.Logf("the retire step saw %s acknowledge during the cut", islandCell)
+	var wait struct {
+		Step    string   `json:"step"`
+		Version string   `json:"version"`
+		Unacked []string `json:"unacked"`
 	}
+	if err := json.Unmarshal([]byte(m10LastJSON(out)), &wait); err != nil || wait.Step != "retire" || !slices.Equal(wait.Unacked, []string{islandCell}) {
+		t.Fatalf("the retire step printed %+v (%v), want the cell %s alone as not acknowledged\n%s", wait, err, islandCell, out)
+	}
+	t.Logf("retire waits for %v at the env-roots set %s", wait.Unacked, wait.Version)
 
 	t.Run("server_keeps_old_root", func(t *testing.T) {
 		if got := m11ServerBundle(t); !slices.Equal(got, sortedCopy(both)) {
