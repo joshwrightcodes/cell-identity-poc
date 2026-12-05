@@ -66,7 +66,7 @@ bump() {
 }
 
 held_recovery="$(mise run mgmt -- keysets get)" || fail "mgmtd did not answer the keysets call"
-if ! jq -e '(.classes.recovery.envelope // empty) != null' >/dev/null 2>&1 <<<"$held_recovery"; then
+if ! printf '%s' "$held_recovery" | jq -e '(.classes.recovery.envelope // empty) != null' >/dev/null 2>&1; then
   log "resume: mgmtd holds no recovery set, so the key sets come back before the epoch bump"
   step "keysets restore before the epoch bump" mise run keysets -- restore
 fi
