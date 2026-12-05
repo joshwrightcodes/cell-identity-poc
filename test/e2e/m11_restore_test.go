@@ -432,9 +432,10 @@ func TestM11OldBackupRefused(t *testing.T) {
 		if err != nil || pub["outcome"] != op.OutcomeApplied {
 			t.Fatalf("the hydrated set of %s after the resume: outcome %v, error %v, want %s", cell, pub["outcome"], err, op.OutcomeApplied)
 		}
-		if mark, ok := m11Marks(mgmtStatus(t).Marks)["bundle_version/"+cell]; !ok || mark.Held != mark.Reported || !strings.HasPrefix(mark.Held, want+".") {
-			t.Errorf("bundle_version/%s is held %q, reported %q, want one version at the epoch %s (mark found %v)", cell, mark.Held, mark.Reported, want, ok)
-		}
+		waitFor(t, "bundle_version/"+cell+" to be held and reported at the epoch "+want, m11ReportWait, func() (bool, string) {
+			mark, ok := m11Marks(mgmtStatus(t).Marks)["bundle_version/"+cell]
+			return ok && mark.Held == mark.Reported && strings.HasPrefix(mark.Held, want+"."), fmt.Sprintf("held %q, reported %q, mark found %v", mark.Held, mark.Reported, ok)
+		})
 		m8DeleteProbeObjects(t, cell)
 		deadline := time.Now().Add(statusRetryWindow)
 		for {
