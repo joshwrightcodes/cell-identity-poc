@@ -370,16 +370,17 @@ func (e *serveEnv) mustServe(t *testing.T, verb string, env ...string) string {
 }
 
 type serveStatus struct {
-	Running       bool            `json:"running"`
-	PID           *int            `json:"pid"`
-	CertSHA256    string          `json:"cert_sha256"`
-	RootSHA256    string          `json:"root_sha256"`
-	ExpiresSoon   bool            `json:"expires_soon"`
-	LastError     string          `json:"last_error"`
-	DevRootSHA256 string          `json:"dev_root_sha256"`
-	Keys          []string        `json:"keys"`
-	SpecRevision  json.RawMessage `json:"spec_revision"`
-	BinarySHA256  string          `json:"binary_sha256"`
+	Running         bool            `json:"running"`
+	PID             *int            `json:"pid"`
+	CertSHA256      string          `json:"cert_sha256"`
+	RootSHA256      string          `json:"root_sha256"`
+	ExpiresSoon     bool            `json:"expires_soon"`
+	LastError       string          `json:"last_error"`
+	DevRootSHA256   string          `json:"dev_root_sha256"`
+	Keys            []string        `json:"keys"`
+	SpecRevision    json.RawMessage `json:"spec_revision"`
+	RecoveryVersion json.RawMessage `json:"recovery_version"`
+	BinarySHA256    string          `json:"binary_sha256"`
 }
 
 func (e *serveEnv) status(t *testing.T, env ...string) serveStatus {
@@ -1025,6 +1026,61 @@ func TestHostsvcServeLifecycle(t *testing.T) {
 			if fi, _ := os.Stat(filepath.Join(e.build, "hostsvc", "recovery", f)); fi == nil || fi.Mode().Perm() != 0o644 {
 				t.Errorf("%s is not a file of mode 0644: %v", f, fi)
 			}
+		}
+	})
+
+	t.Run("sync pins the newest recovery set and keeps the keys on a recovery error", func(t *testing.T) {
+		e := newServeEnv(t)
+		env := []string{"STUB_READY=True", "STUB_CM_PUB=" + keyGood, "STUB_LIVE_PUB=" + keyGood, "POC_ENV=dev"}
+		keys := make([]map[string]string, 5)
+		var keysEnv strings.Builder
+		for i := range keys {
+			data := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(string(rune('a'+i)), 32)))
+			keys[i] = map[string]string{"id": fmt.Sprintf("recovery-%d", i+1), "kind": "ed25519", "data": data}
+			fmt.Fprintf(&keysEnv, "RECOVERY_%d_PUB=%s\n", i+1, data)
+		}
+		envelope := func(epoch, counter int, previous string) string {
+			payload, _ := json.Marshal(map[string]any{"class": "recovery", "env": "dev", "version": map[string]int{"epoch": epoch, "counter": counter}, "previousSHA256": previous, "keys": keys})
+			out, _ := json.Marshal(map[string]any{"payloadType": "application/vnd.poc.keyset+json", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": []any{}})
+			return string(out)
+		}
+		genesis, newest := envelope(1, 1, ""), envelope(1, 3, strings.Repeat("0", 64))
+		cm, _ := json.Marshal(map[string]any{"data": map[string]string{"recovery.json": newest}})
+		write := func(path, body string) {
+			p := filepath.Join(e.build, path)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recoveryFile := func(name string) string {
+			b, _ := os.ReadFile(filepath.Join(e.build, "hostsvc", "recovery", name))
+			return strings.TrimSpace(string(b))
+		}
+		// keys.env differs from the keys of the ConfigMap: the keys are written, and no recovery file.
+		write("recovery/keys.env", strings.ReplaceAll(keysEnv.String(), "RECOVERY_1_PUB=", "RECOVERY_1_PUB=x"))
+		write("keysets/recovery.chain.json", "["+genesis+","+newest+"]\n")
+		_, errOut, err := e.serve(t, "sync", append(env, "STUB_KEYSETS="+string(cm))...)
+		if err != nil || !strings.Contains(errOut, "recovery files of the host service stay") {
+			t.Fatalf("sync with a keys.env mismatch: %v\n%s", err, errOut)
+		}
+		if b, _ := os.ReadFile(filepath.Join(e.build, "hostsvc", "mgmt-keys", "spec.pub")); strings.TrimSpace(string(b)) != keyGood {
+			t.Error("the signing key was not written")
+		}
+		if recoveryFile("recovery.json") != "" || recoveryFile("recovery.current.json") != "" {
+			t.Error("sync wrote a recovery file that keys.env does not anchor")
+		}
+		// A ConfigMap with the newest set and a cache that holds the genesis and a link that does not chain.
+		write("recovery/keys.env", keysEnv.String())
+		e.mustServe(t, "sync", append(env, "STUB_KEYSETS="+string(cm))...)
+		if recoveryFile("recovery.json") != genesis || recoveryFile("recovery.current.json") != newest || !strings.Contains(recoveryFile("recovery.chain.json"), genesis) {
+			t.Fatalf("recovery.json %q, current %q, chain %q", recoveryFile("recovery.json"), recoveryFile("recovery.current.json"), recoveryFile("recovery.chain.json"))
+		}
+		e.mustServe(t, "start", append(env, "STUB_KEYSETS="+string(cm))...)
+		if st := e.status(t); string(st.RecoveryVersion) != `{"epoch":1,"counter":3}` {
+			t.Errorf("recovery_version %s, want the newest pinned set 1.3", st.RecoveryVersion)
 		}
 	})
 

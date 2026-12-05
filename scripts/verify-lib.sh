@@ -48,7 +48,7 @@ node_ip() {
 # answer prints the link of mgmt-api. A kind that does not answer prints the error of kind and the Colima hint, because a sync would
 # fail for the same reason.
 check_hostsvc_roots() {
-  local serve status mgmt pub staged clusters kind_problem="" live_dev want_keys flag above=0 problems=() link="CELL=management LINK_ONLY=mgmt-api mise run cell:link"
+  local serve status mgmt pub staged clusters kind_problem="" live_dev want_keys want_rec envd_rec got_rec flag above=0 problems=() link="CELL=management LINK_ONLY=mgmt-api mise run cell:link"
   serve="$(hostsvc_serve_script)"
   status="$("$serve" status)" || { echo "the host service status failed"; return 1; }
   [[ "$(jq -r '.running' <<<"$status")" == true ]] || { echo "the host service does not run."; echo "Run: mise run hostsvc:serve -- start"; return 1; }
@@ -74,6 +74,14 @@ check_hostsvc_roots() {
     || problems+=("the host service trusts the keys $(jq -c '.keys' <<<"$status"), and mgmtd holds $want_keys (the signing key and the staged key)")
   [[ "$(jq -cS '.spec_revision' <<<"$status")" == "$(jq -cS '.signed' <<<"$mgmt")" ]] \
     || problems+=("the host service knows the spec revision $(jq -c '.spec_revision' <<<"$status"), and mgmtd signed $(jq -c '.signed' <<<"$mgmt")")
+  want_rec="$(jq -c '.keySets.recovery // null' <<<"$mgmt")"
+  envd_rec="$(jq -c '.envdKeySets // null' <<<"$mgmt")"
+  got_rec="$(jq -c '.recovery_version // null' <<<"$status")"
+  if [[ "$want_rec" != null && "$got_rec" == null ]]; then
+    problems+=("mgmtd holds the recovery set $want_rec, and the host service has no recovery pin, so it takes a spec at a higher epoch with no statement")
+  elif [[ "$got_rec" != null && ( "$want_rec" != null && "$got_rec" != "$want_rec" || "$envd_rec" != null && "$got_rec" != "$envd_rec" ) ]]; then
+    problems+=("the host service pins the recovery set $got_rec, mgmtd holds $want_rec, and envd holds $envd_rec")
+  fi
   if jq -ne --argjson s "$status" --argjson m "$mgmt" '($s.spec_revision | type) == "object" and ($m.signed | type) == "object"
     and [$s.spec_revision.epoch, $s.spec_revision.counter] > [$m.signed.epoch, $m.signed.counter]' >/dev/null 2>&1; then
     above=1
@@ -86,9 +94,8 @@ check_hostsvc_roots() {
     printf '%s\n' "${problems[@]}"
     if ((above)); then
       echo "The host service holds a spec revision above mgmtd, and a sync does not lower it. Run: mise run hostsvc:serve -- spec --reset"
-    else
-      echo "Run: mise run hostsvc:serve -- sync. If mgmtd pushes no spec, run: $link"
     fi
+    echo "Run: mise run hostsvc:serve -- sync. If mgmtd pushes no spec, run: $link"
     return 1
   fi
   [[ -z "$kind_problem" ]]

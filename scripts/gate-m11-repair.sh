@@ -9,8 +9,8 @@
 #   3. when build/gate/m11-restore exists (a test writes it before it restores the state of mgmtd), runs mise run mgmt:resume and removes the marker. A line "reset <backup name> <public key>" in the marker
 #      is written just before a test resets the state of mgmtd, which then holds a new key and an empty state. When mgmtd still signs with the recorded key, no reset took place and the script only resumes. Otherwise it first runs mise run mgmt:restore-state -- --from <backup name>
 #      (the name must match state.json.backup-<UTC time>), and CELL=dev-cp mise run cell:up when envd or the gateway does not pin the key of mgmtd, and then resumes. A forced epoch and a pending
-#      epoch statement end at the epoch bump of mgmt:resume for mgmtd and envd, so the marker covers them. The host service keeps the revision of a forced serve as its mark, so after the resume the
-#      script runs mise run hostsvc:serve -- spec --reset when the spec revision of the host service is above the revision that mgmtd signed (the command refuses while a step runs a stage);
+#      epoch statement end at the epoch bump of mgmt:resume for mgmtd and envd, so the marker covers them. A host service with the old binary keeps the revision of a forced serve as its mark.
+#      After the resume, the script runs mise run hostsvc:serve -- spec --reset when its spec revision is above the revision that mgmtd signed. The command refuses while a step runs a stage;
 #   4. for each class in build/gate/m11-served (one class on each line, written before a test serves a forced set), puts the envelope that mgmtd holds for the class back with mise run mgmt -- keysets restore, confirms that no class has a forced envelope any more, and removes the marker. The script never
 #      serves a set from build/keysets. A forced class that the marker does not name is an owner action: the script never restores it, reports it with
 #      the owner command and ends with status 1;

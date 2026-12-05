@@ -401,7 +401,7 @@ func healthyPlane(mutate func(m map[string]any)) string {
 // fakeServeStatus is what hostsvc-serve.sh status prints for a running service with this certificate and root.
 func fakeServeStatus(cert, root string, mutate func(m map[string]any)) string {
 	m := map[string]any{"running": true, "pid": 4242, "cert_sha256": cert, "root_sha256": root, "expires_soon": false, "last_error": "",
-		"dev_root_sha256": strings.Repeat("d", 64), "keys": []string{stubPubSHA}, "spec_revision": map[string]any{"epoch": 1, "counter": 4}}
+		"dev_root_sha256": strings.Repeat("d", 64), "keys": []string{stubPubSHA}, "spec_revision": map[string]any{"epoch": 1, "counter": 4}, "recovery_version": map[string]any{"epoch": 1, "counter": 2}}
 	if mutate != nil {
 		mutate(m)
 	}

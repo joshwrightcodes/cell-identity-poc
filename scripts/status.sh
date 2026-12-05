@@ -542,6 +542,13 @@ provisioning_problems() {
            elif (($hs.keys // []) | sort) != $wantkeys then {cluster: "management", problem: "the host service trusts the keys \(($hs.keys // []) | tojson), and mgmtd holds \($wantkeys | tojson). Run: mise run hostsvc:serve -- sync"} else empty end),
           (if ($hs.spec_revision | tojson) != ($m.signed | tojson) and (($m.hostSpecPushedAt // "") | ts) < ($now - 120)
            then {cluster: "management", problem: "the host service knows the spec revision \($hs.spec_revision | tojson), and mgmtd signed \($m.signed | tojson), for more than 2 minutes. \(if ($hs.spec_revision | type) == "object" and ($m.signed | type) == "object" and [$hs.spec_revision.epoch, $hs.spec_revision.counter] > [$m.signed.epoch, $m.signed.counter] then "The host service holds a revision above mgmtd, and a sync does not lower it. Run: mise run hostsvc:serve -- spec --reset" else "Run: mise run hostsvc:serve -- sync, or run: CELL=management LINK_ONLY=mgmt-api mise run cell:link" end)"} else empty end)
+          ,
+          (($m.keySets.recovery // null) as $want | ($m.envdKeySets // null) as $envd | ($hs.recovery_version // null) as $got
+           | if $want != null and $got == null
+             then {cluster: "management", problem: "mgmtd holds the recovery set \($want | tojson), and the host service has no recovery pin, so it takes a spec at a higher epoch with no statement. Run: mise run hostsvc:serve -- sync"}
+             elif $got != null and (($want != null and $got != $want) or ($envd != null and $got != $envd))
+             then {cluster: "management", problem: "the host service pins the recovery set \($got | tojson), mgmtd holds \($want | tojson), and envd holds \($envd | tojson). Run: mise run hostsvc:serve -- sync"}
+             else empty end)
         else empty end]
       + $extra
       + (if $clockp != "" then [{cluster: "management", problem: $clockp}] else [] end))' <<<"$st"
