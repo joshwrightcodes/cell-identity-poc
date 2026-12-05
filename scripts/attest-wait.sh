@@ -129,9 +129,11 @@ log "attest-wait $cell: stage applied took $((SECONDS - stage_start))s"
 # records_reloaded succeeds when the plugin of the server holds the record of the cell at the revision that
 # stage applied waited for or a later one. The plugin logs "records reloaded" with the cells and the spec
 # revision only when a record changes, and "configured" with the spec revision and the number of records at
-# start. A line below the revision is old and does not count. The rule reads the log since the last record
-# change, so it needs that line to be in the pod log still: after a log rotation, or a restart of the pod
-# without the records in place, the stage fails and names this.
+# start. A line below the revision is old and does not count. When those lines have rotated out of the pod log,
+# the plugin holds the record if the ConfigMap has not been written since the server container started and the
+# log has an "attested" line of an agent of the cell: the container loaded the ConfigMap at the wanted revision
+# at start, nothing has changed it since, and the line shows that the plugin serves the record of the cell.
+# Without those two facts, a log that has rotated away fails here.
 records_reloaded() {
   local logs cm want
   logs="$(ctx "$server_cluster" -n spire-system logs spire-server-0 -c spire-server 2>/dev/null)" || return 1
@@ -142,8 +144,21 @@ records_reloaded() {
   cm="$(ctx "$server_cluster" -n spire-system get configmap cell-records -o json 2>/dev/null)" || return 1
   jq -e --arg key "$cell.dsse.json" '.data[$key] != null' <<<"$cm" >/dev/null || return 1
   want="$(jq -r '[.data | keys[] | select(endswith(".dsse.json"))] | length' <<<"$cm")"
-  jq -R -s -e --argjson want "$want" --argjson e "$want_epoch" --argjson c "$want_counter" '[split("\n")[] | fromjson? | select(.msg == "configured")] | last
-      | select(. != null and (.records // -1) >= $want and ((.spec_epoch // -1) > $e or ((.spec_epoch // -1) == $e and (.spec_counter // -1) >= $c)))' <<<"$logs" >/dev/null
+  if jq -R -s -e --argjson want "$want" --argjson e "$want_epoch" --argjson c "$want_counter" '[split("\n")[] | fromjson? | select(.msg == "configured")] | last
+      | select(. != null and (.records // -1) >= $want and ((.spec_epoch // -1) > $e or ((.spec_epoch // -1) == $e and (.spec_counter // -1) >= $c)))' <<<"$logs" >/dev/null; then
+    return 0
+  fi
+  unchanged_since_start "$cm" && jq -R -e --arg cell "$cell" 'fromjson? | select(.msg == "attested" and .cell == $cell)' <<<"$logs" >/dev/null
+}
+# unchanged_since_start <ConfigMap JSON> succeeds when the last write to the ConfigMap is older than the start of
+# the spire-server container.
+unchanged_since_start() {
+  local pod started
+  pod="$(ctx "$server_cluster" -n spire-system get pod spire-server-0 -o json 2>/dev/null)" || return 1
+  started="$(jq -r '[.status.containerStatuses[]? | select(.name == "spire-server") | .state.running.startedAt // empty][0] // empty' <<<"$pod")"
+  [[ -n "$started" ]] || return 1
+  jq -e --arg started "$started" '[.metadata.managedFields[]?.time // empty | fromdateiso8601] as $w
+      | ($w | length) > 0 and ($w | max) < ($started | fromdateiso8601)' <<<"$1" >/dev/null
 }
 stage_start=$SECONDS
 if ! poll_until "${ATTEST_RELOADED_WAIT:-150}" records_reloaded; then

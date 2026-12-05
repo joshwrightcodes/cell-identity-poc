@@ -22,6 +22,7 @@ case " $* " in
     if [[ -n "$n" ]]; then tail -n "$n" "$d/server.log"; else cat "$d/server.log"; fi ;;
   *" logs deploy/celld "*) cat "$d/celld.log" ;;
   *" logs deploy/envd "*) cat "$d/envd.log" 2>/dev/null || true ;;
+  *" get pod spire-server-0 "*) [[ -f "$d/server-pod.json" ]] || exit 1; cat "$d/server-pod.json" ;;
   *" get configmap peer-root "*) [[ -f "$d/no-peer-root" ]] || echo configmap/peer-root ;;
   *" get pods -l app.kubernetes.io/name=celld "*) cat "$d/pods.json" ;;
   *" delete pod "*) echo "delete $*" >>"$d/deleted" ;;
@@ -39,6 +40,18 @@ if [[ "$1 $2 $3 $4" == "run gw -- status" ]]; then cat "$STUB_DIR/gw-status.json
 [[ -f "$STUB_DIR/status.json" ]] || exit 1
 cat "$STUB_DIR/status.json"
 `
+
+// unchangedRecord returns the stub files of a ConfigMap at the wanted revision, last written at writeTime, and a
+// server container that started at 2026-12-04T14:36:00Z with the given log.
+func unchangedRecord(t *testing.T, writeTime, log string) map[string]string {
+	t.Helper()
+	return map[string]string{
+		"cell-records.json": `{"metadata":{"annotations":{"poc.internal/spec-epoch":"1","poc.internal/spec-counter":"7"},"managedFields":[{"manager":"envd","time":"` + writeTime +
+			`"}]},"data":{"spec-envelope.json":"{}","dev-cell-1.dsse.json":"{}","dev-cell-2.dsse.json":"{}"}}`,
+		"server-pod.json": `{"status":{"containerStatuses":[{"name":"spire-server","state":{"running":{"startedAt":"2026-12-04T14:36:00Z"}}}]}}`,
+		"server.log":      log,
+	}
+}
 
 // TestAttestWaitStages runs attest-wait.sh with fake mise and kubectl. A healthy state passes the four stages. Each
 // failing stage prints its name, the reason and the next command, and exits 1. When mgmt -- status does not answer,
@@ -146,6 +159,12 @@ func TestAttestWaitStages(t *testing.T) {
 		{name: "the status kids are from before a rebuild", change: map[string]string{"facts.json": `{"nodeIP":"10.9.0.1","jwks":{"keys":[{"kid":"new"}]}}`}, code: 1,
 			want: []string{"stage bound failed"}},
 		{name: "the ConfigMap holds no record of the cell", change: map[string]string{"cell-records.json": `{"metadata":{"annotations":{"poc.internal/spec-epoch":"1","poc.internal/spec-counter":"7"}},"data":{"spec-envelope.json":"{}","dev-cell-2.dsse.json":"{}"},"x":1}`, "server.log": `{"msg":"configured","records":1}` + "\n"}, code: 1,
+			want: []string{"stage reloaded failed"}},
+		{name: "an unchanged record that the plugin serves, with the log rotated away", change: unchangedRecord(t, "2026-12-04T10:00:00Z", strings.Repeat(`{"msg":"attested","cell":"dev-cell-1"}`+"\n", 3)),
+			want: []string{"stage reloaded took"}, deny: []string{"error:"}},
+		{name: "a ConfigMap write after the start of the server and no reload line", change: unchangedRecord(t, "2026-12-04T15:00:00Z", `{"msg":"attested","cell":"dev-cell-1"}`+"\n"), code: 1,
+			want: []string{"stage reloaded failed", "revision 1/7"}},
+		{name: "an unchanged record with no attestation of the cell", change: unchangedRecord(t, "2026-12-04T10:00:00Z", `{"msg":"attested","cell":"dev-cell-2"}`+"\n"), code: 1,
 			want: []string{"stage reloaded failed"}},
 		{name: "not reloaded", change: map[string]string{"server.log": `{"msg":"records reloaded","cells":["dev-cell-2"]}` + "\n"}, code: 1,
 			want: []string{"stage reloaded failed", "kubelet syncs the ConfigMap volume", "verify row 1", "CELL=dev-cp mise run cell:restart"}},
