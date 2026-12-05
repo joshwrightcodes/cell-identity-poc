@@ -75,6 +75,21 @@ if [[ "$milestone" == m11 ]]; then
     [[ -n "${!_var:-}" ]] || die "$_var is empty in harness/versions.env, and the M11 tests need it: a Go timeout skips every cleanup of a test that restores mgmtd or rotates the root. Set it, then run the gate again"
   done
 fi
+if [[ "$milestone" == m11 ]]; then
+  # A -run that names a gated test while its flag is unset would skip the test and still pass.
+  m11_run=""
+  m11_args=("$@")
+  for ((_i = 1; _i < ${#m11_args[@]}; _i++)); do
+    case "${m11_args[_i]}" in
+      -run | --run) m11_run="${m11_args[_i + 1]:-}" ;;
+      -run=* | --run=*) m11_run="${m11_args[_i]#*=}" ;;
+    esac
+  done
+  for _gated in "GATE_M11_ROOT TestM11RootRotationIsland" "GATE_M11_MGMTKEY TestM11PlannedKeyRotation" "GATE_M11_MGMTKEY TestM11QuorumKeyRemoval"; do
+    _flag="${_gated%% *}" _name="${_gated##* }"
+    [[ "$m11_run" != *"$_name"* || "${!_flag:-}" == 1 ]] || die "-run names $_name, and that test runs only with $_flag=1, so the gate would run no test. Set $_flag=1, or leave the test out of -run"
+  done
+fi
 if [[ "$milestone" == m8 || "$milestone" == m9 || "$milestone" == m10 || "$milestone" == m11 || "$milestone" == m15 ]]; then
   require_approver
 fi
@@ -407,6 +422,9 @@ if [[ "$milestone" == m11 ]]; then
   m11_skips=()
   [[ "${GATE_M11_ROOT:-}" == 1 ]] || m11_skips+=(TestM11RootRotationIsland)
   [[ "${GATE_M11_MGMTKEY:-}" == 1 ]] || m11_skips+=(TestM11PlannedKeyRotation TestM11QuorumKeyRemoval)
+  # The tests of the flags that are set add their worst case to the timeout: 150 minutes for the root rotation, 200 for the two rotations of the mgmtd key.
+  [[ "${GATE_M11_ROOT:-}" != 1 ]] || test_timeout=$((test_timeout + 150))
+  [[ "${GATE_M11_MGMTKEY:-}" != 1 ]] || test_timeout=$((test_timeout + 200))
   if ((${#m11_skips[@]} > 0)); then
     m11_pattern="$(IFS='|'; printf '%s' "${m11_skips[*]}")"
     set -- -skip "^($m11_pattern)\$" "$@"

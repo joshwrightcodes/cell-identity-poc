@@ -15,10 +15,14 @@
 #      removes the marker. When the retire step exits with status 4 (a cell in an island has not acknowledged the retire set), the script starts nothing new:
 #      it keeps the marker, reports the cells and ends with status 1, and a later run (after the cells reconnect) only waits for the acknowledgements. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
 #      removes the marker and logs it. Any other content stops the repair;
-#   5b. when build/gate/m11-mgmtkey exists (a test writes it before it rotates the signing key of mgmtd) the script reads mise run mgmt -- status and keysets get.
-#      With a staged key, or a pending mgmt-keys set that no second key backs, it runs mise run mgmt -- rotate-signing-key --yes (plus --emergency for mode=emergency), which goes on
-#      from the step that stopped. With mode=planned, no staged key and a held mgmt-keys set of two keys (the commit went through), it runs the steps retire and planes of
-#      rotate-signing-key. With nothing in flight it only removes the marker. The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
+#   5b. when build/gate/m11-mgmtkey exists (a test writes it before it rotates the signing key of mgmtd) the script reads mise run mgmt -- status and keysets get, and
+#      resumes only a rotation whose stage matches the mode. With mode=planned and a staged key, or mode=emergency and a staged key or a pending quorum set, it runs
+#      mise run mgmt -- rotate-signing-key --yes (plus --emergency), which goes on from the step that stopped. With mode=planned, no staged key and a held mgmt-keys set of
+#      two keys (the commit went through), it runs hostsvc:serve -- sync, then the steps planes and retire of rotate-signing-key, in the order of that script. A planned
+#      marker with a pending set and no staged key, or an emergency marker with a planned stage, is an owner action: the script names the command, keeps the marker and ends
+#      with status 1. In every other case, and after each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
+#      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. It removes the marker only when all three equal the key.
+#      The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
 #      build/gate/m11-held has a line "<cell> <key-sha256>" that names the cell and the jwksSHA256 of the hold (a test writes the line before it makes the
 #      hold), and removes that line. A line with no matching hold is pruned and logged. Any other hold stays, and the repair fails with the owner command mise run approve -- keys --cell <cell>. The hold of
@@ -26,8 +30,9 @@
 #      The script runs gate-m2-repair.sh when it reports a trace or mgmtd holds keys of dev-cell-1;
 #   7. deletes each namespace m11-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   8. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
-# Recovery seeds: the script reads none and holds none. Step 1 (cell:link of management), step 3 (mgmt:resume) and step 5 (pki:rotate-root) call scripts that may read a recovery seed in a pipe
-# when the quorum signs a change, with the signers of POC_RECOVERY_SIGNERS. Step 4 reads no seed. Step 6 reads the seed of an approver in a pipe of
+# Recovery seeds: the script reads none and holds none. Step 1 (cell:link of management), step 3 (mgmt:resume), step 5 (pki:rotate-root) and step 5b (rotate-signing-key with mode=emergency) call scripts that
+# may read a recovery seed in a pipe when the quorum signs a change, with the signers of POC_RECOVERY_SIGNERS. Step 5b with mode=planned reads the seeds of the two approvers of POC_ROTATE_APPROVERS in the pipes
+# of keysets -- approve, and the sync and planes steps read no seed. Step 4 reads no seed. Step 6 reads the seed of an approver in a pipe of
 # approve.sh. The script reads no root CA key. It touches no object without the label and none with another prefix. It is safe to run again.
 #
 # Usage: gate-m11-repair.sh [--check]
@@ -200,7 +205,7 @@ wait_until() {
 }
 
 left=()
-held_left="" forced_left="" root_left=""
+held_left="" forced_left="" root_left="" mgmtkey_left=""
 
 # Step 1: an image build with an overlay, and the roll after it.
 if has_overlay && [[ ! -e "$roll_marker" ]]; then
@@ -287,6 +292,15 @@ if [[ -e "$root_marker" ]]; then
 fi
 
 # Step 5b: a rotation of the signing key of mgmtd.
+# planes_hold_key succeeds when the published key and the pinned keys of envd and of the gateway equal the key that mgmtd signs with.
+planes_hold_key() {
+  local live published envd_key gw_key
+  live="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || die "mise run mgmt -- pubkey failed"
+  published="$(kubectl --context kind-management -n mgmt-system get configmap mgmt-signing-pub -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || published=""
+  envd_key="$(kubectl --context kind-dev-cp -n envd-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || envd_key=""
+  gw_key="$(kubectl --context kind-dev-cp -n gateway-system get configmap mgmt-spec-key -o 'jsonpath={.data.spec\.pub}' 2>/dev/null)" || gw_key=""
+  [[ "$published" == "$live" && "$envd_key" == "$live" && "$gw_key" == "$live" ]]
+}
 if [[ -e "$mgmtkey_marker" ]]; then
   mode="$(cat "$mgmtkey_marker")" || die "could not read build/gate/m11-mgmtkey"
   args=()
@@ -299,18 +313,53 @@ if [[ -e "$mgmtkey_marker" ]]; then
   key_status="$(mise run mgmt -- status)" || die "mise run mgmt -- status failed"
   staged_key="$(jq -r '.stagedKey // ""' <<<"$key_status")" || die "mise run mgmt -- status printed no status"
   pending_set="$(jq -r 'if (.pending["mgmt-keys"] // null) != null then "yes" else "" end' <<<"$key_view")" || die "mise run mgmt -- keysets get printed no key sets"
+  quorum_only="$(jq -r 'if .quorumOnly["mgmt-keys"] == true then "yes" else "" end' <<<"$key_view")" || die "mise run mgmt -- keysets get printed no key sets"
   held_keys="$(jq -r '(.classes["mgmt-keys"].envelope.payload // empty) | @base64d | fromjson | .keys | length' <<<"$key_view")" || die "mise run mgmt -- keysets get printed no mgmt-keys set"
-  if [[ -n "$staged_key" || ( -n "$pending_set" && "${held_keys:-0}" -le 1 ) ]]; then
-    log "the marker build/gate/m11-mgmtkey exists and a rotation of the signing key is in flight, so it goes on ($mode)"
-    mise run mgmt -- rotate-signing-key --yes ${args[@]+"${args[@]}"} || die "mise run mgmt -- rotate-signing-key failed"
-  elif [[ "$mode" == mode=planned && "${held_keys:-0}" -gt 1 ]]; then
-    log "the marker build/gate/m11-mgmtkey exists and the commit went through, so the retire and planes steps run"
-    mise run mgmt -- rotate-signing-key --yes --step retire || die "mise run mgmt -- rotate-signing-key --step retire failed"
-    mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
+  held_keys="${held_keys:-0}"
+  action=none
+  if [[ "$mode" == mode=planned ]]; then
+    if [[ -n "$staged_key" ]]; then
+      action=run
+    elif [[ -n "$pending_set" && "$held_keys" -le 1 ]]; then
+      action=owner
+      owner_cmd="mise run mgmt -- keysets get, then mise run mgmt -- rotate-signing-key --yes (it starts a new planned rotation)"
+    elif [[ "$held_keys" -gt 1 ]]; then
+      action=retire
+    fi
   else
-    log "the marker build/gate/m11-mgmtkey exists, but no rotation of the signing key is in flight, so the script only removes the marker"
+    if [[ -n "$pending_set" && -z "$quorum_only" ]]; then
+      action=owner
+      owner_cmd="mise run mgmt -- keysets get, then mise run mgmt -- rotate-signing-key --yes (to finish the planned stage), or mise run mgmt -- rotate-signing-key --emergency (to discard it)"
+    elif [[ -n "$staged_key" || -n "$pending_set" ]]; then
+      action=run
+    fi
   fi
-  rm -f "$mgmtkey_marker"
+  case "$action" in
+    owner)
+      mgmtkey_left=1
+      left+=("the marker build/gate/m11-mgmtkey ($mode) does not match the stage of mgmtd. The owner decides with: $owner_cmd")
+      ;;
+    run)
+      log "the marker build/gate/m11-mgmtkey exists and a rotation of the signing key is in flight, so it goes on ($mode)"
+      mise run mgmt -- rotate-signing-key --yes ${args[@]+"${args[@]}"} || die "mise run mgmt -- rotate-signing-key failed"
+      ;;
+    retire)
+      log "the marker build/gate/m11-mgmtkey exists and the commit went through, so sync, planes and retire run in this order"
+      mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
+      mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
+      mise run mgmt -- rotate-signing-key --yes --step retire || die "mise run mgmt -- rotate-signing-key --step retire failed"
+      ;;
+    none) log "the marker build/gate/m11-mgmtkey exists, but no rotation of the signing key is in flight" ;;
+  esac
+  if [[ -z "$mgmtkey_left" ]]; then
+    if ! planes_hold_key; then
+      log "the planes do not hold the key that mgmtd signs with, so sync and planes run"
+      mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
+      mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
+      planes_hold_key || die "the planes still do not hold the key that mgmtd signs with"
+    fi
+    rm -f "$mgmtkey_marker"
+  fi
 fi
 
 # Step 6: held cluster keys, then the API server of dev-cell-1.
@@ -371,6 +420,7 @@ if ((${#left[@]} > 0)); then
   [[ -z "$held_left" ]] || what+=("held cluster keys")
   [[ -z "$forced_left" ]] || what+=("forced key set classes")
   [[ -z "$root_left" ]] || what+=("a retire that waits for the acknowledgement of a cell")
+  [[ -z "$mgmtkey_left" ]] || what+=("a rotation of the mgmtd key that needs the owner")
   joined=""
   for i in "${!what[@]}"; do
     if ((i == 0)); then joined="${what[i]}"; elif ((i == ${#what[@]} - 1)); then joined="$joined and ${what[i]}"; else joined="$joined, ${what[i]}"; fi

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/cmdrun"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -82,10 +83,14 @@ func m11MgmtKeyClean(t *testing.T) {
 func m11RunRotation(t *testing.T, within time.Duration, args ...string) m11KeyResult {
 	t.Helper()
 	start := time.Now()
-	out, err := m8Command(t, within, "", append([]string{"run", "mgmt", "--", "rotate-signing-key"}, args...)...)
+	res0, err := cmdrun.Run(within, "../..", nil, "mise", append([]string{"run", "mgmt", "--", "rotate-signing-key"}, args...)...)
+	if err == nil && res0.Code != 0 {
+		err = fmt.Errorf("exit status %d", res0.Code)
+	}
+	out := res0.Stdout
 	t.Logf("rotate-signing-key %s took %s (error: %v)", strings.Join(args, " "), time.Since(start).Round(time.Second), err)
 	if err != nil {
-		t.Fatalf("%v\n%s", err, out)
+		t.Fatalf("%v\nstdout: %s\nstderr (the remaining commands):\n%s", err, res0.Stdout, res0.Stderr)
 	}
 	var res m11KeyResult
 	if err := json.Unmarshal([]byte(m10LastJSON(out)), &res); err != nil || !res.Rotated || res.NewSHA == "" || res.NewSHA == res.OldSHA {
@@ -350,6 +355,7 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closer.add(id)
 	if err := m9Enqueue(islandCell, envelope); err != nil {
 		t.Fatal(err)
 	}
