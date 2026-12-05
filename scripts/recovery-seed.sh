@@ -1,4 +1,4 @@
-# The seed pipes of the recovery scripts. Source this file from scripts/recovery-key.sh, after scripts/lib.sh, and run from the
+# The seed pipes of the recovery scripts. Source this file from scripts/recovery-key.sh, scripts/keysets.sh, scripts/epoch.sh and scripts/approvers.sh, after scripts/lib.sh, and run from the
 # repository root. The read command POC_SECRET_READ_CMD pipes the seed straight into keysetctl, so no file, shell variable, argument
 # or log line holds it. Each call reads one seed, and a seed never shares a process with another seed. The caller sets pipefail, so a
 # failed read fails the pipe. This file holds every read of a recovery seed. scripts/recovery-key.sh also writes the seed in its
@@ -31,4 +31,14 @@ recovery_seed_sign() {
   [[ "$has_expect" == true ]] || { echo "error: recovery_seed_sign needs --expect, so no secret is read" >&2; return 1; }
   recovery_key_name_valid "$name" || { echo "error: the remote key name is not valid, so no secret is read" >&2; return 1; }
   bash -c "$POC_SECRET_READ_CMD" _ "$name" | mise run keysetctl -- sign "$@"
+}
+
+# recovery_seed_genesis <remote key name> <genesis arguments...> prints the output of keysetctl genesis, which reads the seed on
+# standard input. One process reads one seed and gives the proof of possession and the signatures over the genesis sets that the
+# caller built. The pipe names the verb genesis, so the seed signs no payload that the caller did not build.
+recovery_seed_genesis() {
+  local name="$1"
+  shift
+  recovery_key_name_valid "$name" || { echo "error: the remote key name is not valid, so no secret is read" >&2; return 1; }
+  bash -c "$POC_SECRET_READ_CMD" _ "$name" | mise run keysetctl -- genesis "$@"
 }

@@ -6,9 +6,11 @@
 //	keysetctl show --envelope <file> [--held <file>]
 //	keysetctl sign --id <id> --envelope <file> [--expect <file>]
 //	keysetctl pop --id <id> --set <file>
+//	keysetctl genesis --id <id> --recovery <file> [--pop] [--sign <file> ...]
+//	keysetctl assemble --set <file> --sig <id>=<standard base64> ...
 //	keysetctl build --class <c> --from <file> (--add <key> | --remove <id> | --replace <id>=<key>)
 //	keysetctl build --class <c> --env <env> --genesis --add <key> [--add <key> ...]
-//	keysetctl epoch build --env <env> --epoch <n>
+//	keysetctl epoch build --env <env> --epoch <n> [--issued-at <RFC 3339>]
 //	keysetctl epoch show --envelope <file>
 //
 // keygen makes a new recovery key. It writes the public key to the public file, one standard base64 line, and refuses a file that
@@ -27,6 +29,12 @@
 // pop reads one seed line and prints a single-signature envelope of the genesis set in the set file, signed under --id. It refuses a
 // seed whose public key is not the key of --id in the set. The set file is the output of build --genesis for the recovery class.
 //
+// genesis reads one seed line and, for the recovery key --id of the recovery genesis set in --recovery, prints one JSON line:
+// pop, the single-signature envelope that proves possession (with --pop), and sigs, the signature of that key over the payload of
+// each --sign genesis set of another class. It refuses a seed whose public key is not the key of --id in the recovery set, so the
+// seed reaches one process once and signs only sets that the caller built. assemble prints the key set envelope of a set file with
+// the given signatures, in the order given.
+//
 // build prints the next key set as one line of JSON, unsigned, in the form that mgmtd ctl keysets propose reads. With --from, it
 // takes the envelope of the held set, gives the next counter of the same epoch and the digest of the held payload, and applies one
 // change. A key is the standard base64 of a public key for the recovery and mgmt-keys classes, and the standard base64 of a DER
@@ -34,7 +42,8 @@
 // An env-roots set drops each held root that has expired, because a set that keeps one cannot be signed, and a held root that a
 // cell still needs is never past its end. With --genesis, build prints version 1.1 with the keys in the order given.
 //
-// epoch build prints the unsigned statement of an epoch as one line of JSON. epoch show decodes a statement envelope and prints the
+// epoch build prints the unsigned statement of an epoch as one line of JSON. With --issued-at it uses that time, cut to whole
+// seconds, so a caller can rebuild the bytes of a statement that mgmtd proposed and sign it only when they equal that build. epoch show decodes a statement envelope and prints the
 // env, the epoch, the time and each signature with its role.
 //
 // The seed moves only through standard input and standard output, so a caller pipes it from or into the secret manager. A second
@@ -73,8 +82,9 @@ import (
 const SeedPrefix = keyseed.RecoveryPrefix
 
 const usage = "usage: keysetctl keygen --public-file <path> | pub | show --envelope <file> [--held <file>] | sign --id <id> --envelope <file> [--expect <file>] | " +
-	"pop --id <id> --set <file> | build --class <c> --from <file> (--add <key> | --remove <id> | --replace <id>=<key>) | " +
-	"build --class <c> --env <env> --genesis --add <key>... | epoch build --env <env> --epoch <n> | epoch show --envelope <file>"
+	"pop --id <id> --set <file> | genesis --id <id> --recovery <file> [--pop] [--sign <file>...] | assemble --set <file> --sig <id>=<base64>... | " +
+	"build --class <c> --from <file> (--add <key> | --remove <id> | --replace <id>=<key>) | " +
+	"build --class <c> --env <env> --genesis --add <key>... | epoch build --env <env> --epoch <n> [--issued-at <time>] | epoch show --envelope <file>"
 
 // maxFile is the largest file that a command reads.
 const maxFile = 128 << 10
@@ -119,8 +129,10 @@ var commands = map[string]command{
 	"show":        {single: []string{"envelope", "held"}},
 	"sign":        {single: []string{"id", "envelope", "expect"}},
 	"pop":         {single: []string{"id", "set"}},
+	"genesis":     {single: []string{"id", "recovery"}, many: []string{"sign"}, bools: []string{"pop"}},
+	"assemble":    {single: []string{"set"}, many: []string{"sig"}},
 	"build":       {single: []string{"class", "from", "env"}, many: []string{"add", "remove", "replace"}, bools: []string{"genesis"}},
-	"epoch build": {single: []string{"env", "epoch"}},
+	"epoch build": {single: []string{"env", "epoch", "issued-at"}},
 	"epoch show":  {single: []string{"envelope"}},
 }
 
@@ -172,11 +184,15 @@ func dispatch(args []string, stdin io.Reader, out, stderr io.Writer) error {
 		return sign(stdin, out, stderr, one("id"), one("envelope"), one("expect"))
 	case "pop":
 		return pop(stdin, out, one("id"), one("set"))
+	case "genesis":
+		return genesis(stdin, out, one("id"), one("recovery"), *switches["pop"], *many["sign"])
+	case "assemble":
+		return assemble(out, one("set"), *many["sig"])
 	case "build":
 		return build(out, buildArgs{class: one("class"), from: one("from"), env: one("env"), add: *many["add"], remove: *many["remove"],
 			replace: *many["replace"], genesis: *switches["genesis"]})
 	case "epoch build":
-		return epochBuild(out, one("env"), one("epoch"))
+		return epochBuild(out, one("env"), one("epoch"), one("issued-at"))
 	default:
 		return epochShow(out, one("envelope"))
 	}
@@ -396,8 +412,18 @@ func decodeSignable(data []byte) (signable, error) {
 			return signable{}, err
 		}
 		return signable{keyset.EpochPayloadType, body, sigs}, nil
+	case approve.DirectoryPayloadType:
+		_, sigs, err := approve.ParseDirectory(data)
+		if err != nil {
+			return signable{}, fmt.Errorf("the directory is refused: %s", approve.RefusalDetail(err))
+		}
+		body, _, err := record.Signatures(data, approve.DirectoryPayloadType)
+		if err != nil {
+			return signable{}, errors.New("the directory cannot be decoded")
+		}
+		return signable{approve.DirectoryPayloadType, body, sigs}, nil
 	}
-	return signable{}, errors.New("the payload type of the envelope is not a key set or an epoch statement")
+	return signable{}, errors.New("the payload type of the envelope is not a key set, an epoch statement or an approver directory")
 }
 
 func decodeStatement(data []byte) (keyset.Statement, []byte, []record.Signature, error) {
@@ -660,7 +686,7 @@ func expired(k keyset.Key) bool {
 	return err == nil && !time.Now().Before(cert.NotAfter)
 }
 
-func epochBuild(out io.Writer, env, epoch string) error {
+func epochBuild(out io.Writer, env, epoch, issuedAt string) error {
 	if !envRE.MatchString(env) {
 		return errors.New("epoch build needs --env, a DNS label")
 	}
@@ -668,7 +694,13 @@ func epochBuild(out io.Writer, env, epoch string) error {
 	if err != nil || n == 0 {
 		return errors.New("epoch build needs --epoch, a whole number above 0")
 	}
-	b, err := json.Marshal(keyset.Statement{Env: env, Epoch: n, IssuedAt: time.Now().UTC().Truncate(time.Second)})
+	at := time.Now()
+	if issuedAt != "" {
+		if at, err = time.Parse(time.RFC3339, issuedAt); err != nil {
+			return errors.New("--issued-at is an RFC 3339 time")
+		}
+	}
+	b, err := json.Marshal(keyset.Statement{Env: env, Epoch: n, IssuedAt: at.UTC().Truncate(time.Second)})
 	if err != nil {
 		return errors.New("the statement cannot be encoded")
 	}
@@ -689,5 +721,123 @@ func epochShow(out io.Writer, envelopePath string) error {
 	fmt.Fprintf(&b, "kind: epoch statement\nenv: %s\nepoch: %d\nissuedAt: %s\n", st.Env, st.Epoch, st.IssuedAt.UTC().Format(time.RFC3339))
 	writeSigs(&b, sigs)
 	_, err = io.WriteString(out, b.String())
+	return err
+}
+
+// readSet reads a key set file as build prints it and returns the set with the payload bytes that a signer signs.
+func readSet(flagName, path string) (keyset.Set, []byte, error) {
+	data, err := readFile(flagName, path)
+	if err != nil {
+		return keyset.Set{}, nil, err
+	}
+	var s keyset.Set
+	if err := record.DecodeStrict(bytes.TrimSuffix(data, []byte("\n")), &s); err != nil {
+		return keyset.Set{}, nil, fmt.Errorf("--%s: the file is not a key set", flagName)
+	}
+	body, err := canonical(s)
+	if err != nil {
+		return keyset.Set{}, nil, err
+	}
+	return s, body, nil
+}
+
+// genesis proves the possession of the recovery key id, and signs each genesis set of another class, with one seed.
+func genesis(stdin io.Reader, out io.Writer, id, recoveryPath string, proof bool, signPaths list) error {
+	if !recoveryIDRE.MatchString(id) {
+		return errors.New("genesis needs --id recovery-1 to recovery-5")
+	}
+	rs, rbody, err := readSet("recovery", recoveryPath)
+	if err != nil {
+		return err
+	}
+	if rs.Class != keyset.ClassRecovery || rs.Version != (keyset.Version{Epoch: 1, Counter: 1}) || rs.PreviousSHA256 != "" {
+		return errors.New("--recovery: a genesis of the recovery class is needed")
+	}
+	i := slices.IndexFunc(rs.Keys, func(k keyset.Key) bool { return k.ID == id })
+	if i < 0 {
+		return errors.New("--recovery: the set holds no key with that ID")
+	}
+	type target struct {
+		class string
+		body  []byte
+	}
+	var targets []target
+	for _, p := range signPaths {
+		s, body, err := readSet("sign", p)
+		if err != nil {
+			return err
+		}
+		if s.Class == keyset.ClassRecovery || s.Env != rs.Env || s.Version != (keyset.Version{Epoch: 1, Counter: 1}) || s.PreviousSHA256 != "" ||
+			slices.ContainsFunc(targets, func(t target) bool { return t.class == s.Class }) {
+			return errors.New("--sign: a genesis set of the mgmt-keys or env-roots class of the same env is needed, once for each class")
+		}
+		targets = append(targets, target{s.Class, body})
+	}
+	if !proof && len(targets) == 0 {
+		return errors.New("genesis needs --pop or --sign")
+	}
+	key, err := readSeed(stdin)
+	if err != nil {
+		return err
+	}
+	defer clear(key)
+	if base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)) != rs.Keys[i].Data {
+		return errors.New("the seed does not belong to that key of the set")
+	}
+	type sigLine struct {
+		Class string `json:"class"`
+		Sig   string `json:"sig"`
+	}
+	res := struct {
+		Pop  json.RawMessage `json:"pop,omitempty"`
+		Sigs []sigLine       `json:"sigs"`
+	}{Sigs: []sigLine{}}
+	if proof {
+		if res.Pop, err = record.SignEnvelopeAs(keyset.PayloadType, id, rbody, key); err != nil {
+			return errors.New("the payload cannot be signed")
+		}
+	}
+	for _, t := range targets {
+		env, err := record.SignEnvelopeAs(keyset.PayloadType, id, t.body, key)
+		if err != nil {
+			return errors.New("the payload cannot be signed")
+		}
+		_, sigs, err := record.Signatures(env, keyset.PayloadType)
+		if err != nil || len(sigs) != 1 {
+			return errors.New("the payload cannot be signed")
+		}
+		res.Sigs = append(res.Sigs, sigLine{t.class, base64.StdEncoding.EncodeToString(sigs[0].Sig)})
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return errors.New("the result cannot be encoded")
+	}
+	_, err = out.Write(append(b, '\n'))
+	return err
+}
+
+// assemble prints the key set envelope of a set file with the given signatures. It verifies nothing: mgmtd checks the signers.
+func assemble(out io.Writer, setPath string, sigs list) error {
+	_, body, err := readSet("set", setPath)
+	if err != nil {
+		return err
+	}
+	if len(sigs) == 0 || len(sigs) > record.MaxSignatures {
+		return fmt.Errorf("assemble needs one to %d --sig", record.MaxSignatures)
+	}
+	var all []record.Signature
+	for _, v := range sigs {
+		id, b64, ok := strings.Cut(v, "=")
+		raw, err := base64.StdEncoding.Strict().DecodeString(b64)
+		if !ok || id == "" || err != nil || len(raw) != ed25519.SignatureSize {
+			return errors.New("--sig is <id>=<standard base64 of a 64-byte signature>")
+		}
+		all = append(all, record.Signature{KeyID: id, Sig: raw})
+	}
+	env, err := record.Assemble(keyset.PayloadType, body, all)
+	if err != nil {
+		return errors.New("the envelope cannot be assembled")
+	}
+	_, err = out.Write(append(env, '\n'))
 	return err
 }

@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
@@ -401,4 +403,117 @@ func TestApproversRestoreFromCache(t *testing.T) {
 			t.Error("mgmtd holds a directory after a refused restore")
 		}
 	})
+}
+
+// quorumRig adds the five recovery keys of build/recovery/keys.env and the held recovery set to an approver rig, and returns the keys.
+func (r *apRig) quorumRig() []rcKey {
+	r.t.Helper()
+	set := keyset.Set{Class: keyset.ClassRecovery, Env: fakeEnv, Version: keyset.Version{Epoch: 1, Counter: 1}}
+	var keys []rcKey
+	var b strings.Builder
+	for i := 1; i <= 5; i++ {
+		_, k := apGen(r.t)
+		rk := rcKey{index: i, key: k, name: fmt.Sprintf("poc-recovery/recovery-%d/%s", i, recoveryOldTime)}
+		keys = append(keys, rk)
+		if err := os.WriteFile(filepath.Join(r.stub, "secrets", strings.ReplaceAll(rk.name, "/", "_")), []byte(rcSeedLine(k)), 0o600); err != nil {
+			r.t.Fatal(err)
+		}
+		set.Keys = append(set.Keys, keyset.Key{ID: rk.id(), Kind: keyset.KindEd25519, Data: rk.pub()})
+		fmt.Fprintf(&b, "RECOVERY_%d_NAME=%s\nRECOVERY_%d_SHA256=%s\nRECOVERY_%d_PUB=%s\n", i, rk.name, i, rk.sha(), i, rk.pub())
+	}
+	if err := os.MkdirAll(filepath.Join(r.build, "recovery"), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.build, "recovery", "keys.env"), []byte(b.String()), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+	env, err := keyset.Sign(set, "recovery-1", keys[0].key)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.writeMgmt("recovery.env", env)
+	return keys
+}
+
+// TestApproversRemoveByTwo: a removal needs two approvers and no signature of mgmtd. With the key of mgmtd outside the held mgmt-keys set,
+// two approvers still adopt the removal, and a change that adds an approver stays pending. The removed approver never signs.
+func TestApproversRemoveByTwo(t *testing.T) {
+	t.Parallel()
+	r := newApRig(t)
+	r.install()
+	out, errOut, code := r.runS("approvers.sh", []string{"POC_APPROVER=approver-a", "STUB_MGMT_KEY_OUTSIDE=1"}, "propose", "--remove", "approver-b")
+	if code != 0 {
+		t.Fatalf("remove: exit %d\n%s\n%s", code, out, errOut)
+	}
+	h := r.held()
+	if len(h.Directory.Approvers) != 2 || h.Directory.Approvers[0].ID != "approver-a" || h.Directory.Approvers[1].ID != "approver-c" {
+		t.Fatalf("mgmtd holds %+v, want approver-a and approver-c", h.Directory.Approvers)
+	}
+	_, sigs, err := approve.ParseDirectory(r.heldEnvelope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, s := range sigs {
+		ids = append(ids, s.KeyID)
+	}
+	slices.Sort(ids)
+	if !slices.Contains(ids, "approver-a") || !slices.Contains(ids, "approver-c") || slices.Contains(ids, "approver-b") {
+		t.Errorf("the adopted directory is signed by %v, want approver-a and approver-c", ids)
+	}
+	if reads := r.callsOf("secret-read"); !slices.Equal(reads, []string{"secret-read " + r.keys[0].name, "secret-read " + r.keys[2].name}) {
+		t.Errorf("reads %v, want the seeds of approver-a and approver-c only", reads)
+	}
+	if firstCall(r.calls(), "--force") >= 0 {
+		t.Error("the removal used --force")
+	}
+	if !strings.Contains(out, `"signedBy":["approver-a","approver-c"]`) {
+		t.Errorf("remove printed %q", out)
+	}
+
+	// A change that does more than remove needs the signature of mgmtd, so two approvers leave it pending.
+	r2 := newApRig(t)
+	r2.install()
+	out, _, code = r2.runS("approvers.sh", []string{"POC_APPROVER=approver-a", "STUB_MGMT_KEY_OUTSIDE=1"}, "propose", "--add", "approver-d:app:"+apPubB64(t))
+	if code == 0 || !strings.Contains(out, "still pending") {
+		t.Fatalf("add with the key of mgmtd outside: exit %d, output %q, want the directory to stay pending", code, out)
+	}
+}
+
+// TestApproversQuorumSigns: with --quorum three recovery keys sign, each in its own pipe over the payload that approverctl built, and no
+// approver signs. mgmtd adopts the change at the third signature with no signature of mgmtd. A list of two signers refuses before a read.
+func TestApproversQuorumSigns(t *testing.T) {
+	t.Parallel()
+	r := newApRig(t)
+	r.install()
+	keys := r.quorumRig()
+	out, errOut, code := r.runS("approvers.sh", []string{"STUB_MGMT_KEY_OUTSIDE=1"}, "propose", "--remove", "approver-b", "--quorum")
+	if code != 0 {
+		t.Fatalf("quorum remove: exit %d\n%s\n%s", code, out, errOut)
+	}
+	if h := r.held(); len(h.Directory.Approvers) != 2 {
+		t.Fatalf("mgmtd holds %+v, want two approvers", h.Directory.Approvers)
+	}
+	if reads := r.callsOf("secret-read"); !slices.Equal(reads, []string{"secret-read " + keys[0].name, "secret-read " + keys[1].name, "secret-read " + keys[2].name}) {
+		t.Errorf("reads %v, want the three recovery seeds only", reads)
+	}
+	for _, id := range []string{"recovery-1", "recovery-2", "recovery-3"} {
+		if firstCall(r.calls(), "mgmt approvers approve --id "+id) < 0 {
+			t.Errorf("no approval of %s", id)
+		}
+	}
+	if got := r.callsOf("mise run keysetctl -- sign "); len(got) != 3 || !strings.Contains(got[0], "--expect") {
+		t.Errorf("keysetctl sign calls %v, want three with --expect", got)
+	}
+	if !strings.Contains(out, `"signedBy":["recovery-1","recovery-2","recovery-3"]`) {
+		t.Errorf("quorum remove printed %q", out)
+	}
+
+	r2 := newApRig(t)
+	r2.install()
+	r2.quorumRig()
+	out, _, code = r2.runS("approvers.sh", nil, "propose", "--remove", "approver-b", "--quorum", "--signers", "1,2")
+	if code != 1 || len(r2.callsOf("secret-read")) != 0 || firstCall(r2.calls(), "approvers propose") >= 0 {
+		t.Fatalf("two signers: exit %d, output %q, reads %v", code, out, r2.callsOf("secret-read"))
+	}
 }

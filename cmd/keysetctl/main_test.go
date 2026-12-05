@@ -546,3 +546,111 @@ func TestKeysetctlSignExpect(t *testing.T) {
 		t.Fatalf("sign without --expect: exit %d, stdout %s, stderr %s", code, out, errOut)
 	}
 }
+
+// TestKeysetctlGenesisOneSeedPerKey: one seed gives the proof of possession and the signatures over the genesis sets of the other
+// classes, and the signatures join into envelopes that keyset.Genesis and keyset.GenesisSigned accept.
+func TestKeysetctlGenesisOneSeedPerKey(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ks := recoveryKeys(t)
+	recovery := write(t, dir, "recovery.json", []byte(genesisSet(t, ks)))
+	mgmt := write(t, dir, "mgmt-keys.json", []byte(mustRun(t, "", "build", "--class", "mgmt-keys", "--env", testEnv, "--genesis", "--add", pubText(gen(t)))))
+	var proofs [][]byte
+	sigArgs := []string{"assemble", "--set", mgmt}
+	for i, k := range ks {
+		id := "recovery-" + string(rune('1'+i))
+		args := []string{"genesis", "--id", id, "--recovery", recovery, "--pop"}
+		if i < 3 {
+			args = append(args, "--sign", mgmt)
+		}
+		var res struct {
+			Pop  json.RawMessage `json:"pop"`
+			Sigs []struct{ Class, Sig string }
+		}
+		if err := json.Unmarshal([]byte(mustRun(t, seedLine(k), args...)), &res); err != nil {
+			t.Fatal(err)
+		}
+		proofs = append(proofs, res.Pop)
+		if i < 3 {
+			if len(res.Sigs) != 1 || res.Sigs[0].Class != "mgmt-keys" {
+				t.Fatalf("%s signed %+v, want the mgmt-keys set", id, res.Sigs)
+			}
+			sigArgs = append(sigArgs, "--sig", id+"="+res.Sigs[0].Sig)
+		} else if len(res.Sigs) != 0 {
+			t.Fatalf("%s signed %+v with no --sign", id, res.Sigs)
+		}
+	}
+	rh, err := keyset.Genesis(proofs[0], testEnv, proofs)
+	if err != nil {
+		t.Fatalf("keyset.Genesis refused the proofs: %v", err)
+	}
+	mgmtEnv := []byte(mustRun(t, "", sigArgs...))
+	if _, err := keyset.GenesisSigned(mgmtEnv, testEnv, keyset.Trust{Recovery: &rh}); err != nil {
+		t.Fatalf("keyset.GenesisSigned refused the assembled set: %v", err)
+	}
+
+	t.Run("a seed of another key signs nothing", func(t *testing.T) {
+		t.Parallel()
+		out, _, code := runErr(t, seedLine(gen(t)), "genesis", "--id", "recovery-1", "--recovery", recovery, "--pop", "--sign", mgmt)
+		if code != 1 || strings.Contains(out, `"sigs"`) {
+			t.Fatalf("exit %d, %s", code, out)
+		}
+		errorLine(t, out)
+	})
+	t.Run("the sets must be genesis sets of another class", func(t *testing.T) {
+		t.Parallel()
+		next := write(t, dir, "next.json", []byte(mustRun(t, "", "build", "--class", "recovery", "--from", heldRecovery(t, dir, ks), "--replace", "recovery-2="+pubText(gen(t)))))
+		for _, args := range [][]string{{"--sign", recovery}, {"--sign", next}, {"--sign", mgmt, "--sign", mgmt}, {}} {
+			out, _, code := runErr(t, seedLine(ks[0]), append([]string{"genesis", "--id", "recovery-1", "--recovery", recovery}, args...)...)
+			if code != 1 {
+				t.Errorf("%v: exit %d, %s", args, code, out)
+			}
+		}
+	})
+}
+
+// TestKeysetctlSignsDirectoryAndRebuiltStatement: sign takes an approver directory under a recovery ID, and epoch build with
+// --issued-at rebuilds the bytes of a statement that another party proposed.
+func TestKeysetctlSignsDirectoryAndRebuiltStatement(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ks := recoveryKeys(t)
+	mgmtKey := gen(t)
+	a, b := gen(t), gen(t)
+	d := approve.Directory{Env: testEnv, Version: approve.Version{Epoch: 1, Counter: 1}, Approvers: []approve.Approver{
+		{ID: "approver-a", Roles: []string{"platform"}, PublicKey: a.Public().(ed25519.PublicKey)},
+		{ID: "approver-b", Roles: []string{"app"}, PublicKey: b.Public().(ed25519.PublicKey)}}}
+	env, err := approve.SignDirectory(d, approve.KeyIDMgmt, mgmtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := record.Signatures(env, approve.DirectoryPayloadType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envPath := write(t, dir, "dir.env", env)
+	want := write(t, dir, "want.json", body)
+	out := mustRun(t, seedLine(ks[0]), "sign", "--id", "recovery-1", "--envelope", envPath, "--expect", want)
+	var sig struct{ KeyID, Sig string }
+	if err := json.Unmarshal([]byte(out), &sig); err != nil || sig.KeyID != "recovery-1" {
+		t.Fatalf("sign: %s", out)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(sig.Sig)
+	if !record.VerifySignature(approve.DirectoryPayloadType, body, record.Signature{KeyID: "recovery-1", Sig: raw}, ks[0].Public().(ed25519.PublicKey)) {
+		t.Fatal("the signature does not verify over the directory payload")
+	}
+	other := write(t, dir, "other.json", []byte(`{"env":"dev"}`))
+	if o, _, code := runErr(t, seedLine(ks[0]), "sign", "--id", "recovery-1", "--envelope", envPath, "--expect", other); code != 1 || strings.Contains(o, `"sig"`) {
+		t.Fatalf("sign over another payload: exit %d, %s", code, o)
+	}
+
+	at := "2026-12-02T10:11:12Z"
+	built := mustRun(t, "", "epoch", "build", "--env", testEnv, "--epoch", "3", "--issued-at", at+"")
+	var st keyset.Statement
+	if err := json.Unmarshal([]byte(built), &st); err != nil || st.Epoch != 3 || st.IssuedAt.Format(time.RFC3339) != at {
+		t.Fatalf("epoch build --issued-at: %s", built)
+	}
+	if o, code := run(t, "", "epoch", "build", "--env", testEnv, "--epoch", "3", "--issued-at", "yesterday"); code != 1 {
+		t.Fatalf("a bad --issued-at: exit %d, %s", code, o)
+	}
+}

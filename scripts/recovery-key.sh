@@ -283,7 +283,7 @@ cmd_rotate() {
   [[ "$(held_pub "$index")" == "$NEW_PUB" ]] || step "mgmtd does not hold the new key of the index $index after the signatures" "A pending recovery set stays in mgmtd. Look at: mise run keysets -- show"
   mkdir -p "$BUILD_ROOT/keysets" && printf '%s\n' "$(printf '%s' "$VIEW" | jq -c '.classes.recovery.envelope')" >"$BUILD_ROOT/keysets/recovery.json.new" \
     && mv "$BUILD_ROOT/keysets/recovery.json.new" "$BUILD_ROOT/keysets/recovery.json" \
-    || fail "mgmtd holds the new key of the index $index, but build/keysets/recovery.json could not be written. Write it with: mise run keysets -- show"
+    || fail "mgmtd holds the new key of the index $index, but build/keysets/recovery.json could not be written. Write it with: mise run keysets -- show --write"
   rm -rf "$work"
   env_put "$index" "$new_name" "$new_sha" "$NEW_PUB" \
     || fail "mgmtd holds the new key of the index $index, but build/recovery/keys.env could not be written. Write it by hand from the remote key $new_name"

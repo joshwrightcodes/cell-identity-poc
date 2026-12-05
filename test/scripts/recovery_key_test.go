@@ -723,7 +723,7 @@ func TestRecoveryKeyRotateUsesThreeOthers(t *testing.T) {
 // keysetctl, no line holds a seed in a variable, a here-string, a heredoc or a temporary file, and a run under xtrace leaks no seed.
 func TestRecoveryScriptsKeepSeedsInPipes(t *testing.T) {
 	t.Parallel()
-	readLine := regexp.MustCompile(`^\s*bash -c "\$POC_SECRET_READ_CMD" _ "\$name" \| mise run keysetctl -- (pub|sign "\$@")$`)
+	readLine := regexp.MustCompile(`^\s*bash -c "\$POC_SECRET_READ_CMD" _ "\$name" \| mise run keysetctl -- (pub|sign "\$@"|genesis "\$@")$`)
 	buildLine := regexp.MustCompile(`^\s*mise run keysetctl -- build --class recovery --from "\$work/held.env" --replace "recovery-\$index=\$NEW_PUB" >"\$work/change.json" \|\| step "keysetctl build failed"$`)
 	keygenLine := regexp.MustCompile(`^\s*if ! mise run keysetctl -- keygen --public-file "\$pub_file" \| bash -c "\$POC_SECRET_WRITE_CMD" _ "\$name" >/dev/null; then$`)
 	settingsLine := regexp.MustCompile(`^\s*(load_local_settings|need_settings) |^\s*for name in`)

@@ -452,3 +452,105 @@ func apPubB64(t *testing.T) string {
 	pub, _ := apGen(t)
 	return base64.StdEncoding.EncodeToString(pub)
 }
+
+// keysHeldRig writes the hold of cluster keys that mgmtd lists for dev-cell-1, and returns the statement bytes.
+func (r *apRig) keysHeld() []byte {
+	r.t.Helper()
+	kc := approve.KeyChange{Env: fakeEnv, Cell: "dev-cell-1", Record: approve.KeyChangeRecord{Epoch: 1, Counter: 4}, JWKSSHA256: strings.Repeat("ab", 32),
+		Added: []string{"kid-one", "kid-two", "kid-three"}, HeldAt: "2026-12-02T10:00:00Z"}
+	stmt, err := kc.Marshal()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	list, _ := json.Marshal([]map[string]any{{"cell": "dev-cell-1", "statement": json.RawMessage(stmt)}})
+	r.writeMgmt("keys-held.json", list)
+	return stmt
+}
+
+// TestApproveKeysShowsBeforeSign: keys prints the held keys of the cell before it reads a seed, fetches the hold again after the answer,
+// signs only the statement that it showed, and posts the signature. mgmtd checks the signature against the statement and the role. A hold
+// that changes between the show and the signature is refused with no seed read, and no terminal and no --yes signs nothing.
+func TestApproveKeysShowsBeforeSign(t *testing.T) {
+	t.Parallel()
+	t.Run("show, then read, then sign, then post", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		r.keysHeld()
+		out, errOut, code := r.runS("approve.sh", nil, "keys", "--cell", "dev-cell-1", "--as", "approver-a", "--yes")
+		if code != 0 {
+			t.Fatalf("keys: exit %d\n%s\n%s", code, out, errOut)
+		}
+		for _, want := range []string{"cell:      dev-cell-1", "kid-one, kid-two, kid-three", "held at:   2026-12-02T10:00:00Z", "sha256:" + strings.Repeat("ab", 32)} {
+			if !strings.Contains(errOut, want) {
+				t.Errorf("the show lacks %q:\n%s", want, errOut)
+			}
+		}
+		calls := r.calls()
+		held, read := firstCall(calls, "mgmt keys held"), firstCall(calls, "secret-read poc/approver/approver-a/")
+		sign, post := firstCall(calls, "mise run approverctl -- keychange sign --id approver-a"), firstCall(calls, "mgmt keys approve --cell dev-cell-1 --id approver-a")
+		if held < 0 || read <= held || sign <= held || post <= read || post <= sign {
+			t.Fatalf("calls in the wrong order (held %d, read %d, sign %d, post %d):\n%s", held, read, sign, post, strings.Join(calls, "\n"))
+		}
+		if got := len(r.callsOf("mgmt keys held")); got != 2 {
+			t.Errorf("%d reads of keys held, want 2: the show and the check before the signature", got)
+		}
+		if b, err := os.ReadFile(filepath.Join(r.stub, "mgmt", "keys-approved")); err != nil || !strings.Contains(string(b), "dev-cell-1 approver-a") {
+			t.Errorf("mgmtd kept no approval (the signature did not verify over the statement): %v", err)
+		}
+		if !strings.Contains(out, "keys_updated") {
+			t.Errorf("keys printed %q, want the answer of mgmtd", out)
+		}
+	})
+	t.Run("a hold that changes after the show is refused", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		r.keysHeld()
+		out, _, code := r.runS("approve.sh", []string{"STUB_HELD_SWAP=1"}, "keys", "--cell", "dev-cell-1", "--as", "approver-a", "--yes")
+		if code != 1 || !strings.Contains(out, "changed after they were shown") {
+			t.Fatalf("exit %d, output %q, want a refusal", code, out)
+		}
+		for _, bad := range []string{"secret-read", "approverctl -- keychange", "mgmt keys approve"} {
+			if firstCall(r.calls(), bad) >= 0 {
+				t.Errorf("%s ran for a hold that changed:\n%s", bad, strings.Join(r.calls(), "\n"))
+			}
+		}
+	})
+	t.Run("no terminal and no --yes signs nothing", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		r.keysHeld()
+		out, errOut, code := r.runS("approve.sh", nil, "keys", "--cell", "dev-cell-1", "--as", "approver-a")
+		if code != 1 || !strings.Contains(out, "--yes") || !strings.Contains(errOut, "kid-one") {
+			t.Fatalf("exit %d, output %q, want the show and a refusal that names --yes", code, out)
+		}
+		if firstCall(r.calls(), "secret-read") >= 0 {
+			t.Error("a seed was read without a yes")
+		}
+	})
+	t.Run("an approver without the role platform gets no release", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		r.keysHeld()
+		out, _, code := r.runS("approve.sh", nil, "keys", "--cell", "dev-cell-1", "--as", "approver-c", "--yes")
+		if code != 1 || !strings.Contains(out, "refused the approval") {
+			t.Fatalf("exit %d, output %q, want the refusal of mgmtd", code, out)
+		}
+		if _, err := os.Stat(filepath.Join(r.stub, "mgmt", "keys-approved")); err == nil {
+			t.Error("mgmtd kept an approval of a non-platform approver")
+		}
+	})
+	t.Run("print-only posts nothing", func(t *testing.T) {
+		t.Parallel()
+		r := newApRig(t)
+		r.install()
+		r.keysHeld()
+		out, _, code := r.runS("approve.sh", nil, "keys", "--cell", "dev-cell-1", "--as", "approver-a", "--yes", "--print-only")
+		if code != 0 || !strings.Contains(out, `"keyid":"approver-a"`) || firstCall(r.calls(), "mgmt keys approve") >= 0 {
+			t.Fatalf("exit %d, output %q, calls:\n%s", code, out, strings.Join(r.calls(), "\n"))
+		}
+	})
+}

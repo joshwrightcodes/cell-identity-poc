@@ -400,8 +400,20 @@ description = "Rotate the key of one approver, with --id <id> [--emergency]: a n
 run = "scripts/approver-key.sh rotate"
 
 [tasks.keysetctl]
-description = "Run keysetctl, the key set and recovery key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, show --envelope <file> [--held <file>], sign --id <id> --envelope <file>, pop --id <id> --set <file>, build --class <c> --from <file> --add|--remove|--replace, build --genesis, epoch build|show. The seed moves only through standard input and standard output. See cmd/keysetctl"
+description = "Run keysetctl, the key set and recovery key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, show --envelope <file> [--held <file>], sign --id <id> --envelope <file> [--expect <file>], pop --id <id> --set <file>, genesis --id <id> --recovery <file> [--pop] [--sign <file>], assemble --set <file> --sig <id>=<base64>, build --class <c> --from <file> --add|--remove|--replace, build --genesis, epoch build [--issued-at <time>]|show. The seed moves only through standard input and standard output. See cmd/keysetctl"
 run = "go run ./cmd/keysetctl"
+
+[tasks.keysets]
+description = "Make, read, restore and serve the key sets of mgmtd, with the arguments after --: init (the genesis of recovery, mgmt-keys and env-roots, with the recovery seeds in pipes), show [--write], restore (from build/keysets, else from a live cell, link by link), mgmt-key (put the key of mgmtd into the mgmt-keys set with the recovery quorum) or serve --class <c> --envelope <file>. See scripts/keysets.sh"
+run = "scripts/keysets.sh"
+
+[tasks.epoch]
+description = "Read and raise the epoch of the environment, with the arguments after --: show or bump [--signers a,b,c] (three recovery signers, each in its own pipe, each over the statement that keysetctl built). See scripts/epoch.sh"
+run = "scripts/epoch.sh"
+
+[tasks."mgmt:resume"]
+description = "Bring mgmtd back after a restore of its state: epoch bump, keysets restore, approvers restore, the key of mgmtd into the mgmt-keys set when it is outside, then wait until mgmt status shows behind:false. Arguments after --: --signers a,b,c, --wait <seconds>. See scripts/mgmt-resume.sh"
+run = "scripts/mgmt-resume.sh"
 
 [tasks."recovery:create-key"]
 description = "Write a new recovery key to the secret manager through POC_SECRET_WRITE_CMD, read it back, then write build/recovery/keys.env. Arguments after --: --index <1 to 5>. See scripts/recovery-key.sh"
@@ -420,11 +432,11 @@ description = "Rotate one recovery key, with --index <1 to 5>: a new seed, a rec
 run = "scripts/recovery-key.sh rotate"
 
 [tasks.approve]
-description = "Show and approve the signed set that mgmtd holds for a cell, with the arguments after --: show --target <cell>, sign --target <cell> [--as <id>] [--yes] [--print-only] (asks on a terminal unless --yes, refuses the author, posts the signature) or pending [--target <cell>]. See scripts/approve.sh"
+description = "Show and approve the signed set that mgmtd holds for a cell, with the arguments after --: show --target <cell>, sign --target <cell> [--as <id>] [--yes] [--print-only] (asks on a terminal unless --yes, refuses the author, posts the signature), pending [--target <cell>] or keys --cell <cell> [--as <id>] [--yes] [--print-only] (shows the held cluster keys and signs the key-change statement). See scripts/approve.sh"
 run = "scripts/approve.sh"
 
 [tasks.approvers]
-description = "Make, read and restore the approver directory of mgmtd, with the arguments after --: init (the genesis from build/approvers/keys.env), show, propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> (signed by POC_APPROVER and one other approver) or restore (from build/approvers/directory.json, else from a live cell). See scripts/approvers.sh"
+description = "Make, read and restore the approver directory of mgmtd, with the arguments after --: init (the genesis from build/approvers/keys.env), show, propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> [--quorum [--signers a,b,c]] (signed by POC_APPROVER and one other approver, or by three recovery keys with --quorum) or restore (from build/approvers/directory.json, else from a live cell). See scripts/approvers.sh"
 run = "scripts/approvers.sh"
 
 [tasks.revoke]
