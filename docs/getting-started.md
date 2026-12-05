@@ -134,7 +134,7 @@ Run `mise run approvers -- restore` when that file is absent and a live cell hol
 ### The recovery keys
 
 Five recovery keys protect the key sets of the PoC.
-Three of the five keys sign a root change, an emergency removal of a key and a raise of the epoch.
+Three of the five keys sign a root change. They also sign an emergency removal of a key and a raise of the epoch.
 [Key sets and recovery](../README.md#key-sets-and-recovery) describes the rules.
 Set `POC_RECOVERY_ITEM` and `POC_RECOVERY_SIGNERS` in `.envrc.local` first.
 
@@ -148,7 +148,7 @@ mise run recovery:create-key -- --index 4
 mise run recovery:create-key -- --index 5
 ```
 
-Each seed goes to the secret manager through `POC_SECRET_WRITE_CMD`, and no file holds it.
+Each seed goes to the secret manager through `POC_SECRET_WRITE_CMD`.
 `build/recovery/keys.env` holds the public keys.
 Then make the key sets of `mgmtd`:
 

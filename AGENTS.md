@@ -10,19 +10,19 @@
 
 ## Commands
 
-Each gate that leaves state has a `gate:mN:repair` task, and `--check` only reports. Build the images first with `mise run images`.
+Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:repair -- --check` only reports. Build the images first with `mise run images`.
 
 | Task | Command |
 | --- | --- |
 | Start or stop the Colima VM | `mise run vm:up`, `mise run vm:down` |
 | Repair NetworkPolicies after the node addresses move (README "Restart of the VM") | `mise run harness:readdress` |
-| Create the clusters, build the images, set up the components and create both cells (README "Provisioning") | `mise run harness:up` |
-| Report health as one JSON object for each cluster, run `cell:verify` everywhere, or print pod logs (README "Operator status and logs") | `mise run harness:status`, `mise run harness:verify`, `mise run harness:logs all app.kubernetes.io/name=otel-uplink` |
+| Create the clusters, build the images, install the components and create both cells (README "Provisioning") | `mise run harness:up` |
+| Report health, verify every cluster or print pod logs (README "Operator status and logs") | `mise run harness:status`, `mise run harness:verify`, `mise run harness:logs all app.kubernetes.io/name=otel-uplink` |
 | Build the images into `build/images.env`, or delete all five clusters | `mise run images`, `mise run harness:down` |
-| Set up, check or delete one cell (`CELL` defaults to `dev-cell-1`) | `CELL=management mise run cell:up`, `mise run cell:verify`, `mise run cell:down` |
+| Create, check or delete one cell (`CELL` defaults to `dev-cell-1`) | `CELL=management mise run cell:up`, `mise run cell:verify`, `mise run cell:down` |
 | Restart `celld`, the SPIRE server or the sidecars (README "Collectors and uplinks") | `CELL=dev-cp mise run cell:restart`, `CELL=dev-cell-1 mise run cell:restart-mesh` |
 | Run the link phase of `management` (README "Central Argo CD view") | `mise run cell:link` |
-| Open the UIs: Argo CD view on 8090, Kiali on 20001, Grafana on 3300 and its password, Argo CD on 8080 | `mise run view:ui`, `mise run mesh:ui`, `mise run obs:ui`, `mise run obs:password`, `mise run cell:ui` |
+| Open a UI: Argo CD view, Kiali, Grafana or Argo CD | `mise run view:ui`, `mise run mesh:ui`, `mise run obs:ui`, `mise run obs:password`, `mise run cell:ui` |
 | Show the tunnels, rotate the view keys or the Grafana password, or remove what `cell:ui` wrote | `mise run mesh:status`, `mise run view:rotate-keys`, `mise run obs:rotate-password`, `mise run cell:ui:clean` |
 | Write the dashboards from `internal/dashboards`, or list files that differ (README "Dashboards and alert rules") | `mise run obs:dashboards`, `mise run obs:dashboards:check` |
 | Report each hop of the telemetry path of one cluster | `mise run obs:uplink-status dev-cell-1` |
@@ -33,10 +33,10 @@ Each gate that leaves state has a `gate:mN:repair` task, and `--check` only repo
 | Connect the External Secrets Operator to the secret manager (README "Keys") | `mise run secrets:connect` |
 | Replace the intermediate CA (owner only, because it reads the root CA key), or the CA of `management` (README "Keys") | `CELL=dev-cp mise run pki:rotate-intermediate`, `mise run mgmt:rotate-ca` |
 | Run the Go tests, or check the Go code | `mise run test -- ./internal/topology/...`, `mise run lint` |
-| Run one gate, M1 to M11 or M15 (README "Gate of M<n>"; M10 and M11 need `POC_APPROVER`; `GATE_M8_LONG=1` and the `GATE_M11_*` flags add long tests) | `mise run gate:m1`, `mise run gate:m11` |
+| Run one gate (README "Gate of M<n>"). M10 and M11 need `POC_APPROVER`. `GATE_M8_LONG=1` and the `GATE_M11_*` flags add long tests | `mise run gate:m1`, `mise run gate:m11` |
 | Run the gates as tiers: `fast` (M1 to M8, M10, M15), `slow` (M9, then M11) or `all` | `mise run poc:gate -- fast` |
 | Run the manual drills of M4 and M5 and the provision run of M6, each alone after its gate | `mise run gate:m4:rotate`, `mise run gate:m5:soak`, `mise run gate:m5:drill`, `mise run gate:m6:provision` |
-| Run the host service on this Mac (README "Host service and mgmtd"): `start`, `stop`, `restart`, `status`, `pin`, `sync`, `steps`, `log`, `cancel` | `mise run hostsvc:serve -- status` |
+| Run the host service on this Mac (README "Host service and mgmtd") | `mise run hostsvc:serve -- status` |
 | Ask for a cell, wait, withdraw, recreate, retry or cancel (README "Provisioning") | `mise run portal -- request --cell dev-cell-1 --wait` |
 | Run `mgmtd ctl`: `status`, `records`, `keys`, `restore`, `backup`, `backups`, `rotate-signing-key` or `reset-state` (README "Rotate the signing key of mgmtd") | `mise run mgmt -- status` |
 | Run `cellgw ctl`: `status`, `queue`, `outbox`, `enqueue`, `inject`, `backup`, `backups` (README "Cell gateway"), or start with an empty store | `mise run gw -- status`, `mise run gw:reset` |
