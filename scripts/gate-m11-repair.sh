@@ -15,7 +15,7 @@
 #      the owner command and ends with status 1;
 #   5. when build/gate/m11-root exists (a test writes it before it rotates the root) and a rotation is in flight (build/pki/root-next.env exists, or
 #      build/pki/root.env has SWITCHED_AT and no RETIRE_ACKED), runs CELL=dev-cp mise run pki:rotate-root, which goes on from the step that stopped, and
-#      removes the marker. After a retire that wrote RETIRE_ACKED, it renders each harness component of each live cell with HARNESS_ONLY=<component> mise run cell:up, through render_cells: it skips a cell that is still an island, keeps the marker and reports the commands. When the retire step exits with status 4 (a cell in an island has not acknowledged the retire set), the script starts nothing new:
+#      removes the marker. When the retire step exits with status 4 (a cell in an island has not acknowledged the retire set), the script starts nothing new:
 #      it keeps the marker, reports the cells and ends with status 1, and a later run (after the cells reconnect) only waits for the acknowledgements. The marker holds exactly mode=planned or mode=emergency (the second adds --emergency). With no rotation in flight the script
 #      removes the marker and logs it. Any other content stops the repair;
 #   5b. when build/gate/m11-mgmtkey exists (a test writes it before it rotates the signing key of mgmtd) the script reads mise run mgmt -- status and keysets get, and
@@ -23,7 +23,7 @@
 #      mise run mgmt -- rotate-signing-key --yes (plus --emergency), which goes on from the step that stopped. With mode=planned, no staged key and a held mgmt-keys set of
 #      two keys (the commit went through), it runs hostsvc:serve -- sync, then the steps planes and retire of rotate-signing-key, in the order of that script. A planned
 #      marker with a pending set and no staged key, or an emergency marker with a planned stage, is an owner action: the script names the command, keeps the marker and ends
-#      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync and the step planes, which renders the cells. In every case, after each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
+#      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync. After each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
 #      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. It removes the marker only when all three equal the key.
 #      The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
@@ -312,14 +312,6 @@ if [[ -e "$root_marker" ]]; then
       left+=("the retire step of the root rotation waits for ${waiting_cells:-a cell} to acknowledge the retire set. Run the repair again when the cells are connected, or: mise run pki:rotate-root -- --step retire")
     elif ((rc != 0)); then
       die "mise run pki:rotate-root failed"
-    elif grep -q '^RETIRE_ACKED=.' "$root_env" 2>/dev/null; then
-      render_cells || die "$RENDER_ERROR"
-      if ((${#ISLAND_RENDERS[@]} > 0)); then
-        root_left=1
-        for cmd in "${ISLAND_RENDERS[@]}"; do
-          left+=("a cell is still in an island after the retire, so it holds the old roots. Run, when it is connected: $cmd")
-        done
-      fi
     fi
   else
     log "the marker build/gate/m11-root exists, but no root rotation is in flight, so the script only removes the marker"
@@ -379,7 +371,6 @@ if [[ -e "$mgmtkey_marker" ]]; then
     none)
       log "the marker build/gate/m11-mgmtkey exists, but no rotation of the signing key is in flight"
       mise run hostsvc:serve -- sync || die "mise run hostsvc:serve -- sync failed"
-      mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
       ;;
   esac
   if [[ -z "$mgmtkey_left" ]]; then

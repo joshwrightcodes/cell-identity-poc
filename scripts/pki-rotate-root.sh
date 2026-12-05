@@ -10,10 +10,7 @@
 #           them. The script reads nothing back from <POC_ROOT_CA_ITEM>. build/pki/root-next.env then names the new root. Next, the
 #           quorum signs an env-roots set with both roots, and <cluster>/spire-server/root-cert takes both certificates. secrets:connect
 #           syncs the Secret, the SPIRE server restarts, and the script checks that the bundle of the server holds the new root. Last, the
-#           renders of dev-cp, of the management copies and of the harness components of each live cell run, and the script waits until each cell
-#           acknowledges the set. A render of a cell runs one component at a time (HARNESS_ONLY=<component> mise run cell:up) and skips a cell in an
-#           island, which still holds no stream at the gateway after ISLAND_WAIT seconds (default 60, polled every ISLAND_POLL seconds, default 3). The script fails, and renders no cell, when every live cell is an island and not every cell was one before the render of dev-cp. The script prints the render commands of such a cell on standard error. When the island list
-#           is not readable, the step fails with the commands of every live cell.
+#           renders of dev-cp and of the management copies run, and the script waits until each cell acknowledges the set.
 #   switch  Check that the held env-roots set holds the new root and, unless --emergency, that each cell acknowledged it. Check that the
 #           staged certificate chains to the new root. Both checks come before the marker and any write. Copy the staged key and then the staged
 #           certificate into intermediate-key and intermediate-cert, with one read and one write for each field. secrets:connect syncs
@@ -31,7 +28,7 @@
 #           redoes the renders and the wait. The step writes RETIRE_SET (the version of the set) to root.env after the renders. When
 #           the wait for acknowledgements times out, mgmtd holds the retire set and every cell that did not acknowledge has no stream at
 #           the gateway, the step exits with status 4, writes no RETIRE_ACKED and prints one JSON line with the cells, the version and
-#           the resume command and the render commands of the cells in an island (renders). Those cells are cut off, and they keep the old root until they reconnect. The same command later only
+#           the resume command. Those cells are cut off, and they keep the old root until they reconnect. The same command later only
 #           waits for the acknowledgements, with no new signature or render, and then writes
 #           RETIRE_ACKED. When mgmtd lacks the retire set or holds the old root, the rerun redoes the step from the proposal. A cell
 #           with a stream that did not acknowledge, and any other failure, exit with status 1. The step runs no upstreamauthority command. The SPIRE server keeps the old root in its
@@ -221,12 +218,10 @@ restart_server() {
   RESTART_SCOPE=server "$ROOT/scripts/restart.sh" || fail "the restart of the SPIRE server failed. Run: CELL=$CELL_NAME mise run cell:restart"
 }
 
-# renders gives the new roots to the dev-cp renders, the management copies and the harness of each cell.
+# renders gives the new roots to the dev-cp renders and to the management copies.
 renders() {
-  note_islands_before
   CELL=dev-cp mise run cell:up >&2 || fail "CELL=dev-cp mise run cell:up failed. Run it, then run the step again"
   CELL=management LINK_ISLANDS_OK=1 mise run cell:link >&2 || fail "CELL=management mise run cell:link failed. Run it, then run the step again"
-  render_cells || fail "$RENDER_ERROR"
 }
 
 # await_acks <epoch.counter> waits for the cells to acknowledge the env-roots set, unless the run is an emergency.
@@ -251,7 +246,7 @@ held_at_least() {
 # the set and each cell that did not acknowledge has no stream at the gateway. It then prints one JSON line with the cells, the version and
 # the resume command. Every other timeout fails with status 1.
 retire_wait() {
-  local unacked names gw connected cell cmd island_cmds
+  local unacked names gw connected
   if ((emergency)); then await_acks "$1"; return 0; fi
   WAIT_REASON=""
   if wait_acks env-roots "$1" "$ack_wait"; then
@@ -267,15 +262,9 @@ retire_wait() {
     || fail "the cells ($(printf '%s' "$unacked" | jq -r 'join(",")')) did not acknowledge the env-roots set $1, and the status of the gateway is not readable. Look at: mise run keysets -- show"
   [[ -z "$connected" ]] || fail "the connected cells ($connected) did not acknowledge the env-roots set $1. Look at: mise run keysets -- show"
   names="$(printf '%s' "$unacked" | jq -r 'join(",")')"
-  island_cmds=""
-  for cell in $(printf '%s' "$unacked" | jq -r '.[]'); do
-    cmd="$(render_commands "$cell")" || cmd="CELL=$cell HARNESS_ONLY=<component> mise run cell:up"
-    island_cmds+="$cmd"$'\n'
-    printf 'warning: the cell %s is an island, so it is not rendered. Run: %s\n' "$cell" "$cmd" >&2
-  done
   printf 'warning: the retire step waits for the cells that did not acknowledge the env-roots set %s: %s\n' "$1" "$names" >&2
-  jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg version "$1" --argjson unacked "$unacked" --arg renders "$island_cmds" \
-    '{time: $time, level: "WARN", msg: "pki-rotate-root waits for acknowledgements", step: "retire", version: $version, unacked: $unacked, renders: ($renders | split("\n") | map(select(length > 0))), resume: "mise run pki:rotate-root -- --step retire"}'
+  jq -nc --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg version "$1" --argjson unacked "$unacked" \
+    '{time: $time, level: "WARN", msg: "pki-rotate-root waits for acknowledgements", step: "retire", version: $version, unacked: $unacked, resume: "mise run pki:rotate-root -- --step retire"}'
   exit 4
 }
 
@@ -535,7 +524,6 @@ step_retire() {
     log "the retire set $waiting is held and rendered, so the step only waits for the acknowledgements"
     VERSIONS+=("retire=$waiting")
     retire_wait "$waiting"
-    render_cells || fail "$RENDER_ERROR"
     if ((emergency)); then printf 'RETIRE_ACKED=emergency-%s\n' "$waiting" >>"$root_env"; else printf 'RETIRE_ACKED=%s\n' "$waiting" >>"$root_env"; fi
     return 0
   fi

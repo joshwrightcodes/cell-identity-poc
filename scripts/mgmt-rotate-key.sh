@@ -31,10 +31,7 @@
 #               the new key before it asks for a signature.
 #   2. acks:    the script waits until each cell acknowledged that set (mise run keysets -- show). mgmtd refuses the commit before that.
 #   3. commit, publish, sync and planes as above. The commit makes mgmtd propose the retire set with the new key alone, signed by the
-#      new key. The planes step renders the new key into envd, the cell controller, the cell gateway and the link components. It then renders each
-#      harness component of each live cell that is not an island (CELL=<cell> HARNESS_ONLY=<component> mise run cell:up), because celld pins the
-#      key and the mgmt-keys set at render time. It prints the commands of a cell in an island, and fails with the commands of every live cell
-#      when the gateway status is not readable.
+#      new key. The planes step renders the new key into envd, the cell controller, the cell gateway and the link components.
 #   4. retire:  the two approvers sign the retire set, and the script waits until each cell acknowledged it. The old key then signs
 #               nothing that a cell accepts.
 # With --emergency and a held set, mgmtd stages a new key and proposes the quorum set that holds it alone. The script checks that
@@ -181,7 +178,7 @@ add() { names+=("$1"); cmds+=("$2"); funcs+=("$3"); }
 cell_up() { CELL="$1" mise run cell:up >&2; }
 cell_up_only() { CELL=dev-cp HARNESS_ONLY="$1" mise run cell:up >&2; }
 hostsvc_sync() { mise run hostsvc:serve -- sync >&2; }
-cell_link() { CELL=management mise run cell:link >&2; }
+cell_link() { CELL=management LINK_ISLANDS_OK=1 mise run cell:link >&2; }
 cell_verify() { CELL="$1" mise run cell:verify >&2; }
 rollout() { kubectl --context "kind-$1" -n cell-identity-system rollout status deployment/celld --timeout=300s >&2; }
 
@@ -202,13 +199,6 @@ add_planes() {
   add cell-controller-render "CELL=dev-cp HARNESS_ONLY=cell-controller mise run cell:up" "cell_up_only cell-controller"
   add cell:up-dev-cp "CELL=dev-cp mise run cell:up" "cell_up dev-cp"
   add cell:link-management "CELL=management mise run cell:link" cell_link
-}
-# add_cell_renders renders each harness component of each live cell that is not an island, because celld pins the key of mgmtd and the mgmt-keys set at render time.
-add_cell_renders() {
-  add cells-render "mise run mgmt -- rotate-signing-key --step planes" cell_renders
-}
-cell_renders() {
-  render_cells || { STEP_REASON="$RENDER_ERROR"; return 1; }
 }
 # add_rollout waits until celld of each cluster has finished its rollout, so that cell:verify does not race the new pods.
 add_rollout() {
@@ -243,7 +233,6 @@ if ((set_mode)); then
       add publish "$(wait_cmd 'spec\.pub')" wait_new
       add hostsvc-sync-new "mise run hostsvc:serve -- sync" hostsvc_sync
       add_planes
-      add_cell_renders
       add_approvals retire
       ;;
     emergency)
@@ -252,7 +241,6 @@ if ((set_mode)); then
       add publish "$(wait_cmd 'spec\.pub')" wait_new
       add hostsvc-sync-new "mise run hostsvc:serve -- sync" hostsvc_sync
       add_planes
-      add_cell_renders
       ;;
     step)
       case "$one_step" in
@@ -267,7 +255,7 @@ if ((set_mode)); then
           add publish "$(wait_cmd 'spec\.pub')" wait_new
           add hostsvc-sync-new "mise run hostsvc:serve -- sync" hostsvc_sync
           ;;
-        planes) add_planes; add_cell_renders ;;
+        planes) add_planes ;;
         retire) add_approvals retire ;;
       esac
       ;;
@@ -519,7 +507,6 @@ if [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes || "$on
   new_fp="$old_fp"
 fi
 
-if [[ " ${names[*]} " == *" cells-render "* ]]; then note_islands_before; fi
 for i in "${!funcs[@]}"; do
   STEP_REASON=""
   # shellcheck disable=SC2086

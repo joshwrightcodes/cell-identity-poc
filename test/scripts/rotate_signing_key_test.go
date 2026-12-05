@@ -27,18 +27,9 @@ case "$task" in
   hostsvc:serve)
     echo "hostsvc $*" >>"$STUB_DIR/events"
     [[ "${1:-}" != stages ]] || true ;;
-  gw)
-    [[ -z "${STUB_GW_FAIL:-}" ]] || { echo '{"error":"gateway down"}'; exit 1; }
-    if [[ -e "$STUB_DIR/dev-cp-rendered" && -n "${STUB_GW_AFTER_RENDER:-}" ]]; then printf '%s\n' "$STUB_GW_AFTER_RENDER"; exit 0; fi
-    if [[ -e "$STUB_DIR/dev-cp-rendered" && -n "${STUB_GW_WARM:-}" ]]; then
-      n="$(cat "$STUB_DIR/gw-n" 2>/dev/null || echo 0)"; echo $((n + 1)) >"$STUB_DIR/gw-n"
-      if ((n < STUB_GW_WARM)); then echo '{"streams":{}}'; exit 0; fi
-      echo '{"streams":{"dev-cell-1":1,"dev-cell-2":1}}'; exit 0
-    fi
-    if [[ -n "${STUB_GW_STATUS:-}" ]]; then printf '%s\n' "$STUB_GW_STATUS"; else echo '{"streams":{"dev-cell-1":1}}'; fi ;;
   cell:up|cell:link|cell:verify)
-    [[ "${CELL:-} $task" != "dev-cp cell:up" || -n "${HARNESS_ONLY:-}" ]] || touch "$STUB_DIR/dev-cp-rendered"
-    echo "$task CELL=${CELL:-} HARNESS_ONLY=${HARNESS_ONLY:-}" >>"$STUB_DIR/events" ;;
+    echo "$task CELL=${CELL:-} HARNESS_ONLY=${HARNESS_ONLY:-}" >>"$STUB_DIR/events"
+    [[ "$task" != cell:link ]] || echo "${CELL:-} ${LINK_ISLANDS_OK:-unset}" >>"$STUB_DIR/link-islands" ;;
   *) echo "unexpected mise task: $task" >&2; exit 2 ;;
 esac
 `
@@ -60,7 +51,6 @@ func newRSRig(t *testing.T) *ksRig {
 			t.Fatal(err)
 		}
 	}
-	writeLiveStubs(t, r.bin)
 	r.holdGenesis(ksRoot(t))
 	return r
 }
@@ -76,7 +66,7 @@ func (r *ksRig) eventLines() []string {
 
 func (r *ksRig) runRotate(env []string, args ...string) (stdout, stderr string, code int) {
 	r.t.Helper()
-	return r.run("mgmt-rotate-key.sh", append([]string{"MGMT_ROTATE_KEY_WAIT=10", "ROTATE_POLL=0.05", "ISLAND_WAIT=1", "ISLAND_POLL=0.2"}, env...), args...)
+	return r.run("mgmt-rotate-key.sh", append([]string{"MGMT_ROTATE_KEY_WAIT=10", "ROTATE_POLL=0.05"}, env...), args...)
 }
 
 func mgmtKeyDatas(h keyset.Held) []string {
@@ -117,8 +107,8 @@ func TestRotateSigningKeyNoCellPass(t *testing.T) {
 		if strings.HasPrefix(e, "cell:verify") || strings.HasPrefix(e, "kubectl") {
 			t.Errorf("event %q: the run has no verify and no rollout wait", e)
 		}
-		if strings.HasPrefix(e, "cell:up CELL=dev-cell") && strings.HasSuffix(e, "HARNESS_ONLY=") {
-			t.Errorf("event %q: a plain cell pass ran", e)
+		if strings.HasPrefix(e, "cell:up CELL=dev-cell") {
+			t.Errorf("event %q: a cell pass ran", e)
 		}
 	}
 	for _, want := range []string{"cell:up CELL=dev-cp HARNESS_ONLY=envd", "cell:up CELL=dev-cp HARNESS_ONLY=cell-controller", "cell:up CELL=dev-cp HARNESS_ONLY=", "cell:link CELL=management HARNESS_ONLY="} {
@@ -134,75 +124,25 @@ func TestRotateSigningKeyNoCellPass(t *testing.T) {
 	}
 }
 
-func (r *ksRig) cellEvents(from int) []string {
-	var out []string
-	for _, e := range r.eventLines()[from:] {
-		if strings.HasPrefix(e, "cell:up CELL=dev-cell") {
-			out = append(out, strings.TrimPrefix(e, "cell:up CELL="))
-		}
-	}
-	return out
-}
-
-// TestRotateSigningKeyPlanesRenderCells: with a held set, the planes step renders each harness component of each live cell that is not
-// an island with HARNESS_ONLY, after dev-cp and the link of management, and runs no plain cell:up of a cell. A cell in an island is
-// skipped and its commands are printed. A gateway that does not answer fails the step with the commands.
-func TestRotateSigningKeyPlanesRenderCells(t *testing.T) {
+// TestRotateSigningKeyLinkAllowsIslands: the link phase of management runs with LINK_ISLANDS_OK=1, so a cell in an island does not stop it.
+func TestRotateSigningKeyLinkAllowsIslands(t *testing.T) {
 	t.Parallel()
-	run := func(t *testing.T, env []string) (*ksRig, string, int) {
-		r := newRSRig(t)
-		r.installApprovers()
-		r.putMgmt("cells", []byte("dev-cell-1 dev-cell-2\n"))
-		r.putMgmt("ack-delay", []byte("2"))
-		_, errOut, code := r.runRotate(env, "--yes", "--approvers", "approver-a,approver-b")
-		return r, errOut, code
+	r := newRSRig(t)
+	r.installApprovers()
+	r.putMgmt("cells", []byte("dev-cell-1 dev-cell-2\n"))
+	r.putMgmt("ack-delay", []byte("2"))
+	if out, errOut, code := r.runRotate(nil, "--yes", "--approvers", "approver-a,approver-b"); code != 0 {
+		t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
 	}
-	comps := []string{"cell-identity", "argocd-agent", "otel-uplink", "mesh-view"}
-	t.Run("every connected cell", func(t *testing.T) {
-		t.Parallel()
-		r, errOut, code := run(t, []string{`STUB_GW_STATUS={"streams":{"dev-cell-1":1,"dev-cell-2":1}}`})
-		if code != 0 {
-			t.Fatalf("exit %d, stderr %s", code, errOut)
+	b, err := os.ReadFile(filepath.Join(r.stub, "link-islands"))
+	if err != nil {
+		t.Fatalf("no management link ran: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line != "management 1" {
+			t.Errorf("link run %q, want %q", line, "management 1")
 		}
-		var want []string
-		for _, c := range []string{"dev-cell-1", "dev-cell-2"} {
-			for _, comp := range comps {
-				want = append(want, c+" HARNESS_ONLY="+comp)
-			}
-		}
-		if got := r.cellEvents(0); !slices.Equal(got, want) {
-			t.Errorf("cell renders %v, want %v", got, want)
-		}
-		ev := r.eventLines()
-		if slices.Index(ev, "cell:up CELL=dev-cell-1 HARNESS_ONLY=cell-identity") < slices.Index(ev, "cell:link CELL=management HARNESS_ONLY=") {
-			t.Errorf("the cells render before the link of management: %v", ev)
-		}
-	})
-	t.Run("an island is skipped and its commands are printed", func(t *testing.T) {
-		t.Parallel()
-		r, errOut, code := run(t, nil)
-		if code != 0 {
-			t.Fatalf("exit %d, stderr %s", code, errOut)
-		}
-		for _, e := range r.cellEvents(0) {
-			if strings.HasPrefix(e, "dev-cell-2 ") {
-				t.Errorf("the island was rendered: %q", e)
-			}
-		}
-		if !strings.Contains(errOut, "dev-cell-2 is an island") || !strings.Contains(errOut, "CELL=dev-cell-2 HARNESS_ONLY=cell-identity mise run cell:up && CELL=dev-cell-2 HARNESS_ONLY=argocd-agent mise run cell:up") {
-			t.Errorf("stderr %q lacks the island commands", errOut)
-		}
-		if len(r.cellEvents(0)) != len(comps) {
-			t.Errorf("cell renders %v, want the 4 components of dev-cell-1", r.cellEvents(0))
-		}
-	})
-	t.Run("an unreadable gateway fails the step", func(t *testing.T) {
-		t.Parallel()
-		r, errOut, code := run(t, []string{"STUB_GW_FAIL=1"})
-		if code == 0 || !strings.Contains(errOut, "CELL=dev-cell-1 HARNESS_ONLY=cell-identity mise run cell:up") || !strings.Contains(errOut, "mise run mgmt -- rotate-signing-key --step planes") || len(r.cellEvents(0)) != 0 {
-			t.Errorf("exit %d, stderr %q, renders %v; want a failure with the commands and no cell render", code, errOut, r.cellEvents(0))
-		}
-	})
+	}
 }
 
 // TestRotateSigningKeyEmergencyQuorum: with a held set, --emergency stages a key and has mgmtd propose the quorum set with that key
@@ -233,8 +173,8 @@ func TestRotateSigningKeyEmergencyQuorum(t *testing.T) {
 		t.Errorf("seed reads %v, want each of %v once", got, want)
 	}
 	for _, e := range r.eventLines() {
-		if strings.HasPrefix(e, "cell:verify") || (strings.HasPrefix(e, "cell:up CELL=dev-cell") && strings.HasSuffix(e, "HARNESS_ONLY=")) {
-			t.Errorf("event %q: the emergency run has no plain cell pass and no verify", e)
+		if strings.HasPrefix(e, "cell:verify") || strings.HasPrefix(e, "cell:up CELL=dev-cell") {
+			t.Errorf("event %q: the emergency run has no cell pass and no verify", e)
 		}
 	}
 	if _, err := os.Stat(r.mgmtPath("pending-mgmt-keys.env")); err == nil {
