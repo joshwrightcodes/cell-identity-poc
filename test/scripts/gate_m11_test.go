@@ -1145,7 +1145,7 @@ func TestGateM11RepairSteps(t *testing.T) {
 			t.Errorf("exit %d, stderr %s; want exit 1, the failure and the marker", code, errOut)
 		}
 	})
-	t.Run("a reset line with the live key means no reset took place", func(t *testing.T) {
+	t.Run("a reset line with the live key needs no undo", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM11Rig(t)
 		r.write("build/gate/m11-restore", "restore\nreset state.json.backup-20261205T101500.000Z KEY1\n")

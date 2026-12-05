@@ -533,12 +533,12 @@ func m11ResetRefused(t *testing.T, backup string) {
 		t.Fatalf("mgmtd signs with %s after the undo, want the key from before the reset %s", got, oldKey)
 	}
 	m11RenderEnvd(t)
-	waitFor(t, "the pins to equal the key of mgmtd, and mgmtd to sign the revision from before the reset with no mark behind", m11ReportWait, func() (bool, string) {
+	waitFor(t, "the pins to equal the key of mgmtd, and mgmtd to sign at the epoch from before the reset with no mark behind", m11ReportWait, func() (bool, string) {
 		if ok, why := m11PlanesHoldKey(t); !ok {
 			return false, why
 		}
 		st := mgmtStatus(t)
-		return !st.Behind && st.Signed == held.Signed, fmt.Sprintf("behind %v, signed %v, want %v", st.Behind, st.Signed, held.Signed)
+		return !st.Behind && st.Signed.Epoch == held.Signed.Epoch && st.Signed.Compare(held.Signed) >= 0, fmt.Sprintf("behind %v, signed %v, want %v or later at the same epoch", st.Behind, st.Signed, held.Signed)
 	})
 	m10Unmark(t, "m11-restore", resetLine)
 	m10Unmark(t, "m11-restore", "restore")

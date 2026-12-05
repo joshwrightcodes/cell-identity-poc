@@ -1754,12 +1754,11 @@ A `reset-state` leaves the old state and key on the volume as `state.json.reset-
 To put them back, run `mise run mgmt:restore-state -- --undo-reset <base64 public key>`.
 The public key is the old key from `mise run mgmt -- pubkey` before the reset.
 The Job finds the one key file with that public key, and refuses when none or several match.
-It also refuses when the reset state does not name that key.
 It moves the live `state.json`, `ed25519.key` and `ed25519.next.key` to `<name>.replaced-<UTC time>`, and moves the reset files back.
-It refuses when a target name exists, puts back what moved when a rename fails, and deletes nothing.
+It refuses when a target name exists, returns each moved file to its place when a rename fails, and deletes nothing.
 Files named `ed25519.next.key.stale-<unix time>` stay as they are.
-It also refuses when the held `mgmt-keys` set of the reset state does not name that key, and when a source is not a regular file.
-After a stop between its renames, run the same command again: it goes on when the live `state.json` already is the state of that key.
+It also refuses when the reset state or its held `mgmt-keys` set does not name that key, and when a source is not a regular file.
+After a stop between its renames, run the same command again: it continues when the live `state.json` already is the state of that key.
 The old state is the state from before the reset, so the undo needs no `mgmt:resume`.
 After the undo, run `CELL=dev-cp HARNESS_ONLY=envd mise run cell:up` when envd pins the new key.
 Run the full `CELL=dev-cp mise run cell:up` when the gateway pins the new key.
