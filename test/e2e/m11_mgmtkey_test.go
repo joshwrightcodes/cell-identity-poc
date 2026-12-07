@@ -215,7 +215,7 @@ func TestM11PlannedKeyRotation(t *testing.T) {
 	oldPub := ctlPub(t)
 	_, heldBefore := m11Held(t, "mgmt-keys")
 
-	m10Mark(t, "m11-mgmtkey", "mode=planned")
+	plannedAdded := m10Mark(t, "m11-mgmtkey", "mode=planned")
 	res := m11RunRotation(t, m11KeyPlannedWait, "--yes")
 	newPub := ctlPub(t)
 	if newPub == oldPub || m11FingerprintOf(t, newPub) != res.NewSHA || m11FingerprintOf(t, oldPub) != res.OldSHA {
@@ -288,7 +288,9 @@ func TestM11PlannedKeyRotation(t *testing.T) {
 	if st := mgmtStatus(t); st.Behind || st.StagedKey != "" {
 		t.Errorf("mgmtd shows behind %v and stagedKey %q after the rotation", st.Behind, st.StagedKey)
 	}
-	m10Unmark(t, "m11-mgmtkey", "mode=planned")
+	if plannedAdded {
+		m10Unmark(t, "m11-mgmtkey", "mode=planned")
+	}
 	t.Logf("verify row 10: the planned rotation of the mgmtd key took %s", time.Since(started).Round(time.Second))
 }
 
@@ -336,7 +338,7 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 	oldPub := ctlPub(t)
 	_, heldBefore := m11Held(t, "mgmt-keys")
 
-	m10Mark(t, "m11-mgmtkey", "mode=emergency")
+	emergencyAdded := m10Mark(t, "m11-mgmtkey", "mode=emergency")
 	cut := cutLink(t, islandCell, spireCluster, "both", m11KeyHold)
 	cutAt := time.Now()
 	t.Logf("%s is cut from %s", islandCell, spireCluster)
@@ -483,6 +485,8 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 	if st := mgmtStatus(t); st.Behind || st.StagedKey != "" || st.Reason != "" {
 		t.Errorf("mgmtd shows behind %v, stagedKey %q and reason %q after the heal", st.Behind, st.StagedKey, st.Reason)
 	}
-	m10Unmark(t, "m11-mgmtkey", "mode=emergency")
+	if emergencyAdded {
+		m10Unmark(t, "m11-mgmtkey", "mode=emergency")
+	}
 	t.Logf("verify row 10: the removal of the mgmtd key by the quorum with an island took %s", time.Since(started).Round(time.Second))
 }

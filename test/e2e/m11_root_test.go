@@ -315,7 +315,7 @@ func TestM11RootRotationIsland(t *testing.T) {
 	}
 	started := time.Now()
 
-	m10Mark(t, "m11-root", "mode=planned")
+	rootAdded := m10Mark(t, "m11-root", "mode=planned")
 	if out, err := m11Rotate(t, "add", nil); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -476,7 +476,9 @@ func TestM11RootRotationIsland(t *testing.T) {
 	if got := m11EnvField(t, "pki/root.env", "RETIRE_ACKED"); got == "" {
 		t.Fatal("build/pki/root.env holds no RETIRE_ACKED after the retire")
 	}
-	m10Unmark(t, "m11-root", "mode=planned")
+	if rootAdded {
+		m10Unmark(t, "m11-root", "mode=planned")
+	}
 	t.Logf("verify rows 2, 3, 9 and 13, gate check 1: the root rotation with an island took %s", time.Since(started).Round(time.Second))
 }
 

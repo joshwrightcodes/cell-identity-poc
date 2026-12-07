@@ -313,9 +313,9 @@ func TestM11OldBackupRefused(t *testing.T) {
 	t.Logf("backed up the state of mgmtd as %s", backup)
 	before := mgmtStatus(t)
 
-	m10Mark(t, "m10-removed", m10Removed)
+	removedAdded := m10Mark(t, "m10-removed", m10Removed)
 	m10Propose(t, "--remove", m10Removed)
-	m10EnsureApprover(t, m10Removed, m11Cells)
+	m10EnsureApprover(t, m10Removed, m11Cells, removedAdded)
 	res, _ := m10ApplyApproved(t, cell, false)
 	comps := m8LiveSet(t, cell)
 	raised := mgmtStatus(t)

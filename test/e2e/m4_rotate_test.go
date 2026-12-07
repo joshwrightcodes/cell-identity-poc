@@ -181,10 +181,11 @@ func TestRotationSigningKey(t *testing.T) {
 	oldPub := mgmtSigningPub(t)
 	started := time.Now()
 	setMode := len(m11View(t).Classes["mgmt-keys"].Envelope) > 0
+	plannedAdded := false
 	if setMode {
 		m11KeyStateClean(t)
 		rotateApproversReady(t)
-		m10Mark(t, "m11-mgmtkey", "mode=planned")
+		plannedAdded = m10Mark(t, "m11-mgmtkey", "mode=planned")
 	}
 	pins := map[string]map[string]string{}
 	for _, c := range clustersWith(t, agentCellSet) {
@@ -316,7 +317,9 @@ func TestRotationSigningKey(t *testing.T) {
 			t.Fatal(err)
 		}
 		m11SignedRootsVerify(t, newPub)
-		m10Unmark(t, "m11-mgmtkey", "mode=planned")
+		if plannedAdded {
+			m10Unmark(t, "m11-mgmtkey", "mode=planned")
+		}
 	} else {
 		rotateStep(t, "cells")
 	}

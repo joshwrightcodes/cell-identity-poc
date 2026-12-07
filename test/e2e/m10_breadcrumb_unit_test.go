@@ -93,3 +93,24 @@ func TestM10MarkOwnership(t *testing.T) {
 		t.Fatalf("the file stays after the owner removed its line: %v", err)
 	}
 }
+
+func TestM10MarkSharedLine(t *testing.T) {
+	t.Setenv("POC_BUILD_ROOT", t.TempDir())
+	owner := m10Mark(t, "m11-mgmtkey", "mode=planned")
+	other := m10Mark(t, "m11-mgmtkey", "mode=planned")
+	if !owner || other {
+		t.Fatalf("owner %v, other %v; want true and false", owner, other)
+	}
+	for _, added := range []bool{other, owner} {
+		_, err := os.Stat(m10GateFile("m11-mgmtkey"))
+		if err != nil {
+			t.Fatalf("the file is gone before the owner ended: %v", err)
+		}
+		if added {
+			m10Unmark(t, "m11-mgmtkey", "mode=planned")
+		}
+	}
+	if _, err := os.Stat(m10GateFile("m11-mgmtkey")); !os.IsNotExist(err) {
+		t.Fatalf("the file stays after the owner ended: %v", err)
+	}
+}
