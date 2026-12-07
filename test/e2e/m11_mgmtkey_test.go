@@ -179,6 +179,18 @@ func m11WaitCellKey(t *testing.T, cell, pub string, within time.Duration) {
 	})
 }
 
+// m11SignedRootsVerify fails the test when the root in the bundle state of dev-cp or of a cell has no statement of the current key that
+// matches its version. It is the check that harness:status runs as "The root in the bundle state ... is signed by mgmtd". A rotation that
+// leaves a set done under the old key fails it.
+func m11SignedRootsVerify(t *testing.T) {
+	t.Helper()
+	for _, target := range append([]string{"dev-cp"}, m11Cells...) {
+		if out, err := m8Command(t, 5*time.Minute, "", "run", "bundle", "--", "verify", "--target", target); err != nil {
+			t.Errorf("the root of %s does not verify against the key of mgmtd after the rotation: %v\n%s", target, err, out)
+		}
+	}
+}
+
 // TestM11PlannedKeyRotation rotates the signing key of mgmtd with two approvers (mise run mgmt -- rotate-signing-key). The cells take the key
 // through the mgmt-keys set, so no celld pod restarts, the pinned key stays in mgmt-op-key, and no epoch moves. It runs only with
 // GATE_M11_MGMTKEY=1 and needs the approvers of the rotation (POC_ROTATE_APPROVERS in .envrc.local).
@@ -265,6 +277,7 @@ func TestM11PlannedKeyRotation(t *testing.T) {
 		}
 	})
 
+	t.Run("signed_roots", func(t *testing.T) { m11SignedRootsVerify(t) })
 	if st := mgmtStatus(t); st.Behind || st.StagedKey != "" {
 		t.Errorf("mgmtd shows behind %v and stagedKey %q after the rotation", st.Behind, st.StagedKey)
 	}

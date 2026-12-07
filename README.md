@@ -1550,6 +1550,12 @@ The steps run in this order:
 3. `commit` makes the staged key the signing key. It signs everything at the next counter of the same epoch. It proposes a retire set with the new key alone. The new key signs that set. The task publishes the key and syncs the host service.
 4. `planes` renders the new key into envd, the cell controller, the cell gateway and the link components.
 5. `retire` lets the two approvers sign the retire set. The task waits until each cell acknowledges it. The old key then signs nothing that a cell accepts.
+6. After the acknowledgements, `retire` publishes the signed sets again. It does this for `dev-cp` and for each cell that exists whose bundle state has source `signed`. For each of them it runs `CELL=<cell> mise run cell:hydrate` and then `mise run bundle -- publish --target <cell> --wait`.
+
+After the commit, only an open set holds an attestation under the new key. A set that is done keeps the attestation of the old key, so `bundle -- cosign` and the signed-root check of `harness:status` fail for it.
+The publish makes a new open set. The publish waits for `celld`, so it runs after the acknowledgements.
+The task skips a cluster with source `bootstrap`, and a cluster whose state records a set that the current key signed. A rerun of `--step retire` is safe.
+If a publish fails, the task stops and prints the `cell:hydrate` and `bundle -- publish` commands to run again.
 
 With `--emergency` and a held set, `mgmtd` stages a new key and proposes the quorum set that holds it alone.
 Three recovery signers (`POC_RECOVERY_SIGNERS`) sign exactly the payload that the task checked, each in its own pipe. `mgmtd` switches the key when it adopts the set.
@@ -1558,7 +1564,7 @@ The steps are `emergency`, `quorum`, `publish`, `hostsvc-sync-new` and the plane
 An answer with no `spec.pub` means that the set waits for signatures. It is not a failure.
 A plane that signs nothing reports `signing_key_not_in_set`, and the task stops and names `mise run mgmt:resume`.
 After an emergency rotation, the output has a field `republish`. It lists one `bundle -- publish --target <cell> --wait` for each live cell, because the removed key signed the roots of the cells. `bundle -- verify` refuses such a root until the owner reviews the cell and publishes.
-`--step stage|commit|planes|retire` runs one step. `--step cells` is refused while a set is held.
+`--step stage|commit|planes|retire` runs one step. `--step cells` is refused while a set is held. The step `retire` includes the signatures and the publish of the signed sets. The step `planes` publishes nothing.
 A bare `mise run mgmt -- rotate-key` is refused with `keyset_held` while `mgmtd` holds a `mgmt-keys` set.
 
 Measured on 2026-12-05: a planned rotation took 5 minutes 18 seconds. The removal of the key by the quorum with `dev-cell-2` in an island took 4 minutes 10 seconds.

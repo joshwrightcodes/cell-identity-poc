@@ -28,6 +28,15 @@ case "$task" in
   hostsvc:serve)
     echo "hostsvc $*" >>"$STUB_DIR/events"
     [[ "${1:-}" != stages ]] || true ;;
+  cell:hydrate) echo "cell:hydrate CELL=${CELL:-}" >>"$STUB_DIR/events" ;;
+  bundle)
+    [[ "${1:-}" == publish ]] || { echo "unexpected bundle call: $*" >&2; exit 2; }
+    echo "bundle $*" >>"$STUB_DIR/events"
+    [[ "${2:-}" == --target ]] || exit 2
+    if [[ -e "$STUB_DIR/publish-fail-$3" ]]; then echo "mgmtd refused the set" >&2; exit 1; fi
+    pub="$(KEYSETS_FAKE_MGMT=1 "$STUB_TESTBIN" pubkey | jq -r '."spec.pub"')"
+    fp="$(printf '%s' "$pub" | base64 -d | shasum -a 256 | cut -d' ' -f1)"
+    printf '{"source":"signed","keySHA256":"%s"}' "$fp" >"$STUB_DIR/state-$3.json" ;;
   cell:up|cell:link|cell:verify)
     echo "$task CELL=${CELL:-} HARNESS_ONLY=${HARNESS_ONLY:-}" >>"$STUB_DIR/events"
     [[ "$task" != cell:link ]] || echo "${CELL:-} ${LINK_ISLANDS_OK:-unset}" >>"$STUB_DIR/link-islands" ;;
@@ -38,16 +47,21 @@ esac
 // rsKubectl answers the reads of ConfigMap mgmt-signing-pub from the fake mgmtd, and logs any other call.
 const rsKubectl = `#!/usr/bin/env bash
 case "$*" in
+  *"get configmap bundle-state "*)
+    cluster="${2#kind-}"
+    [[ ! -e "$STUB_DIR/state-$cluster.json" ]] || cat "$STUB_DIR/state-$cluster.json" ;;
   *"get configmap mgmt-signing-pub -o jsonpath={.data.next\.pub}"*) KEYSETS_FAKE_MGMT=1 exec "$STUB_TESTBIN" configmap next ;;
   *"get configmap mgmt-signing-pub -o jsonpath={.data.spec\.pub}"*) KEYSETS_FAKE_MGMT=1 exec "$STUB_TESTBIN" configmap spec ;;
   *) echo "kubectl $*" >>"$STUB_DIR/events" ;;
 esac
 `
 
+const rsKind = "#!/usr/bin/env bash\nprintf 'management\\ndev-cp\\ndev-cell-1\\ndev-cell-2\\n'\n"
+
 func newRSRig(t *testing.T) *ksRig {
 	t.Helper()
 	r := newKsRig(t)
-	for name, body := range map[string]string{"mise": rsMise, "kubectl": rsKubectl} {
+	for name, body := range map[string]string{"mise": rsMise, "kubectl": rsKubectl, "kind": rsKind} {
 		if err := os.WriteFile(filepath.Join(r.bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -229,7 +243,7 @@ func TestRotateSigningKeyEmergencyRepublish(t *testing.T) {
 				}
 			}
 			for _, e := range r.eventLines() {
-				if strings.Contains(e, "bundle") {
+				if strings.Contains(e, "bundle") && name == "emergency" {
 					t.Errorf("event %q: the run publishes nothing", e)
 				}
 			}
@@ -303,5 +317,89 @@ func TestRotateSigningKeyApprovalResumes(t *testing.T) {
 	}
 	if _, err := os.Stat(r.mgmtPath("unacked-mgmt-keys.txt")); err == nil {
 		t.Error("the run did not wait for the acknowledgement")
+	}
+}
+
+// setState writes the bundle state that the stub kubectl answers for a cluster.
+func (r *ksRig) setState(cluster, state string) {
+	r.t.Helper()
+	if err := os.WriteFile(filepath.Join(r.stub, "state-"+cluster+".json"), []byte(state), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *ksRig) publishEvents() []string {
+	var out []string
+	for _, e := range r.eventLines() {
+		if strings.HasPrefix(e, "bundle ") || strings.HasPrefix(e, "cell:hydrate ") {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// TestRotateSigningKeyRepublishesSignedSets: a planned rotation with a held set publishes the signed set of dev-cp and of each cell
+// whose bundle state has source signed again under the new key, with a hydrate before each publish. A cell with source bootstrap and
+// a cell with no state get nothing. Each publish comes after the commit. A second run of the retire step
+// publishes nothing, because each state records a set that the current key signed.
+func TestRotateSigningKeyRepublishesSignedSets(t *testing.T) {
+	t.Parallel()
+	r := newRSRig(t)
+	r.installApprovers()
+	r.putMgmt("cells", []byte("dev-cell-1 dev-cell-2\n"))
+	r.putMgmt("ack-delay", []byte("2"))
+	r.setState("dev-cell-1", `{"source":"signed","keySHA256":"00"}`)
+	r.setState("dev-cp", `{"source":"signed","keySHA256":"00"}`)
+	r.setState("dev-cell-2", `{"source":"bootstrap","keySHA256":""}`)
+	out, errOut, code := r.runRotate(nil, "--yes", "--approvers", "approver-a,approver-b")
+	if code != 0 {
+		t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	want := []string{
+		"cell:hydrate CELL=dev-cp", "bundle publish --target dev-cp --wait",
+		"cell:hydrate CELL=dev-cell-1", "bundle publish --target dev-cell-1 --wait",
+	}
+	if got := r.publishEvents(); !slices.Equal(got, want) {
+		t.Fatalf("publish events %v, want %v", got, want)
+	}
+	commit, pub := -1, -1
+	for i, c := range r.calls() {
+		switch {
+		case strings.HasSuffix(c, "rotate-key --commit"):
+			commit = i
+		case strings.HasSuffix(c, "publish --target dev-cell-1 --wait"):
+			pub = i
+		}
+	}
+	if commit < 0 || pub < commit {
+		t.Fatalf("order: commit %d, publish %d; want commit < publish\n%v", commit, pub, r.calls())
+	}
+	again, errOut, code := r.runRotate(nil, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b")
+	if code != 0 {
+		t.Fatalf("second run: exit %d\nstdout %s\nstderr %s", code, again, errOut)
+	}
+	if got := r.publishEvents(); !slices.Equal(got, want) {
+		t.Errorf("a rerun published again: %v", got)
+	}
+}
+
+// TestRotateSigningKeyRepublishFailureStops: a failed publish stops the run, and the error names
+// the hydrate and the publish of that cell as the commands to run again.
+func TestRotateSigningKeyRepublishFailureStops(t *testing.T) {
+	t.Parallel()
+	r := newRSRig(t)
+	r.installApprovers()
+	r.setState("dev-cell-1", `{"source":"signed","keySHA256":"00"}`)
+	if err := os.WriteFile(filepath.Join(r.stub, "publish-fail-dev-cell-1"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := r.runRotate(nil, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b")
+	if code == 0 {
+		t.Fatalf("exit 0, want a stop\nstdout %s\nstderr %s", out, errOut)
+	}
+	for _, want := range []string{"CELL=dev-cell-1 mise run cell:hydrate && mise run bundle -- publish --target dev-cell-1 --wait", "the publish of the signed set of dev-cell-1 failed"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errOut)
+		}
 	}
 }
