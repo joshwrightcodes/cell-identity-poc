@@ -326,7 +326,7 @@ func TestM11OldBackupRefused(t *testing.T) {
 	t.Logf("raised the marks: directory %s, signed %v, set %s of %s", m10Version(raised.Approvers), raised.Signed, m10Version(res.Version), cell)
 
 	restoredAt := time.Now()
-	m10Mark(t, "m11-restore", "restore")
+	restoreAdded := m10Mark(t, "m11-restore", "restore")
 	m11RestoreState(t, backup)
 	sets := m11SnapshotSets(t)
 
@@ -403,7 +403,9 @@ func TestM11OldBackupRefused(t *testing.T) {
 
 	bumped := t.Run("quorum_bump", func(t *testing.T) {
 		m11Resume(t)
-		m10Unmark(t, "m11-restore", "restore")
+		if restoreAdded {
+			m10Unmark(t, "m11-restore", "restore")
+		}
 		st := mgmtStatus(t)
 		if st.Signed.Epoch <= before.Signed.Epoch {
 			t.Errorf("mgmtd signs at the epoch %d, want one above %d", st.Signed.Epoch, before.Signed.Epoch)
@@ -492,8 +494,8 @@ func m11ResetRefused(t *testing.T, backup string) {
 	}
 	oldKey := ctlPub(t)
 	resetLine := "reset " + backup + " " + oldKey
-	m10Mark(t, "m11-restore", "restore")
-	m10Mark(t, "m11-restore", resetLine)
+	restoreAdded := m10Mark(t, "m11-restore", "restore")
+	resetAdded := m10Mark(t, "m11-restore", resetLine)
 	out, err := m8Command(t, 10*time.Minute, "", "run", "mgmt", "--", "reset-state")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -540,8 +542,12 @@ func m11ResetRefused(t *testing.T, backup string) {
 		st := mgmtStatus(t)
 		return !st.Behind && st.Signed.Epoch == held.Signed.Epoch && st.Signed.Compare(held.Signed) >= 0, fmt.Sprintf("behind %v, signed %v, want %v or later at the same epoch", st.Behind, st.Signed, held.Signed)
 	})
-	m10Unmark(t, "m11-restore", resetLine)
-	m10Unmark(t, "m11-restore", "restore")
+	if resetAdded {
+		m10Unmark(t, "m11-restore", resetLine)
+	}
+	if restoreAdded {
+		m10Unmark(t, "m11-restore", "restore")
+	}
 	if !m10Holds(m10View(t), m10Removed) {
 		t.Errorf("the directory lacks %s after the undo of the reset", m10Removed)
 	}
