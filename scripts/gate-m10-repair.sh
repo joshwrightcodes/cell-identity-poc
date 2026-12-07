@@ -13,9 +13,9 @@
 #      approval-state of the target. A running celld keeps the higher floor in memory and writes the ConfigMap again, so the step scales celld to 0, waits until no pod
 #      is left, patches the ConfigMap, scales celld to 1, waits for the rollout and reads the floor again. The engine never lowers a floor, so only
 #      this step does;
-#   6. publishes the hydrated set of each target that build/gate/m10-targets names (one cluster on each line, written before a test lowers the mark of its
-#      bundle state or signs a set for it) or that holds a probe object, as POC_APPROVER, so that the version rises above a mark that a test lowered. A probe
-#      object is the Application apps-sample or the ConfigMap m10-marker in apps-sample or apps-demo. It removes the file when every publish ended;
+#   6. publishes the hydrated set of each target in build/gate/m10-targets and of each target that holds a probe object, as POC_APPROVER.
+#      The version then rises above a mark that a test lowered. A test writes its line before it lowers the mark of the bundle state or signs a set.
+#      A probe object is the Application apps-sample or the ConfigMap m10-marker in apps-sample or apps-demo. It removes the file when every publish ended;
 #   7. removes the annotation cell.poc.internal/root-guard from ConfigMap bundle-state of each target, which the break glass of the root guard sets;
 #   8. deletes each namespace m10-<name> that a test made, with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   9. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
