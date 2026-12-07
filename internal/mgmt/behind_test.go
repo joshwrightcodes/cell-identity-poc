@@ -3,6 +3,7 @@ package mgmt
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -493,4 +494,69 @@ func TestBehindCellAheadOfSignedCounter(t *testing.T) {
 	if m := bundleMark(t, r); m.Held != "1.2" || m.Reported != "1.3" {
 		t.Fatalf("bundle mark: %+v", m)
 	}
+}
+
+// TestBehindCellFarAheadWedgesUntilRevoked: a cell that reports an epoch and a key set version far
+// above the plane holds back every signature, as an honest cell that is ahead does. A local
+// revocation of that cell that envd reports, or a revocation in the state, takes its marks out.
+func TestBehindCellFarAheadWedgesUntilRevoked(t *testing.T) {
+	ahead := bundle.Version{Epoch: math.MaxUint64, Counter: 1}
+	wedge := func(k *ksRig) {
+		k.statusWith(cell1, func(s *op.Status) {
+			s.Epoch = math.MaxUint64
+			s.KeySets = map[string]bundle.Version{keyset.ClassRecovery: ahead}
+		})
+	}
+	t.Run("wedged", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		wedge(k)
+		_, err := k.plane.SignBundle(t.Context(), cell2, cellComps(), 0, false, "", false)
+		if r, _ := reasonDetail(err); r != mgmtapi.ReasonStateBehind {
+			t.Fatalf("sign for the other cell: %v", err)
+		}
+		if _, err := k.plane.ProposeEpoch(t.Context(), 2); ReasonOf(err) != mgmtapi.ReasonEpochUnproven {
+			t.Fatalf("propose epoch: %v", err)
+		}
+	})
+	t.Run("local_revocation_clears", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		wedge(k)
+		entry := k.entry(newOpKey(t), "0123456789abcdef", k.plane.cfg.Intent.Env, cell1, k.recRev(cell1))
+		k.report(k.status().Signed, entry)
+		if v := k.plane.Behind(); v.Behind {
+			t.Fatalf("behind after the local revocation: %+v", v)
+		}
+		if _, err := k.plane.ProposeEpoch(t.Context(), 2); err != nil {
+			t.Fatalf("propose epoch after the local revocation: %v", err)
+		}
+		if _, err := k.plane.SignBundle(t.Context(), cell2, cellComps(), 0, false, "", false); err != nil {
+			t.Fatalf("sign for the other cell: %v", err)
+		}
+		if _, err := k.plane.Revoke(t.Context(), cell1); err != nil {
+			t.Fatalf("admin revoke of the cell: %v", err)
+		}
+		if v := k.plane.Behind(); v.Behind {
+			t.Fatalf("behind after the admin revoke: %+v", v)
+		}
+		// envd reports no local entry any more: the revocation in the state keeps the cell out.
+		k.report(k.status().Signed)
+		if v := k.plane.Behind(); v.Behind {
+			t.Fatalf("behind after the report with no local revocation: %+v", v)
+		}
+		if _, err := k.plane.ProposeEpoch(t.Context(), 2); err != nil {
+			t.Fatalf("propose epoch with the cell revoked in the state: %v", err)
+		}
+	})
+	t.Run("honest_cell_ahead_is_not_skipped", func(t *testing.T) {
+		k := ksBound(t)
+		k.release()
+		wedge(k)
+		entry := k.entry(newOpKey(t), "fedcba9876543210", k.plane.cfg.Intent.Env, cell2, k.recRev(cell2))
+		k.report(k.status().Signed, entry)
+		if !k.plane.Behind().Behind {
+			t.Fatal("a local revocation of another cell cleared the marks of this cell")
+		}
+	})
 }

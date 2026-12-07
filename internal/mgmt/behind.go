@@ -103,6 +103,13 @@ func pendingVersion(ps *PendingSet) bundle.Version {
 	return ps.Version
 }
 
+// cellCutOff reports whether the state holds the cell as revoked or envd reports a local revocation
+// of it. The reports of such a cell hold nothing back. The caller holds p.rmu.
+func (p *Plane) cellCutOff(st *State, name string) bool {
+	cs := st.Cells[name]
+	return (cs != nil && cs.Revoked) || p.rep.overlay[name]
+}
+
 // marks lists what the behind rule compares for the state st: each version that envd, the gateway
 // and the cells reported, against what the plane holds. It lists the report mark first, and then
 // only the values of a component that sent a report. The held epoch is the epoch of the held statement.
@@ -150,7 +157,7 @@ func (p *Plane) marks(st *State) []mark {
 	}
 	for _, name := range sortedKeys(p.rt.cells) {
 		c := p.rt.cells[name]
-		if _, in := p.cellIn(st, name); !in || c.lastStatusAt.IsZero() {
+		if _, in := p.cellIn(st, name); !in || c.lastStatusAt.IsZero() || p.cellCutOff(st, name) {
 			continue
 		}
 		if c.bundle != nil {
@@ -234,7 +241,7 @@ func (p *Plane) reportsSeen(st *State) error {
 	defer p.rmu.Unlock()
 	missing := p.rep.lastReportAt.IsZero()
 	for _, name := range sortedKeys(st.Cells) {
-		if _, in := p.cellIn(st, name); !in || st.Cells[name].Revoked {
+		if _, in := p.cellIn(st, name); !in || p.cellCutOff(st, name) {
 			continue
 		}
 		if c := p.rt.cells[name]; c == nil || c.lastStatusAt.IsZero() {

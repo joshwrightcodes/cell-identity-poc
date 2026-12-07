@@ -57,7 +57,10 @@ func (p *Plane) epochFloor(st *State) uint64 {
 	if b := p.rep.planeBundle; b != nil {
 		floor = max(floor, b.Version.Epoch)
 	}
-	for _, c := range p.rt.cells {
+	for name, c := range p.rt.cells {
+		if p.cellCutOff(st, name) {
+			continue
+		}
 		floor = max(floor, c.epoch, c.approvers.Epoch)
 		if c.bundle != nil {
 			floor = max(floor, c.bundle.Version.Epoch)
