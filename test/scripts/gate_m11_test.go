@@ -462,7 +462,11 @@ func (r *m9Rig) m11MgmtKeys(keys int, pending, quorum, staged bool) {
 	r.t.Helper()
 	var list []map[string]string
 	for i := 0; i < keys; i++ {
-		list = append(list, map[string]string{"id": "k" + string(rune('a'+i)), "data": "x"})
+		data := "x"
+		if i == 0 {
+			data = "KEY1"
+		}
+		list = append(list, map[string]string{"id": "k" + string(rune('a'+i)), "data": data})
 	}
 	payload, err := json.Marshal(map[string]any{"class": "mgmt-keys", "keys": list})
 	if err != nil {
@@ -856,7 +860,11 @@ func TestGateM11RepairSteps(t *testing.T) {
 			wantLeft   []string
 			wantMarker bool
 		}{
-			"both cells connected": {func(r *m9Rig) { r.state("verify-fail-dev-cell-1", ""); r.state("verify-fail-dev-cell-2", "") }, []string{"dev-cell-1", "dev-cell-2"}, nil, 0, nil, false},
+			"dev-cp and both cells connected": {func(r *m9Rig) {
+				r.state("verify-fail-dev-cp", "")
+				r.state("verify-fail-dev-cell-1", "")
+				r.state("verify-fail-dev-cell-2", "")
+			}, []string{"dev-cp", "dev-cell-1", "dev-cell-2"}, nil, 0, nil, false},
 			"a cell in an island stays in left": {func(r *m9Rig) {
 				r.state("verify-fail-dev-cell-1", "")
 				r.state("verify-fail-dev-cell-2", "")
@@ -948,6 +956,27 @@ func TestGateM11RepairSteps(t *testing.T) {
 			if code != 0 || strings.Count(r.calls(), "rotate-signing-key --yes --step retire") != wantRetire || strings.Contains(r.calls(), "rotate-signing-key --step") || strings.Count(r.calls(), "mise run hostsvc:serve -- sync") != 2 || r.exists("build/gate/m11-mgmtkey") {
 				t.Errorf("%s: exit %d, stderr %s, calls %s; want %d runs of the retire step, one sync and no marker", mode, code, errOut, r.calls(), wantRetire)
 			}
+		}
+	})
+	t.Run("a planned marker whose retire step fails keeps the marker", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-mgmtkey", "mode=planned")
+		r.m11MgmtKeys(1, false, false, false)
+		r.state("mgmtkey-fail", "")
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+		if code != 1 || !strings.Contains(errOut, "the republish of the signed sets failed") || !r.exists("build/gate/m11-mgmtkey") {
+			t.Errorf("exit %d, stderr %q; want a left item, exit 1 and the marker kept", code, errOut)
+		}
+	})
+	t.Run("a planned marker with no held mgmt-keys key names the cause and runs no retire step", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-mgmtkey", "mode=planned")
+		r.m11MgmtKeys(0, false, false, false)
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+		if code != 1 || !strings.Contains(errOut, "holds 0 keys in its mgmt-keys set") || strings.Contains(r.calls(), "--step retire") || !r.exists("build/gate/m11-mgmtkey") {
+			t.Errorf("exit %d, stderr %q, calls %s; want the cause, no retire step and the marker kept", code, errOut, r.calls())
 		}
 	})
 	t.Run("a mgmtkey marker with another content fails", func(t *testing.T) {

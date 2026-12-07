@@ -27,9 +27,11 @@
 #      mise run mgmt -- rotate-signing-key --yes (plus --emergency), which goes on from the step that stopped. With mode=planned, no staged key and a held mgmt-keys set of
 #      two keys (the commit went through), it runs hostsvc:serve -- sync, then the steps planes and retire of rotate-signing-key, in the order of that script. A planned
 #      marker with a pending set and no staged key, or an emergency marker with a planned stage, is an owner action: the script names the command, keeps the marker and ends
-#      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync, and with mode=planned it then runs the step retire again, which publishes a signed set that a stopped run left. After each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
-#      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. It removes the marker only when all three equal the key.
-#      After an emergency rotation that finished (the planes hold the key), it runs mise run bundle -- verify --target <cell> for each live cell and publishes again, with mise run bundle -- publish --target <cell> --wait as POC_APPROVER, each cell that fails,
+#      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync. After each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
+#      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. With mode=planned and nothing in flight, it then runs the step retire again
+#      when the one held key is the key that mgmtd signs with. That step publishes a signed set that a stopped run left, and a set that another gate left rolled back. Otherwise it keeps the marker and names the cause.
+#      It removes the marker only when all three equal the key and no step failed.
+#      After an emergency rotation that finished (the planes hold the key), it runs mise run bundle -- verify --target <cell> for dev-cp and each live cell and publishes again, with mise run bundle -- publish --target <cell> --wait as POC_APPROVER, each cell that fails,
 #      because the removed key signed the roots of the cells and bundle -- verify refuses such a root. A cell in an island, and a publish that fails, go to the left items and keep the marker.
 #      The marker holds exactly mode=planned or mode=emergency. Any other content stops the repair;
 #   6. for each cell that mgmtd holds cluster keys for (mgmt -- keys held): approves the hold with mise run approve -- keys --expect-sha <digest>, as POC_APPROVER, only when
@@ -411,8 +413,18 @@ if [[ -e "$mgmtkey_marker" ]]; then
       planes_hold_key || die "the planes still do not hold the key that mgmtd signs with"
     fi
     if [[ "$mode" == mode=planned && "$action" == none ]]; then
-      mise run mgmt -- rotate-signing-key --yes --step retire \
-        || { mgmtkey_left=1; left+=("the republish of the signed sets failed. Run: mise run mgmt -- rotate-signing-key --yes --step retire"); }
+      held_key="$(jq -r '(.classes["mgmt-keys"].envelope.payload // empty) | @base64d | fromjson | .keys[0].data // ""' <<<"$key_view")" || held_key=""
+      now_key="$(mise run mgmt -- pubkey | jq -r '."spec.pub" // ""')" || now_key=""
+      if [[ "$held_keys" -ne 1 ]]; then
+        mgmtkey_left=1
+        left+=("mgmtd holds $held_keys keys in its mgmt-keys set, so the step retire cannot republish the signed sets. Look at: mise run mgmt -- keysets get")
+      elif [[ -z "$now_key" || "$held_key" != "$now_key" ]]; then
+        mgmtkey_left=1
+        left+=("the held mgmt-keys key is not the key that mgmtd signs with, so the step retire cannot republish the signed sets. Look at: mise run mgmt -- keysets get")
+      else
+        mise run mgmt -- rotate-signing-key --yes --step retire \
+          || { mgmtkey_left=1; left+=("the republish of the signed sets failed. Run: mise run mgmt -- rotate-signing-key --yes --step retire"); }
+      fi
     fi
     if [[ "$mode" == mode=emergency ]]; then
       cells="$(live_cells)" || die "the live cells are unknown, so the roots of the cells cannot be published again"

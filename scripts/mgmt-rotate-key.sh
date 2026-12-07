@@ -35,11 +35,11 @@
 #   4. retire:  the two approvers sign the retire set, and the script waits until each cell acknowledged it. The old key then signs
 #               nothing that a cell accepts. Then the script publishes the signed sets again under the new key, for dev-cp and each cell
 #               with a bundle role whose bundle state has source signed. For each of them it runs CELL=<cell> mise run cell:hydrate and
-#               mise run bundle -- publish --target <cell> --wait. The commit leaves each done set with an attestation of the old key,
-#               and an attestation of the new key exists only for an open set. So bundle -- cosign and the signed-root check of
+#               mise run bundle -- publish --target <cell> --wait. The commit leaves each done set with the attestation of the old key.
+#               Only an open set holds an attestation of the new key. So bundle -- cosign and the signed-root check of
 #               harness:status fail until the publish. The publish waits for celld, so it follows the acknowledgements. The script skips
-#               a cluster with source bootstrap, a cluster with no state, and a cluster whose healthy good root came from the current key.
-#               A rerun of --step retire is safe. A failed publish stops the run and names that rerun. The publish deploys the current
+#               a cluster with source bootstrap and a cluster with no state. It also skips a cluster whose state is healthy with the
+#               current key. A rerun of --step retire is safe. A failed publish stops the run and names that rerun. The publish deploys the current
 #               render of this checkout, and a cell set needs POC_APPROVER, which the script checks before the first step.
 # With --emergency and a held set, mgmtd stages a new key and proposes the quorum set that holds it alone. The script checks that
 # set, and three recovery signers (POC_RECOVERY_SIGNERS) sign exactly the payload that it checked, each in its own seed pipe. mgmtd
@@ -224,12 +224,15 @@ add_verify() {
 }
 # add_republish adds one step for each existing cluster with a bundle role. A cluster with no role gets none.
 add_republish() {
-  local c clusters rerun="mise run mgmt -- rotate-signing-key --yes --step retire"
+  local c role clusters rerun="mise run mgmt -- rotate-signing-key --yes --step retire"
   clusters="$(existing_clusters)" || json_fail mgmt-rotate-key "kind does not answer, so the clusters that hold a signed set are unknown"
   [[ -z "$approvers_arg" ]] || rerun+=" --approvers $approvers_arg"
   for c in $clusters; do
-    bundle_role_of "$c" >/dev/null 2>&1 || continue
-    [[ "$(bundle_role_of "$c")" != open ]] || continue
+    role="$(bundle_role_of "$c" 2>&1)" || {
+      [[ "$role" == *"no cluster $c with components"* ]] && continue
+      json_fail mgmt-rotate-key "could not read the bundle role of $c: $role"
+    }
+    [[ "$role" != open ]] || continue
     add "republish-$c" "$rerun" "republish_signed $c"
     republish_clusters+=("$c")
   done
@@ -473,15 +476,15 @@ bundle_state_of() {
 }
 
 # republish_signed <cluster> hydrates the cluster and publishes its signed set again under the key that mgmtd signs with now. It skips a
-# cluster with source bootstrap or no state, and one whose healthy good root came from the current key.
+# cluster with source bootstrap or no state, and one whose state is healthy with the current key.
 republish_signed() {
   local c="$1" raw now
   raw="$(bundle_state_of "$c")" || { STEP_REASON="could not read the bundle state of $c"; return 1; }
   [[ -n "$raw" ]] || { log "$c has no bundle state, so its set stays"; return 0; }
   jq -e '.source == "signed"' <<<"$raw" >/dev/null 2>&1 || { log "the bundle state of $c has no source signed, so its set stays"; return 0; }
   now="$(mise run mgmt -- pubkey | jq -er '."spec.pub"')" || { STEP_REASON="could not read the current public key of mgmtd"; return 1; }
-  if jq -e --arg key "$(fingerprint "$now")" '.keySHA256 == $key and .state == "healthy" and (.good[0].root.digest // "") == .root.digest' <<<"$raw" >/dev/null 2>&1; then
-    log "the good root of $c came from the current key already"
+  if jq -e --arg key "$(fingerprint "$now")" '.keySHA256 == $key and .state == "healthy"' <<<"$raw" >/dev/null 2>&1; then
+    log "the state of $c is healthy with the current key already"
     return 0
   fi
   log "publishing the signed set of $c again under the new key"
@@ -574,7 +577,10 @@ fi
 if [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes || "$one_step" == retire ) ]]; then
   new_fp="$old_fp"
 fi
-if ((set_mode)) && [[ "$mode" == step && "$one_step" == retire ]]; then rotated_flag=true; fi
+if ((set_mode)) && [[ "$mode" == step && "$one_step" == retire ]]; then
+  staged_now="$(mise run mgmt -- status 2>/dev/null | jq -r '.stagedKey // ""')" || staged_now="unknown"
+  [[ -n "$staged_now" ]] || rotated_flag=true
+fi
 if ((${#republish_clusters[@]} > 0)); then preflight_republish; fi
 
 for i in "${!funcs[@]}"; do
@@ -591,7 +597,7 @@ if [[ "$mode" == step && "$one_step" == stage ]]; then
   jq -nc --arg old "$old_fp" --arg new "$new_fp" --argjson epoch "$stage_epoch" --argjson seconds "$secs" \
     '{rotated: false, staged: true, old_key_sha256: $old, new_key_sha256: $new, epoch: $epoch, seconds: $seconds}'
 elif [[ "$mode" == step && ( "$one_step" == cells || "$one_step" == planes || "$one_step" == retire ) ]]; then
-  jq -nc --arg key "$old_fp" --arg step "$one_step" --argjson seconds "$secs" '{rotated: false, step: $step, key_sha256: $key, seconds: $seconds}'
+  jq -nc --arg key "$old_fp" --arg step "$one_step" --argjson seconds "$secs" --argjson rotated "$rotated_flag" '{rotated: $rotated, step: $step, key_sha256: $key, seconds: $seconds}'
 else
   republish="[]"
   if [[ "$mode" == emergency ]]; then

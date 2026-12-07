@@ -409,16 +409,20 @@ func TestRotateSigningKeyRepublishFollowsRetireAcks(t *testing.T) {
 	}
 }
 
-// TestRotateSigningKeyRepublishesRolledBackSet: a state that records the current key but a rolled back set has no good root of that key,
-// so the retire step publishes it again.
+// TestRotateSigningKeyRepublishesRolledBackSet: a rollback keeps the current key in the state, and moves the root back to the old good
+// root. Only the state tells it from a healthy set, so the retire step publishes it again.
 func TestRotateSigningKeyRepublishesRolledBackSet(t *testing.T) {
 	t.Parallel()
 	r := newRSRig(t)
 	r.installApprovers()
 	fp := sha256.Sum256(r.mgmtPub())
-	r.setState("dev-cell-1", fmt.Sprintf(`{"source":"signed","keySHA256":"%s","state":"rolled_back","root":{"digest":"sha256:r"},"good":[{"root":{"digest":"sha256:old"}}]}`, hex.EncodeToString(fp[:])))
-	if out, errOut, code := r.runRotate(nil, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b"); code != 0 {
+	r.setState("dev-cell-1", fmt.Sprintf(`{"source":"signed","keySHA256":"%s","state":"rolled_back","root":{"digest":"sha256:old"},"good":[{"root":{"digest":"sha256:old"}}]}`, hex.EncodeToString(fp[:])))
+	out, errOut, code := r.runRotate(nil, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b")
+	if code != 0 {
 		t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if res := oneJSON(t, out); res["rotated"] != true {
+		t.Errorf("result %v, want rotated true after the commit", res)
 	}
 	if got, want := r.publishEvents(), []string{"cell:hydrate CELL=dev-cell-1", "bundle publish --target dev-cell-1 --wait"}; !slices.Equal(got, want) {
 		t.Errorf("publish events %v, want %v", got, want)
@@ -466,5 +470,17 @@ func TestRotateSigningKeyRepublishNeedsApprover(t *testing.T) {
 	}
 	if got := r.publishEvents(); len(got) != 0 {
 		t.Errorf("publish events %v, want none", got)
+	}
+}
+
+// TestRotateSigningKeyRoleReadErrorStops: an unreadable topology is not a cluster with no role, so the plan stops and names the cluster.
+func TestRotateSigningKeyRoleReadErrorStops(t *testing.T) {
+	t.Parallel()
+	r := newRSRig(t)
+	r.installApprovers()
+	r.setState("dev-cell-1", `{"source":"signed","keySHA256":"00"}`)
+	out, errOut, code := r.runRotate([]string{"BUNDLE_ROLE_TOPOLOGY=" + filepath.Join(r.stub, "absent.yaml")}, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b")
+	if code == 0 || !strings.Contains(out+errOut, "could not read the bundle role of") || len(r.publishEvents()) != 0 {
+		t.Fatalf("exit %d, want a stop on the role read\nstdout %s\nstderr %s", code, out, errOut)
 	}
 }

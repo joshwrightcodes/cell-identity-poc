@@ -1553,11 +1553,11 @@ The steps run in this order:
 
 After the acknowledgements, the step `retire` publishes the signed sets again under the new key.
 It does this for `dev-cp` and for each cell with a bundle role whose bundle state has source `signed`. For each of them it runs `CELL=<cell> mise run cell:hydrate` and then `mise run bundle -- publish --target <cell> --wait`.
-The commit leaves each done set with an attestation of the old key, and an attestation of the new key exists only for an open set. So `bundle -- cosign` and the signed-root check of `harness:status` fail until the publish.
+The commit leaves each done set with the attestation of the old key. Only an open set holds an attestation of the new key. So `bundle -- cosign` and the signed-root check of `harness:status` fail until the publish.
 The publish waits for `celld`, so it follows the acknowledgements.
 The publish deploys the current render of your checkout. A cell set needs `POC_APPROVER`, and the task checks it before the first step.
-The task skips a cluster with source `bootstrap`, a cluster with no bundle state, and a cluster whose healthy good root came from the current key. A rerun of `--step retire` is safe.
-If a publish fails, the task stops and names that rerun. `gate:m11:repair` runs it again for a planned rotation.
+The task skips a cluster with source `bootstrap` and a cluster with no bundle state. It also skips a cluster whose state is healthy with the current key. A rerun of `--step retire` is safe.
+If a publish fails, the task stops and names that rerun. `gate:m11:repair` runs it again for a planned rotation. That run also republishes a set that another gate left rolled back.
 
 With `--emergency` and a held set, `mgmtd` stages a new key and proposes the quorum set that holds it alone.
 Three recovery signers (`POC_RECOVERY_SIGNERS`) sign exactly the payload that the task checked, each in its own pipe. `mgmtd` switches the key when it adopts the set.
