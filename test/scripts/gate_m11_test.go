@@ -460,11 +460,17 @@ func (r *m9Rig) m11Keysets(forced ...string) {
 // when pending is true, and mgmt -- status shows a staged key when staged is true.
 func (r *m9Rig) m11MgmtKeys(keys int, pending, quorum, staged bool) {
 	r.t.Helper()
+	r.m11MgmtKeysFirst("KEY1", keys, pending, quorum, staged)
+}
+
+// m11MgmtKeysFirst is m11MgmtKeys with the data of the first key, which the stub of mgmt -- pubkey answers as KEY1.
+func (r *m9Rig) m11MgmtKeysFirst(first string, keys int, pending, quorum, staged bool) {
+	r.t.Helper()
 	var list []map[string]string
 	for i := 0; i < keys; i++ {
 		data := "x"
 		if i == 0 {
-			data = "KEY1"
+			data = first
 		}
 		list = append(list, map[string]string{"id": "k" + string(rune('a'+i)), "data": data})
 	}
@@ -976,6 +982,16 @@ func TestGateM11RepairSteps(t *testing.T) {
 		r.m11MgmtKeys(0, false, false, false)
 		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
 		if code != 1 || !strings.Contains(errOut, "holds 0 keys in its mgmt-keys set") || strings.Contains(r.calls(), "--step retire") || !r.exists("build/gate/m11-mgmtkey") {
+			t.Errorf("exit %d, stderr %q, calls %s; want the cause, no retire step and the marker kept", code, errOut, r.calls())
+		}
+	})
+	t.Run("a planned marker whose held key is not the signing key names the cause and runs no retire step", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM11Rig(t)
+		r.write("build/gate/m11-mgmtkey", "mode=planned")
+		r.m11MgmtKeysFirst("OTHER", 1, false, false, false)
+		_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
+		if code != 1 || !strings.Contains(errOut, "is not the key that mgmtd signs with") || strings.Contains(r.calls(), "--step retire") || !r.exists("build/gate/m11-mgmtkey") {
 			t.Errorf("exit %d, stderr %q, calls %s; want the cause, no retire step and the marker kept", code, errOut, r.calls())
 		}
 	})
