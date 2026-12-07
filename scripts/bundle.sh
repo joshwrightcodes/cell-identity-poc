@@ -267,7 +267,7 @@ statement_has() {
 # set of mgmtd, or a key that a planned link of build/keysets/mgmt-keys.chain.json retired. Without that file, only the current and held keys count. A
 # root that only a key signed which a quorum link removed fails, and the message names the owner action: a new publish. No signature is made again.
 verify_signed_root() {
-  local root="$1" out="$2" want="${3:-null}" strict="${4:-0}" keyline keydir envelope reason all mine view history kind key ver cand accepted
+  local root="$1" out="$2" want="${3:-null}" strict="${4:-0}" keyline keydir envelope reason all mine view history kind key ver cand accepted at
   local held=() planned=() removed=() more
   keyline="$(CELL=management mise run mgmt -- pubkey)" || die "could not read the public key of mgmtd: $keyline"
   keydir="$(mktemp -d)"
@@ -302,7 +302,9 @@ verify_signed_root() {
         key="${cand% *}" ver="${cand##* }"
         if more="$(cosign_root "$key" "$root" "$keydir")" && { ((accepted == 0)) || statement_has "$more" "$root" "$want"; }; then
           rm -rf "$keydir"
-          die "the root $root of $CELL_NAME is signed only by the key $(printf '%s' "$key" | base64 -d | shasum -a 256 | cut -d' ' -f1) that the quorum removed at $ver. After a review of what the cell runs, run: mise run bundle -- publish --target $CELL_NAME --wait"
+          at=""
+          ((accepted == 0)) || at=" at the version $(jq -r '"\(.epoch)/\(.counter)"' <<<"$want")"
+          die "the root $root of $CELL_NAME$at is signed only by the key $(printf '%s' "$key" | base64 -d | shasum -a 256 | cut -d' ' -f1) that the quorum removed at $ver. After a review of what the cell runs, run: mise run bundle -- publish --target $CELL_NAME --wait"
         fi
       done
     fi
