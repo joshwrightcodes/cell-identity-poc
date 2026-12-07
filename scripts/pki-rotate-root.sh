@@ -46,8 +46,8 @@
 # while build/pki/root.env is absent) and POC_ROOT_CA_ITEM (default: the item of the active root). PKI_ROOT_DAYS (default 365) and
 # PKI_INTERMEDIATE_DAYS (default 30) set the validity. PKI_ROTATE_CHECK_WAIT (default 120) bounds the checks of the Secret, the
 # bundle and the authority in seconds, and PKI_ROTATE_ACK_WAIT (default 300) the wait for acknowledgements.
-# Root bundles, keys and seeds move only through pipes and fifos. No shell variable, here-string, heredoc, file, trace or log line holds
-# one. The fifos in build/work carry the bytes of the new root between processes and hold none.
+# Root bundles, keys and seeds move only through pipes and fifos. A key sits only in a subshell variable with tracing off. No here-string,
+# heredoc, file, trace or log line holds one. The fifos in build/work carry the bytes of the new root between processes and hold none.
 export CELL=dev-cp
 source "$(dirname "$0")/lib.sh"
 source "$ROOT/scripts/recovery-seed.sh"
