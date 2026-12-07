@@ -273,7 +273,8 @@ esac
 
 // m10Kubectl stands in for kubectl in the repair tests of M10. It lists the e2e namespaces of stub/ns-<cluster>, and a delete removes a name of the
 // prefix m10- from that file, unless stub/ns-stuck exists. The guard annotation of ConfigMap bundle-state is the content of stub/guard-<cluster>,
-// and an annotate that ends in a minus removes that file.
+// and an annotate that ends in a minus removes that file. The Applications of argocd are the lines of stub/apps-<cluster>, and a line
+// <namespace> in stub/marker-<cluster> means that the ConfigMap m10-marker exists in that namespace.
 const m10Kubectl = `#!/usr/bin/env bash
 echo "kubectl $*" >>"$STUB_DIR/calls"
 d="$STUB_DIR"
@@ -291,6 +292,12 @@ case " $* " in
       grep -vx "namespace/$a" "$d/ns-$ctx" >"$d/ns-$ctx.new" || true
       mv "$d/ns-$ctx.new" "$d/ns-$ctx"
     done ;;
+  *" -n argocd get applications -o json "*)
+    { cat "$d/apps-$ctx" 2>/dev/null || true; } | jq -Rsc '{items: (split("\n") | map(select(. != "") | {metadata: {name: .}}))}'; exit 0 ;;
+  *" get configmap m10-marker "*)
+    ns=""; prev=""
+    for a in "$@"; do [[ "$prev" == -n ]] && ns="$a"; prev="$a"; done
+    if grep -qx -- "$ns" "$d/marker-$ctx" 2>/dev/null; then echo configmap/m10-marker; fi; exit 0 ;;
   *" get configmap bundle-state "*) cat "$d/guard-$ctx" 2>/dev/null; exit 0 ;;
   *" annotate configmap bundle-state cell.poc.internal/root-guard- "*) rm -f "$d/guard-$ctx" ;;
   *" patch configmap approval-state "*)
@@ -556,6 +563,8 @@ func TestGateM10RepairCheck(t *testing.T) {
 			r.state("open-reads", "1000\n")
 		}},
 		{"a guard pause", "bundle-state of dev-cell-2 carries the annotation cell.poc.internal/root-guard", func(r *m9Rig) { r.state("guard-dev-cell-2", "paused") }},
+		{"a leftover Application", "dev-cell-1 holds the Application apps-sample", func(r *m9Rig) { r.state("apps-dev-cell-1", "apps-sample\nplatform\n") }},
+		{"a leftover marker ConfigMap", "dev-cell-1 holds the ConfigMap m10-marker in apps-sample", func(r *m9Rig) { r.state("marker-dev-cell-1", "apps-sample\n") }},
 		{"a namespace", "dev-cell-1 holds the test namespace m10-ab12cd", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m10-ab12cd\n") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -603,6 +612,53 @@ func TestGateM10RepairCheck(t *testing.T) {
 		r := newRepairM10Rig(t)
 		if _, errOut, code := r.run("gate-m10-repair.sh", nil, "--fix"); code == 0 || !strings.Contains(errOut, "usage") {
 			t.Errorf("exit %d, stderr %q; want the usage", code, errOut)
+		}
+	})
+}
+
+// TestGateM10RepairProbes: with no breadcrumb, a probe object in one target makes the repair publish that target only, as POC_APPROVER.
+// A rig with no probe and no breadcrumb publishes nothing.
+func TestGateM10RepairProbes(t *testing.T) {
+	t.Parallel()
+	t.Run("publishes the probed target", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("apps-dev-cell-1", "apps-sample\n")
+		_, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver})
+		calls := r.calls()
+		if code != 0 || callAt(calls, "mise run bundle -- publish --target dev-cell-1 --wait", "approver=approver-a") < 0 {
+			t.Fatalf("exit %d, stderr %s\ncalls %s", code, errOut, calls)
+		}
+		for _, other := range []string{"dev-cell-2", "dev-cp"} {
+			if strings.Contains(calls, "publish --target "+other) {
+				t.Errorf("published %s, which holds no probe:\n%s", other, calls)
+			}
+		}
+	})
+	t.Run("publishes for a marker ConfigMap", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("marker-dev-cell-2", "apps-sample\n")
+		if _, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver}); code != 0 || callAt(r.calls(), "mise run bundle -- publish --target dev-cell-2 --wait") < 0 {
+			t.Fatalf("exit %d, stderr %s\ncalls %s", code, errOut, r.calls())
+		}
+	})
+	t.Run("needs POC_APPROVER", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		r.state("apps-dev-cell-1", "apps-sample\n")
+		if _, _, code := r.run("gate-m10-repair.sh", []string{"POC_APPROVER="}); code != 3 || strings.Contains(r.calls(), "bundle -- publish") {
+			t.Fatalf("exit %d, want 3 with no publish:\n%s", code, r.calls())
+		}
+	})
+	t.Run("a clean rig", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM10Rig(t)
+		if _, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver}); code != 0 || strings.Contains(r.calls(), "bundle -- publish") {
+			t.Fatalf("exit %d, stderr %s\ncalls %s", code, errOut, r.calls())
+		}
+		if _, errOut, code := r.run("gate-m10-repair.sh", nil, "--check"); code != 0 {
+			t.Fatalf("--check exit %d, stderr %s", code, errOut)
 		}
 	})
 }
