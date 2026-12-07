@@ -1931,7 +1931,7 @@ Grafana blocks the user `admin` for 5 minutes after 5 failed logins, and the blo
 
 ### Dashboards and alert rules
 
-Grafana in `management` provisions eight dashboards and eleven alert rules from files.
+Grafana in `management` provisions eight dashboards and seventeen alert rules from files.
 The Go package `internal/dashboards` generates the files, and the bundle `observability-store` carries them into `lgtm-0`.
 The dashboards sit in the folder `Cell identity PoC`. The alert rules sit in the folder `Cell identity PoC alerts`.
 Each dashboard has a variable for the cluster, and most have a variable for the cell.
@@ -1978,7 +1978,7 @@ The collector adds the scrape job `istio-agent`. It reads the certificate expiry
 The measured export of the `dev-cp` collector rose from about 11.0 MB per hour to about 12.1 MB per hour (measured 2026-11-26).
 That is about 26 MB more in 24 hours, against a margin of about 123 MB.
 
-The eleven alert rules evaluate every 30 seconds, and none sends a notification:
+The seventeen alert rules evaluate every 30 seconds, and none sends a notification:
 
 | Rule | Fires when | Severity |
 | --- | --- | --- |
@@ -1993,6 +1993,12 @@ The eleven alert rules evaluate every 30 seconds, and none sends a notification:
 | Root tag restored | The root guard moved the root tag back to the signed root, in the last 5 minutes | warning |
 | Approvers behind mgmtd | A cell holds an older approver directory than `mgmtd` for 10 minutes | warning |
 | Kiali tunnel down | The Kiali tunnel of a cell is down for 5 minutes | warning |
+| Key set refused | A cell refused a key set or an epoch statement, in the last 5 minutes | warning |
+| Key set unacknowledged | Cells have not acknowledged a key set of one class for 30 minutes | warning |
+| State behind | `mgmtd` is behind the state of its cells and refuses changes, for 2 minutes | warning |
+| Held keys | A key check found held cluster keys, in the last 5 minutes | warning |
+| Gateway restoring | The gateway has run on a restored queue store without an envd sync, for 5 minutes | warning |
+| Record frame refused | The gateway refused a record frame of a cell, in the last 5 minutes | warning |
 
 A rule with no data stays in the state OK.
 
@@ -2022,7 +2028,7 @@ A Go timeout skips every cleanup, so run `gate:m15:repair` after a timeout.
 
 The gate makes four checks:
 
-1. `TestM15Provisioned` checks that Grafana holds the eight dashboards and eleven rules, and that they come from files.
+1. `TestM15Provisioned` checks that Grafana holds the eight dashboards and seventeen rules, and that they come from files.
 2. `TestM15PanelsReturnData` runs every panel query on a fresh harness. A panel for an event can stay empty.
 3. `TestM15EventsShow` runs a revoke, a cut and a key rotation, and it waits for each to show on its dashboard.
 4. `TestM15AlertRulesFireAndClear` makes each rule fire and clear.

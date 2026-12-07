@@ -44,7 +44,7 @@ func m15PanelCore(p any) string {
 }
 
 // TestM15Provisioned checks that Grafana holds each committed dashboard as a provisioned dashboard with the committed panels, that the
-// API refuses to delete one, and that the eleven committed alert rules have the provenance file.
+// API refuses to delete one, and that the seventeen committed alert rules have the provenance file.
 func TestM15Provisioned(t *testing.T) {
 	creds := m15RequireGrafana(t)
 	for n, d := range loadM15Dashboards(t) {
@@ -112,8 +112,8 @@ func TestM15Provisioned(t *testing.T) {
 			prov[r.UID] = r.Provenance
 		}
 		want := m15RuleUIDs(t)
-		if len(want) != 11 {
-			t.Fatalf("the committed file has %d rules, want 11", len(want))
+		if len(want) != 17 {
+			t.Fatalf("the committed file has %d rules, want 17", len(want))
 		}
 		for _, uid := range want {
 			if p, ok := prov[uid]; !ok {

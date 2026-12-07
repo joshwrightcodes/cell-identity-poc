@@ -221,7 +221,7 @@ Each dashboard answers one question:
 - **Work and provisioning steps:** does the work queue move?
 - **Refusals across the PoC:** which service refuses requests, and why?
 
-Eleven alert rules sit in the folder `Cell identity PoC alerts`. They send no notification. The dashboards are read-only, so a change in the UI does not persist.
+Seventeen alert rules sit in the folder `Cell identity PoC alerts`. They send no notification. The dashboards are read-only, so a change in the UI does not persist.
 [Dashboards and alert rules](../README.md#dashboards-and-alert-rules) gives the details.
 
 For a quick check, open Explore. Choose the Prometheus data source. Run this query:
