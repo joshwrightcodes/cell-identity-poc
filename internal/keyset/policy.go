@@ -139,6 +139,17 @@ func checkQuorum(body []byte, sigs []record.Signature, recovery *Held) error {
 	return nil
 }
 
+// OwnQuorum reports whether three distinct keys of the recovery set h signed its own payload. It
+// proves that the signers hold keys of the set, not that the set is trusted: a caller anchors the
+// keys elsewhere, for example in a file of the owner.
+func OwnQuorum(h Held) bool {
+	body, sigs, err := record.Signatures(h.Envelope, PayloadType)
+	if err != nil {
+		return false
+	}
+	return verifiedIDs(PayloadType, body, sigs, RecoveryKeys(h)) >= quorum
+}
+
 // checkRecoverySigners needs three distinct held keys other than the replaced one, and the new key
 // itself. A change replaces exactly one key.
 func checkRecoverySigners(held *Held, next Held, body []byte, sigs []record.Signature) error {

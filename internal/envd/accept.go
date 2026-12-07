@@ -283,6 +283,8 @@ type AcceptOption func(*acceptOpts)
 type acceptOpts struct {
 	// pin is the genesis of the recovery set, and is used only while no recovery set is held.
 	pin *keyset.Held
+	// current is the recovery set of the management plane that the render pinned next to the genesis.
+	current *keyset.Held
 	// trusted skips the key sets and the epoch proof. The store uses it to read its own content,
 	// whose recovery set and statement it keeps in their own keys.
 	trusted bool
@@ -292,6 +294,15 @@ type acceptOpts struct {
 // recovery set. Without a pin and without a held set, Accept takes no epoch rule.
 func WithRecoveryPin(pin *keyset.Held) AcceptOption {
 	return func(o *acceptOpts) { o.pin = pin }
+}
+
+// WithCurrentRecovery gives Accept the current recovery set of the plane. Accept starts from it
+// in place of the genesis while it holds no recovery set, and when the held set does not chain to
+// the sets of the records. It counts only with the genesis pin, only above the genesis version, and
+// only when three keys of the set signed it. It never lowers a held set. The render checks the keys
+// of the set against the recovery keys of the owner.
+func WithCurrentRecovery(current *keyset.Held) AcceptOption {
+	return func(o *acceptOpts) { o.current = current }
 }
 
 // ParseRecoveryPin checks the recovery genesis that an operator pins for env: a recovery set at
@@ -306,6 +317,33 @@ func ParseRecoveryPin(raw []byte, env string) (*keyset.Held, error) {
 		return nil, fmt.Errorf("recovery pin: want the version 1.1 recovery set of env %q", env)
 	}
 	return &h, nil
+}
+
+// ParseCurrentRecovery checks the current recovery set that an operator pins for env: a recovery set
+// of env at any version. Accept checks the signatures and the version.
+func ParseCurrentRecovery(raw []byte, env string) (*keyset.Held, error) {
+	h, _, err := keyset.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("current recovery set: %w", err)
+	}
+	if h.Set.Class != keyset.ClassRecovery || h.Set.Env != env {
+		return nil, fmt.Errorf("current recovery set: want a recovery set of env %q", env)
+	}
+	return &h, nil
+}
+
+// usableCurrent returns the current recovery set when Accept may start from it: the genesis pin is
+// set, the version is above the held set, and three of its own keys signed it. The held set is never
+// below the genesis, because version 1.1 is the lowest that Parse accepts.
+func (o acceptOpts) usableCurrent(held *keyset.Held) *keyset.Held {
+	c := o.current
+	if c == nil || o.pin == nil || !keyset.OwnQuorum(*c) {
+		return nil
+	}
+	if held != nil && c.Set.Version.Compare(held.Set.Version) <= 0 {
+		return nil
+	}
+	return c
 }
 
 // keyRefusal is a refusal of the key set or epoch rules.
@@ -351,20 +389,43 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 		}
 	}
 	slices.SortFunc(chain, func(a, b keyset.Held) int { return a.Set.Version.Compare(b.Set.Version) })
-	for _, h := range chain {
-		if h.Set.Version.Compare(held.Set.Version) < 0 {
-			continue
+	follow := func(from *keyset.Held) (*keyset.Held, error) {
+		held := from
+		for _, h := range chain {
+			if h.Set.Version.Compare(held.Set.Version) < 0 {
+				continue
+			}
+			t := keyset.Trust{Recovery: held, Epoch: epoch, Statement: statement}
+			if st, err := keyset.ParseStatement(s.EpochProof, env, *held); err == nil && st.Epoch > t.Epoch {
+				t.Epoch, t.Statement = st.Epoch, s.EpochProof
+			}
+			next, _, err := keyset.Adopt(held, h.Envelope, env, t, keyset.Quorum)
+			if err != nil {
+				return nil, keyErr(mgmtapi.ReasonKeysetInvalid, err)
+			}
+			held = &next
 		}
-		t := keyset.Trust{Recovery: held, Epoch: epoch, Statement: statement}
-		if st, err := keyset.ParseStatement(s.EpochProof, env, *held); err == nil && st.Epoch > t.Epoch {
-			t.Epoch, t.Statement = st.Epoch, s.EpochProof
-		}
-		next, _, err := keyset.Adopt(held, h.Envelope, env, t, keyset.Quorum)
-		if err != nil {
-			return nil, nil, 0, keyErr(mgmtapi.ReasonKeysetInvalid, err)
-		}
-		held = &next
+		return held, nil
 	}
+	var fromCurrent *keyset.Held
+	if cur.Recovery == nil {
+		fromCurrent = o.usableCurrent(held)
+	}
+	if fromCurrent != nil {
+		held = fromCurrent
+	}
+	linked, err := follow(held)
+	if err != nil && fromCurrent == nil {
+		if c := o.usableCurrent(held); c != nil {
+			if l, cerr := follow(c); cerr == nil {
+				linked, err, fromCurrent = l, nil, c
+			}
+		}
+	}
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	held = linked
 	if len(statement) > 0 && !statementHolds(statement, env, *held, epoch) {
 		statement = nil
 	}
@@ -372,6 +433,13 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 	floor := max(cur.Revision.Epoch, cur.Epoch)
 	if cur.Recovery != nil {
 		floor = max(floor, cur.Recovery.Set.Version.Epoch)
+	}
+	if fromCurrent != nil {
+		floor = max(floor, fromCurrent.Set.Version.Epoch)
+		if s.Revision.Epoch < held.Set.Version.Epoch {
+			return nil, nil, 0, &keyRefusal{reason: mgmtapi.ReasonEpochUnproven, detail: keyset.DetailLower,
+				err: fmt.Errorf("spec epoch %d is below the epoch %d of the current recovery set", s.Revision.Epoch, held.Set.Version.Epoch)}
+		}
 	}
 	if floor > 0 && s.Revision.Epoch > floor {
 		switch {

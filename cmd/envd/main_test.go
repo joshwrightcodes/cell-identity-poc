@@ -1196,4 +1196,21 @@ func TestEnvdRecoveryPinFlag(t *testing.T) {
 	if _, err := parseRun(append(slices.Clone(base), "--recovery-pin", filepath.Join(t.TempDir(), "none"))); err == nil || !strings.Contains(err.Error(), "--recovery-pin") {
 		t.Fatalf("missing file: %v", err)
 	}
+
+	pin := write(keyset.Version{Epoch: 1, Counter: 1})
+	current := write(keyset.Version{Epoch: 1, Counter: 3})
+	cfg, err = parseRun(append(slices.Clone(base), "--recovery-pin", pin, "--recovery-current", current))
+	if err != nil || cfg.recoveryCurrent == nil || cfg.recoveryCurrent.Set.Version != (keyset.Version{Epoch: 1, Counter: 3}) {
+		t.Fatalf("current set: %v, %v", cfg.recoveryCurrent, err)
+	}
+	pc = pullerConfig(cfg, fake.NewClientset(), &http.Client{}, nil, &telemetry.T{Log: slog.New(slog.DiscardHandler), Meter: noop.NewMeterProvider().Meter("t")})
+	if pc.RecoveryCurrent != cfg.recoveryCurrent {
+		t.Error("the puller config does not carry the current set")
+	}
+	if _, err := parseRun(append(slices.Clone(base), "--recovery-current", current)); err == nil || !strings.Contains(err.Error(), "needs --recovery-pin") {
+		t.Fatalf("current set without a pin: %v", err)
+	}
+	if _, err := parseRun(append(slices.Clone(base), "--recovery-pin", pin, "--recovery-current", filepath.Join(t.TempDir(), "none"))); err == nil || !strings.Contains(err.Error(), "--recovery-current") {
+		t.Fatalf("missing current file: %v", err)
+	}
 }

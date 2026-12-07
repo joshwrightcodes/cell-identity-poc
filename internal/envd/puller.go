@@ -95,6 +95,9 @@ type PullerConfig struct {
 	// RecoveryPin is the recovery genesis that envd takes on trust while it holds no recovery set.
 	// A nil pin leaves the epoch rule off until envd holds a set.
 	RecoveryPin *keyset.Held
+	// RecoveryCurrent is the current recovery set of the plane, pinned next to the genesis. Accept
+	// uses it as the held set while the held set is empty or does not chain to the records.
+	RecoveryCurrent *keyset.Held
 }
 
 // Puller pulls the bundle of one environment in rounds, accepts it, saves it and reports.
@@ -380,7 +383,7 @@ func revokedCells(st *State) []string {
 
 // acceptOptions returns the options that Accept takes from the configuration.
 func (p *Puller) acceptOptions() []AcceptOption {
-	return []AcceptOption{WithRecoveryPin(p.cfg.RecoveryPin)}
+	return []AcceptOption{WithRecoveryPin(p.cfg.RecoveryPin), WithCurrentRecovery(p.cfg.RecoveryCurrent)}
 }
 
 // accept runs the spec bundle through Accept and saves a changed result. It reports whether the
@@ -532,7 +535,7 @@ func (p *Puller) syncStore(ctx context.Context) {
 		for k, v := range live.Records {
 			b.Records[k] = v
 		}
-		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys, acceptOpts{pin: p.cfg.RecoveryPin})
+		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys, acceptOpts{pin: p.cfg.RecoveryPin, current: p.cfg.RecoveryCurrent})
 		var refused *Refused
 		switch {
 		case errors.As(aerr, &refused):

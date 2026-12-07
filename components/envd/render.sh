@@ -45,6 +45,9 @@
 #     build/keysets/recovery.chain.json when the chain holds the newest set too. The keys of the newest set must equal build/recovery/keys.env.
 #     The render prints it as key recovery.json of ConfigMap recovery-pin and passes
 #     --recovery-pin to envd. While management holds no genesis, the render logs one line and passes no flag.
+#   - the current recovery set, key recovery.json of ConfigMap keysets in management, when it is above the genesis. Its keys equal
+#     build/recovery/keys.env, as the render checks for the genesis. The render prints it as key current.json of ConfigMap recovery-pin
+#     and passes --recovery-current. envd starts from it while its own store holds no recovery set or one that does not chain.
 #   - the root of the environment trust domain, from the live SPIRE server of this cluster, for the
 #     trust bundle of the sidecar.
 #   - the address of the registry mirror on the kind network, from the host service (facts --registry). envd reads the
@@ -167,11 +170,15 @@ operator_key="$(NS="$namespace" KEYS="$operator_keys" yq -n '
   | .data["keys.pub"] = strenv(KEYS) + "\n" | .data["keys.pub"] style="literal"')"
 mgmt_keysets_load || exit 1
 mgmt_recovery_genesis "$POC_ENV" || exit 1
-recovery_pin=""
+recovery_pin="" recovery_current=""
 if [[ -n "$RECOVERY_GENESIS" ]]; then
   recovery_pin="$(NS="$namespace" PIN="$RECOVERY_GENESIS" yq -n '
     .apiVersion = "v1" | .kind = "ConfigMap" | .metadata.name = "recovery-pin" | .metadata.namespace = strenv(NS)
     | .data["recovery.json"] = strenv(PIN)')"
+  if [[ "$KEYSET_PIN" != "$RECOVERY_GENESIS" ]]; then
+    recovery_current="$KEYSET_PIN"
+    recovery_pin="$(CUR="$recovery_current" yq '.data["current.json"] = strenv(CUR)' <<<"$recovery_pin")"
+  fi
 elif [[ -n "$KEYSET_SKIP" ]]; then
   printf 'envd render: %s, so envd gets no recovery pin. The owner creates the recovery keys with: mise run recovery:create-key\n' "$KEYSET_SKIP" >&2
 else
@@ -188,9 +195,12 @@ manifests="$(sed -e "s|@ENVD_IMAGE@|$envd_image|" -e "s|@PEER_ROOT_SHA256@|$peer
 grep -q '@[A-Z_]*@' <<<"$manifests" && die "the manifests keep a token that the render does not replace"
 
 if [[ -n "$recovery_pin" ]]; then
-  manifests="$(yq '
+  has_current=0
+  [[ -z "$recovery_current" ]] || has_current=1
+  manifests="$(HAS_CURRENT="$has_current" yq '
     (select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envd")) |= (
       .args += ["--recovery-pin=/run/envd/recovery-pin/recovery.json"]
+      | (if env(HAS_CURRENT) == "1" then .args += ["--recovery-current=/run/envd/recovery-pin/current.json"] else . end)
       | .volumeMounts += [{"name": "recovery-pin", "mountPath": "/run/envd/recovery-pin", "readOnly": true}])
     | (select(.kind == "Deployment") | .spec.template.spec.volumes) += [{"name": "recovery-pin", "configMap": {"name": "recovery-pin"}}]' <<<"$manifests")"
 fi

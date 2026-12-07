@@ -1398,14 +1398,19 @@ func recoveryRoot(t *testing.T, pubs ...string) string {
 	if err := os.MkdirAll(filepath.Join(dir, "recovery"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "recovery", "keys.env"), []byte(keysEnv(pubs)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// keysEnv returns the content of build/recovery/keys.env for the public keys pubs.
+func keysEnv(pubs []string) string {
 	var b strings.Builder
 	for i, pub := range pubs {
 		fmt.Fprintf(&b, "RECOVERY_%d_NAME=poc/recovery-%d\nRECOVERY_%d_SHA256=%064d\nRECOVERY_%d_PUB=%s\n", i+1, i+1, i+1, i, i+1, pub)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "recovery", "keys.env"), []byte(b.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
+	return b.String()
 }
 
 // genesisSet returns a version 1.1 envelope of class for env. The recovery set holds the five recovery keys, the env-roots set holds

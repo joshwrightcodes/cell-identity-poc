@@ -10,7 +10,6 @@ import (
 	"slices"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
-	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/step"
 )
@@ -111,7 +110,7 @@ func (s *SpecStore) heldRecovery(sp spec.Spec) (*keyset.Held, error) {
 		if err != nil || cur.Set.Class != keyset.ClassRecovery || cur.Set.Env != s.env {
 			return nil, errors.New("current recovery set: not a recovery set of this env")
 		}
-		if cur.Set.Version.Compare(held.Set.Version) > 0 && signedByThreeOwnKeys(rawCurrent, cur) {
+		if cur.Set.Version.Compare(held.Set.Version) > 0 && keyset.OwnQuorum(cur) {
 			held = &cur
 		}
 	}
@@ -139,24 +138,6 @@ func (s *SpecStore) heldRecovery(sp spec.Spec) (*keyset.Held, error) {
 		held = &next
 	}
 	return held, nil
-}
-
-// signedByThreeOwnKeys reports whether three distinct keys of the set signed its payload. The
-// current pin comes from the management plane, so only a change that the quorum of the older set
-// signed, which keeps three of its keys, can carry a version above the genesis.
-func signedByThreeOwnKeys(envelope []byte, h keyset.Held) bool {
-	body, sigs, err := record.Signatures(envelope, keyset.PayloadType)
-	if err != nil {
-		return false
-	}
-	keys := keyset.RecoveryKeys(h)
-	seen := map[string]bool{}
-	for _, sg := range sigs {
-		if k, ok := keys[sg.KeyID]; ok && record.VerifySignature(keyset.PayloadType, body, sg, k) {
-			seen[sg.KeyID] = true
-		}
-	}
-	return len(seen) >= 3
 }
 
 // revisionError is a refusal that names the revision of the spec, for the log of the handler.

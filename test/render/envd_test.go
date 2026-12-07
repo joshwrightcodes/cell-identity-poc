@@ -523,14 +523,29 @@ func TestEnvdRecoveryPin(t *testing.T) {
 	args := func(objs map[string]object) []string {
 		return containerArgs(t, named(t, get[[]any](t, get[map[string]any](t, objs["Deployment envd-system/envd"], "spec", "template", "spec"), "containers"), "envd"))
 	}
-	withPin := func(t *testing.T, objs map[string]object, want string) {
+	currentFlag := "--recovery-current=/run/envd/recovery-pin/current.json"
+	withPin := func(t *testing.T, objs map[string]object, want, current string) {
 		t.Helper()
 		cm := objs["ConfigMap envd-system/recovery-pin"]
 		if cm == nil {
 			t.Fatalf("no ConfigMap recovery-pin in %v", keysOfObjects(objs))
 		}
-		if data := get[map[string]any](t, cm, "data"); len(data) != 1 || data["recovery.json"] != want {
+		data := get[map[string]any](t, cm, "data")
+		if data["recovery.json"] != want {
 			t.Errorf("recovery-pin holds %v, want recovery.json with the bytes of the genesis", data)
+		}
+		wantKeys, wantFlags := 1, 0
+		if current != "" {
+			wantKeys, wantFlags = 2, 1
+			if data["current.json"] != current {
+				t.Errorf("recovery-pin holds %v, want current.json with the bytes of the current set", data)
+			}
+		}
+		if len(data) != wantKeys {
+			t.Errorf("recovery-pin holds %d keys, want %d", len(data), wantKeys)
+		}
+		if n := strings.Count(strings.Join(args(objs), "\n")+"\n", currentFlag+"\n"); n != wantFlags {
+			t.Errorf("envd args %v hold %s %d times, want %d", args(objs), currentFlag, n, wantFlags)
 		}
 		if n := strings.Count(strings.Join(args(objs), "\n")+"\n", flag+"\n"); n != 1 {
 			t.Errorf("envd args %v hold %s %d times, want once", args(objs), flag, n)
@@ -572,7 +587,7 @@ func TestEnvdRecoveryPin(t *testing.T) {
 		if r.err != nil {
 			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
 		}
-		withPin(t, objectsIn(t, r.stdout), genesis)
+		withPin(t, objectsIn(t, r.stdout), genesis, "")
 	})
 	const noGenesis = "holds no recovery genesis"
 	t.Run("no key sets", func(t *testing.T) { noPin(t, renderEnvd(t), noGenesis) })
@@ -611,7 +626,19 @@ func TestEnvdRecoveryPin(t *testing.T) {
 		if r.err != nil {
 			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
 		}
-		withPin(t, objectsIn(t, r.stdout), strings.TrimSpace(genesis))
+		withPin(t, objectsIn(t, r.stdout), strings.TrimSpace(genesis), later)
+	})
+	t.Run("current set with keys other than keys.env", func(t *testing.T) {
+		dir := writeChain(t, strings.TrimSpace(genesis), later)
+		pubs := recoveryPubs()
+		pubs[3] = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x7e}, 32))
+		if err := os.WriteFile(filepath.Join(dir, "recovery", "keys.env"), []byte(keysEnv(pubs)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": later}), "POC_BUILD_ROOT="+dir)
+		if r.err == nil || !strings.Contains(r.stderr, "at index 4") || r.stdout != "" {
+			t.Errorf("err %v, stderr %q, stdout %d bytes; want a stop that names index 4 and prints nothing", r.err, r.stderr, len(r.stdout))
+		}
 	})
 	t.Run("fails closed", func(t *testing.T) {
 		for name, env := range map[string][]string{

@@ -1763,6 +1763,35 @@ The old state is the state from before the reset, so the undo needs no `mgmt:res
 After the undo, run `CELL=dev-cp HARNESS_ONLY=envd mise run cell:up` when envd pins the new key.
 Run the full `CELL=dev-cp mise run cell:up` when the gateway pins the new key.
 
+### Recover lost envd state
+
+envd keeps its held recovery set and its epoch floor in ConfigMap `spire-system/cell-records` of `dev-cp`.
+After a loss of that ConfigMap, envd starts from its pins.
+The genesis pin is the version 1.1 recovery set. It chains to the current set only through every link in between.
+A link that no record carries any more, for example after a fifth recovery change, makes envd refuse every spec with `keyset_refused` and the detail `previous`.
+The relay then stops, and `mgmtd` refuses the epoch calls with `no_report_since_start`.
+
+The render of envd also pins the current recovery set of management, as key `current.json` of ConfigMap `envd-system/recovery-pin`.
+The render stops unless the keys of that set equal `build/recovery/keys.env`.
+envd starts from the current set when its store is empty, and when its held set does not chain to the records.
+It uses the current set only when three keys of the set signed it and its version is above 1.1.
+The current set never lowers a set that envd holds.
+
+To repair envd, render it again and restart it:
+
+```sh
+CELL=dev-cp HARNESS_ONLY=envd mise run cell:up
+```
+
+After the restart, `mise run mgmt -- status` shows `envd_keyset_version` at the held version of management, and the cells report again.
+
+The epoch floor starts at the epoch of the current set.
+envd accepts the spec of the plane at its signed epoch when the spec carries a statement of three recovery keys for that epoch.
+`mgmtd` puts the held statement into each spec.
+envd refuses a spec with an epoch below the epoch of the current set, and a spec above it that has no statement.
+The marks of the cells restart from the first spec that envd accepts.
+When the render stops with `differs from ... keys.env`, run `mise run recovery:check-key` first.
+
 ## Central Argo CD view
 
 The `management` cluster holds one read-only Argo CD UI for both cells, in `central-view-system`.
