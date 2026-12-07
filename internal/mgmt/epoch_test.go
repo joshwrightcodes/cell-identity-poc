@@ -526,6 +526,19 @@ func TestEpochNeedsReports(t *testing.T) {
 	if !k.verifyRecord(cell1).Revoked || k.verifyRecord(cell2).Revoked {
 		t.Fatal("the merge did not see the reported revocation")
 	}
+	t.Run("local_revocation_needs_no_report", func(t *testing.T) {
+		k := ksRecoveryOnly(t)
+		k.release()
+		k.mod = func(c *Config) { c.AssumeReport = false }
+		k.restart(nil)
+		k.initHeld(t)
+		entry := k.entry(newOpKey(t), "0123456789abcdef", k.plane.cfg.Intent.Env, cell1, k.recRev(cell1))
+		k.report(k.status().Signed, entry)
+		k.statusWith(cell2, func(s *op.Status) {})
+		if _, err := k.plane.ProposeEpoch(t.Context(), 2); err != nil {
+			t.Fatalf("propose epoch with a locally revoked cell that sent no status: %v", err)
+		}
+	})
 }
 
 func TestProposeEpochLowerAfterReports(t *testing.T) {
