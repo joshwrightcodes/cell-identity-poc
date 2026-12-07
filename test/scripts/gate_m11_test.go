@@ -837,8 +837,9 @@ func TestGateM11RepairSteps(t *testing.T) {
 			calls := r.calls()
 			sync := callAt(calls, "mise run hostsvc:serve -- sync")
 			planes := callAt(calls, "rotate-signing-key --step planes")
-			if code != 0 || sync < 0 || planes < sync || strings.Count(calls, "rotate-signing-key") != 1 || r.exists("build/gate/m11-mgmtkey") {
-				t.Errorf("%s: exit %d, stderr %s, calls %s; want sync and planes and no marker", mode, code, errOut, calls)
+			retire := callAt(calls, "rotate-signing-key --yes --step retire")
+			if code != 0 || sync < 0 || planes < sync || (mode == "mode=planned") != (retire > planes) || strings.Count(calls, "rotate-signing-key") != 1+strings.Count(calls, "--yes --step retire") || r.exists("build/gate/m11-mgmtkey") {
+				t.Errorf("%s: exit %d, stderr %s, calls %s; want sync and planes, the retire step only for a planned rotation, and no marker", mode, code, errOut, calls)
 			}
 		}
 	})
@@ -940,8 +941,12 @@ func TestGateM11RepairSteps(t *testing.T) {
 			r.write("build/gate/m11-mgmtkey", mode)
 			r.m11MgmtKeys(1, false, false, false)
 			_, errOut, code := r.run("gate-m11-repair.sh", []string{m10Approver})
-			if code != 0 || strings.Contains(r.calls(), "rotate-signing-key") || strings.Count(r.calls(), "mise run hostsvc:serve -- sync") != 2 || r.exists("build/gate/m11-mgmtkey") {
-				t.Errorf("%s: exit %d, stderr %s, calls %s; want no rotation, one sync and no marker", mode, code, errOut, r.calls())
+			wantRetire := 0
+			if mode == "mode=planned" {
+				wantRetire = 1
+			}
+			if code != 0 || strings.Count(r.calls(), "rotate-signing-key --yes --step retire") != wantRetire || strings.Contains(r.calls(), "rotate-signing-key --step") || strings.Count(r.calls(), "mise run hostsvc:serve -- sync") != 2 || r.exists("build/gate/m11-mgmtkey") {
+				t.Errorf("%s: exit %d, stderr %s, calls %s; want %d runs of the retire step, one sync and no marker", mode, code, errOut, r.calls(), wantRetire)
 			}
 		}
 	})

@@ -27,7 +27,7 @@
 #      mise run mgmt -- rotate-signing-key --yes (plus --emergency), which goes on from the step that stopped. With mode=planned, no staged key and a held mgmt-keys set of
 #      two keys (the commit went through), it runs hostsvc:serve -- sync, then the steps planes and retire of rotate-signing-key, in the order of that script. A planned
 #      marker with a pending set and no staged key, or an emergency marker with a planned stage, is an owner action: the script names the command, keeps the marker and ends
-#      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync. After each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
+#      with status 1. When no rotation is in flight, it runs hostsvc:serve -- sync, and with mode=planned it then runs the step retire again, which publishes a signed set that a stopped run left. After each resume, the script compares mgmt -- pubkey with ConfigMap mgmt-signing-pub of management and ConfigMap mgmt-spec-key
 #      of envd and of the gateway in dev-cp. When one differs, it runs hostsvc:serve -- sync and the step planes. It removes the marker only when all three equal the key.
 #      After an emergency rotation that finished (the planes hold the key), it runs mise run bundle -- verify --target <cell> for each live cell and publishes again, with mise run bundle -- publish --target <cell> --wait as POC_APPROVER, each cell that fails,
 #      because the removed key signed the roots of the cells and bundle -- verify refuses such a root. A cell in an island, and a publish that fails, go to the left items and keep the marker.
@@ -410,8 +410,13 @@ if [[ -e "$mgmtkey_marker" ]]; then
       mise run mgmt -- rotate-signing-key --step planes || die "mise run mgmt -- rotate-signing-key --step planes failed"
       planes_hold_key || die "the planes still do not hold the key that mgmtd signs with"
     fi
+    if [[ "$mode" == mode=planned && "$action" == none ]]; then
+      mise run mgmt -- rotate-signing-key --yes --step retire \
+        || { mgmtkey_left=1; left+=("the republish of the signed sets failed. Run: mise run mgmt -- rotate-signing-key --yes --step retire"); }
+    fi
     if [[ "$mode" == mode=emergency ]]; then
       cells="$(live_cells)" || die "the live cells are unknown, so the roots of the cells cannot be published again"
+      if grep -qx dev-cp <<<"$existing"; then cells="dev-cp"$'\n'"$cells"; fi
       islands="$(island_cells)" || die "the status of the gateway is unreadable, so the cells in an island are unknown"
       for c in $cells; do
         if grep -qx -- "$c" <<<"$islands"; then

@@ -179,12 +179,19 @@ func m11WaitCellKey(t *testing.T, cell, pub string, within time.Duration) {
 	})
 }
 
-// m11SignedRootsVerify fails the test when the root in the bundle state of dev-cp or of a cell has no statement of the current key that
-// matches its version. It is the check that harness:status runs as "The root in the bundle state ... is signed by mgmtd". A rotation that
-// leaves a set done under the old key fails it.
-func m11SignedRootsVerify(t *testing.T) {
+// m11SignedRootsVerify checks dev-cp and each cell after a planned rotation. The set that the bundle state records must come from the new
+// key and have a good root, and bundle -- verify must accept the root. The first check proves the publish. The second matches harness:status.
+func m11SignedRootsVerify(t *testing.T, newPub string) {
 	t.Helper()
+	want := m11FingerprintOf(t, newPub)
 	for _, target := range append([]string{"dev-cp"}, m11Cells...) {
+		st := m8State(t, target)
+		if st.Source != "signed" {
+			continue
+		}
+		if st.KeySHA256 != want || st.State != "healthy" || len(st.Good) == 0 || st.Good[0].Root.Digest != st.Root.Digest {
+			t.Errorf("the bundle state of %s holds key %s, state %q, root %s, want a healthy good root from the new key %s", target, st.KeySHA256, st.State, st.Root.Digest, want)
+		}
 		if out, err := m8Command(t, 5*time.Minute, "", "run", "bundle", "--", "verify", "--target", target); err != nil {
 			t.Errorf("the root of %s does not verify against the key of mgmtd after the rotation: %v\n%s", target, err, out)
 		}
@@ -277,7 +284,7 @@ func TestM11PlannedKeyRotation(t *testing.T) {
 		}
 	})
 
-	t.Run("signed_roots", func(t *testing.T) { m11SignedRootsVerify(t) })
+	t.Run("signed_roots", func(t *testing.T) { m11SignedRootsVerify(t, newPub) })
 	if st := mgmtStatus(t); st.Behind || st.StagedKey != "" {
 		t.Errorf("mgmtd shows behind %v and stagedKey %q after the rotation", st.Behind, st.StagedKey)
 	}

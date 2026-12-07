@@ -315,7 +315,7 @@ func TestRotationSigningKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m11SignedRootsVerify(t)
+		m11SignedRootsVerify(t, newPub)
 		m10Unmark(t, "m11-mgmtkey", "mode=planned")
 	} else {
 		rotateStep(t, "cells")

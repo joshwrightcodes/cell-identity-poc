@@ -1,8 +1,11 @@
 package scripts
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,7 +39,7 @@ case "$task" in
     if [[ -e "$STUB_DIR/publish-fail-$3" ]]; then echo "mgmtd refused the set" >&2; exit 1; fi
     pub="$(KEYSETS_FAKE_MGMT=1 "$STUB_TESTBIN" pubkey | jq -r '."spec.pub"')"
     fp="$(printf '%s' "$pub" | base64 -d | shasum -a 256 | cut -d' ' -f1)"
-    printf '{"source":"signed","keySHA256":"%s"}' "$fp" >"$STUB_DIR/state-$3.json" ;;
+    printf '{"source":"signed","keySHA256":"%s","state":"healthy","root":{"digest":"sha256:r"},"good":[{"root":{"digest":"sha256:r"}}]}' "$fp" >"$STUB_DIR/state-$3.json" ;;
   cell:up|cell:link|cell:verify)
     echo "$task CELL=${CELL:-} HARNESS_ONLY=${HARNESS_ONLY:-}" >>"$STUB_DIR/events"
     [[ "$task" != cell:link ]] || echo "${CELL:-} ${LINK_ISLANDS_OK:-unset}" >>"$STUB_DIR/link-islands" ;;
@@ -56,7 +59,7 @@ case "$*" in
 esac
 `
 
-const rsKind = "#!/usr/bin/env bash\nprintf 'management\\ndev-cp\\ndev-cell-1\\ndev-cell-2\\n'\n"
+const rsKind = "#!/usr/bin/env bash\nprintf 'management\\ndev-cp\\ndev-cell-1\\ndev-cell-2\\nrogue\\n'\n"
 
 func newRSRig(t *testing.T) *ksRig {
 	t.Helper()
@@ -81,7 +84,7 @@ func (r *ksRig) eventLines() []string {
 
 func (r *ksRig) runRotate(env []string, args ...string) (stdout, stderr string, code int) {
 	r.t.Helper()
-	return r.run("mgmt-rotate-key.sh", append([]string{"MGMT_ROTATE_KEY_WAIT=10", "ROTATE_POLL=0.05"}, env...), args...)
+	return r.run("mgmt-rotate-key.sh", append([]string{"MGMT_ROTATE_KEY_WAIT=10", "ROTATE_POLL=0.05", "POC_APPROVER=approver-a", "POC_ENVRC_LOCAL=/dev/null"}, env...), args...)
 }
 
 func mgmtKeyDatas(h keyset.Held) []string {
@@ -207,14 +210,14 @@ func TestRotateSigningKeyEmergencyRepublish(t *testing.T) {
 		want []string
 	}{
 		"emergency": {[]string{"--emergency"}, []string{"POC_RECOVERY_SIGNERS=2,4,5"},
-			[]string{"mise run bundle -- publish --target dev-cell-1 --wait", "mise run bundle -- publish --target dev-cell-2 --wait"}},
+			[]string{"mise run bundle -- publish --target dev-cp --wait", "mise run bundle -- publish --target dev-cell-1 --wait", "mise run bundle -- publish --target dev-cell-2 --wait"}},
 		"planned": {[]string{"--yes", "--approvers", "approver-a,approver-b"}, nil, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			r := newRSRig(t)
 			for n, body := range map[string]string{
-				"kind":   "#!/usr/bin/env bash\nprintf 'dev-cell-1\\ndev-cell-2\\nmanagement\\n'\n",
+				"kind":   "#!/usr/bin/env bash\nprintf 'dev-cell-1\\ndev-cell-2\\nmanagement\\ndev-cp\\nrogue\\n'\n",
 				"docker": "#!/usr/bin/env bash\necho 172.18.0.5\n",
 			} {
 				if err := os.WriteFile(filepath.Join(r.bin, n), []byte(body), 0o755); err != nil {
@@ -338,10 +341,9 @@ func (r *ksRig) publishEvents() []string {
 	return out
 }
 
-// TestRotateSigningKeyRepublishesSignedSets: a planned rotation with a held set publishes the signed set of dev-cp and of each cell
-// whose bundle state has source signed again under the new key, with a hydrate before each publish. A cell with source bootstrap and
-// a cell with no state get nothing. Each publish comes after the commit. A second run of the retire step
-// publishes nothing, because each state records a set that the current key signed.
+// TestRotateSigningKeyRepublishesSignedSets: a planned rotation with a held set publishes the signed set again under the new key for
+// dev-cp and each cell whose bundle state has source signed, with a hydrate before each publish. A cell with source bootstrap gets
+// nothing, and rogue, a kind cluster with no components, gets no step and stops nothing. A rerun of the retire step publishes nothing.
 func TestRotateSigningKeyRepublishesSignedSets(t *testing.T) {
 	t.Parallel()
 	r := newRSRig(t)
@@ -362,18 +364,6 @@ func TestRotateSigningKeyRepublishesSignedSets(t *testing.T) {
 	if got := r.publishEvents(); !slices.Equal(got, want) {
 		t.Fatalf("publish events %v, want %v", got, want)
 	}
-	commit, pub := -1, -1
-	for i, c := range r.calls() {
-		switch {
-		case strings.HasSuffix(c, "rotate-key --commit"):
-			commit = i
-		case strings.HasSuffix(c, "publish --target dev-cell-1 --wait"):
-			pub = i
-		}
-	}
-	if commit < 0 || pub < commit {
-		t.Fatalf("order: commit %d, publish %d; want commit < publish\n%v", commit, pub, r.calls())
-	}
 	again, errOut, code := r.runRotate(nil, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b")
 	if code != 0 {
 		t.Fatalf("second run: exit %d\nstdout %s\nstderr %s", code, again, errOut)
@@ -383,23 +373,98 @@ func TestRotateSigningKeyRepublishesSignedSets(t *testing.T) {
 	}
 }
 
-// TestRotateSigningKeyRepublishFailureStops: a failed publish stops the run, and the error names
-// the hydrate and the publish of that cell as the commands to run again.
+// TestRotateSigningKeyRepublishFollowsRetireAcks: each publish comes after the commit and after the last read of the key sets, which is
+// the wait for the acknowledgements of the retire set. The publish waits for celld, and a test holds celld down until mgmtd holds that set.
+func TestRotateSigningKeyRepublishFollowsRetireAcks(t *testing.T) {
+	t.Parallel()
+	for name, args := range map[string][]string{
+		"default": {"--yes", "--approvers", "approver-a,approver-b"},
+		"retire":  {"--step", "retire", "--yes", "--approvers", "approver-a,approver-b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRSRig(t)
+			r.installApprovers()
+			r.putMgmt("cells", []byte("dev-cell-1 dev-cell-2\n"))
+			r.putMgmt("ack-delay", []byte("2"))
+			r.setState("dev-cell-1", `{"source":"signed","keySHA256":"00"}`)
+			if out, errOut, code := r.runRotate(nil, args...); code != 0 {
+				t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+			}
+			lastView, pub, commit := -1, -1, -1
+			for i, c := range r.calls() {
+				switch {
+				case strings.HasSuffix(c, "mgmt -- keysets get"):
+					lastView = i
+				case strings.HasSuffix(c, "rotate-key --commit"):
+					commit = i
+				case strings.HasSuffix(c, "publish --target dev-cell-1 --wait"):
+					pub = i
+				}
+			}
+			if pub < 0 || lastView < 0 || pub < lastView || (name == "default" && pub < commit) {
+				t.Fatalf("publish at %d, last key set read at %d, commit at %d; want the publish last\n%v", pub, lastView, commit, r.calls())
+			}
+		})
+	}
+}
+
+// TestRotateSigningKeyRepublishesRolledBackSet: a state that records the current key but a rolled back set has no good root of that key,
+// so the retire step publishes it again.
+func TestRotateSigningKeyRepublishesRolledBackSet(t *testing.T) {
+	t.Parallel()
+	r := newRSRig(t)
+	r.installApprovers()
+	fp := sha256.Sum256(r.mgmtPub())
+	r.setState("dev-cell-1", fmt.Sprintf(`{"source":"signed","keySHA256":"%s","state":"rolled_back","root":{"digest":"sha256:r"},"good":[{"root":{"digest":"sha256:old"}}]}`, hex.EncodeToString(fp[:])))
+	if out, errOut, code := r.runRotate(nil, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b"); code != 0 {
+		t.Fatalf("rotate: exit %d\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if got, want := r.publishEvents(), []string{"cell:hydrate CELL=dev-cell-1", "bundle publish --target dev-cell-1 --wait"}; !slices.Equal(got, want) {
+		t.Errorf("publish events %v, want %v", got, want)
+	}
+}
+
+// TestRotateSigningKeyRepublishFailureStops: a failed publish stops the run. The error says that the key rotated, names the rerun of the
+// retire step once, and gives the hydrate and the publish of that cell for a person.
 func TestRotateSigningKeyRepublishFailureStops(t *testing.T) {
 	t.Parallel()
 	r := newRSRig(t)
 	r.installApprovers()
 	r.setState("dev-cell-1", `{"source":"signed","keySHA256":"00"}`)
-	if err := os.WriteFile(filepath.Join(r.stub, "publish-fail-dev-cell-1"), nil, 0o644); err != nil {
+	r.setState("dev-cp", `{"source":"signed","keySHA256":"00"}`)
+	if err := os.WriteFile(filepath.Join(r.stub, "publish-fail-dev-cp"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out, errOut, code := r.runRotate(nil, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b")
 	if code == 0 {
 		t.Fatalf("exit 0, want a stop\nstdout %s\nstderr %s", out, errOut)
 	}
-	for _, want := range []string{"CELL=dev-cell-1 mise run cell:hydrate && mise run bundle -- publish --target dev-cell-1 --wait", "the publish of the signed set of dev-cell-1 failed"} {
+	rerun := "mise run mgmt -- rotate-signing-key --yes --step retire --approvers approver-a,approver-b"
+	for _, want := range []string{rerun, "the publish of the signed set of dev-cp failed. By hand: CELL=dev-cp mise run cell:hydrate, then mise run bundle -- publish --target dev-cp --wait", "the signing key rotated, but"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)
 		}
+	}
+	if n := strings.Count(errOut, rerun); n != 1 {
+		t.Errorf("stderr names the rerun %d times, want once:\n%s", n, errOut)
+	}
+	if res := oneJSON(t, out); res["rotated"] != true {
+		t.Errorf("result %v, want rotated true", res)
+	}
+}
+
+// TestRotateSigningKeyRepublishNeedsApprover: a cell with a signed set and no POC_APPROVER stops the run before the first step.
+func TestRotateSigningKeyRepublishNeedsApprover(t *testing.T) {
+	t.Parallel()
+	r := newRSRig(t)
+	r.installApprovers()
+	r.setState("dev-cell-1", `{"source":"signed","keySHA256":"00"}`)
+	out, errOut, code := r.runRotate([]string{"POC_APPROVER="}, "--step", "retire", "--yes", "--approvers", "approver-a,approver-b")
+	if code == 0 || !strings.Contains(out+errOut, "POC_APPROVER") {
+		t.Fatalf("exit %d, want a stop that names POC_APPROVER\nstdout %s\nstderr %s", code, out, errOut)
+	}
+	if got := r.publishEvents(); len(got) != 0 {
+		t.Errorf("publish events %v, want none", got)
 	}
 }
