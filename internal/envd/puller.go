@@ -541,7 +541,12 @@ func (p *Puller) syncStore(ctx context.Context) {
 		for k, v := range live.Records {
 			b.Records[k] = v
 		}
-		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys, acceptOpts{pin: p.cfg.RecoveryPin, current: p.cfg.RecoveryCurrent, usedCurrent: p.logCurrent})
+		var use currentUse
+		o := acceptOpts{pin: p.cfg.RecoveryPin, current: p.cfg.RecoveryCurrent, usedCurrent: p.logCurrent, use: &use}
+		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys, o)
+		if aerr == nil {
+			o.report(use)
+		}
 		var refused *Refused
 		switch {
 		case errors.As(aerr, &refused):

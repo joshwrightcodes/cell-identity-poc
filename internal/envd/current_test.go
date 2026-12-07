@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
@@ -143,6 +144,17 @@ func TestEnvdCurrentRecoverySet(t *testing.T) {
 		d := x.r.held(x.r.follow(x.c, keyset.Version{Epoch: 2, Counter: 1}, 2))
 		_, err := x.accept(genesisStore(t), x.f.bundleKS(rev(1, 5), nil, x.pin.Envelope, d.Envelope), d)
 		wantKeyRefusal(t, err, mgmtapi.ReasonEpochUnproven, keyset.DetailLower)
+	})
+	t.Run("a refused spec reports no start from the current set", func(t *testing.T) {
+		cur := Empty()
+		cur.Marks["a"] = rev(10, 1)
+		calls := 0
+		_, _, err := Accept(cur, x.bundle, testEnv, x.f.keys(), WithRecoveryPin(x.pin), WithCurrentRecovery(x.c),
+			func(o *acceptOpts) { o.usedCurrent = func(*keyset.Held, bool) { calls++ } })
+		var refused *Refused
+		if !errors.As(err, &refused) || refused.Reason != mgmtapi.ReasonRecordOld || calls != 0 {
+			t.Fatalf("err %v, %d reports, want record_old and none", err, calls)
+		}
 	})
 	t.Run("the start from the current set is reported", func(t *testing.T) {
 		var got []bool

@@ -1794,6 +1794,10 @@ envd takes the first spec on trust when the spec has an epoch above the version 
 envd refuses a spec with an epoch below the version epoch of the set.
 Until envd accepts a spec, it can also take an older genuine spec that carries its own valid statement.
 Each later spec then needs a statement for a higher epoch, as before.
+A rotation of a recovery key that signed the held epoch statement can block the fallback.
+The plane then sends no valid statement, and envd keeps the epoch floor of its stored state.
+To leave that state, delete `spire-system/cell-records` and restart envd, so that the empty-store rule applies.
+When the cells report, you can instead run a new quorum statement with `mise run epoch -- bump`.
 The marks of the cells restart from the first spec that envd accepts.
 When the render stops with `differs from ... keys.env`, run `mise run recovery:check-key` first.
 

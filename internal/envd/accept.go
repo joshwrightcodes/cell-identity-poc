@@ -101,6 +101,8 @@ func Accept(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicK
 	for _, f := range opts {
 		f(&o)
 	}
+	var use currentUse
+	o.use = &use
 	next, changed, s, err := acceptRecords(cur, b, env, keys, o)
 	if err != nil {
 		return nil, false, err
@@ -115,6 +117,7 @@ func Accept(cur *State, b mgmtapi.SpecBundle, env string, keys []ed25519.PublicK
 	}
 	next.Steps = steps
 	next.stepsVerified = true
+	o.report(use)
 	return next, changed, nil
 }
 
@@ -285,8 +288,11 @@ type acceptOpts struct {
 	pin *keyset.Held
 	// current is the recovery set of the management plane that the render pinned next to the genesis.
 	current *keyset.Held
-	// usedCurrent is called when a successful check started from the current set. fallback is true when the held set did not chain.
+	// usedCurrent is called by the caller after a check that started from the current set succeeded.
+	// fallback is true when the held set did not chain.
 	usedCurrent func(current *keyset.Held, fallback bool)
+	// use receives the start from the current set. A caller that wants usedCurrent sets it.
+	use *currentUse
 	// trusted skips the key sets and the epoch proof. The store uses it to read its own content,
 	// whose recovery set and statement it keeps in their own keys.
 	trusted bool
@@ -296,6 +302,18 @@ type acceptOpts struct {
 // recovery set. Without a pin and without a held set, Accept takes no epoch rule.
 func WithRecoveryPin(pin *keyset.Held) AcceptOption {
 	return func(o *acceptOpts) { o.pin = pin }
+}
+
+// currentUse records that a check started from the current set.
+type currentUse struct {
+	set      *keyset.Held
+	fallback bool
+}
+
+func (o acceptOpts) report(u currentUse) {
+	if u.set != nil && o.usedCurrent != nil {
+		o.usedCurrent(u.set, u.fallback)
+	}
 }
 
 // WithCurrentRecovery gives Accept the current recovery set of the plane. Accept starts from it
@@ -456,8 +474,8 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 			statement, epoch = buf.Bytes(), st.Epoch
 		}
 	}
-	if fromCurrent != nil && o.usedCurrent != nil {
-		o.usedCurrent(fromCurrent, fallback)
+	if fromCurrent != nil && o.use != nil {
+		*o.use = currentUse{fromCurrent, fallback}
 	}
 	return held, statement, epoch, nil
 }
