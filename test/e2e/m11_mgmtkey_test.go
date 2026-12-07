@@ -41,6 +41,8 @@ type m11KeyResult struct {
 	NewSHA  string `json:"new_key_sha256"`
 	Epoch   uint64 `json:"epoch"`
 	Seconds int    `json:"seconds"`
+	// Republish lists the commands that the emergency rotation prints for the owner.
+	Republish []string `json:"republish"`
 }
 
 // m11FingerprintOf returns the SHA-256 in hex of the public key in standard base64, the form of the fingerprints of the script.
@@ -485,7 +487,25 @@ func TestM11QuorumKeyRemoval(t *testing.T) {
 	if st := mgmtStatus(t); st.Behind || st.StagedKey != "" || st.Reason != "" {
 		t.Errorf("mgmtd shows behind %v, stagedKey %q and reason %q after the heal", st.Behind, st.StagedKey, st.Reason)
 	}
-	if emergencyAdded {
+	// The owner runs each command that the rotation printed. The marker stays when a step fails, so that gate:m11:repair publishes.
+	republished := t.Run("republish", func(t *testing.T) {
+		for _, target := range append([]string{"dev-cp"}, m11Cells...) {
+			if !slices.Contains(res.Republish, "mise run bundle -- publish --target "+target+" --wait") {
+				t.Fatalf("the rotation printed the republish commands %q, want one for %s", res.Republish, target)
+			}
+		}
+		for _, cmd := range res.Republish {
+			f := strings.Fields(cmd)
+			if len(f) < 3 || f[0] != "mise" || f[1] != "run" || f[2] != "bundle" {
+				t.Fatalf("the rotation printed %q, want a mise run bundle command", cmd)
+			}
+			if out, err := m8Command(t, 10*time.Minute, "", f[1:]...); err != nil {
+				t.Fatalf("%s: %v\n%s", cmd, err, out)
+			}
+		}
+	})
+	signed := republished && t.Run("signed_roots", func(t *testing.T) { m11SignedRootsVerify(t, newPub) })
+	if emergencyAdded && signed {
 		m10Unmark(t, "m11-mgmtkey", "mode=emergency")
 	}
 	t.Logf("verify row 10: the removal of the mgmtd key by the quorum with an island took %s", time.Since(started).Round(time.Second))
