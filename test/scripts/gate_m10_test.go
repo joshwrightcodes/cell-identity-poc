@@ -294,6 +294,11 @@ case " $* " in
     done ;;
   *" -n argocd get applications -o json "*)
     { cat "$d/apps-$ctx" 2>/dev/null || true; } | jq -Rsc '{items: (split("\n") | map(select(. != "") | {metadata: {name: .}}))}'; exit 0 ;;
+  *" delete configmap -l cell.poc.internal/e2e=true --field-selector metadata.name=m10-marker "*)
+    ns=""; prev=""
+    for a in "$@"; do [[ "$prev" == -n ]] && ns="$a"; prev="$a"; done
+    grep -vx -- "$ns" "$d/marker-$ctx" >"$d/marker-$ctx.new" 2>/dev/null || true
+    mv "$d/marker-$ctx.new" "$d/marker-$ctx" 2>/dev/null || true; exit 0 ;;
   *" get configmap m10-marker "*)
     ns=""; prev=""
     for a in "$@"; do [[ "$prev" == -n ]] && ns="$a"; prev="$a"; done
@@ -641,6 +646,14 @@ func TestGateM10RepairProbes(t *testing.T) {
 		r.state("marker-dev-cell-2", "apps-sample\n")
 		if _, errOut, code := r.run("gate-m10-repair.sh", []string{m10Approver}); code != 0 || callAt(r.calls(), "mise run bundle -- publish --target dev-cell-2 --wait") < 0 {
 			t.Fatalf("exit %d, stderr %s\ncalls %s", code, errOut, r.calls())
+		}
+		publish := callAt(r.calls(), "mise run bundle -- publish --target dev-cell-2 --wait")
+		del := callAt(r.calls(), "kind-dev-cell-2 -n apps-sample delete configmap -l cell.poc.internal/e2e=true")
+		if del < publish || del < 0 {
+			t.Fatalf("the marker was not deleted after the publish (publish %d, delete %d):\n%s", publish, del, r.calls())
+		}
+		if _, errOut, code := r.run("gate-m10-repair.sh", nil, "--check"); code != 0 {
+			t.Fatalf("--check after the repair exit %d, stderr %s", code, errOut)
 		}
 	})
 	t.Run("needs POC_APPROVER", func(t *testing.T) {

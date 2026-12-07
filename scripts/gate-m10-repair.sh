@@ -15,7 +15,7 @@
 #      this step does;
 #   6. publishes the hydrated set of each target in build/gate/m10-targets and of each target that holds a probe object, as POC_APPROVER.
 #      The version then rises above a mark that a test lowered. A test writes its line before it lowers the mark of the bundle state or signs a set.
-#      A probe object is the Application apps-sample or the ConfigMap m10-marker in apps-sample or apps-demo. It removes the file when every publish ended;
+#      A probe object is the Application apps-sample or the ConfigMap m10-marker in apps-sample or apps-demo. After a publish it deletes the ConfigMap m10-marker with the label from that target. It removes the file when every publish ended;
 #   7. removes the annotation cell.poc.internal/root-guard from ConfigMap bundle-state of each target, which the break glass of the root guard sets;
 #   8. deletes each namespace m10-<name> that a test made, with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   9. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
@@ -356,6 +356,10 @@ if [[ -n "$ids" ]]; then
       fi
       die "could not publish the hydrated set of $target: ${err##*$'\n'}. Run: CELL=$target mise run cell:hydrate, then mise run bundle -- publish --target $target --wait"
     fi
+    for ns in "${marker_namespaces[@]}"; do
+      kubectl --context "kind-$target" -n "$ns" delete configmap -l "$test_label=true" --field-selector "metadata.name=$marker_cm" --ignore-not-found >/dev/null \
+        || die "could not delete the ConfigMap $ns/$marker_cm of $target"
+    done
   done
   rm -f "$recorded"
 fi
