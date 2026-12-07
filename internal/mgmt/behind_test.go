@@ -428,19 +428,33 @@ func TestBehindPlaneBundleEpoch(t *testing.T) {
 	})
 }
 
+// bundleMark returns the mark of the bundle version of cell1.
+func bundleMark(t *testing.T, r *rig) mgmtapi.Mark {
+	t.Helper()
+	for _, m := range r.plane.Behind().Marks {
+		if m.Name == markBundle+"/"+cell1 {
+			return m
+		}
+	}
+	t.Fatal("no bundle mark for the cell")
+	return mgmtapi.Mark{}
+}
+
 // TestBehindHeldBundleSurvivesReplay: a replay of an older set lowers Last, but the plane still
 // holds the version of the newest set that it signed, so a cell on that set is not ahead.
 func TestBehindHeldBundleSurvivesReplay(t *testing.T) {
 	r, _ := boundRig(t, cell1)
 	r.release()
-	closeOp := func(id string) {
+	closeOp := func(id, outcome, reason string) {
 		t.Helper()
-		want(t, r.one(r.resultItem(r.bundleResult(id, op.OutcomeApplied), r.signers[cell1])), mgmtapi.OutcomeAccepted, "", "")
+		res := r.bundleResult(id, outcome)
+		res.Reason = reason
+		want(t, r.one(r.resultItem(res, r.signers[cell1])), mgmtapi.OutcomeAccepted, "", "")
 	}
 	s1 := r.signBundle(cell1, cellComps(), true)
-	closeOp(s1.OpID)
+	closeOp(s1.OpID, op.OutcomeApplied, "")
 	s2 := r.signBundle(cell1, appChange(), true)
-	closeOp(s2.OpID)
+	closeOp(s2.OpID, op.OutcomeApplied, "")
 	r.statusWith(cell1, func(s *op.Status) { s.Bundle = &op.BundleStatus{Version: s2.Version, State: "healthy"} })
 	if v := r.plane.Behind(); v.Behind {
 		t.Fatalf("behind before the replay: %+v", v)
@@ -449,11 +463,34 @@ func TestBehindHeldBundleSurvivesReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeOp(replay.OpID)
+	closeOp(replay.OpID, op.OutcomeRefused, op.ReasonVersionOld)
 	if v := r.plane.Behind(); v.Behind {
 		t.Fatalf("behind after the replay of an older set: %+v", v)
 	}
+	if m := bundleMark(t, r); m.Held != "1.2" || m.Reported != "1.2" {
+		t.Fatalf("bundle mark after the replay: %+v", m)
+	}
 	if _, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), 0, false, "", false); err != nil {
 		t.Fatalf("sign after the replay: %v", err)
+	}
+}
+
+// TestBehindCellAheadOfSignedCounter: a cell that reports a version above the newest set that the
+// plane signed holds the plane back, although a bundle state exists.
+func TestBehindCellAheadOfSignedCounter(t *testing.T) {
+	r, _ := boundRig(t, cell1)
+	r.release()
+	for _, comps := range [][]bundle.Component{cellComps(), appChange()} {
+		res := r.signBundle(cell1, comps, true)
+		want(t, r.one(r.resultItem(r.bundleResult(res.OpID, op.OutcomeApplied), r.signers[cell1])), mgmtapi.OutcomeAccepted, "", "")
+	}
+	r.statusWith(cell1, func(s *op.Status) {
+		s.Bundle = &op.BundleStatus{Version: bundle.Version{Epoch: 1, Counter: 3}, State: "healthy"}
+	})
+	if !r.plane.Behind().Behind {
+		t.Fatal("not behind with a cell above the signed counter")
+	}
+	if m := bundleMark(t, r); m.Held != "1.2" || m.Reported != "1.3" {
+		t.Fatalf("bundle mark: %+v", m)
 	}
 }

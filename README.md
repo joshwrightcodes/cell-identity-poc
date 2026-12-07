@@ -1994,10 +1994,10 @@ The seventeen alert rules evaluate every 30 seconds, and none sends a notificati
 | Approvers behind mgmtd | A cell holds an older approver directory than `mgmtd` for 10 minutes | warning |
 | Kiali tunnel down | The Kiali tunnel of a cell is down for 5 minutes | warning |
 | Key set refused | A cell refused a key set or an epoch statement, in the last 5 minutes | warning |
-| Key set unacknowledged | Cells have not acknowledged a key set of one class for 30 minutes | warning |
+| Key set unacknowledged | Cells do not acknowledge a key set of one class for 30 minutes | warning |
 | State behind | `mgmtd` is behind the state of its cells and refuses changes, for 2 minutes | warning |
 | Held keys | A key check found held cluster keys, in the last 5 minutes | warning |
-| Gateway restoring | The gateway has run on a restored queue store without an envd sync, for 5 minutes | warning |
+| Gateway restoring | The gateway uses a restored queue store with no envd sync, for 5 minutes | warning |
 | Record frame refused | The gateway refused a record frame of a cell, in the last 5 minutes | warning |
 
 A rule with no data stays in the state OK.
@@ -2031,7 +2031,7 @@ The gate makes four checks:
 1. `TestM15Provisioned` checks that Grafana holds the eight dashboards and seventeen rules, and that they come from files.
 2. `TestM15PanelsReturnData` runs every panel query on a fresh harness. A panel for an event can stay empty.
 3. `TestM15EventsShow` runs a revoke, a cut and a key rotation, and it waits for each to show on its dashboard.
-4. `TestM15AlertRulesFireAndClear` makes each rule fire and clear.
+4. `TestM15AlertRulesFireAndClear` makes eight rules fire and clear: the first seven rows of the table and the Kiali tunnel rule. The other rules have no live fire-and-clear check in this test.
 
 In the live runs, a revoke showed on Cell health after 11 seconds. The proof of a cut showed after 27 seconds. The proof of a cut is the age of the last export of the cut cell at the telemetry gateway, above 30 seconds.
 The Stream column of a cut cell reached 0 after 88 seconds, so the check allows 2 minutes.

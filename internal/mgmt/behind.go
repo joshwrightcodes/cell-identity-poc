@@ -73,7 +73,8 @@ func rv(r spec.Revision) bundle.Version { return bundle.Version{Epoch: r.Epoch, 
 
 // heldBundle returns the highest version that the plane signed for a target, whether the set is
 // served, unserved or pending. The counter of the target never falls, so a replay of an older set
-// does not lower it.
+// does not lower it. After an epoch bump with no new set, the value is {new epoch, Counter}, which
+// no set has.
 func heldBundle(st *State, target string) bundle.Version {
 	bs := st.Bundles[target]
 	if bs == nil {

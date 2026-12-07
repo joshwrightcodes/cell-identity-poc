@@ -112,8 +112,8 @@ func TestM15Provisioned(t *testing.T) {
 			prov[r.UID] = r.Provenance
 		}
 		want := m15RuleUIDs(t)
-		if len(want) != 17 {
-			t.Fatalf("the committed file has %d rules, want 17", len(want))
+		if len(want) != m15RuleCount {
+			t.Fatalf("the committed file has %d rules, want %d", len(want), m15RuleCount)
 		}
 		for _, uid := range want {
 			if p, ok := prov[uid]; !ok {
