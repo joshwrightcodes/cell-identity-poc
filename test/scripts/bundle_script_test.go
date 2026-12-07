@@ -65,6 +65,15 @@ case "$*" in
     # One envelope for each version of STUB_COSIGN_VERSIONS (a JSON array, oldest first), as cosign prints one for each attestation of the root. A null
     # version gives a statement with no version. The default is the single version 1/2.
     versions="${STUB_COSIGN_VERSIONS:-[${STUB_COSIGN_VERSION:-{\"epoch\":1,\"counter\":2\}}]}"
+    # STUB_COSIGN_KEYVERSIONS is a JSON object from a key (as base64) to the versions that this key signed. Only a key in it verifies.
+    if [[ -n "${STUB_COSIGN_KEYVERSIONS:-}" ]]; then
+      keyfile="$(sed -n 's/.*--key \([^ ]*\) .*/\1/p' <<<"$*")"
+      versions=""
+      for k in $(jq -r 'keys[]' <<<"$STUB_COSIGN_KEYVERSIONS"); do
+        grep -qF -- "$k" "$keyfile" && versions="$(jq -c --arg k "$k" '.[$k]' <<<"$STUB_COSIGN_KEYVERSIONS")"
+      done
+      [[ -n "$versions" ]] || { echo "Error: no matching signatures" >&2; exit 1; }
+    fi
     for v in $(jq -c '.[]' <<<"$versions"); do
       payload="$(jq -nc --argjson s "${STUB_COSIGN_SUBJECTS:-{\}}" --argjson v "$v" '{_type: "https://in-toto.io/Statement/v1", subject: ($s | to_entries | map({name: ("bundles/dev-cell-1/" + .key), digest: {sha256: .value}})), predicate: (if $v == null then {} else {version: $v} end)}' | base64 | tr -d '\n')"
       printf '{"payloadType":"application/vnd.in-toto+json","payload":"%s","signatures":[{"sig":"x"}]}\n' "$payload"
@@ -1622,6 +1631,7 @@ func TestBundleVerifyKeys(t *testing.T) {
 		chain func(t *testing.T) []json.RawMessage
 		want  string
 		keyss bool
+		keyv  map[string][]json.RawMessage
 	}{
 		{name: "current_key", only: stubCurrentKey},
 		{name: "held_key", only: held, view: func(t *testing.T) string { return heldView(t, stubCurrentKey, held) }, keyss: true},
@@ -1645,6 +1655,16 @@ func TestBundleVerifyKeys(t *testing.T) {
 				full := chained(t, chainLink(t, 1, quorum, removed), chainLink(t, 2, quorum, planned), chainLink(t, 3, planner, planned, held), chainLink(t, 4, planner, held))
 				return []json.RawMessage{full[0], full[2], full[3]}
 			}, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
+		{name: "older_planned_key_and_removed_key_at_the_recorded_version", want: "signed only by the key",
+			keyv: map[string][]json.RawMessage{planned: {json.RawMessage(`{"epoch":2,"counter":1}`)}, removed: {json.RawMessage(`{"epoch":1,"counter":2}`)}},
+			chain: func(t *testing.T) []json.RawMessage {
+				return chained(t, chainLink(t, 1, quorum, planned, removed, held), chainLink(t, 2, planner, removed, held), chainLink(t, 3, quorum, held))
+			}, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
+		{name: "two_planned_keys_the_second_has_the_recorded_version", keyss: true,
+			keyv: map[string][]json.RawMessage{stubKey(6): {json.RawMessage(`{"epoch":1,"counter":1}`)}, stubKey(7): {json.RawMessage(`{"epoch":1,"counter":2}`)}},
+			chain: func(t *testing.T) []json.RawMessage {
+				return chained(t, chainLink(t, 1, quorum, stubKey(6), stubKey(7), held), chainLink(t, 2, planner, held))
+			}, view: func(t *testing.T) string { return heldView(t, held) }},
 		{name: "no_chain_current_and_held_only", only: planned, want: "does not verify the root", view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
 		{name: "an_unknown_key_fails", only: other, want: "does not verify the root", chain: plannedChain, view: func(t *testing.T) string { return heldView(t, held) }, keyss: true},
 	} {
@@ -1654,6 +1674,10 @@ func TestBundleVerifyKeys(t *testing.T) {
 			f := newRepairFixture(t, r)
 			state := `{"source":"signed","state":"healthy","version":{"epoch":1,"counter":2},"root":{"digest":"` + f.root + `"},"good":[]}`
 			env := []string{"STUB_STATE_JSON=" + state, "STUB_COSIGN_SUBJECTS=" + f.subjects, "STUB_COSIGN_ONLY=" + tc.only}
+			if tc.keyv != nil {
+				b, _ := json.Marshal(tc.keyv)
+				env = append(env, "STUB_COSIGN_KEYVERSIONS="+string(b))
+			}
 			if tc.view != nil {
 				env = append(env, "STUB_KEYSETS_GET="+tc.view(t))
 			}

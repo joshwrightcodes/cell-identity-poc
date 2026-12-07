@@ -255,20 +255,30 @@ cosign_root() {
   return "$rc"
 }
 
+# statement_has <cosign output> <root digest> <version as JSON> succeeds when a statement in the output names the root and has the version.
+statement_has() {
+  [[ -n "$1" && "$3" != null ]] || return 1
+  jq -e -sc --arg d "${2#sha256:}" --arg n "bundles/$CELL_NAME/root" --argjson v "$3" 'map(.payload | @base64d | fromjson)
+    | any(.[]; .predicate.version == $v and ([.subject[]? | select(.name == $n and .digest.sha256 == $d)] | length == 1))' <<<"$1" >/dev/null
+}
+
 # verify_signed_root <root digest> <statement file> [version as JSON] [1 for strict] checks with cosign, offline, that mgmtd signed the root bundle of this
 # target, and writes the in-toto statement of the signature to <statement file>. The signing key is the current key of mgmtd, a key of the held mgmt-keys
 # set of mgmtd, or a key that a planned link of build/keysets/mgmt-keys.chain.json retired. Without that file, only the current and held keys count. A
 # root that only a key signed which a quorum link removed fails, and the message names the owner action: a new publish. No signature is made again.
 verify_signed_root() {
   local root="$1" out="$2" want="${3:-null}" strict="${4:-0}" keyline keydir envelope reason all mine view history kind key ver cand accepted
-  local held=() planned=() removed=()
+  local held=() planned=() removed=() more
   keyline="$(CELL=management mise run mgmt -- pubkey)" || die "could not read the public key of mgmtd: $keyline"
   keydir="$(mktemp -d)"
-  accepted=0
+  accepted=0 envelope=""
   if envelope="$(cosign_root "$keyline" "$root" "$keydir")"; then
     accepted=1
   else
+    envelope=""
     reason="$(cat "$keydir/cosign.err" 2>/dev/null || true)"
+  fi
+  if ((accepted == 0)) || { [[ "$strict" == 1 ]] && ! statement_has "$envelope" "$root" "$want"; }; then
     if view="$(CELL=management mise run mgmt -- keysets get 2>/dev/null)"; then
       while IFS= read -r key; do
         [[ -z "$key" ]] || held+=("$key")
@@ -282,15 +292,15 @@ verify_signed_root() {
       esac
     done <<<"$history"
     for cand in ${held[@]+"${held[@]}"} ${planned[@]+"${planned[@]}"}; do
-      if envelope="$(cosign_root "$cand" "$root" "$keydir")"; then
+      if more="$(cosign_root "$cand" "$root" "$keydir")"; then
         accepted=1
-        break
+        envelope+="${envelope:+$'\n'}$more"
       fi
     done
-    if ((accepted == 0)); then
+    if ((accepted == 0)) || { [[ "$strict" == 1 ]] && ! statement_has "$envelope" "$root" "$want"; }; then
       for cand in ${removed[@]+"${removed[@]}"}; do
         key="${cand% *}" ver="${cand##* }"
-        if cosign_root "$key" "$root" "$keydir" >/dev/null; then
+        if more="$(cosign_root "$key" "$root" "$keydir")" && { ((accepted == 0)) || statement_has "$more" "$root" "$want"; }; then
           rm -rf "$keydir"
           die "the root $root of $CELL_NAME is signed only by the key $(printf '%s' "$key" | base64 -d | shasum -a 256 | cut -d' ' -f1) that the quorum removed at $ver. After a review of what the cell runs, run: mise run bundle -- publish --target $CELL_NAME --wait"
         fi
