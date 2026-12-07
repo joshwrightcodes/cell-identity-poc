@@ -72,13 +72,14 @@ func (m mark) view() mgmtapi.Mark {
 func rv(r spec.Revision) bundle.Version { return bundle.Version{Epoch: r.Epoch, Counter: r.Counter} }
 
 // heldBundle returns the highest version that the plane signed for a target, whether the set is
-// served, unserved or pending.
+// served, unserved or pending. The counter of the target never falls, so a replay of an older set
+// does not lower it.
 func heldBundle(st *State, target string) bundle.Version {
 	bs := st.Bundles[target]
 	if bs == nil {
 		return bundle.Version{}
 	}
-	var out bundle.Version
+	out := bundle.Version{Epoch: st.Last.Epoch, Counter: bs.Counter}
 	for _, v := range []bundle.Version{bs.Last.Version, versionOf(bs.Unserved), pendingVersion(bs.Pending)} {
 		if v.Compare(out) > 0 {
 			out = v

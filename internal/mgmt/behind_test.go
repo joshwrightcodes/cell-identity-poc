@@ -427,3 +427,33 @@ func TestBehindPlaneBundleEpoch(t *testing.T) {
 		}
 	})
 }
+
+// TestBehindHeldBundleSurvivesReplay: a replay of an older set lowers Last, but the plane still
+// holds the version of the newest set that it signed, so a cell on that set is not ahead.
+func TestBehindHeldBundleSurvivesReplay(t *testing.T) {
+	r, _ := boundRig(t, cell1)
+	r.release()
+	closeOp := func(id string) {
+		t.Helper()
+		want(t, r.one(r.resultItem(r.bundleResult(id, op.OutcomeApplied), r.signers[cell1])), mgmtapi.OutcomeAccepted, "", "")
+	}
+	s1 := r.signBundle(cell1, cellComps(), true)
+	closeOp(s1.OpID)
+	s2 := r.signBundle(cell1, appChange(), true)
+	closeOp(s2.OpID)
+	r.statusWith(cell1, func(s *op.Status) { s.Bundle = &op.BundleStatus{Version: s2.Version, State: "healthy"} })
+	if v := r.plane.Behind(); v.Behind {
+		t.Fatalf("behind before the replay: %+v", v)
+	}
+	replay, err := r.plane.ServeBundle(t.Context(), cell1, false, s1.Envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeOp(replay.OpID)
+	if v := r.plane.Behind(); v.Behind {
+		t.Fatalf("behind after the replay of an older set: %+v", v)
+	}
+	if _, err := r.plane.SignBundle(t.Context(), cell1, cellComps(), 0, false, "", false); err != nil {
+		t.Fatalf("sign after the replay: %v", err)
+	}
+}
