@@ -249,3 +249,24 @@ func TestKeysetShapeRules(t *testing.T) {
 		wantDetail(t, err, DetailShape)
 	})
 }
+
+func TestKeysetOwnQuorum(t *testing.T) {
+	s := recoverySet(ver(1, 1), "", recKeys)
+	foreign := signer{recID(0), keyZ}
+	rows := []struct {
+		name string
+		by   []signer
+		want bool
+	}{
+		{"three own keys", []signer{rec(0), rec(1), rec(2)}, true},
+		{"two own keys", []signer{rec(0), rec(1)}, false},
+		{"two own keys and a foreign key under an own id", []signer{rec(0), rec(1), {recID(2), keyZ}}, false},
+		{"three foreign keys", []signer{foreign, {recID(1), keyZ}, {recID(2), keyZ}}, false},
+		{"one own key signing three times", []signer{rec(0), rec(0), rec(0)}, false},
+	}
+	for _, row := range rows {
+		if got := OwnQuorum(*heldOf(t, envelope(t, s, row.by...))); got != row.want {
+			t.Errorf("%s: got %v, want %v", row.name, got, row.want)
+		}
+	}
+}

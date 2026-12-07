@@ -54,7 +54,7 @@
 #     signed bundle sets from it (flow N48), and the policy of envd admits only that address on port 5000.
 #   - the node address of each live cell, from the host service.
 #   - the envd image that `mise run images` built, by digest.
-# The pod template carries the SHA-256 of the peer root and of the key, so a change restarts the pod. envd reads the operator
+# The pod template carries the SHA-256 of the peer root, of the key and of the recovery pins, so a change restarts the pod. envd reads the operator
 # keys again on each use.
 # mgmtd and the cell gateway refuse a member of an envd report that they do not know. A new envd that holds a local
 # revocation entry reports it, so roll mgmtd and the cell gateway before envd each time.
@@ -184,11 +184,13 @@ elif [[ -n "$KEYSET_SKIP" ]]; then
 else
   printf 'envd render: management holds no recovery genesis (the version 1.1 recovery set), so envd gets no recovery pin. The owner creates the key sets with: mise run keysets -- init\n' >&2
 fi
+pin_sum=none
+[[ -z "$recovery_pin" ]] || pin_sum="$(printf '%s\n%s' "$RECOVERY_GENESIS" "$recovery_current" | sha256)"
 own_bundle="$(peer_root_pem "$CELL_NAME" "$SPIRE_TRUST_DOMAIN")" || exit 1
 envd_image="$(ko_image envd)" || die "no envd image"
 
 argo_apps="$(bundle_argo_apps cp)" || die "no Applications of role cp in the allow list"
-manifests="$(sed -e "s|@ENVD_IMAGE@|$envd_image|" -e "s|@PEER_ROOT_SHA256@|$peer_sum|" -e "s|@SPEC_KEY_SHA256@|$spec_sum|" \
+manifests="$(sed -e "s|@ENVD_IMAGE@|$envd_image|" -e "s|@PEER_ROOT_SHA256@|$peer_sum|" -e "s|@SPEC_KEY_SHA256@|$spec_sum|" -e "s|@RECOVERY_PIN_SHA256@|$pin_sum|" \
   -e "s|@UPSTREAM@|$mgmt_ip:$api_port|" -e "s|@CLUSTER@|$CELL_NAME|" -e "s|@REGISTRY_ADDRESS@|$registry_ip:$registry_port|" -e "s|@MGMT_TRUST_DOMAIN@|$mgmt_td|g" -e "s|@POC_ENV@|$POC_ENV|" -e "s|@POC_TRUST_DOMAIN@|$SPIRE_TRUST_DOMAIN|g" "$here/manifests.yaml" \
   | APPS="$argo_apps" yq '(select(.kind == "Role" and .metadata.name == "envd-argocd") | .rules[] | select(.resourceNames == "@ARGOCD_APPS@")
     | .resourceNames) = (env(APPS) | ... style="flow")')"

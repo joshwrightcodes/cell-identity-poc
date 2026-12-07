@@ -383,7 +383,13 @@ func revokedCells(st *State) []string {
 
 // acceptOptions returns the options that Accept takes from the configuration.
 func (p *Puller) acceptOptions() []AcceptOption {
-	return []AcceptOption{WithRecoveryPin(p.cfg.RecoveryPin), WithCurrentRecovery(p.cfg.RecoveryCurrent)}
+	return []AcceptOption{WithRecoveryPin(p.cfg.RecoveryPin), WithCurrentRecovery(p.cfg.RecoveryCurrent),
+		func(o *acceptOpts) { o.usedCurrent = p.logCurrent }}
+}
+
+// logCurrent logs that a check started from the current recovery set.
+func (p *Puller) logCurrent(c *keyset.Held, fallback bool) {
+	p.cfg.Log.Info("recovery_current_used", "epoch", c.Set.Version.Epoch, "counter", c.Set.Version.Counter, "fallback", fallback)
 }
 
 // accept runs the spec bundle through Accept and saves a changed result. It reports whether the
@@ -535,7 +541,7 @@ func (p *Puller) syncStore(ctx context.Context) {
 		for k, v := range live.Records {
 			b.Records[k] = v
 		}
-		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys, acceptOpts{pin: p.cfg.RecoveryPin, current: p.cfg.RecoveryCurrent})
+		next, changed, _, aerr := acceptRecords(p.state, b, p.cfg.Env, p.cfg.Keys, acceptOpts{pin: p.cfg.RecoveryPin, current: p.cfg.RecoveryCurrent, usedCurrent: p.logCurrent})
 		var refused *Refused
 		switch {
 		case errors.As(aerr, &refused):

@@ -33,9 +33,11 @@ func (r *recFx) follow(prev *keyset.Held, v keyset.Version, slot int) []byte {
 	return r.env(s, r.by(0), r.by(1), r.by(2), recSigner{s.Keys[slot].ID, priv})
 }
 
-func newCurrentFx(t *testing.T) *currentFx {
+func newCurrentFx(t *testing.T) *currentFx { return newCurrentFxWith(t, newFx(t)) }
+
+func newCurrentFxWith(t *testing.T, f *fx) *currentFx {
 	t.Helper()
-	f, r := newFx(t), newRecFx(t)
+	r := newRecFx(t)
 	pin := r.held(r.genesis())
 	a := r.held(r.follow(pin, keyset.Version{Epoch: 1, Counter: 2}, 4))
 	c := r.held(r.follow(a, keyset.Version{Epoch: 1, Counter: 3}, 3))
@@ -116,11 +118,46 @@ func TestEnvdCurrentRecoverySet(t *testing.T) {
 			t.Fatalf("got %+v, err %v", got, err)
 		}
 	})
-	t.Run("the spec needs a statement above the epoch of the current set", func(t *testing.T) {
-		_, err := x.accept(Empty(), x.f.bundleKS(rev(9, 2), nil, x.pin.Envelope, x.c.Envelope), x.c)
-		wantKeyRefusal(t, err, mgmtapi.ReasonEpochUnproven, keyset.DetailMissing)
-		_, err = x.accept(Empty(), x.f.bundleKS(rev(9, 2), x.r.statement(testEnv, 3, x.three...), x.pin.Envelope, x.c.Envelope), x.c)
+	t.Run("the first spec above the epoch of the current set is taken on trust", func(t *testing.T) {
+		st, err := x.accept(Empty(), x.f.bundleKS(rev(9, 2), nil, x.pin.Envelope, x.c.Envelope), x.c)
+		if err != nil || st.Recovery.PayloadSHA256 != x.c.PayloadSHA256 || st.Epoch != 0 {
+			t.Fatalf("state %+v, err %v", st, err)
+		}
+	})
+	t.Run("a rotated statement signer does not block an empty store", func(t *testing.T) {
+		rot := x.r.follow(x.pin, keyset.Version{Epoch: 1, Counter: 2}, 0)
+		cur := x.r.held(x.r.env(x.r.held(rot).Set, x.r.by(1), x.r.by(2), x.r.by(3)))
+		old := x.r.statement(testEnv, 9, x.three...)
+		for name, proof := range map[string][]byte{"no proof": nil, "old statement": old} {
+			st, err := x.accept(Empty(), x.f.bundleKS(rev(9, 3), proof, x.pin.Envelope, cur.Envelope), cur)
+			if err != nil || st.Recovery.PayloadSHA256 != cur.PayloadSHA256 || st.Revision != rev(9, 3) {
+				t.Fatalf("%s: state %+v, err %v", name, st, err)
+			}
+		}
+	})
+	t.Run("a held set with a lower current set and no pin is not replaced", func(t *testing.T) {
+		_, _, err := Accept(genesisStore(t), x.bundle, testEnv, x.f.keys(), WithCurrentRecovery(x.c))
+		wantKeyRefusal(t, err, mgmtapi.ReasonKeysetInvalid, keyset.DetailPrevious)
+	})
+	t.Run("the fallback refuses a spec below the epoch of the current set", func(t *testing.T) {
+		d := x.r.held(x.r.follow(x.c, keyset.Version{Epoch: 2, Counter: 1}, 2))
+		_, err := x.accept(genesisStore(t), x.f.bundleKS(rev(1, 5), nil, x.pin.Envelope, d.Envelope), d)
 		wantKeyRefusal(t, err, mgmtapi.ReasonEpochUnproven, keyset.DetailLower)
+	})
+	t.Run("the start from the current set is reported", func(t *testing.T) {
+		var got []bool
+		for _, cur := range []*State{Empty(), genesisStore(t)} {
+			_, _, err := Accept(cur, x.bundle, testEnv, x.f.keys(), WithRecoveryPin(x.pin), WithCurrentRecovery(x.c),
+				func(o *acceptOpts) {
+					o.usedCurrent = func(_ *keyset.Held, fallback bool) { got = append(got, fallback) }
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(got) != 2 || got[0] || !got[1] {
+			t.Errorf("reports %v, want start then fallback", got)
+		}
 	})
 	t.Run("a spec below the epoch of the current set is refused", func(t *testing.T) {
 		d := x.r.held(x.r.follow(x.c, keyset.Version{Epoch: 2, Counter: 1}, 2))

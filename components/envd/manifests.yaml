@@ -89,6 +89,7 @@ spec:
       annotations:
         poc.internal/peer-root-sha256: "@PEER_ROOT_SHA256@"
         poc.internal/spec-key-sha256: "@SPEC_KEY_SHA256@"
+        poc.internal/recovery-pin-sha256: "@RECOVERY_PIN_SHA256@"
     spec:
       serviceAccountName: envd
       # Only the envd container mounts the token, as the projected volume envd-api-token.

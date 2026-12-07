@@ -628,6 +628,26 @@ func TestEnvdRecoveryPin(t *testing.T) {
 		}
 		withPin(t, objectsIn(t, r.stdout), strings.TrimSpace(genesis), later)
 	})
+	t.Run("pod template digest follows the pins", func(t *testing.T) {
+		digest := func(recovery string, links ...string) string {
+			t.Helper()
+			r := renderEnvd(t, keysetsData(t, map[string]string{"recovery": recovery}), "POC_BUILD_ROOT="+writeChain(t, links...))
+			if r.err != nil {
+				t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+			}
+			pod := get[map[string]any](t, objectsIn(t, r.stdout)["Deployment envd-system/envd"], "spec", "template", "metadata")
+			return get[string](t, pod, "annotations", "poc.internal/recovery-pin-sha256")
+		}
+		g := strings.TrimSpace(genesis)
+		third, fourth := digest(later, g, later), digest(recoverySet(t, "dev", 1, 4), g, recoverySet(t, "dev", 1, 4))
+		only := digest(genesis, g)
+		if third == fourth || third == only || fourth == only || len(third) != 64 {
+			t.Errorf("digests %q, %q and %q must differ and hold 64 hex digits", third, fourth, only)
+		}
+		if again := digest(later, g, later); again != third {
+			t.Errorf("the digest of one input changed: %q, %q", third, again)
+		}
+	})
 	t.Run("current set with keys other than keys.env", func(t *testing.T) {
 		dir := writeChain(t, strings.TrimSpace(genesis), later)
 		pubs := recoveryPubs()

@@ -1767,28 +1767,33 @@ Run the full `CELL=dev-cp mise run cell:up` when the gateway pins the new key.
 
 envd keeps its held recovery set and its epoch floor in ConfigMap `spire-system/cell-records` of `dev-cp`.
 After a loss of that ConfigMap, envd starts from its pins.
-The genesis pin is the version 1.1 recovery set. It chains to the current set only through every link in between.
-A link that no record carries any more, for example after a fifth recovery change, makes envd refuse every spec with `keyset_refused` and the detail `previous`.
+The genesis pin is the version 1.1 recovery set. It reaches the current set only through every link in between.
+When a link is missing, for example after a fifth recovery change, envd refuses every spec.
+The log shows `keyset_refused`, and `mgmt -- status` shows `keyset_invalid` with the detail `previous`.
 The relay then stops, and `mgmtd` refuses the epoch calls with `no_report_since_start`.
 
 The render of envd also pins the current recovery set of management, as key `current.json` of ConfigMap `envd-system/recovery-pin`.
 The render stops unless the keys of that set equal `build/recovery/keys.env`.
 envd starts from the current set when its store is empty, and when its held set does not chain to the records.
-It uses the current set only when three keys of the set signed it and its version is above 1.1.
+It logs `recovery_current_used` when it does.
+It uses the current set only when three keys of the set signed it and its version is above the held set.
 The current set never lowers a set that envd holds.
 
-To repair envd, render it again and restart it:
+To repair envd, render it again:
 
 ```sh
 CELL=dev-cp HARNESS_ONLY=envd mise run cell:up
 ```
 
+The pod template holds a digest of both pins, so a new `current.json` restarts envd.
 After the restart, `mise run mgmt -- status` shows `envd_keyset_version` at the held version of management, and the cells report again.
 
-The epoch floor starts at the epoch of the current set.
-envd accepts the spec of the plane at its signed epoch when the spec carries a statement of three recovery keys for that epoch.
-`mgmtd` puts the held statement into each spec.
-envd refuses a spec with an epoch below the epoch of the current set, and a spec above it that has no statement.
+The current set gives envd its keys only. It does not raise the epoch floor.
+The version epoch of the set is often 1, and it is not the epoch of the environment.
+envd takes the first spec on trust when the spec has an epoch above the version epoch of the set.
+envd refuses a spec with an epoch below the version epoch of the set.
+Until envd accepts a spec, it can also take an older genuine spec that carries its own valid statement.
+Each later spec then needs a statement for a higher epoch, as before.
 The marks of the cells restart from the first spec that envd accepts.
 When the render stops with `differs from ... keys.env`, run `mise run recovery:check-key` first.
 

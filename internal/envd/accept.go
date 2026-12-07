@@ -285,6 +285,8 @@ type acceptOpts struct {
 	pin *keyset.Held
 	// current is the recovery set of the management plane that the render pinned next to the genesis.
 	current *keyset.Held
+	// usedCurrent is called when a successful check started from the current set. fallback is true when the held set did not chain.
+	usedCurrent func(current *keyset.Held, fallback bool)
 	// trusted skips the key sets and the epoch proof. The store uses it to read its own content,
 	// whose recovery set and statement it keeps in their own keys.
 	trusted bool
@@ -408,6 +410,7 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 		return held, nil
 	}
 	var fromCurrent *keyset.Held
+	fallback := false
 	if cur.Recovery == nil {
 		fromCurrent = o.usableCurrent(held)
 	}
@@ -418,7 +421,7 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 	if err != nil && fromCurrent == nil {
 		if c := o.usableCurrent(held); c != nil {
 			if l, cerr := follow(c); cerr == nil {
-				linked, err, fromCurrent = l, nil, c
+				linked, err, fromCurrent, fallback = l, nil, c, true
 			}
 		}
 	}
@@ -434,12 +437,9 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 	if cur.Recovery != nil {
 		floor = max(floor, cur.Recovery.Set.Version.Epoch)
 	}
-	if fromCurrent != nil {
-		floor = max(floor, fromCurrent.Set.Version.Epoch)
-		if s.Revision.Epoch < held.Set.Version.Epoch {
-			return nil, nil, 0, &keyRefusal{reason: mgmtapi.ReasonEpochUnproven, detail: keyset.DetailLower,
-				err: fmt.Errorf("spec epoch %d is below the epoch %d of the current recovery set", s.Revision.Epoch, held.Set.Version.Epoch)}
-		}
+	if fromCurrent != nil && s.Revision.Epoch < held.Set.Version.Epoch {
+		return nil, nil, 0, &keyRefusal{reason: mgmtapi.ReasonEpochUnproven, detail: keyset.DetailLower,
+			err: fmt.Errorf("spec epoch %d is below the epoch %d of the current recovery set", s.Revision.Epoch, held.Set.Version.Epoch)}
 	}
 	if floor > 0 && s.Revision.Epoch > floor {
 		switch {
@@ -455,6 +455,9 @@ func adoptKeys(cur *State, s spec.Spec, env string, cells map[string]record.Cell
 		if json.Compact(&buf, s.EpochProof) == nil {
 			statement, epoch = buf.Bytes(), st.Epoch
 		}
+	}
+	if fromCurrent != nil && o.usedCurrent != nil {
+		o.usedCurrent(fromCurrent, fallback)
 	}
 	return held, statement, epoch, nil
 }
