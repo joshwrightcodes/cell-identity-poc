@@ -13,6 +13,9 @@ const (
 		"params.spec.podSelector.matchExpressions.exists(e, e.key == 'k8s-app' && e.operator == 'NotIn' && has(e.values) && size(e.values) == 1 && e.values[0] == 'kube-proxy'))"
 )
 
+const kubeSystemPodClause = "request.namespace != 'kube-system' || (has(object.spec.hostNetwork) && object.spec.hostNetwork) || !has(object.metadata.labels) || " +
+	"(!('tier' in object.metadata.labels) && (!('k8s-app' in object.metadata.labels) || object.metadata.labels['k8s-app'] != 'kube-proxy'))"
+
 const defaultDenyShape = "(!has(params.spec.podSelector.matchLabels) || size(params.spec.podSelector.matchLabels) == 0) && " +
 	"((!has(params.spec.podSelector.matchExpressions) || size(params.spec.podSelector.matchExpressions) == 0) || " + kubeSystemSelectorClause + ") && " +
 	"has(params.spec.policyTypes) && 'Ingress' in params.spec.policyTypes && 'Egress' in params.spec.policyTypes && " +
@@ -52,7 +55,8 @@ func namespaceDefaultDeny(r Rules, in Inputs) []map[string]any {
 			"expression": "!(" + celStr(r.Controllers.MirrorGroup) + " in request.userInfo.groups)",
 		}},
 		"validations": []any{
-			validation(defaultDenyShape, "namespace-default-deny: the policy default-deny of this namespace must select every pod, list Ingress and Egress and hold no rule"),
+			validation(defaultDenyShape, "namespace-default-deny: the policy default-deny of this namespace must select every pod (podSelector {}), or in kube-system only the pods without a tier label that are not k8s-app=kube-proxy (matchExpressions tier DoesNotExist, k8s-app NotIn [kube-proxy]), list Ingress and Egress and hold no rule"),
+			validation(kubeSystemPodClause, "namespace-default-deny: in kube-system a pod that the selector of default-deny leaves out (a tier label, or k8s-app=kube-proxy) must be a hostNetwork pod"),
 		},
 	}
 	docs := policyAndBinding("namespace-default-deny", spec, in)

@@ -1259,7 +1259,7 @@ admission_rules() { printf '%s\n' "${ADMISSION_RULES_JSON:-$ROOT/internal/admiss
 ADMISSION_REFUSAL_SIGNAL="no params found for policy binding"
 admission_refusal_hint() {
   [[ "$3" == *"$ADMISSION_REFUSAL_SIGNAL"* ]] || return 1
-  echo "namespace-default-deny refused the pod in $1/$2, because $2 holds no default-deny NetworkPolicy of the required shape. Add it, then run: HARNESS_ONLY=admission CELL=$1 mise run cell:up"
+  echo "namespace-default-deny refused the pod in $1/$2, because $2 holds no default-deny NetworkPolicy of the required shape (podSelector {}; in kube-system the exact pair tier DoesNotExist and k8s-app NotIn [kube-proxy]). Add it, then run: HARNESS_ONLY=admission CELL=$1 mise run cell:up"
 }
 
 # default_deny_gaps prints each live namespace that has no NetworkPolicy default-deny of the required shape (every pod, or in kube-system the pods without tier and not kube-proxy; Ingress and Egress, no rule),
@@ -1314,7 +1314,7 @@ admission_apply() {
   fi
   if [[ -n "$gaps" ]]; then
     rm -f "$staged"
-    die "admission stage 2 did not run: these namespaces of $CELL_NAME hold no default-deny of the required shape, so the binding namespace-default-deny stays off:"$'\n'"$gaps"$'\n'"Add the NetworkPolicy default-deny to each one, then run: HARNESS_ONLY=admission CELL=$CELL_NAME mise run cell:up"
+    die "admission stage 2 did not run: these namespaces of $CELL_NAME hold no default-deny of the required shape (podSelector {}; in kube-system the exact pair tier DoesNotExist and k8s-app NotIn [kube-proxy]), so the binding namespace-default-deny stays off:"$'\n'"$gaps"$'\n'"Add the NetworkPolicy default-deny to each one, then run: HARNESS_ONLY=admission CELL=$CELL_NAME mise run cell:up"
   fi
   apply_bundle admission "$staged"
   rm -f "$staged"
