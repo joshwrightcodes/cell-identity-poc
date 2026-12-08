@@ -1327,6 +1327,41 @@ check_default_deny_everywhere() {
   return 1
 }
 
+# check_hostnetwork_not_in_policy fails when a NetworkPolicy selects a pod with hostNetwork true, and names the policy and the pod. kindnet
+# puts the IP of every selected pod in its set podips-v4, so a selected hostNetwork pod puts the node IP in the set. The lists go through files
+# and --slurpfile, because their size passes the limit of arguments.
+check_hostnetwork_not_in_policy() {
+  local dir out rc=0
+  dir="$(mktemp -d)" || { echo "could not make a scratch directory"; return 1; }
+  out="$(hostnetwork_policy_hits "$dir")" || rc=$?
+  rm -rf "$dir"
+  if ((rc != 0)); then echo "$out"; return 1; fi
+  [[ -z "$out" ]] && return 0
+  echo "$out"
+  echo "Select only pods without hostNetwork in these policies, then run: HARNESS_ONLY=admission $(fix_command admission)"
+  return 1
+}
+
+hostnetwork_policy_hits() {
+  local dir="$1"
+  k get pods -A -o json >"$dir/pods" || { echo "could not list the pods of $CELL_NAME"; return 1; }
+  k get networkpolicies -A -o json >"$dir/np" || { echo "could not list the NetworkPolicies of $CELL_NAME"; return 1; }
+  jq -rn --slurpfile pods "$dir/pods" --slurpfile np "$dir/np" '
+    def selects($sel; $labels):
+      (($sel.matchLabels // {}) | to_entries | all(.[]; $labels[.key] == .value))
+      and (($sel.matchExpressions // []) | all(.[];
+        . as $x | ($labels | has($x.key)) as $has | ($labels[$x.key]) as $v
+        | if $x.operator == "In" then $has and (($x.values // []) | index($v) != null)
+          elif $x.operator == "NotIn" then ($has | not) or (($x.values // []) | index($v) == null)
+          elif $x.operator == "Exists" then $has
+          elif $x.operator == "DoesNotExist" then ($has | not)
+          else false end));
+    [$pods[0].items[] | select(.spec.hostNetwork == true)] as $host
+    | $np[0].items[] | . as $p
+    | $host[] | select(.metadata.namespace == $p.metadata.namespace and selects($p.spec.podSelector // {}; .metadata.labels // {}))
+    | "NetworkPolicy \($p.metadata.namespace)/\($p.metadata.name) selects the hostNetwork pod \(.metadata.namespace)/\(.metadata.name)"'
+}
+
 # identity_accounts prints the accounts that the platform trusts as workload identity for $CELL, as <namespace>/<account>, one on each line:
 # SPIRE_CELL_SUBJECTS of SPIRE_SERVER_CLUSTER for the role cell, and SPIRE_LOCAL_WORKLOADS for the others.
 identity_accounts() {

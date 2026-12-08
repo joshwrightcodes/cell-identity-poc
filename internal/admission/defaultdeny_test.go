@@ -155,3 +155,52 @@ func TestDefaultDenyNetworkPolicyMatchesShape(t *testing.T) {
 		t.Errorf("spec holds %v, want podSelector and policyTypes only", spec)
 	}
 }
+
+const wantKubeSystemClause = "(params.metadata.namespace == 'kube-system' && size(params.spec.podSelector.matchExpressions) == 2 && " +
+	"params.spec.podSelector.matchExpressions.exists(e, e.key == 'tier' && e.operator == 'DoesNotExist' && (!has(e.values) || size(e.values) == 0)) && " +
+	"params.spec.podSelector.matchExpressions.exists(e, e.key == 'k8s-app' && e.operator == 'NotIn' && has(e.values) && size(e.values) == 1 && e.values[0] == 'kube-proxy'))"
+
+// TestDefaultDenyKubeSystemSelector: the one non-empty selector is the exact pair of expressions, and only in kube-system.
+func TestDefaultDenyKubeSystemSelector(t *testing.T) {
+	p := policyOf(t, "namespace-default-deny")
+	e := validationOf(t, p, "namespace-default-deny: ")
+	orEmpty := "((!has(params.spec.podSelector.matchExpressions) || size(params.spec.podSelector.matchExpressions) == 0) || " + wantKubeSystemClause + ")"
+	if !strings.Contains(e, orEmpty) {
+		t.Errorf("the expression lacks the empty-or-kube-system selector clause:\n%s", e)
+	}
+	if !strings.HasPrefix(e, "(!has(params.spec.podSelector.matchLabels) || size(params.spec.podSelector.matchLabels) == 0) && ") {
+		t.Errorf("matchLabels is not refused unconditionally: %s", e)
+	}
+	if strings.Count(e, "params.metadata.namespace") != 1 {
+		t.Errorf("the namespace is read %d times, want once", strings.Count(e, "params.metadata.namespace"))
+	}
+}
+
+func TestDefaultDenyNetworkPolicyKubeSystemSelector(t *testing.T) {
+	p := policyOf(t, "namespace-default-deny")
+	e := validationOf(t, p, "namespace-default-deny: ")
+	spec := DefaultDenyNetworkPolicy("kube-system")["spec"].(map[string]any)
+	sel := spec["podSelector"].(map[string]any)
+	if _, ok := sel["matchLabels"]; ok || len(sel) != 1 {
+		t.Fatalf("podSelector = %v, want matchExpressions only", sel)
+	}
+	exprs := sel["matchExpressions"].([]any)
+	if len(exprs) != 2 {
+		t.Fatalf("matchExpressions = %v", exprs)
+	}
+	tier := exprs[0].(map[string]any)
+	app := exprs[1].(map[string]any)
+	if tier["key"] != "tier" || tier["operator"] != "DoesNotExist" || tier["values"] != nil ||
+		app["key"] != "k8s-app" || app["operator"] != "NotIn" || !slices.Equal(app["values"].([]any), []any{"kube-proxy"}) {
+		t.Errorf("matchExpressions = %v", exprs)
+	}
+	for _, term := range []string{"'tier'", "'DoesNotExist'", "'k8s-app'", "'NotIn'", "'kube-proxy'", "'kube-system'"} {
+		if !strings.Contains(e, term) {
+			t.Errorf("the expression lacks %s", term)
+		}
+	}
+	other := DefaultDenyNetworkPolicy("kube-public")["spec"].(map[string]any)["podSelector"].(map[string]any)
+	if len(other) != 0 {
+		t.Errorf("kube-public podSelector = %v, want empty", other)
+	}
+}

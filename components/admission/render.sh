@@ -55,9 +55,10 @@ dns_ports='[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]'
 policies="$(jq -n --argjson nodes "$(peers $node_ips)" --argjson api "$(peers $api_ips)" --argjson apiport "$API_SERVER_PORT" \
   --argjson resolver "$(peers "$host_resolver")" --argjson forward "$(peers "$docker_dns")" --argjson dns "$dns_ports" \
   --argjson fwdports "[{\"protocol\":\"UDP\",\"port\":$NODE_DNS_UDP_PORT},{\"protocol\":\"TCP\",\"port\":$NODE_DNS_TCP_PORT}]" '
-  def deny($ns): {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "default-deny", namespace: $ns},
-    spec: {podSelector: {}, policyTypes: ["Ingress", "Egress"]}};
-  [("default", "kube-public", "kube-node-lease", "kube-system", "local-path-storage") | deny(.)]
+  def deny($ns; $sel): {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "default-deny", namespace: $ns},
+    spec: {podSelector: $sel, policyTypes: ["Ingress", "Egress"]}};
+  [("default", "kube-public", "kube-node-lease", "local-path-storage") | deny(.; {})]
+  + [deny("kube-system"; {matchExpressions: [{key: "tier", operator: "DoesNotExist"}, {key: "k8s-app", operator: "NotIn", values: ["kube-proxy"]}]})]
   + [{apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "coredns", namespace: "kube-system"},
       spec: {podSelector: {matchLabels: {"k8s-app": "kube-dns"}}, policyTypes: ["Ingress", "Egress"],
         ingress: [

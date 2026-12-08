@@ -173,6 +173,99 @@ func TestVerifyDefaultDenyEverywhere(t *testing.T) {
 	r.expect("check_default_deny_everywhere", "namespace apps-demo has no default-deny")
 }
 
+func hostPod(ns, name, labels string) string {
+	return `{"metadata":{"name":"` + name + `","namespace":"` + ns + `","labels":` + labels + `},"spec":{"hostNetwork":true}}`
+}
+
+func selectPolicy(ns, name, selector string) string {
+	return `{"metadata":{"name":"` + name + `","namespace":"` + ns + `"},"spec":{"podSelector":` + selector + `,"policyTypes":["Ingress","Egress"]}}`
+}
+
+const kubeSystemExactSelector = `{"matchExpressions":[{"key":"tier","operator":"DoesNotExist"},{"key":"k8s-app","operator":"NotIn","values":["kube-proxy"]}]}`
+
+func TestVerifyHostNetworkNotInPolicy(t *testing.T) {
+	t.Parallel()
+	r := newVerifyRig(t)
+	pods := func(items ...string) { r.write("stub/pods.json", `{"items":[`+strings.Join(items, ",")+`]}`) }
+	policies := func(items ...string) { r.write("stub/netpol.json", `{"items":[`+strings.Join(items, ",")+`]}`) }
+	plain := `{"metadata":{"name":"coredns-1","namespace":"kube-system","labels":{"k8s-app":"kube-dns"}},"spec":{}}`
+
+	r.expect("check_hostnetwork_not_in_policy")
+
+	policies(selectPolicy("kube-system", "default-deny", "{}"))
+	pods(plain)
+	r.expect("check_hostnetwork_not_in_policy")
+
+	pods(plain, hostPod("kube-system", "etcd-x", `{"tier":"control-plane"}`))
+	r.expect("check_hostnetwork_not_in_policy", "NetworkPolicy kube-system/default-deny selects the hostNetwork pod kube-system/etcd-x")
+
+	policies(selectPolicy("kube-system", "default-deny", kubeSystemExactSelector))
+	pods(plain,
+		hostPod("kube-system", "etcd-x", `{"tier":"control-plane"}`),
+		hostPod("kube-system", "kindnet-x", `{"tier":"node","app":"kindnet"}`),
+		hostPod("kube-system", "kube-proxy-x", `{"k8s-app":"kube-proxy"}`))
+	r.expect("check_hostnetwork_not_in_policy")
+
+	pods(hostPod("kube-system", "bare-x", `{}`))
+	r.expect("check_hostnetwork_not_in_policy", "NetworkPolicy kube-system/default-deny selects the hostNetwork pod kube-system/bare-x")
+	pods(`{"metadata":{"name":"nolabels","namespace":"kube-system"},"spec":{"hostNetwork":true}}`)
+	r.expect("check_hostnetwork_not_in_policy", "kube-system/nolabels")
+
+	pods(hostPod("other", "far", `{}`), `{"metadata":{"name":"nothost","namespace":"kube-system","labels":{}},"spec":{"hostNetwork":false}}`)
+	r.expect("check_hostnetwork_not_in_policy")
+
+	pods(hostPod("kube-system", "web-x", `{"app":"web","tier":"node"}`))
+	for _, c := range []struct{ selector, hit string }{
+		{`{"matchLabels":{"app":"web"}}`, "kube-system/web-x"},
+		{`{"matchLabels":{"app":"db"}}`, ""},
+		{`{"matchExpressions":[{"key":"app","operator":"In","values":["web","db"]}]}`, "kube-system/web-x"},
+		{`{"matchExpressions":[{"key":"app","operator":"In","values":["db"]}]}`, ""},
+		{`{"matchExpressions":[{"key":"missing","operator":"NotIn","values":["x"]}]}`, "kube-system/web-x"},
+		{`{"matchExpressions":[{"key":"app","operator":"NotIn","values":["web"]}]}`, ""},
+		{`{"matchExpressions":[{"key":"tier","operator":"Exists"}]}`, "kube-system/web-x"},
+		{`{"matchExpressions":[{"key":"nope","operator":"Exists"}]}`, ""},
+		{`{"matchExpressions":[{"key":"tier","operator":"DoesNotExist"}]}`, ""},
+		{`{"matchExpressions":[{"key":"nope","operator":"DoesNotExist"}]}`, "kube-system/web-x"},
+		{`{"matchLabels":{"app":"web"},"matchExpressions":[{"key":"nope","operator":"Exists"}]}`, ""},
+	} {
+		policies(selectPolicy("kube-system", "p", c.selector))
+		if c.hit == "" {
+			r.expect("check_hostnetwork_not_in_policy")
+		} else {
+			r.expect("check_hostnetwork_not_in_policy", "NetworkPolicy kube-system/p selects the hostNetwork pod "+c.hit)
+		}
+	}
+
+	policies(selectPolicy("default", "default-deny", "{}"))
+	r.expect("check_hostnetwork_not_in_policy")
+
+	filler := strings.Repeat("x", 600)
+	policies(selectPolicy("kube-system", "p", `{"matchLabels":{"app":"web"}}`))
+	r.write("stub/pods.json", bigItems(2500, func(i int) string {
+		return fmt.Sprintf(`{"metadata":{"name":"p%d","namespace":"apps","annotations":{"a":"%s"}},"spec":{"containers":[{"name":"c"}]}}`, i, filler)
+	}))
+	r.expect("check_hostnetwork_not_in_policy")
+}
+
+func TestVerifyDefaultDenyKubeSystemSelector(t *testing.T) {
+	t.Parallel()
+	r := newVerifyRig(t)
+	r.write("stub/namespaces.json", `{"items":[{"metadata":{"name":"kube-system"},"status":{"phase":"Active"}},{"metadata":{"name":"default"},"status":{"phase":"Active"}}]}`)
+	deny := func(ns, selector string) string { return selectPolicy(ns, "default-deny", selector) }
+	r.write("stub/netpol.json", `{"items":[`+deny("kube-system", kubeSystemExactSelector)+`,`+deny("default", "{}")+`]}`)
+	r.expect("check_default_deny_everywhere")
+
+	r.write("stub/netpol.json", `{"items":[`+deny("kube-system", kubeSystemExactSelector)+`,`+deny("default", kubeSystemExactSelector)+`]}`)
+	r.expect("check_default_deny_everywhere", "namespace default has no default-deny")
+
+	changed := `{"matchExpressions":[{"key":"tier","operator":"DoesNotExist"},{"key":"k8s-app","operator":"NotIn","values":["kube-proxy","kube-dns"]}]}`
+	r.write("stub/netpol.json", `{"items":[`+deny("kube-system", changed)+`,`+deny("default", "{}")+`]}`)
+	r.expect("check_default_deny_everywhere", "namespace kube-system has no default-deny")
+
+	r.write("stub/netpol.json", `{"items":[`+deny("kube-system", `{"matchLabels":{"a":"b"}}`)+`,`+deny("default", "{}")+`]}`)
+	r.expect("check_default_deny_everywhere", "namespace kube-system has no default-deny")
+}
+
 func TestVerifyPrivilegedListed(t *testing.T) {
 	t.Parallel()
 	r := newVerifyRig(t)
@@ -332,7 +425,7 @@ func TestVerifyShShowsTheAdmissionChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fn := range []string{"check_admission_bound", "check_admission_warn_only", "check_default_deny_everywhere", "check_privileged_listed",
+	for _, fn := range []string{"check_admission_bound", "check_admission_warn_only", "check_default_deny_everywhere", "check_hostnetwork_not_in_policy", "check_privileged_listed",
 		"check_exposure_listed", "check_controller_role_narrow", "check_encryption_active", "store_settings_legacy_warning", "check_harness_objects admission"} {
 		if !strings.Contains(string(src), fn) {
 			t.Errorf("scripts/verify.sh does not run %s", fn)
