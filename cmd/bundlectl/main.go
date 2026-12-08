@@ -7,6 +7,7 @@
 //	bundlectl push-root --role <role> --target <t> --set <file>|- --registry <host:port>
 //	bundlectl attach --target <t> --digest <sha256:hex> --bundle <file> --registry <host:port> [--lock <file>] [--lock-wait <d>]
 //	bundlectl projects --role <role> [--root <dir>]
+//	bundlectl admission --role <role> --cluster <name> [--warn-only]
 //	bundlectl pubkey-pem
 //
 // Each entry names a hydrated bundle in <build>/<target>/bundles/<component>/manifests.yaml, as in
@@ -55,7 +56,7 @@ import (
 )
 
 const (
-	usage = "usage: bundlectl set|push|bootstrap|push-root|compose|attach|projects|pubkey-pem (see the package comment of cmd/bundlectl)"
+	usage = "usage: bundlectl set|push|bootstrap|push-root|compose|attach|projects|admission|pubkey-pem (see the package comment of cmd/bundlectl)"
 
 	appProjectFile  = "components/argocd/project.yaml"
 	allowAnnotation = "poc.internal/allow-sha256"
@@ -111,6 +112,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 		return cmdAttach(ctx, f, out)
 	case "projects":
 		return cmdProjects(f, out)
+	case "admission":
+		return cmdAdmission(f, out)
 	case "pubkey-pem":
 		if len(rest) != 0 {
 			return errors.New("pubkey-pem takes no arguments: the key comes on standard input")
@@ -121,9 +124,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 }
 
 type flags struct {
-	target, build, root, registry, role, set, bundleFile, lock, digest string
-	lockWait                                                           lockWait
-	entries                                                            []string
+	target, build, root, registry, role, set, bundleFile, lock, digest, cluster string
+	warnOnly                                                                    bool
+	lockWait                                                                    lockWait
+	entries                                                                     []string
 }
 
 func (f *flags) register(fs *flag.FlagSet) {
@@ -132,6 +136,8 @@ func (f *flags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.root, "root", ".", "repository root")
 	fs.StringVar(&f.digest, "digest", "", "digest of the root manifest as sha256:<hex> (attach)")
 	fs.StringVar(&f.registry, "registry", "", "loopback host:port of the registry")
+	fs.StringVar(&f.cluster, "cluster", "", "cluster that the admission objects are for (admission)")
+	fs.BoolVar(&f.warnOnly, "warn-only", false, "bind the admission policies with Warn instead of Deny (admission)")
 	fs.StringVar(&f.role, "role", "", "cluster role: cell, cp or open")
 	fs.StringVar(&f.set, "set", "", "file with the components as a JSON array, or - for standard input")
 	fs.StringVar(&f.bundleFile, "bundle", "", "file with the cosign bundle (attach)")
