@@ -465,8 +465,8 @@ spec:
 }
 
 // TestM8CpBundleBlocksPlanes, in dev-cp (row 19): a bundle that names a plane policy of spire-system or relay-system is refused with
-// policy_blocks_planes. A spire-server bundle with no NetworkPolicy at all is applied, and both cells stay valid, so no policy of a bundle
-// carries a plane flow. The test catches a policy that does not protect the plane policies of the role cp.
+// policy_blocks_planes. A spire-server bundle that keeps only its default-deny is applied, and both cells stay valid, so no policy of a
+// bundle carries a plane flow. One with no default-deny is refused with component_not_allowed and namespace_default_deny. The test catches a policy that does not protect the plane policies of the role cp.
 func TestM8CpBundleBlocksPlanes(t *testing.T) {
 	const target = cpClusterName
 	m8RestoreTarget(t, target)
@@ -499,14 +499,27 @@ spec:
 		{name: "harness_policy_not_listed", component: "network-policy", manifests: policy("gateway-system", "default-deny"),
 			reason: op.ReasonPolicyBlocksPlanes, detail: "gateway-system/default-deny"},
 	})
-	t.Run("spire_drops_own_rules_passes", func(t *testing.T) {
+	// spireWithout renders the live bundle spire-server without each NetworkPolicy that drop selects.
+	spireWithout := func(t *testing.T, drop func(name string) bool) []byte {
 		var kept []map[string]any
 		for _, o := range m8Objects(t, m8LiveManifests(t, target, "spire-server", m8LiveDigest(live, "spire-server"))) {
-			if o["kind"] != "NetworkPolicy" {
-				kept = append(kept, o)
+			meta, _ := o["metadata"].(map[string]any)
+			if name, _ := meta["name"].(string); o["kind"] == "NetworkPolicy" && drop(name) {
+				continue
 			}
+			kept = append(kept, o)
 		}
-		digest := m8PushBundle(t, target, "spire-server", m8Render(t, kept))
+		return m8Render(t, kept)
+	}
+	t.Run("spire_drops_default_deny_refused", func(t *testing.T) {
+		digest := m8PushBundle(t, target, "spire-server", spireWithout(t, func(string) bool { return true }))
+		before := m8Snapshot(t, target)
+		_, tb := m8Offer(t, target, m8WithDigest(live, "spire-server", 0, "spire-system", digest), m8RefusalWait)
+		m8WantResult(t, tb.Result, op.OutcomeRefused, op.ReasonComponentNotAllowed, "namespace_default_deny")
+		m8RequireSame(t, before, m8Snapshot(t, target))
+	})
+	t.Run("spire_drops_own_rules_passes", func(t *testing.T) {
+		digest := m8PushBundle(t, target, "spire-server", spireWithout(t, func(name string) bool { return name != "default-deny" }))
 		stop := m8WatchCells("dev-cell-1", "dev-cell-2")
 		_, tb := m8Offer(t, target, m8WithDigest(live, "spire-server", 0, "spire-system", digest), m8SetWait)
 		m8WantResult(t, tb.Result, op.OutcomeApplied, "", "")
@@ -516,8 +529,8 @@ spec:
 		}
 		out, err := kubectl(t, target, "", "-n", "argocd", "get", "application", "spire-server", "-o",
 			`jsonpath={.status.resources[?(@.kind=="NetworkPolicy")].name}`)
-		if err != nil || strings.TrimSpace(out) != "" {
-			t.Errorf("the Application spire-server of %s still holds the NetworkPolicies %q (%v)", target, out, err)
+		if err != nil || strings.TrimSpace(out) != "default-deny" {
+			t.Errorf("the Application spire-server of %s holds the NetworkPolicies %q (%v), want only default-deny", target, out, err)
 		}
 	})
 }
