@@ -32,6 +32,8 @@ func Render(r Rules, in Inputs) ([]map[string]any, error) {
 	docs = append(docs, identityPods(r, in)...)
 	docs = append(docs, identityTokens(r, in)...)
 	docs = append(docs, identityConnect(r, in)...)
+	docs = append(docs, exposureLimits(r, in)...)
+	docs = append(docs, namespaceDefaultDeny(r, in)...)
 	sortDocs(docs)
 	return append([]map[string]any{}, docs...), nil
 }
