@@ -89,12 +89,13 @@ func TestKmsUnhealthyRuleFiresWhenStatusCallsStop(t *testing.T) {
 	r := ruleByUID(t, "poc-kms-unhealthy")
 	e := ruleExpr(r)
 	sel := func(w string) string {
-		return `max by (cluster) (last_over_time(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + w + `]))`
+		return `max by (cluster) (increase(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + w + `])) > 0`
 	}
-	if want := "(" + sel("6h") + " unless " + sel("3m") + ") > 0"; !strings.Contains(e, want) {
+	guard := `label_replace(max by (k8s_cluster_name) (last_over_time(up{job="apiserver", k8s_cluster_name!=""}[5m])) == 1, "cluster", "$1", "k8s_cluster_name", "(.+)")`
+	if want := "((" + sel("6h") + ") unless (" + sel("5m") + ")) and on (cluster) " + guard; !strings.Contains(e, want) {
 		t.Errorf("expr lacks the absence branch %s: %s", want, e)
 	}
-	if !strings.Contains(r.Annotations["summary"], "telemetry stops") {
-		t.Errorf("summary does not say that the rule fires when kmsd telemetry stops: %s", r.Annotations["summary"])
+	if !strings.Contains(r.Annotations["summary"], "telemetry stops") || !strings.Contains(r.Annotations["summary"], "stopped reaching kmsd") {
+		t.Errorf("summary does not describe the absence branch: %s", r.Annotations["summary"])
 	}
 }
