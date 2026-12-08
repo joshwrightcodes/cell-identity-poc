@@ -5,7 +5,7 @@
 
 # A command that prints the read-only access token of one cluster on standard output. The command
 # gets the cluster name as "$1", so each cluster with a store can have its own scoped token.
-export POC_SECRET_TOKEN_CMD='<your secret CLI> read <reference to the access token of cluster "$1">'
+export POC_SECRET_TOKEN_CMD='<your secret CLI> <read subcommand> <reference to the access token of cluster "$1">'
 
 # The provider blocks of SecretStore poc-secrets, as one JSON object. Each key is a cluster name of
 # harness/topology.yaml with a store. Each value is one provider block: an object with one key, the

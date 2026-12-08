@@ -95,13 +95,18 @@ type result struct {
 
 func run(t *testing.T, env ...string) result {
 	t.Helper()
+	script, err := filepath.Abs("../../scripts/secrets-connect.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runConnect(t, script, env...)
+}
+
+func runConnect(t *testing.T, script string, env ...string) result {
+	t.Helper()
 	testtool.Need(t, "yq", "jq", "bash", "base64")
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stubKubectl), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	script, err := filepath.Abs("../../scripts/secrets-connect.sh")
-	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(script)
@@ -116,7 +121,7 @@ func run(t *testing.T, env ...string) result {
 	cmd.Env = append(cmd.Env, env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err = cmd.Run()
+	err := cmd.Run()
 
 	r := result{stdout: stdout.String(), stderr: stderr.String(), err: err}
 	if log, readErr := os.ReadFile(filepath.Join(dir, "kubectl.log")); readErr == nil {
@@ -403,7 +408,7 @@ const otherProvider = `{"stubProvider":{"store":"other","auth":{"secretRef":{"na
 func TestSecretsConnectPerClusterBlock(t *testing.T) {
 	t.Parallel()
 	r := run(t, "POC_SECRET_TOKEN_CMD=printf %s "+token,
-		"POC_SECRET_STORE_PROVIDER="+perCluster(map[string]string{"dev-cp": provider, "management": otherProvider}))
+		"POC_SECRET_STORE_PROVIDER="+perCluster(map[string]string{"dev-cell-1": otherProvider, "dev-cp": provider}))
 	if r.err != nil {
 		t.Fatalf("secrets-connect failed: %v\n%s", r.err, r.stderr)
 	}
@@ -449,25 +454,82 @@ func TestSecretsConnectOldFormOneStore(t *testing.T) {
 
 func TestSecretsConnectNoBlockForCluster(t *testing.T) {
 	t.Parallel()
-	cases := []struct{ name, setting string }{
-		{"block for another cluster only", perCluster(map[string]string{"management": otherProvider})},
-		{"key that is no cluster", perCluster(map[string]string{"dev-cp": provider, "no-such-cluster": otherProvider})},
-		{"block with two provider keys", perCluster(map[string]string{"dev-cp": `{"a":{},"b":{}}`})},
+	cases := []struct{ name, setting, want string }{
+		{"block for another cluster only", perCluster(map[string]string{"management": otherProvider}), "dev-cp"},
+		{"key that is no cluster", perCluster(map[string]string{"dev-cp": provider, "no-such-cluster": otherProvider}), "no-such-cluster"},
+		{"block with two provider keys", perCluster(map[string]string{"dev-cp": `{"a":{},"b":{}}`}), "dev-cp"},
+		{"one key that is a misspelt cluster name", `{"dev-cpp":` + otherProvider + `}`, "dev-cpp"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := run(t, "POC_SECRET_TOKEN_CMD=printf %s "+token, "POC_SECRET_STORE_PROVIDER="+tc.setting)
+			if tc.name == "one key that is a misspelt cluster name" {
+				if r.err != nil {
+					t.Fatalf("secrets-connect failed: %v\n%s", r.err, r.stderr)
+				}
+				if !strings.Contains(r.stderr, "store_settings_legacy") || !strings.Contains(r.stderr, tc.want) {
+					t.Fatalf("stderr %q does not log the legacy form with the key %s", r.stderr, tc.want)
+				}
+				return
+			}
 			if r.err == nil {
 				t.Fatal("secrets-connect succeeded")
 			}
-			if !strings.Contains(r.stderr, "POC_SECRET_STORE_PROVIDER") {
-				t.Fatalf("stderr %q does not name POC_SECRET_STORE_PROVIDER", r.stderr)
+			for _, w := range []string{"POC_SECRET_STORE_PROVIDER", tc.want} {
+				if !strings.Contains(r.stderr, w) {
+					t.Fatalf("stderr %q does not contain %q", r.stderr, w)
+				}
 			}
 			if n := applies(r); n != 0 {
 				t.Fatalf("secrets-connect ran %d applies before it failed", n)
 			}
 			assertNoToken(t, r)
 		})
+	}
+}
+
+// With a second cluster that has a store, the one-block form is ambiguous and the script refuses it.
+func TestSecretsConnectOldFormTwoStoresRefused(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, src := range []string{"scripts", "cells", "harness/topology.yaml"} {
+		if out, err := exec.Command("cp", "-R", filepath.Join("../..", src), filepath.Join(root, filepath.Base(src))).CombinedOutput(); err != nil {
+			t.Fatalf("copy %s: %v\n%s", src, err, out)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(root, "components"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cp", "-R", "../../components/lib", filepath.Join(root, "components", "lib")).CombinedOutput(); err != nil {
+		t.Fatalf("copy components/lib: %v\n%s", err, out)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "harness"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(root, "topology.yaml"), filepath.Join(root, "harness", "topology.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.OpenFile(filepath.Join(root, "cells", "dev-cell-1.env"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.WriteString("\nSECRET_STORE_NAMESPACES=spire-system\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := runConnect(t, filepath.Join(root, "scripts", "secrets-connect.sh"), both()...)
+	if r.err == nil {
+		t.Fatal("secrets-connect accepted the one-block form with two stores")
+	}
+	for _, w := range []string{"POC_SECRET_STORE_PROVIDER", "2 clusters", "dev-cp"} {
+		if !strings.Contains(r.stderr, w) {
+			t.Fatalf("stderr %q does not contain %q", r.stderr, w)
+		}
+	}
+	if n := applies(r); n != 0 {
+		t.Fatalf("secrets-connect ran %d applies before it failed", n)
 	}
 }
 
@@ -486,7 +548,7 @@ func TestEnvrcExampleNamesNoProduct(t *testing.T) {
 		}
 		found++
 		value := strings.Trim(strings.TrimPrefix(line, line[:strings.Index(line, "=")+1]), "'")
-		if rest := placeholder.ReplaceAllString(value, ""); strings.Trim(rest, " \"$1") != "read" && strings.TrimSpace(rest) != "" {
+		if rest := strings.TrimSpace(placeholder.ReplaceAllString(value, "")); rest != "" && rest != `"$1"` {
 			t.Fatalf("store line %q holds text outside angle brackets: %q", line, rest)
 		}
 	}
