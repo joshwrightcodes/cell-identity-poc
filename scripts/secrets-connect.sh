@@ -32,7 +32,8 @@ unset_hint="direnv loads .envrc.local after you run direnv allow, and this scrip
 jq -e 'type == "object"' <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null 2>&1 \
   || die "POC_SECRET_STORE_PROVIDER is not a JSON object"
 clusters_json="$(yq -o=json -I=0 '[.clusters[].name]' "$ROOT/harness/topology.yaml")"
-form_error="POC_SECRET_STORE_PROVIDER must be one provider block, or an object with one provider block for each cluster name of harness/topology.yaml"
+unknown_keys="$(jq -r --argjson clusters "$clusters_json" '[keys[] | select(. as $k | $clusters | index($k) | not)] | join(", ")' <<<"$POC_SECRET_STORE_PROVIDER")"
+form_error="POC_SECRET_STORE_PROVIDER for $CELL must be one provider block, or an object with one provider block for each cluster name of harness/topology.yaml (keys that are no cluster name: ${unknown_keys:-none})"
 if jq -e --argjson clusters "$clusters_json" 'length > 0 and all(keys[]; . as $k | $clusters | index($k))' \
   <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null; then
   jq -e 'all(.[]; type == "object" and length == 1)' <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null \
@@ -45,8 +46,8 @@ else
     || die "$form_error"
   stores="$(cd "$ROOT/cells" && grep -l '^SECRET_STORE_NAMESPACES=' -- *.env | wc -l | tr -d ' ')"
   [[ "$stores" == 1 ]] \
-    || die "POC_SECRET_STORE_PROVIDER is the one-block form, which works for one cluster with a store. $stores clusters have one, so use one block for each cluster name"
-  log "store_settings_legacy: POC_SECRET_STORE_PROVIDER is the one-block form. Use one block for each cluster name"
+    || die "POC_SECRET_STORE_PROVIDER for $CELL is the one-block form, which works for one cluster with a store. $stores clusters have one, so use one block for each cluster name"
+  log "store_settings_legacy: POC_SECRET_STORE_PROVIDER is the one-block form with provider key $(jq -r 'keys[0]' <<<"$POC_SECRET_STORE_PROVIDER"). Use one block for each cluster name"
   block="$POC_SECRET_STORE_PROVIDER"
 fi
 jq -e --arg name "$secret" '[.. | objects | select(.name == $name and .key == "token")] | length > 0' \
