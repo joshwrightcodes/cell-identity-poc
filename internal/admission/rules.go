@@ -114,6 +114,8 @@ type ExposedWorkload struct {
 	HostNetwork    bool     `json:"hostNetwork"`
 	HostPaths      []string `json:"hostPaths"`
 	HostPorts      []int    `json:"hostPorts,omitempty"`
+	// PrivilegedContainers names the containers that may run privileged.
+	PrivilegedContainers []string `json:"privilegedContainers,omitempty"`
 }
 
 // PodCreator is a user that creates pods with host paths below a prefix.
@@ -275,6 +277,11 @@ func (x Role) validate(p string) error {
 			return err
 		}
 		if err := strictlySorted(fmt.Sprintf("%s.exposure.workloads[%d].hostPorts", p, i), v.HostPorts, func(n int) string { return fmt.Sprintf("%08d", n) }); err != nil {
+			return err
+		}
+	}
+	for i, v := range x.Exposure.Workloads {
+		if err := strictlySorted(fmt.Sprintf("%s.exposure.workloads[%d].privilegedContainers", p, i), v.PrivilegedContainers, identity); err != nil {
 			return err
 		}
 	}

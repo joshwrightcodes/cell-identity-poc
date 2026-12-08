@@ -47,6 +47,11 @@ func hostPortsOf(list string) string {
 	return fmt.Sprintf("(!has(variables.spec.%[1]s) || variables.spec.%[1]s.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0 || variables.matched.exists(k, k in variables.exemptPorts && p.hostPort in variables.exemptPorts[k]))))", list)
 }
 
+// privilegedOf is the CEL check that no container in list runs privileged without an exemption.
+func privilegedContainers(list string) string {
+	return fmt.Sprintf("(!has(variables.spec.%[1]s) || variables.spec.%[1]s.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged || variables.matched.exists(k, k in variables.exemptPrivileged && c.name in variables.exemptPrivileged[k])))", list)
+}
+
 func exposureLimits(r Rules, in Inputs) []map[string]any {
 	role := r.Roles[in.Role]
 	services := map[string][]int{}
@@ -57,6 +62,7 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 	var net []string
 	paths := map[string][]string{}
 	ports := map[string][]int{}
+	privileged := map[string][]string{}
 	for _, w := range role.Exposure.Workloads {
 		key := w.Namespace + "/" + w.Kind + "/" + w.Name
 		accounts[key] = w.ServiceAccount
@@ -69,11 +75,18 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 		if len(w.HostPorts) > 0 {
 			ports[key] = w.HostPorts
 		}
+		if len(w.PrivilegedContainers) > 0 {
+			privileged[key] = w.PrivilegedContainers
+		}
 	}
 	sort.Strings(net)
 	pathMap := make([]string, 0, len(paths))
 	for _, k := range sortedKeys(paths) {
 		pathMap = append(pathMap, celStr(k)+": "+celList(paths[k]))
+	}
+	privMap := make([]string, 0, len(privileged))
+	for _, k := range sortedKeys(privileged) {
+		privMap = append(privMap, celStr(k)+": "+celList(privileged[k]))
 	}
 	creators := map[string]string{}
 	for _, c := range role.Exposure.PodCreators {
@@ -89,6 +102,7 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 	rules = append(rules,
 		resourceRule("", "services", "CREATE", "UPDATE"),
 		resourceRule("", "services/status", "UPDATE"),
+		resourceRule("", "pods/ephemeralcontainers", "UPDATE"),
 	)
 	for _, w := range workloadResources {
 		rules = append(rules, resourceRule(w.group, w.resource, w.ops...))
@@ -103,7 +117,9 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 		variable("controller", "request.userInfo.username in "+celList(controllers)),
 		variable("spec", "request.kind.kind == 'Service' ? {} : request.kind.kind == 'Pod' ? object.spec : ("+templateOf("object")+").spec"),
 		variable("changed", "request.operation == 'CREATE' || (request.kind.kind == 'Service' ? true : request.kind.kind == 'Pod' ? object.spec != oldObject.spec : ("+templateOf("object")+") != ("+templateOf("oldObject")+"))"),
-		variable("skip", "variables.harnessE2E || variables.mirror || !variables.changed"),
+		variable("ephemeralWrite", "has(request.subResource) && request.subResource == 'ephemeralcontainers'"),
+		variable("skipPrivileged", "variables.harnessE2E || variables.mirror || !variables.changed"),
+		variable("skip", "variables.skipPrivileged || variables.ephemeralWrite"),
 		variable("exposedServices", celIntMap(services)),
 		variable("svcType", "has(object.spec.type) ? object.spec.type : 'ClusterIP'"),
 		variable("svcExternalIPs", "has(object.spec.externalIPs) && size(object.spec.externalIPs) > 0"),
@@ -114,6 +130,7 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 		variable("exemptNet", celList(net)),
 		variable("exemptPaths", "{"+strings.Join(pathMap, ", ")+"}"),
 		variable("exemptPorts", celIntMap(ports)),
+		variable("exemptPrivileged", "{"+strings.Join(privMap, ", ")+"}"),
 		variable("account", "has(variables.spec.serviceAccountName) ? variables.spec.serviceAccountName : ''"),
 		variable("accountConsistent", "!has(variables.spec.serviceAccount) || variables.spec.serviceAccount == variables.account"),
 		variable("candidates", "[request.namespace + '/' + request.kind.kind + '/' + request.name] + (variables.controller && has(object.metadata.ownerReferences) ? "+
@@ -130,7 +147,7 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 		"variables":        vars,
 		"validations": []any{
 			validation("request.kind.kind != 'Service' || variables.statusWrite || variables.harnessE2E || !(variables.svcType in ['NodePort', 'LoadBalancer']) || variables.svcExempt",
-				"exposure-limits: a Service of type NodePort or LoadBalancer needs an exact entry with its node ports"),
+				"exposure-limits: only a listed NodePort Service with pinned node ports may expose a node port"),
 			validation("request.kind.kind != 'Service' || variables.statusWrite || variables.harnessE2E || !variables.svcExternalIPs",
 				"exposure-limits: a Service may not set externalIPs"),
 			validation("request.kind.kind != 'Service' || !variables.statusWrite || variables.harnessE2E || !variables.lbIngress || ("+svcKey+") in variables.exposedServices",
@@ -139,6 +156,12 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 				"exposure-limits: hostNetwork needs an exact workload entry"),
 			validation("request.kind.kind == 'Service' || variables.skip || ("+hostPortsOf("containers")+" && "+hostPortsOf("initContainers")+")",
 				"exposure-limits: hostPort needs an exact workload entry"),
+			validation("request.kind.kind == 'Service' || variables.skip || !has(variables.spec.hostPID) || !variables.spec.hostPID",
+				"exposure-limits: hostPID is not allowed"),
+			validation("request.kind.kind == 'Service' || variables.skip || !has(variables.spec.hostIPC) || !variables.spec.hostIPC",
+				"exposure-limits: hostIPC is not allowed"),
+			validation("request.kind.kind == 'Service' || variables.skipPrivileged || ((variables.ephemeralWrite || ("+privilegedContainers("containers")+" && "+privilegedContainers("initContainers")+")) && "+privilegedContainers("ephemeralContainers")+")",
+				"exposure-limits: a privileged container needs an exact workload entry with its container name"),
 			validation("request.kind.kind == 'Service' || variables.skip || !has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.hostPath) || "+hostPath+")",
 				"exposure-limits: hostPath needs an exact workload entry or a listed pod creator"),
 		},

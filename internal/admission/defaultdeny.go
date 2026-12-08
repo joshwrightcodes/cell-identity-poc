@@ -16,6 +16,8 @@ func namespaceDefaultDeny(r Rules, in Inputs) []map[string]any {
 		"matchConstraints": map[string]any{"resourceRules": []any{
 			resourceRule("", "pods", "CREATE"),
 		}},
+		// A mirror pod still gets the "no params found" refusal, because the API server resolves params
+		// before it evaluates match conditions.
 		"matchConditions": []any{map[string]any{
 			"name":       "not-a-mirror-pod",
 			"expression": "!(" + celStr(r.Controllers.MirrorGroup) + " in request.userInfo.groups)",
