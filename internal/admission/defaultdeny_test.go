@@ -2,6 +2,7 @@ package admission
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -116,5 +117,41 @@ func TestDefaultDenyBindingStaged(t *testing.T) {
 		if labels[harnessLabelKey] != harnessLabelValue {
 			t.Errorf("%v %v: harness label = %v", d["kind"], name, labels[harnessLabelKey])
 		}
+	}
+}
+
+func TestDefaultDenyNetworkPolicyMatchesShape(t *testing.T) {
+	p := policyOf(t, "namespace-default-deny")
+	e := validationOf(t, p, "namespace-default-deny: ")
+	obj := DefaultDenyNetworkPolicy("ns-a")
+	spec := obj["spec"].(map[string]any)
+	meta := obj["metadata"].(map[string]any)
+	if meta["name"] != "default-deny" || meta["namespace"] != "ns-a" || obj["kind"] != "NetworkPolicy" {
+		t.Errorf("metadata = %v", meta)
+	}
+	selector := spec["podSelector"].(map[string]any)
+	if len(selector) != 0 {
+		t.Errorf("podSelector = %v, want empty", selector)
+	}
+	types := spec["policyTypes"].([]any)
+	for _, term := range []string{"'Ingress' in params.spec.policyTypes", "'Egress' in params.spec.policyTypes"} {
+		kind := strings.Fields(term)[0]
+		kind = strings.Trim(kind, "'")
+		if !strings.Contains(e, term) || !slices.Contains(types, any(kind)) {
+			t.Errorf("term %q: in expression %v, in object %v", term, strings.Contains(e, term), types)
+		}
+	}
+	for _, field := range []string{"ingress", "egress", "podSelector.matchLabels", "podSelector.matchExpressions"} {
+		if !strings.Contains(e, "has(params.spec."+field+")") {
+			t.Errorf("the expression does not read %s", field)
+		}
+	}
+	for _, field := range []string{"ingress", "egress"} {
+		if _, ok := spec[field]; ok {
+			t.Errorf("the object holds %s", field)
+		}
+	}
+	if len(spec) != 2 {
+		t.Errorf("spec holds %v, want podSelector and policyTypes only", spec)
 	}
 }
