@@ -2,6 +2,7 @@ package bundleapply
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -47,6 +48,44 @@ func loadObject(t *testing.T, dir, name string) Object {
 func newTestChecker(t *testing.T, role string, h HarnessRefs) *Checker {
 	t.Helper()
 	c, err := NewChecker(role, bundle.DefaultPolicy(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// pinnedPolicy returns the default policy with the content digest of each listed ClusterRole and webhook
+// configuration among objs set to the digest of that object, so that a test of another rule does not trip
+// the content pin.
+func pinnedPolicy(t *testing.T, objs []Object) bundle.Policy {
+	t.Helper()
+	raw, err := json.Marshal(bundle.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p bundle.Policy
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range p.Classes {
+		for i, e := range c.ClusterObjects {
+			for _, o := range objs {
+				if o.Kind == e.Kind && o.Name == e.Name {
+					d, err := bundle.ContentDigest(o.Raw)
+					if err != nil || d == "" {
+						continue
+					}
+					c.ClusterObjects[i].ContentSHA256 = d
+				}
+			}
+		}
+	}
+	return p
+}
+
+func newPinnedChecker(t *testing.T, role string, h HarnessRefs, objs []Object) *Checker {
+	t.Helper()
+	c, err := NewChecker(role, pinnedPolicy(t, objs), h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,13 +141,13 @@ func runCases(t *testing.T, role, dir, defComponent string, h HarnessRefs, cases
 			if comp == "" {
 				comp = defComponent
 			}
-			c := newTestChecker(t, role, h)
-			c.AddScopes(tc.cluster, tc.namespace)
 			var objs []Object
 			for _, w := range tc.with {
 				objs = append(objs, loadObject(t, dir, w))
 			}
 			objs = append(objs, loadObject(t, dir, tc.name))
+			c := newPinnedChecker(t, role, h, objs)
+			c.AddScopes(tc.cluster, tc.namespace)
 			if !tc.noDeny {
 				c.AddDefaultDenies(namespaceNames(objs))
 			}

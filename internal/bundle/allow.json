@@ -44,35 +44,43 @@
       "clusterObjects": [
         {
           "kind": "ClusterRole",
-          "name": "argocd-application-controller"
+          "name": "argocd-application-controller",
+          "contentSHA256": "b46ee2a58b14c36d81a2a7e3809c3f8421dfaa63de0b871838fee2aa1de7741c"
         },
         {
           "kind": "ClusterRole",
-          "name": "istio-cni"
+          "name": "istio-cni",
+          "contentSHA256": "d7d7248c50e0090a436bd49099c1d1528c6d4d6e796fc274872ae9aa9c59a0c5"
         },
         {
           "kind": "ClusterRole",
-          "name": "istio-cni-repair-role"
+          "name": "istio-cni-repair-role",
+          "contentSHA256": "5bd7f28efe86b6c43067eed1cf36330c52d7b5792d13e5fc1f0ce82de6d56796"
         },
         {
           "kind": "ClusterRole",
-          "name": "istio-reader-clusterrole-istio-system"
+          "name": "istio-reader-clusterrole-istio-system",
+          "contentSHA256": "186c6efc2348f635130b0a3310e99b8dc303bc8f06af4ab8a27424793dfffd35"
         },
         {
           "kind": "ClusterRole",
-          "name": "istiod-clusterrole-istio-system"
+          "name": "istiod-clusterrole-istio-system",
+          "contentSHA256": "a3c1266a3c29823a819b98e09248609f0f6c9df73dfdd41da24c3880ba4418b0"
         },
         {
           "kind": "ClusterRole",
-          "name": "istiod-gateway-controller-istio-system"
+          "name": "istiod-gateway-controller-istio-system",
+          "contentSHA256": "02180e8409276455f397e5bf776319a23b1a4a4fd347c3ce3507471251c5edbc"
         },
         {
           "kind": "ClusterRole",
-          "name": "otel-collector"
+          "name": "otel-collector",
+          "contentSHA256": "1e2d1a76a162421903572c83bc1d023701276cafb86e7cd876e4d598719ff9d9"
         },
         {
           "kind": "ClusterRole",
-          "name": "otel-collector-apiserver-metrics"
+          "name": "otel-collector-apiserver-metrics",
+          "contentSHA256": "a490b37e2d2c1159823c13ebb4533c87e6b2a080c75bc8eb28f911b34e576304"
         },
         {
           "kind": "ClusterRoleBinding",
@@ -217,7 +225,8 @@
               "namespace": "istio-system",
               "name": "istiod"
             }
-          ]
+          ],
+          "contentSHA256": "a6089b2b17f660928ea75a8ad60db13778e5dae60d6a960a851a65a3e3063dda"
         },
         {
           "kind": "ValidatingAdmissionPolicy",
@@ -243,7 +252,8 @@
               "namespace": "istio-system",
               "name": "istiod"
             }
-          ]
+          ],
+          "contentSHA256": "7a0d7f941c757b3a1e819ab081d1f710f300d3b381161a59fa598f7872d00312"
         },
         {
           "kind": "ValidatingWebhookConfiguration",
@@ -253,7 +263,8 @@
               "namespace": "istio-system",
               "name": "istiod"
             }
-          ]
+          ],
+          "contentSHA256": "6831dd4a3cfadba6356742881634ce8877b36f7f9c8e1c55bc51520084cbb65d"
         }
       ],
       "clusterRoleVerbsRefused": [
@@ -323,39 +334,48 @@
       "clusterObjects": [
         {
           "kind": "ClusterRole",
-          "name": "argocd-application-controller"
+          "name": "argocd-application-controller",
+          "contentSHA256": "b46ee2a58b14c36d81a2a7e3809c3f8421dfaa63de0b871838fee2aa1de7741c"
         },
         {
           "kind": "ClusterRole",
-          "name": "istio-cni"
+          "name": "istio-cni",
+          "contentSHA256": "d7d7248c50e0090a436bd49099c1d1528c6d4d6e796fc274872ae9aa9c59a0c5"
         },
         {
           "kind": "ClusterRole",
-          "name": "istio-cni-repair-role"
+          "name": "istio-cni-repair-role",
+          "contentSHA256": "5bd7f28efe86b6c43067eed1cf36330c52d7b5792d13e5fc1f0ce82de6d56796"
         },
         {
           "kind": "ClusterRole",
-          "name": "istio-reader-clusterrole-istio-system"
+          "name": "istio-reader-clusterrole-istio-system",
+          "contentSHA256": "186c6efc2348f635130b0a3310e99b8dc303bc8f06af4ab8a27424793dfffd35"
         },
         {
           "kind": "ClusterRole",
-          "name": "istiod-clusterrole-istio-system"
+          "name": "istiod-clusterrole-istio-system",
+          "contentSHA256": "a3c1266a3c29823a819b98e09248609f0f6c9df73dfdd41da24c3880ba4418b0"
         },
         {
           "kind": "ClusterRole",
-          "name": "istiod-gateway-controller-istio-system"
+          "name": "istiod-gateway-controller-istio-system",
+          "contentSHA256": "02180e8409276455f397e5bf776319a23b1a4a4fd347c3ce3507471251c5edbc"
         },
         {
           "kind": "ClusterRole",
-          "name": "otel-collector"
+          "name": "otel-collector",
+          "contentSHA256": "1e2d1a76a162421903572c83bc1d023701276cafb86e7cd876e4d598719ff9d9"
         },
         {
           "kind": "ClusterRole",
-          "name": "otel-collector-apiserver-metrics"
+          "name": "otel-collector-apiserver-metrics",
+          "contentSHA256": "a490b37e2d2c1159823c13ebb4533c87e6b2a080c75bc8eb28f911b34e576304"
         },
         {
           "kind": "ClusterRole",
-          "name": "spire-server-psat"
+          "name": "spire-server-psat",
+          "contentSHA256": "c4ba6228d3793bd61389a2eb6ebb7bc50d41dff5dca0f8173b0cb8456a485b4e"
         },
         {
           "kind": "ClusterRoleBinding",
@@ -515,7 +535,8 @@
               "namespace": "istio-system",
               "name": "istiod"
             }
-          ]
+          ],
+          "contentSHA256": "a6089b2b17f660928ea75a8ad60db13778e5dae60d6a960a851a65a3e3063dda"
         },
         {
           "kind": "ValidatingAdmissionPolicy",
@@ -541,7 +562,8 @@
               "namespace": "istio-system",
               "name": "istiod"
             }
-          ]
+          ],
+          "contentSHA256": "7a0d7f941c757b3a1e819ab081d1f710f300d3b381161a59fa598f7872d00312"
         },
         {
           "kind": "ValidatingWebhookConfiguration",
@@ -551,7 +573,8 @@
               "namespace": "istio-system",
               "name": "istiod"
             }
-          ]
+          ],
+          "contentSHA256": "6831dd4a3cfadba6356742881634ce8877b36f7f9c8e1c55bc51520084cbb65d"
         }
       ],
       "clusterRoleVerbsRefused": [

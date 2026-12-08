@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 )
 
 // decodeOne decodes one YAML document into an object.
@@ -19,7 +21,7 @@ func decodeOne(t *testing.T, doc string) Object {
 
 func checkOne(t *testing.T, role, component string, o Object, denies ...string) error {
 	t.Helper()
-	c := newTestChecker(t, role, HarnessRefs{})
+	c := newPinnedChecker(t, role, HarnessRefs{}, []Object{o})
 	c.AddDefaultDenies(denies)
 	return c.Check(context.Background(), component, []Object{o})
 }
@@ -160,7 +162,7 @@ func TestWebhookTargetPinned(t *testing.T) {
 	})
 }
 
-func TestCRDConversionPinned(t *testing.T) {
+func TestCRDConversionRefused(t *testing.T) {
 	crd := func(conversion string) string {
 		return "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata: {name: widgets.example.invalid}\n" +
 			"spec:\n  group: example.invalid\n  scope: Namespaced\n  names: {kind: Widget, plural: widgets}\n" + conversion
@@ -172,7 +174,7 @@ func TestCRDConversionPinned(t *testing.T) {
 		name, doc string
 		want      want
 	}{
-		{"pinned", crd(webhook("{service: {name: istiod, namespace: istio-system}}")), pass()},
+		{"istiod service", crd(webhook("{service: {name: istiod, namespace: istio-system}}")), not("webhook_target")},
 		{"foreign service", crd(webhook("{service: {name: converter, namespace: apps-demo}}")), not("webhook_target")},
 		{"service name only", crd(webhook("{service: {name: istiod, namespace: apps-demo}}")), not("webhook_target")},
 		{"url", crd(webhook(`{url: "https://x.invalid/convert"}`)), not("webhook_target")},
@@ -189,7 +191,7 @@ func TestCRDConversionPinned(t *testing.T) {
 	}
 	t.Run("fixtures", func(t *testing.T) {
 		runCases(t, "cell", "platform", "istio-base", HarnessRefs{}, []tcase{
-			{name: "crd_conversion_pinned"},
+			{name: "crd_conversion_istiod", want: not("webhook_target")},
 			{name: "crd_conversion_foreign", want: not("webhook_target")},
 			{name: "crd_conversion_url", want: not("webhook_target")},
 		})
@@ -333,5 +335,157 @@ func TestNamespaceNeedsDefaultDeny(t *testing.T) {
 			{name: "namespace_no_default_deny"},
 			{name: "namespace_kube_system", noDeny: true, want: not("namespace")},
 		})
+	})
+}
+
+func TestClusterRoleAggregationRefused(t *testing.T) {
+	const agg = "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata: {name: otel-collector%s}\n%srules: []\n"
+	cases := []struct {
+		name, doc string
+		want      want
+	}{
+		{"plain", fmt.Sprintf(agg, "", ""), pass()},
+		{"aggregation rule", fmt.Sprintf(agg, "", "aggregationRule: {clusterRoleSelectors: [{matchLabels: {kubernetes.io/bootstrapping: rbac-defaults}}]}\n"), not("cluster_role_aggregation")},
+		{"empty aggregation rule", fmt.Sprintf(agg, "", "aggregationRule: {}\n"), not("cluster_role_aggregation")},
+		{"null aggregation rule", fmt.Sprintf(agg, "", "aggregationRule: null\n"), not("cluster_role_aggregation")},
+		{"aggregate to admin", fmt.Sprintf(agg, ", labels: {rbac.authorization.k8s.io/aggregate-to-admin: \"true\"}", ""), not("cluster_role_aggregation")},
+		{"aggregate to custom", fmt.Sprintf(agg, ", labels: {rbac.authorization.k8s.io/aggregate-to-x: \"false\"}", ""), not("cluster_role_aggregation")},
+		{"other label", fmt.Sprintf(agg, ", labels: {rbac.authorization.k8s.io/other: \"true\"}", ""), pass()},
+	}
+	for _, role := range []string{"cell", "cp"} {
+		for _, tc := range cases {
+			t.Run(role+"/"+tc.name, func(t *testing.T) {
+				expect(t, checkOne(t, role, "observability-system", decodeOne(t, tc.doc)), tc.want, "")
+			})
+		}
+	}
+	t.Run("role label", func(t *testing.T) {
+		doc := "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata: {name: r, namespace: argocd, labels: {rbac.authorization.k8s.io/aggregate-to-view: \"true\"}}\nrules: []\n"
+		expect(t, checkOne(t, "cell", "argocd", decodeOne(t, doc)), not("cluster_role_aggregation"), "")
+	})
+	t.Run("fixtures", func(t *testing.T) {
+		runCases(t, "cell", "platform", "observability-system", HarnessRefs{}, []tcase{
+			{name: "clusterrole_aggregated", want: not("cluster_role_aggregation")},
+			{name: "clusterrole_aggregate_label", want: not("cluster_role_aggregation")},
+		})
+	})
+}
+
+func TestRoleBindingToClusterRoleRefused(t *testing.T) {
+	rb := func(kind, name string) string {
+		return fmt.Sprintf("apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata: {name: b, namespace: argocd}\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: %s, name: %s}\nsubjects: [{kind: ServiceAccount, name: x, namespace: argocd}]\n", kind, name)
+	}
+	for _, role := range []string{"cell", "cp"} {
+		for name, tc := range map[string]struct {
+			doc  string
+			want want
+		}{
+			"cluster admin": {rb("ClusterRole", "cluster-admin"), not("role_binding")},
+			"edit":          {rb("ClusterRole", "edit"), not("role_binding")},
+			"own role":      {rb("Role", "r"), pass()},
+		} {
+			t.Run(role+"/"+name, func(t *testing.T) {
+				expect(t, checkOne(t, role, "argocd", decodeOne(t, tc.doc)), tc.want, "")
+			})
+		}
+	}
+	t.Run("listed", func(t *testing.T) {
+		p := pinnedPolicy(t, nil)
+		c := p.Classes["platform"]
+		c.RoleBindingClusterRoles = []bundle.RoleBindingRef{{Namespace: "argocd", Name: "b", ClusterRole: "view"}}
+		p.Classes["platform"] = c
+		check := func(doc string) error {
+			ck, err := NewChecker("cell", p, HarnessRefs{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ck.Check(context.Background(), "argocd", []Object{decodeOne(t, doc)})
+		}
+		expect(t, check(rb("ClusterRole", "view")), pass(), "")
+		expect(t, check(rb("ClusterRole", "edit")), not("role_binding"), "")
+	})
+	t.Run("fixtures", func(t *testing.T) {
+		runCases(t, "cell", "platform", "argocd", HarnessRefs{}, []tcase{
+			{name: "rolebinding_cluster_admin", want: not("role_binding")},
+			{name: "rolebinding_own_role"},
+		})
+	})
+}
+
+func TestRoleVerbRefused(t *testing.T) {
+	role := func(rules string) string {
+		return "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata: {name: r, namespace: argocd}\nrules: " + rules + "\n"
+	}
+	cases := []struct {
+		name, rules string
+		want        want
+	}{
+		{"read", `[{apiGroups: [""], resources: [pods], verbs: [get, list]}]`, pass()},
+		{"star", `[{apiGroups: [""], resources: [pods], verbs: ["*"]}]`, not("role_verb")},
+		{"impersonate", `[{apiGroups: [""], resources: [serviceaccounts], verbs: [impersonate]}]`, not("role_verb")},
+		{"escalate", `[{apiGroups: [rbac.authorization.k8s.io], resources: [roles], verbs: [escalate]}]`, not("role_verb")},
+		{"bind", `[{apiGroups: [rbac.authorization.k8s.io], resources: [roles], verbs: [bind, get]}]`, not("role_verb")},
+	}
+	for _, role_ := range []string{"cell", "cp"} {
+		for _, tc := range cases {
+			t.Run(role_+"/"+tc.name, func(t *testing.T) {
+				expect(t, checkOne(t, role_, "argocd", decodeOne(t, role(tc.rules))), tc.want, "")
+			})
+		}
+	}
+	t.Run("fixtures", func(t *testing.T) {
+		runCases(t, "cell", "platform", "argocd", HarnessRefs{}, []tcase{
+			{name: "role_impersonate", want: not("role_verb")},
+		})
+	})
+}
+
+func TestClusterContentPinned(t *testing.T) {
+	rules := `[{apiGroups: [""], resources: [pods], verbs: [get, list]}]`
+	base := decodeOne(t, clusterRole("otel-collector", rules))
+	hook := func(extra string) string {
+		return webhookConfig("MutatingWebhookConfiguration", "istio-sidecar-injector",
+			"[{name: a.istio.io, clientConfig: {service: {name: istiod, namespace: istio-system, path: /inject, port: 443}}, failurePolicy: Fail, sideEffects: None"+extra+
+				", namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: NotIn, values: [argocd]}]}, rules: [{apiGroups: [\"\"], apiVersions: [v1], operations: [CREATE], resources: [pods]}]}]")
+	}
+	hookObj := decodeOne(t, hook(""))
+	for _, tc := range []struct {
+		name string
+		pin  Object
+		obj  string
+		want want
+	}{
+		{"same rules", base, clusterRole("otel-collector", rules), pass()},
+		{"extra rule", base, clusterRole("otel-collector", `[{apiGroups: [""], resources: [pods], verbs: [get, list]}, {apiGroups: [""], resources: [secrets], verbs: [get]}]`), not("cluster_content")},
+		{"wider group", base, clusterRole("otel-collector", `[{apiGroups: ["*"], resources: [pods], verbs: [get, list]}]`), not("cluster_content")},
+		{"extra verb", base, clusterRole("otel-collector", `[{apiGroups: [""], resources: [pods], verbs: [get, list, watch]}]`), not("cluster_content")},
+		{"no rules", base, clusterRole("otel-collector", `[]`), not("cluster_content")},
+		{"same webhook", hookObj, hook(""), pass()},
+		{"webhook selector widened", hookObj, strings.Replace(hook(""), "namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: NotIn, values: [argocd]}]}", "namespaceSelector: {}", 1), not("cluster_content")},
+		{"webhook selector dropped", hookObj, strings.Replace(hook(""), "namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: NotIn, values: [argocd]}]}, ", "", 1), not("cluster_content")},
+		{"webhook object selector", hookObj, hook(", objectSelector: {}"), not("cluster_content")},
+		{"webhook failure policy", hookObj, strings.Replace(hook(""), "failurePolicy: Fail", "failurePolicy: Ignore", 1), not("cluster_content")},
+		{"webhook match policy", hookObj, hook(", matchPolicy: Equivalent"), not("cluster_content")},
+		{"webhook side effects", hookObj, strings.Replace(hook(""), "sideEffects: None", "sideEffects: Some", 1), not("cluster_content")},
+		{"webhook rules", hookObj, strings.Replace(hook(""), "resources: [pods]", "resources: [\"*\"]", 1), not("cluster_content")},
+		{"webhook path", hookObj, strings.Replace(hook(""), "path: /inject", "path: /other", 1), not("cluster_content")},
+		{"webhook port", hookObj, strings.Replace(hook(""), "port: 443", "port: 8443", 1), not("cluster_content")},
+		{"webhook extra", hookObj, strings.Replace(hook(""), "}]}]", "}]}, {name: b.istio.io, clientConfig: {service: {name: istiod, namespace: istio-system}}}]", 1), not("cluster_content")},
+		{"webhook ca bundle ignored", hookObj, strings.Replace(hook(""), "port: 443}", "port: 443}, caBundle: Zm9v", 1), pass()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := decodeOne(t, tc.obj)
+			c := newPinnedChecker(t, "cell", HarnessRefs{}, []Object{tc.pin})
+			expect(t, c.Check(context.Background(), "istiod", []Object{o}), tc.want, "")
+		})
+	}
+	t.Run("the shipped pins", func(t *testing.T) {
+		for _, cn := range []string{"platform", "cp-platform"} {
+			for _, e := range bundle.DefaultPolicy().Classes[cn].ClusterObjects {
+				if (e.Kind == "ClusterRole" || strings.HasSuffix(e.Kind, "WebhookConfiguration")) && len(e.ContentSHA256) != 64 {
+					t.Errorf("%s: %s %s has no content digest", cn, e.Kind, e.Name)
+				}
+			}
+		}
 	})
 }

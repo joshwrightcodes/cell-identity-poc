@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -48,6 +49,16 @@ type ClusterObject struct {
 	RoleRef  *RoleRef         `json:"roleRef,omitempty"`
 	Subjects []BindingSubject `json:"subjects,omitempty"`
 	Services []ServiceRef     `json:"services,omitempty"`
+	// ContentSHA256 pins the rules of a ClusterRole or the webhooks of a webhook configuration, as
+	// ContentDigest computes it.
+	ContentSHA256 string `json:"contentSHA256,omitempty"`
+}
+
+// RoleBindingRef allows one RoleBinding to name a ClusterRole.
+type RoleBindingRef struct {
+	Namespace   string `json:"namespace"`
+	Name        string `json:"name"`
+	ClusterRole string `json:"clusterRole"`
 }
 
 // VerbException allows one rule of one ClusterRole that holds a refused verb. The rule must match
@@ -81,6 +92,7 @@ type Class struct {
 	OwnServiceAccountsOnly    bool                `json:"ownServiceAccountsOnly,omitempty"`
 	NoReservedObjects         bool                `json:"noReservedObjects,omitempty"`
 	ClusterObjects            []ClusterObject     `json:"clusterObjects,omitempty"`
+	RoleBindingClusterRoles   []RoleBindingRef    `json:"roleBindingClusterRoles,omitempty"`
 	ClusterRoleVerbsRefused   []string            `json:"clusterRoleVerbsRefused,omitempty"`
 	ClusterRoleVerbExceptions []VerbException     `json:"clusterRoleVerbExceptions,omitempty"`
 }
@@ -172,11 +184,13 @@ func checkRef(kind, name string) error {
 	if _, ok := clusterGroups[kind]; !ok {
 		return fmt.Errorf("kind %q is not a cluster object kind", kind)
 	}
-	if name == "" || strings.ContainsAny(name, "*?[") {
+	if name == "" || strings.ContainsAny(name, `*?[\`) {
 		return fmt.Errorf("%s name %q is empty or holds a glob character", kind, name)
 	}
 	return nil
 }
+
+var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func checkClusterObjects(c Class) error {
 	seen := map[ObjectRef]bool{}
@@ -193,6 +207,12 @@ func checkClusterObjects(c Class) error {
 		webhook := strings.HasSuffix(o.Kind, "WebhookConfiguration")
 		if binding != (o.RoleRef != nil) || (!binding && len(o.Subjects) > 0) || (binding && len(o.Subjects) == 0) {
 			return fmt.Errorf("%s %q: only a ClusterRoleBinding has, and always has, roleRef and subjects", o.Kind, o.Name)
+		}
+		if (o.Kind == "ClusterRole" || webhook) != (o.ContentSHA256 != "") {
+			return fmt.Errorf("%s %q: only a ClusterRole or a webhook configuration has, and always has, contentSHA256", o.Kind, o.Name)
+		}
+		if o.ContentSHA256 != "" && !sha256RE.MatchString(o.ContentSHA256) {
+			return fmt.Errorf("%s %q: contentSHA256 is not a lower case hex SHA-256", o.Kind, o.Name)
 		}
 		if !webhook && len(o.Services) > 0 {
 			return fmt.Errorf("%s %q: only a webhook configuration has services", o.Kind, o.Name)

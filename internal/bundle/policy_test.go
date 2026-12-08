@@ -50,7 +50,7 @@ var bindingPins = map[string][3]string{
 
 // wantClusterObjects returns the cluster objects of a platform class: the shared names, and the
 // objects of the Spire server when cp is true.
-func wantClusterObjects(cp bool) []bundle.ClusterObject {
+func wantClusterObjects(cp bool, got []bundle.ClusterObject) []bundle.ClusterObject {
 	svc := []bundle.ServiceRef{{Namespace: "istio-system", Name: "istiod"}}
 	roles := []string{"argocd-application-controller", "istio-cni", "istio-cni-repair-role", "istio-reader-clusterrole-istio-system",
 		"istiod-clusterrole-istio-system", "istiod-gateway-controller-istio-system", "otel-collector", "otel-collector-apiserver-metrics"}
@@ -79,6 +79,14 @@ func wantClusterObjects(cp bool) []bundle.ClusterObject {
 		bundle.ClusterObject{Kind: "ValidatingAdmissionPolicyBinding", Name: "argocd-secrets-allowed"},
 		bundle.ClusterObject{Kind: "ValidatingWebhookConfiguration", Name: "istio-validator-istio-system", Services: svc},
 		bundle.ClusterObject{Kind: "ValidatingWebhookConfiguration", Name: "istiod-default-validator", Services: svc})
+	// The content digests are opaque. TestClusterContentPinsMatchRenders checks them against the renders.
+	for i, o := range out {
+		for _, g := range got {
+			if g.Kind == o.Kind && g.Name == o.Name {
+				out[i].ContentSHA256 = g.ContentSHA256
+			}
+		}
+	}
 	return out
 }
 
@@ -116,14 +124,14 @@ func TestDefaultPolicy(t *testing.T) {
 			Project: "cell", ObjectNamespaces: platformNS,
 			DestinationNamespaces: catList(platformNS, []string{"default"}),
 			ClusterKinds:          clusterKs, NamespacedKinds: []string{"*"}, NamespaceKinds: platformAppsSample,
-			ClusterObjects: wantClusterObjects(false), ClusterRoleVerbsRefused: refusedVerbs, ClusterRoleVerbExceptions: istiodVerbPass,
+			ClusterObjects: wantClusterObjects(false, p.Classes["platform"].ClusterObjects), ClusterRoleVerbsRefused: refusedVerbs, ClusterRoleVerbExceptions: istiodVerbPass,
 		},
 		"cp-platform": {
 			Project:               "cell",
 			ObjectNamespaces:      catList(platformNS, []string{"external-secrets", "spire-system", "relay-system"}),
 			DestinationNamespaces: catList(platformNS, []string{"default", "external-secrets", "spire-system", "relay-system"}),
 			ClusterKinds:          clusterKs, NamespacedKinds: []string{"*"}, NamespaceKinds: platformAppsSample,
-			ClusterObjects: wantClusterObjects(true), ClusterRoleVerbsRefused: refusedVerbs, ClusterRoleVerbExceptions: istiodVerbPass,
+			ClusterObjects: wantClusterObjects(true, p.Classes["cp-platform"].ClusterObjects), ClusterRoleVerbsRefused: refusedVerbs, ClusterRoleVerbExceptions: istiodVerbPass,
 		},
 		"app": {
 			Project: "cell-app", ObjectNamespaces: []string{"apps-sample"}, DestinationNamespaces: []string{"apps-sample"},
@@ -375,7 +383,7 @@ func TestClusterObjectNamesNoGlob(t *testing.T) {
 	if count < 80 {
 		t.Fatalf("checked %d names", count)
 	}
-	for _, name := range []string{"a*", "a?", "a[b]", "*", ""} {
+	for _, name := range []string{"a*", "a?", "a[b]", `a\b`, "*", ""} {
 		in := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":` + strconv.Quote(name) + `}]}},"roles":{}}`
 		if _, err := bundle.ParsePolicy([]byte(in)); err == nil {
 			t.Errorf("ParsePolicy accepts the class object name %q", name)
@@ -388,15 +396,16 @@ func TestClusterObjectNamesNoGlob(t *testing.T) {
 }
 
 func TestParsePolicyRefusesClusterObjects(t *testing.T) {
+	const sum = `"contentSHA256":"0000000000000000000000000000000000000000000000000000000000000000"`
 	const bind = `{"kind":"ClusterRoleBinding","name":"b","roleRef":{"kind":"ClusterRole","name":"r"},"subjects":[{"kind":"ServiceAccount","name":"s","namespace":"n"}]}`
 	cases := map[string]string{
 		"unknown kind":           `{"kind":"Role","name":"r"}`,
 		"duplicate":              `{"kind":"ClusterRole","name":"r"},{"kind":"ClusterRole","name":"r"}`,
 		"binding with no pin":    `{"kind":"ClusterRoleBinding","name":"b"}`,
 		"binding with no users":  `{"kind":"ClusterRoleBinding","name":"b","roleRef":{"kind":"ClusterRole","name":"r"}}`,
-		"role with a pin":        `{"kind":"ClusterRole","name":"r","roleRef":{"kind":"ClusterRole","name":"r"}}`,
-		"services on a role":     `{"kind":"ClusterRole","name":"r","services":[{"namespace":"n","name":"s"}]}`,
-		"exception without role": `{"kind":"ClusterRole","name":"r"}],"clusterRoleVerbExceptions":[{"name":"x","apiGroup":"g","resource":"r","verbs":["*"],"reason":"why"}`,
+		"role with a pin":        `{"kind":"ClusterRole","name":"r",` + sum + `,"roleRef":{"kind":"ClusterRole","name":"r"}}`,
+		"services on a role":     `{"kind":"ClusterRole","name":"r",` + sum + `,"services":[{"namespace":"n","name":"s"}]}`,
+		"exception without role": `{"kind":"ClusterRole","name":"r",` + sum + `}],"clusterRoleVerbExceptions":[{"name":"x","apiGroup":"g","resource":"r","verbs":["*"],"reason":"why"}`,
 		"exception no reason":    `{"kind":"ClusterRole","name":"r"}],"clusterRoleVerbExceptions":[{"name":"r","apiGroup":"g","resource":"r","verbs":["*"]}`,
 	}
 	for name, objs := range cases {
@@ -405,11 +414,11 @@ func TestParsePolicyRefusesClusterObjects(t *testing.T) {
 			t.Errorf("%s: ParsePolicy accepts it", name)
 		}
 	}
-	good := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":"r"},` + bind + `]}},"roles":{}}`
+	good := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":"r",` + sum + `},` + bind + `]}},"roles":{}}`
 	if _, err := bundle.ParsePolicy([]byte(good)); err != nil {
 		t.Errorf("ParsePolicy refuses a valid list: %v", err)
 	}
-	both := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":"r"}]}},"roles":{"x":{"components":{"a":"c"},"harnessClusterObjects":[{"kind":"ClusterRole","name":"r"}]}}}`
+	both := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":"r",` + sum + `}]}},"roles":{"x":{"components":{"a":"c"},"harnessClusterObjects":[{"kind":"ClusterRole","name":"r"}]}}}`
 	if _, err := bundle.ParsePolicy([]byte(both)); err == nil {
 		t.Error("ParsePolicy accepts a cluster object that is also a harness object")
 	}

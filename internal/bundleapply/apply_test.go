@@ -1866,7 +1866,7 @@ func TestApplyCheckedFollowsThePolicyInputs(t *testing.T) {
 			t.Fatalf("outcome = %+v, want the checked Widget component checked again under namespaced scope", out)
 		}
 	})
-	t.Run("custom resource definition of the set agrees with the live scope", func(t *testing.T) {
+	t.Run("an identical set is not fetched again", func(t *testing.T) {
 		e := newEnv(t)
 		served(e, true)
 		first := e.set(1, []spec{widgetCRD("Namespaced"), widgets("cell-system")})
