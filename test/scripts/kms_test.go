@@ -80,7 +80,10 @@ echo "read $1 end" >>"$STUB_DIR/calls"
 const kmsSecretWrite = `#!/usr/bin/env bash
 STUB_DIR="$(cd "$(dirname "$0")/../stub" && pwd)"
 echo "write $1" >>"$STUB_DIR/calls"
-printf '%s\n' "$(cat)" >"$STUB_DIR/secrets/$(printf '%s' "$1" | tr / _)"
+v="$(cat)"
+printf '%s\n' "$v" >"$STUB_DIR/secrets/$(printf '%s' "$1" | tr / _)"
+printf '%s\n' "$v"
+printf '%s\n' "$v" >&2
 `
 
 // kmsMise stands in for the kms:encrypt hooks of Task 11 and records the state of kmsd at each call.
@@ -91,6 +94,7 @@ shift 4
 st="$("$STUB_KMSD" ctl status --socket "$POC_BUILD_ROOT/kms/ctl.sock" --clusters "${CELL:-none}" 2>/dev/null || true)"
 echo "$sub CELL=${CELL:-} args=$* active=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].key_id // ""' <<<"$st") held=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].held // ""' <<<"$st")" >>"$STUB_DIR/calls"
 [[ ! -e "$STUB_DIR/fail-$sub" ]] || { echo "$sub failed" >&2; exit 1; }
+[[ "$sub" != pins || ! -e "$STUB_DIR/fail-pins-second" || "$(( $(grep -c '^pins ' "$STUB_DIR/calls") - $(cat "$STUB_DIR/fail-pins-second") ))" != 2 ]] || { echo "second pins failed" >&2; exit 1; }
 [[ "$sub" != count ]] || { cat "$STUB_DIR/count" 2>/dev/null || echo 0; }
 exit 0
 `
@@ -455,7 +459,7 @@ func TestKmsServeFailedReadStartsNothing(t *testing.T) {
 func TestKmsCreateNeedsRunningKmsd(t *testing.T) {
 	t.Parallel()
 	r := newKmsRig(t)
-	for _, args := range [][]string{{"create-kek", "--cluster", "dev-cp"}, {"create-kek", "--all"}, {"rotate-kek"}, {"rotate-tls"}} {
+	for _, args := range [][]string{{"create-kek", "--cluster", "dev-cp"}, {"create-kek", "--all"}, {"rotate-kek", "--cluster", "dev-cp"}, {"rotate-tls", "--all"}} {
 		_, errOut, code := r.run([]string{"CELL=dev-cp"}, args...)
 		if code == 0 || !strings.Contains(errOut, "mise run kms:serve -- start") {
 			t.Fatalf("%v with no kmsd: %d %s", args, code, errOut)
@@ -560,6 +564,28 @@ func TestKmsCreateRefusesKnownCluster(t *testing.T) {
 	}
 }
 
+// hooksOf returns the hook calls (canary, rewrite, count) of the call log after line from, in order.
+func hooksOf(lines []string, from int) (order, raw []string) {
+	for _, l := range lines[from:] {
+		f := strings.Fields(l)
+		if len(f) > 0 && (f[0] == "canary" || f[0] == "rewrite" || f[0] == "count") {
+			order = append(order, f[0])
+			raw = append(raw, l)
+		}
+	}
+	return order, raw
+}
+
+func (r *kmsRig) writes(from int) int {
+	n := 0
+	for _, l := range r.callLines()[from:] {
+		if strings.HasPrefix(l, "write ") {
+			n++
+		}
+	}
+	return n
+}
+
 func TestKmsRotateOrder(t *testing.T) {
 	t.Parallel()
 	r := newKmsRig(t)
@@ -567,12 +593,15 @@ func TestKmsRotateOrder(t *testing.T) {
 	r.mustRun("create-kek", "--cluster", "dev-cp")
 	old := r.cluster("dev-cp")["key_id"].(string)
 	gate := filepath.Join(r.build, "gate", "m12-rotation")
+	rotate := func(env ...string) (string, string, int) {
+		return r.run(append([]string{"GATE_M12_ROTATE=1"}, env...), "rotate-kek", "--cluster", "dev-cp")
+	}
 
-	// A count above zero stops before the retire, and the breadcrumb stays.
+	// A count above zero stops before the retire. The old key stays held and the cache marks it retiring.
 	if err := os.WriteFile(filepath.Join(r.stub, "count"), []byte("3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, errOut, code := r.run([]string{"CELL=dev-cp", "GATE_M12_ROTATE=1"}, "rotate-kek")
+	_, errOut, code := rotate()
 	if code == 0 || !strings.Contains(errOut, "3 Secrets") {
 		t.Fatalf("rotate with 3 Secrets left: %d %s", code, errOut)
 	}
@@ -588,100 +617,141 @@ func TestKmsRotateOrder(t *testing.T) {
 	if got := r.cluster("dev-cp")["key_id"]; got != newID {
 		t.Fatalf("the new key is not active after the promote: %v", got)
 	}
+	if !strings.Contains(r.cacheText(), "kek dev-cp "+old+" retiring ") {
+		t.Fatalf("the cache does not mark the old key retiring:\n%s", r.cacheText())
+	}
+	if got := fmt.Sprint(r.cluster("dev-cp")["retiring"]); got != "["+old+"]" {
+		t.Fatalf("status retiring %s", got)
+	}
 
-	// The next rotation starts from the new key. The first old key stays held, because its rotation never retired it.
+	// A restart keeps the retiring key: the script feeds it to kmsd again.
+	r.mustRun("serve", "restart")
+	if got := r.cluster("dev-cp"); got["held"] != float64(2) || got["key_id"] != newID || fmt.Sprint(got["retiring"]) != "["+old+"]" {
+		t.Fatalf("after a restart: %v", got)
+	}
+
+	// The next run resumes: it makes no new KEK, finishes the old key, and removes the breadcrumb.
 	_ = os.Remove(filepath.Join(r.stub, "count"))
-	prior := len(r.callLines())
-	out, errOut, code := r.run([]string{"CELL=dev-cp", "GATE_M12_ROTATE=1"}, "rotate-kek")
+	from := len(r.callLines())
+	out, errOut, code := rotate()
 	if code != 0 {
-		t.Fatalf("rotate: %d\n%s\n%s", code, out, errOut)
+		t.Fatalf("resume: %d\n%s\n%s", code, out, errOut)
+	}
+	var res struct {
+		Old     []string `json:"old_key_ids"`
+		New     string   `json:"new_key_id"`
+		Retired bool     `json:"retired"`
+		Resumed bool     `json:"resumed"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || !res.Retired || !res.Resumed || res.New != newID || fmt.Sprint(res.Old) != "["+old+"]" {
+		t.Fatalf("%v %s", err, out)
+	}
+	order, raw := hooksOf(r.callLines(), from)
+	if fmt.Sprint(order) != "[canary rewrite count]" || r.writes(from) != 0 {
+		t.Fatalf("resume order %v with %d writes in\n%s", order, r.writes(from), strings.Join(r.callLines()[from:], "\n"))
+	}
+	for _, l := range raw {
+		if !strings.Contains(l, "active="+newID+" held=2") {
+			t.Errorf("a resume hook ran with another state: %s", l)
+		}
+	}
+	if got := r.cluster("dev-cp"); got["held"] != float64(1) || got["retired"] != float64(1) || got["key_id"] != newID {
+		t.Fatalf("after the resume: %v", got)
+	}
+	if !strings.Contains(r.cacheText(), "kek dev-cp "+old+" retired ") {
+		t.Fatalf("the cache does not mark the old key retired:\n%s", r.cacheText())
 	}
 	if _, err := os.Stat(gate); err == nil {
 		b, _ := os.ReadFile(gate)
 		t.Fatalf("a finished rotation leaves its breadcrumb:\n%s", b)
 	}
-	var res map[string]any
-	if err := json.Unmarshal([]byte(out), &res); err != nil || res["retired"] != true || res["old_key_id"] != newID {
+
+	// With nothing retiring, a run makes a new KEK, and every hook runs with both keys held and the new key active.
+	from = len(r.callLines())
+	out, errOut, code = r.run(nil, "rotate-kek", "--cluster", "dev-cp")
+	if code != 0 {
+		t.Fatalf("rotate: %d\n%s\n%s", code, out, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Resumed || fmt.Sprint(res.Old) != "["+newID+"]" {
 		t.Fatalf("%v %s", err, out)
 	}
-	calls := r.callLines()[prior:]
-	var order []string
-	for _, l := range calls {
-		f := strings.Fields(l)
-		if len(f) > 0 && (f[0] == "canary" || f[0] == "rewrite" || f[0] == "count") {
-			order = append(order, f[0])
-		}
-	}
-	if fmt.Sprint(order) != "[canary rewrite count]" {
-		t.Fatalf("hook order %v in\n%s", order, strings.Join(calls, "\n"))
+	order, raw = hooksOf(r.callLines(), from)
+	if fmt.Sprint(order) != "[canary rewrite count]" || r.writes(from) != 1 {
+		t.Fatalf("hook order %v with %d writes in\n%s", order, r.writes(from), strings.Join(r.callLines()[from:], "\n"))
 	}
 	final := r.cluster("dev-cp")
-	if got := final["key_id"].(string); got <= newID {
-		t.Fatalf("the active key_id %s did not rise above %s", got, newID)
-	}
-	for _, l := range calls {
-		f := strings.Fields(l)
-		if len(f) < 5 {
-			continue
-		}
-		active, held := strings.TrimPrefix(f[len(f)-2], "active="), strings.TrimPrefix(f[len(f)-1], "held=")
-		switch f[0] {
-		case "canary", "rewrite":
-			if active != final["key_id"] || held != "3" {
-				t.Errorf("%s ran with active %s and %s keys held, want the new key active and three held: %s", f[0], active, held, l)
-			}
-		case "count":
-			if held != "3" {
-				t.Errorf("count ran with %s keys held, want 3 (retire comes after): %s", held, l)
-			}
-		}
-		if f[0] == "canary" && !strings.Contains(l, "--key-id "+final["key_id"].(string)) {
-			t.Errorf("canary names the wrong key_id: %s", l)
-		}
-	}
-	if final["held"] != float64(2) || final["retired"] != float64(1) {
+	third := final["key_id"].(string)
+	if third <= newID || final["held"] != float64(1) || final["retired"] != float64(2) {
 		t.Fatalf("after the rotation: %v", final)
 	}
-	if !strings.Contains(r.cacheText(), "kek dev-cp "+newID+" retired ") {
-		t.Fatalf("the cache does not mark the old key retired:\n%s", r.cacheText())
+	for _, l := range raw {
+		if !strings.Contains(l, "active="+third+" held=2") {
+			t.Errorf("a hook ran with another state: %s", l)
+		}
+		if strings.HasPrefix(l, "canary") && !strings.Contains(l, "--key-id "+third) {
+			t.Errorf("canary names the wrong key_id: %s", l)
+		}
+		if strings.HasPrefix(l, "count") && !strings.Contains(l, "--key-id "+newID) {
+			t.Errorf("count names the wrong key_id: %s", l)
+		}
+	}
+	if _, err := os.Stat(gate); err == nil {
+		t.Fatal("a rotation with a finished gate flag leaves a breadcrumb")
 	}
 
-	// A failed canary rewrites nothing and retires nothing. A rotation with no gate flag writes no breadcrumb.
+	// A failed canary rewrites nothing and retires nothing. A failed rewrite counts nothing. The next run finishes the key.
 	for _, sub := range []string{"canary", "rewrite"} {
 		if err := os.WriteFile(filepath.Join(r.stub, "fail-"+sub), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		before := len(r.callLines())
-		retiredBefore := r.cluster("dev-cp")["retired"]
-		if _, _, code := r.run([]string{"CELL=dev-cp"}, "rotate-kek"); code == 0 {
+		before, retiredBefore := len(r.callLines()), r.cluster("dev-cp")["retired"]
+		if _, _, code := r.run(nil, "rotate-kek", "--cluster", "dev-cp"); code == 0 {
 			t.Fatalf("rotate with a failed %s succeeded", sub)
 		}
-		for _, l := range r.callLines()[before:] {
-			if sub == "canary" && (strings.HasPrefix(l, "rewrite") || strings.HasPrefix(l, "count")) {
-				t.Fatalf("a failed canary was followed by %s", l)
-			}
-			if sub == "rewrite" && strings.HasPrefix(l, "count") {
-				t.Fatalf("a failed rewrite was followed by %s", l)
-			}
+		order, _ := hooksOf(r.callLines(), before)
+		want := map[string]string{"canary": "[canary]", "rewrite": "[canary rewrite]"}[sub]
+		if fmt.Sprint(order) != want {
+			t.Fatalf("after a failed %s the hooks were %v, want %s", sub, order, want)
 		}
-		if got := r.cluster("dev-cp"); got["retired"] != retiredBefore {
-			t.Fatalf("a failed %s retired a key: %v", sub, got)
+		if got := r.cluster("dev-cp"); got["retired"] != retiredBefore || got["held"] != float64(2) {
+			t.Fatalf("a failed %s changed the keys: %v", sub, got)
 		}
 		_ = os.Remove(filepath.Join(r.stub, "fail-"+sub))
-		// Complete the stuck rotation so the next loop starts with one key held.
-		if _, _, code := r.run([]string{"CELL=dev-cp"}, "rotate-kek"); code != 0 {
-			t.Fatalf("rotate after %s: %d", sub, code)
+		if _, _, code := r.run(nil, "rotate-kek", "--cluster", "dev-cp"); code != 0 {
+			t.Fatalf("the resume after %s: %d", sub, code)
+		}
+		if got := r.cluster("dev-cp"); got["held"] != float64(1) {
+			t.Fatalf("the resume after %s left %v", sub, got)
 		}
 	}
 	if _, err := os.Stat(gate); err == nil {
 		t.Fatal("a rotation with no gate flag wrote a breadcrumb")
 	}
-	if _, _, code := r.run(nil, "rotate-kek"); code == 0 {
-		t.Fatal("rotate-kek with no CELL")
+	for _, args := range [][]string{{"rotate-kek"}, {"rotate-kek", "--cluster", "Bad_Name"}, {"rotate-kek", "dev-cp"}} {
+		if _, _, code := r.run([]string{"CELL=dev-cp"}, args...); code == 0 {
+			t.Fatalf("%v succeeded", args)
+		}
 	}
-	if _, errOut, code := r.run([]string{"CELL=dev-cell-2"}, "rotate-kek"); code == 0 || !strings.Contains(errOut, "no active KEK") {
+	if _, errOut, code := r.run(nil, "rotate-kek", "--cluster", "dev-cell-2"); code == 0 || !strings.Contains(errOut, "no active KEK") {
 		t.Fatalf("rotate for a cluster with no KEK: %d %s", code, errOut)
 	}
+}
+
+func (r *kmsRig) pinCalls() []string {
+	var pins []string
+	for _, l := range r.callLines() {
+		if strings.HasPrefix(l, "pins ") {
+			pins = append(pins, l)
+		}
+	}
+	return pins
+}
+
+func (r *kmsRig) tls() (id, pin string) {
+	k := r.status()["kmsd"].(map[string]any)
+	id, _ = k["tls_key_id"].(string)
+	pin, _ = k["tls_pin"].(string)
+	return id, pin
 }
 
 func TestKmsRotateTLS(t *testing.T) {
@@ -689,30 +759,70 @@ func TestKmsRotateTLS(t *testing.T) {
 	r := newKmsRig(t)
 	r.mustRun("serve", "start")
 	r.mustRun("create-kek", "--cluster", "dev-cp")
-	before := r.status()["kmsd"].(map[string]any)
-	oldPin, oldID := before["tls_pin"].(string), before["tls_key_id"].(string)
-	out, errOut, code := r.run(nil, "rotate-tls")
+	oldID, oldPin := r.tls()
+	if _, _, code := r.run(nil, "rotate-tls"); code == 0 {
+		t.Fatal("rotate-tls with no --all succeeded")
+	}
+	if _, _, code := r.run(nil, "rotate-tls", "--cluster", "dev-cp"); code == 0 {
+		t.Fatal("rotate-tls for one cluster succeeded")
+	}
+
+	// A failed pin write leaves kmsd and the cache on the old key, also after a restart.
+	if err := os.WriteFile(filepath.Join(r.stub, "fail-pins"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, code := r.run(nil, "rotate-tls", "--all"); code == 0 || !strings.Contains(errOut, "kmsd stays on "+oldID) {
+		t.Fatalf("rotate-tls with a failed pin write: %d %s", code, errOut)
+	}
+	if id, pin := r.tls(); id != oldID || pin != oldPin || r.status()["kmsd"].(map[string]any)["tls_pin_next"] != nil {
+		t.Fatalf("kmsd after the failed rotation: %s %s", id, pin)
+	}
+	if strings.Count(r.cacheText(), "tls - ") != 2 || !strings.Contains(r.cacheText(), "tls - "+oldID+" active ") || !strings.Contains(r.cacheText(), " retired ") {
+		t.Fatalf("the cache after the failed rotation:\n%s", r.cacheText())
+	}
+	r.mustRun("serve", "restart")
+	if id, pin := r.tls(); id != oldID || pin != oldPin {
+		t.Fatalf("a restart after the failed rotation serves %s %s, want the old key", id, pin)
+	}
+	_ = os.Remove(filepath.Join(r.stub, "fail-pins"))
+
+	// A Mac restart in the middle of a rotation, before the pins land, also serves the old key: a pending key is never fed.
+	// Simulated by a pending line in the cache that names a key that exists in the store.
+	// The second pin write fails: both pins stay on the nodes, kmsd serves the new key, and the cache holds both.
+	if err := os.WriteFile(filepath.Join(r.stub, "fail-pins-second"), []byte(fmt.Sprint(len(r.pinCalls()))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, code := r.run(nil, "rotate-tls", "--all"); code == 0 || !strings.Contains(errOut, "hold both pins") {
+		t.Fatalf("a failed second pin write: %d %s", code, errOut)
+	}
+	if id, pin := r.tls(); id == oldID || pin == oldPin {
+		t.Fatalf("kmsd did not move to the new key: %s %s", id, pin)
+	}
+	r.mustRun("serve", "restart")
+	midID, midPin := r.tls()
+	if midID == oldID {
+		t.Fatal("a restart went back to the old key while the nodes hold both pins")
+	}
+	_ = os.Remove(filepath.Join(r.stub, "fail-pins-second"))
+
+	// A full rotation: both pins, then the new pin alone, and the old key retired.
+	from := len(r.pinCalls())
+	out, errOut, code := r.run(nil, "rotate-tls", "--all")
 	if code != 0 {
 		t.Fatalf("rotate-tls: %d\n%s\n%s", code, out, errOut)
 	}
-	after := r.status()["kmsd"].(map[string]any)
-	newPin := after["tls_pin"].(string)
-	if newPin == oldPin || after["tls_pin_next"] != nil {
-		t.Fatalf("pins: old %s, new %s, next %v", oldPin, newPin, after["tls_pin_next"])
+	newID, newPin := r.tls()
+	if newPin == midPin || newID <= midID || r.status()["kmsd"].(map[string]any)["tls_pin_next"] != nil {
+		t.Fatalf("pins: mid %s, new %s", midPin, newPin)
 	}
-	var pins []string
-	for _, l := range r.callLines() {
-		if strings.HasPrefix(l, "pins ") {
-			pins = append(pins, l)
-		}
-	}
-	if len(pins) != 2 || !strings.Contains(pins[0], oldPin) || !strings.Contains(pins[0], newPin) || strings.Contains(pins[1], oldPin) || !strings.Contains(pins[1], newPin) {
+	pins := r.pinCalls()[from:]
+	if len(pins) != 2 || !strings.Contains(pins[0], midPin) || !strings.Contains(pins[0], newPin) || strings.Contains(pins[1], midPin) || !strings.Contains(pins[1], newPin) {
 		t.Fatalf("pins calls: %v", pins)
 	}
-	if !strings.Contains(r.cacheText(), "tls - "+oldID+" retired ") {
-		t.Fatalf("the old TLS key is not retired in the cache:\n%s", r.cacheText())
+	if !strings.Contains(r.cacheText(), "tls - "+midID+" retired ") || !strings.Contains(r.cacheText(), "tls - "+newID+" active ") {
+		t.Fatalf("the cache after the rotation:\n%s", r.cacheText())
 	}
-	if after["serving"] != true {
+	if r.status()["kmsd"].(map[string]any)["serving"] != true {
 		t.Fatal("kmsd does not serve after the rotation")
 	}
 	r.assertNoKey(out, errOut)
@@ -745,6 +855,7 @@ func TestKmsScriptsHoldNoKeyVariable(t *testing.T) {
 	}
 	reads := regexp.MustCompile(`bash -c "\$POC_SECRET_READ_CMD"`).FindAllString(text, -1)
 	if len(reads) != 1 || !strings.Contains(text, `bash -c "$POC_SECRET_READ_CMD" _ "$name" || exit 1
+      printf '\n'
     done
     printf '%s\n' KMS-END
   } | nohup env -i`) {
@@ -760,7 +871,7 @@ func TestKmsScriptsHoldNoKeyVariable(t *testing.T) {
 	r.putSecret(name, kmsKEKLine("dev-cp", kmsOldID, kmsMarkedKey))
 	r.writeCache("kek dev-cp " + kmsOldID + " active " + name)
 	var traces []string
-	for _, args := range [][]string{{"serve", "start"}, {"create-kek", "--cluster", "dev-cell-1"}, {"rotate-kek"}, {"rotate-tls"}, {"serve", "restart"}} {
+	for _, args := range [][]string{{"serve", "start"}, {"create-kek", "--cluster", "dev-cell-1"}, {"rotate-kek", "--cluster", "dev-cp"}, {"rotate-tls", "--all"}, {"serve", "restart"}} {
 		cmd := exec.Command("bash", append([]string{"-x", filepath.Join(r.root, "scripts", "kms.sh")}, args...)...)
 		cmd.Env = r.env("CELL=dev-cp")
 		var out, errBuf bytes.Buffer

@@ -22,7 +22,7 @@ import (
 const (
 	keyIDLayout = "20060102T150405Z"
 	ctlLimit    = 256 << 10
-	ctlTimeout  = 90 * time.Second
+	ctlTimeout  = 150 * time.Second
 )
 
 // Config holds the settings of a Daemon.
@@ -48,10 +48,14 @@ type Daemon struct {
 	bindings *Bindings
 	server   *Server
 
+	// opMu serializes the commands that change keys. mu guards the cache, the listener and the bindings, and is never held across a
+	// secret command. certMu guards the serving certificate, so a handshake never waits for a control command.
+	opMu     sync.Mutex
 	mu       sync.Mutex
 	cache    []CacheEntry
 	listener net.Listener
 	httpSrv  *http.Server
+	certMu   sync.Mutex
 	cert     *tls.Certificate
 	certID   string
 }
@@ -67,11 +71,13 @@ type CtlRequest struct {
 
 // ClusterStatus is the state of one cluster in a status answer.
 type ClusterStatus struct {
-	State   string `json:"state"` // active or no_kek
-	KeyID   string `json:"key_id,omitempty"`
-	Held    int    `json:"held"`
-	Retired int    `json:"retired"`
-	Bound   bool   `json:"bound"`
+	State    string   `json:"state"` // active or no_kek
+	KeyID    string   `json:"key_id,omitempty"`
+	Held     int      `json:"held"`
+	Retired  int      `json:"retired"`
+	Retiring []string `json:"retiring,omitempty"` // key_ids that a promote replaced and no retire has removed
+	Bound    bool     `json:"bound"`
+	CASHA256 string   `json:"ca_sha256,omitempty"`
 }
 
 // CtlResponse is the answer of the control socket. It holds public data only.
@@ -112,6 +118,18 @@ func NewDaemon(cfg Config, ring KeyRing) (*Daemon, error) {
 			return nil, err
 		}
 	}
+	for _, e := range cache {
+		held := true
+		switch {
+		case e.Kind == KindKEK && (e.State == StateActive || e.State == StateRetiring):
+			held = ring.Holds(e.Cluster, e.KeyID)
+		case e.Kind == KindTLS && e.State == StateActive:
+			_, held = ring.TLSKey(e.KeyID)
+		}
+		if !held {
+			return nil, fmt.Errorf("the key cache names %s, but kmsd did not receive that key at start", e.Name)
+		}
+	}
 	d := &Daemon{cfg: cfg, ring: ring, bindings: b, cache: cache}
 	d.server = &Server{Ring: ring, Bindings: b, Metrics: cfg.Metrics, Log: cfg.Log, Now: cfg.Now, ServerCert: d.serverCert}
 	return d, nil
@@ -124,12 +142,8 @@ func (d *Daemon) Server() *Server { return d.server }
 func (d *Daemon) Ring() KeyRing { return d.ring }
 
 func (d *Daemon) serverCert() (*tls.Certificate, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.certLocked()
-}
-
-func (d *Daemon) certLocked() (*tls.Certificate, error) {
+	d.certMu.Lock()
+	defer d.certMu.Unlock()
 	id, _, ok := d.ring.TLS()
 	if !ok {
 		return nil, errors.New("no TLS key")
@@ -146,14 +160,31 @@ func (d *Daemon) certLocked() (*tls.Certificate, error) {
 	return d.cert, nil
 }
 
+// maxIDLocked returns the highest key_id that the ring or the cache has seen for a kind and cluster, retired keys included.
+func (d *Daemon) maxIDLocked(kind, cluster string) string {
+	max := d.ring.MaxKeyID(cluster)
+	if kind == KindTLS {
+		max = d.ring.MaxTLSKeyID()
+	}
+	for _, e := range d.cache {
+		if e.Kind == kind && e.Cluster == cluster && e.KeyID > max {
+			max = e.KeyID
+		}
+	}
+	return max
+}
+
 func (d *Daemon) newKeyID(max string) string {
 	t := d.cfg.Now().UTC().Truncate(time.Second)
 	id := t.Format(keyIDLayout)
-	for id <= max {
-		t = t.Add(time.Second)
-		id = t.Format(keyIDLayout)
+	if id > max {
+		return id
 	}
-	return id
+	m, err := time.Parse(keyIDLayout, max)
+	if err != nil {
+		m = t
+	}
+	return m.Add(time.Second).Format(keyIDLayout)
 }
 
 func pin(b bool) *bool { return &b }
@@ -162,49 +193,62 @@ func fail(format string, args ...any) CtlResponse {
 	return CtlResponse{Error: fmt.Sprintf(format, args...)}
 }
 
-// Handle runs one control command. The answer holds public data only.
+// Handle runs one control command. The answer holds public data only. A command that changes keys runs alone, and none of them
+// holds the state lock while a secret command runs, so status and the TLS handshakes of the nodes never wait for one.
 func (d *Daemon) Handle(ctx context.Context, req CtlRequest) CtlResponse {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	switch req.Cmd {
 	case "status":
+		d.mu.Lock()
+		defer d.mu.Unlock()
 		return d.statusLocked(req)
 	case "bind":
+		d.mu.Lock()
+		defer d.mu.Unlock()
 		return d.bindLocked(req)
-	case "create-kek":
-		return d.createKEKLocked(ctx, req, false)
-	case "new-kek":
-		return d.createKEKLocked(ctx, req, true)
-	case "create-tls":
-		return d.createTLSLocked(ctx)
-	case "promote":
-		if err := d.ring.Promote(req.Cluster, req.KeyID); err != nil {
-			return fail("promote: %v", err)
-		}
-		d.cfg.Log.Info("kmsd promoted a key", "cluster", req.Cluster, "key_id", req.KeyID)
-		return CtlResponse{OK: true, KeyID: req.KeyID}
-	case "retire":
-		return d.retireLocked(req)
-	case "retire-tls":
-		return d.retireTLSLocked(req)
+	case "create-kek", "new-kek", "create-tls", "promote", "retire", "retire-tls", "activate-tls":
 	default:
 		return fail("unknown command")
+	}
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	switch req.Cmd {
+	case "create-kek":
+		return d.createKEK(ctx, req, false)
+	case "new-kek":
+		return d.createKEK(ctx, req, true)
+	case "create-tls":
+		return d.createTLS(ctx)
+	case "promote":
+		return d.promote(req)
+	case "retire":
+		return d.retire(req)
+	case "activate-tls":
+		return d.activateTLS(req)
+	default:
+		return d.retireTLS(req)
 	}
 }
 
 func (d *Daemon) statusLocked(req CtlRequest) CtlResponse {
 	resp := CtlResponse{OK: true, Clusters: map[string]ClusterStatus{}, Listen: d.cfg.Listen}
 	counts := d.ring.Counts()
-	names := append(append(d.ring.Clusters(), d.bindings.Clusters()...), req.Clusters...)
+	bound := d.bindings.Clusters()
+	names := append(append(d.ring.Clusters(), bound...), req.Clusters...)
 	for _, name := range names {
 		if !ValidCluster(name) {
 			continue
 		}
-		st := ClusterStatus{State: "no_kek", Bound: slices.Contains(d.bindings.Clusters(), name)}
+		st := ClusterStatus{State: "no_kek", Bound: slices.Contains(bound, name), CASHA256: d.bindings.Fingerprint(name)}
 		if id := d.ring.Active(name); id != "" {
 			st.State, st.KeyID = StateActive, id
 		}
-		st.Held, st.Retired = counts[name][0], counts[name][1]
+		st.Held, st.Retired = counts[name].Held, counts[name].Retired
+		for _, e := range d.cache {
+			if e.Kind == KindKEK && e.Cluster == name && e.State == StateRetiring {
+				st.Retiring = append(st.Retiring, e.KeyID)
+			}
+		}
+		slices.Sort(st.Retiring)
 		resp.Clusters[name] = st
 	}
 	resp.Serving = pin(d.listener != nil)
@@ -223,6 +267,7 @@ func (d *Daemon) statusLocked(req CtlRequest) CtlResponse {
 }
 
 func (d *Daemon) bindLocked(req CtlRequest) CtlResponse {
+	old := d.bindings.Fingerprint(req.Cluster)
 	if err := d.bindings.Bind(req.Cluster, req.CA); err != nil {
 		return fail("bind: %v", err)
 	}
@@ -231,7 +276,7 @@ func (d *Daemon) bindLocked(req CtlRequest) CtlResponse {
 			return fail("bind: %v", err)
 		}
 	}
-	d.cfg.Log.Info("kmsd bound a cluster", "cluster", req.Cluster)
+	d.cfg.Log.Info("kmsd bound a cluster", "cluster", req.Cluster, "ca_sha256", d.bindings.Fingerprint(req.Cluster), "replaced_ca_sha256", old)
 	return CtlResponse{OK: true}
 }
 
@@ -251,7 +296,8 @@ func (d *Daemon) addCacheLocked(e CacheEntry) error {
 	return nil
 }
 
-func (d *Daemon) setStateLocked(kind, cluster, keyID, state string) error {
+// setStateLocked sets the state of a cache entry and saves the cache. It reports whether the entry exists.
+func (d *Daemon) setStateLocked(kind, cluster, keyID, state string) (bool, error) {
 	for i := range d.cache {
 		e := &d.cache[i]
 		if e.Kind == kind && e.Cluster == cluster && e.KeyID == keyID {
@@ -259,12 +305,12 @@ func (d *Daemon) setStateLocked(kind, cluster, keyID, state string) error {
 			e.State = state
 			if err := d.cacheLocked(); err != nil {
 				e.State = old
-				return err
+				return true, err
 			}
-			return nil
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func (d *Daemon) needSecrets() error {
@@ -274,12 +320,19 @@ func (d *Daemon) needSecrets() error {
 	return nil
 }
 
-func (d *Daemon) createTLSLocked(ctx context.Context) CtlResponse {
+// createTLS makes a TLS key and stores it. The first key is active. Each later key is pending in the cache and waits in the ring for
+// the next start, and activate-tls makes it active after the nodes hold its pin. Pending keys that an earlier run left are retired.
+func (d *Daemon) createTLS(ctx context.Context) CtlResponse {
+	d.mu.Lock()
 	if err := d.needSecrets(); err != nil {
+		d.mu.Unlock()
 		return fail("%v", err)
 	}
-	id := d.newKeyID(d.ring.MaxTLSKeyID())
+	_, _, first := d.ring.TLS()
+	first = !first
+	id := d.newKeyID(d.maxIDLocked(KindTLS, "-"))
 	name, err := RemoteName(d.cfg.Item, TLSSection, id)
+	d.mu.Unlock()
 	if err != nil {
 		return fail("create-tls: %v", err)
 	}
@@ -295,44 +348,80 @@ func (d *Daemon) createTLSLocked(ctx context.Context) CtlResponse {
 	if err := storeAndCheck(ctx, d.cfg.Secrets, name, line); err != nil {
 		return fail("create-tls: %v", err)
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if err := d.ring.AddTLS(id, key); err != nil {
 		return fail("create-tls: %v", err)
 	}
-	if err := d.addCacheLocked(CacheEntry{Kind: KindTLS, Cluster: "-", KeyID: id, State: StateActive, Name: name}); err != nil {
+	for i := range d.cache {
+		if e := &d.cache[i]; e.Kind == KindTLS && e.State == StatePending {
+			e.State = StateRetired
+		}
+	}
+	state := StatePending
+	if first {
+		state = StateActive
+	}
+	if err := d.addCacheLocked(CacheEntry{Kind: KindTLS, Cluster: "-", KeyID: id, State: state, Name: name}); err != nil {
 		return fail("create-tls: the key is stored at %s, but the cache did not save: %v", name, err)
 	}
-	d.cfg.Log.Info("kmsd made a TLS key", "key_id", id, "name", name)
+	d.cfg.Log.Info("kmsd made a TLS key", "key_id", id, "name", name, "state", state)
 	return CtlResponse{OK: true, KeyID: id, Name: name}
 }
 
-func (d *Daemon) createKEKLocked(ctx context.Context, req CtlRequest, rotate bool) CtlResponse {
+func (d *Daemon) activateTLS(req CtlRequest) CtlResponse {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.ring.TLSKey(req.KeyID); !ok {
+		return fail("activate-tls: kmsd holds no TLS key %s", req.KeyID)
+	}
+	for _, e := range d.cache {
+		if e.Kind == KindTLS && e.KeyID == req.KeyID && e.State == StatePending {
+			if _, err := d.setStateLocked(KindTLS, "-", req.KeyID, StateActive); err != nil {
+				return fail("activate-tls: the cache did not save: %v", err)
+			}
+			d.cfg.Log.Info("kmsd activated a TLS key", "key_id", req.KeyID)
+			return CtlResponse{OK: true, KeyID: req.KeyID}
+		}
+	}
+	return fail("activate-tls: TLS key %s is not pending", req.KeyID)
+}
+
+func (d *Daemon) createKEK(ctx context.Context, req CtlRequest, rotate bool) CtlResponse {
 	if !ValidCluster(req.Cluster) {
 		return fail("invalid cluster name")
 	}
+	d.mu.Lock()
 	if err := d.needSecrets(); err != nil {
+		d.mu.Unlock()
 		return fail("%v", err)
 	}
 	known := d.ring.MaxKeyID(req.Cluster) != ""
 	for _, e := range d.cache {
-		if e.Kind == KindKEK && e.Cluster == req.Cluster {
+		if e.Kind == KindKEK && e.Cluster == req.Cluster && e.State != StateRetired {
 			known = true
 		}
 	}
+	active, newest := d.ring.Active(req.Cluster), d.ring.Newest(req.Cluster)
+	_, _, haveTLS := d.ring.TLS()
+	d.mu.Unlock()
 	switch {
 	case !rotate && known:
-		return fail("cluster %s has a KEK already. Rotate it with: CELL=%s mise run kms:rotate-kek", req.Cluster, req.Cluster)
-	case rotate && d.ring.Active(req.Cluster) == "":
+		return fail("cluster %s has a KEK already. Rotate it with: mise run kms:rotate-kek -- --cluster %s", req.Cluster, req.Cluster)
+	case rotate && active == "":
 		return fail("cluster %s has no active KEK. Make one with: mise run kms:create-kek -- --cluster %s", req.Cluster, req.Cluster)
-	case rotate && d.ring.Newest(req.Cluster) != d.ring.Active(req.Cluster):
-		return fail("cluster %s holds a KEK that no promote made active. Run promote, or restart kmsd", req.Cluster)
+	case rotate && newest != active:
+		return fail("cluster %s holds a KEK that no promote made active. Run: mise run kmsd -- ctl promote --cluster %s --key-id %s", req.Cluster, req.Cluster, newest)
 	}
-	if _, _, ok := d.ring.TLS(); !ok {
-		if resp := d.createTLSLocked(ctx); !resp.OK {
+	if !haveTLS {
+		if resp := d.createTLS(ctx); !resp.OK {
 			return resp
 		}
 	}
-	id := d.newKeyID(d.ring.MaxKeyID(req.Cluster))
+	d.mu.Lock()
+	id := d.newKeyID(d.maxIDLocked(KindKEK, req.Cluster))
 	name, err := RemoteName(d.cfg.Item, KEKSection(req.Cluster), id)
+	d.mu.Unlock()
 	if err != nil {
 		return fail("create-kek: %v", err)
 	}
@@ -346,36 +435,67 @@ func (d *Daemon) createKEKLocked(ctx context.Context, req CtlRequest, rotate boo
 	if err := storeAndCheck(ctx, d.cfg.Secrets, name, line); err != nil {
 		return fail("create-kek: %v", err)
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if err := d.ring.AddKEK(req.Cluster, id, key); err != nil {
 		return fail("create-kek: %v", err)
 	}
 	if err := d.addCacheLocked(CacheEntry{Kind: KindKEK, Cluster: req.Cluster, KeyID: id, State: StateActive, Name: name}); err != nil {
 		return fail("create-kek: the key is stored at %s, but the cache did not save: %v", name, err)
 	}
-	active := d.ring.Active(req.Cluster) == id
-	d.cfg.Log.Info("kmsd made a KEK", "cluster", req.Cluster, "key_id", id, "name", name, "active", active)
+	isActive := d.ring.Active(req.Cluster) == id
+	d.cfg.Log.Info("kmsd made a KEK", "cluster", req.Cluster, "key_id", id, "name", name, "active", isActive)
 	if err := d.ensureListenerLocked(); err != nil {
-		return CtlResponse{OK: false, KeyID: id, Name: name, Active: &active, Error: fmt.Sprintf("the KEK is made, but the listener did not open: %v", err)}
+		return CtlResponse{OK: false, KeyID: id, Name: name, Active: &isActive, Error: fmt.Sprintf("the KEK is made, but the listener did not open: %v", err)}
 	}
-	return CtlResponse{OK: true, KeyID: id, Name: name, Active: &active}
+	return CtlResponse{OK: true, KeyID: id, Name: name, Active: &isActive}
 }
 
-func (d *Daemon) retireLocked(req CtlRequest) CtlResponse {
-	if err := d.ring.Retire(req.Cluster, req.KeyID); err != nil {
+// promote makes keyID active. The key that it replaces is retiring in the cache until retire, so a restart or a later rotation finishes it.
+func (d *Daemon) promote(req CtlRequest) CtlResponse {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	old := d.ring.Active(req.Cluster)
+	if err := d.ring.Promote(req.Cluster, req.KeyID); err != nil {
+		return fail("promote: %v", err)
+	}
+	if old != "" {
+		if _, err := d.setStateLocked(KindKEK, req.Cluster, old, StateRetiring); err != nil {
+			return fail("promote: the key is active in memory, but the cache did not save: %v", err)
+		}
+	}
+	d.cfg.Log.Info("kmsd promoted a key", "cluster", req.Cluster, "key_id", req.KeyID, "retiring", old)
+	return CtlResponse{OK: true, KeyID: req.KeyID}
+}
+
+func (d *Daemon) retire(req CtlRequest) CtlResponse {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	err := d.ring.Retire(req.Cluster, req.KeyID)
+	if errors.Is(err, ErrUnknownKey) {
+		for _, e := range d.cache {
+			if e.Kind == KindKEK && e.Cluster == req.Cluster && e.KeyID == req.KeyID && e.State == StateRetiring {
+				err = nil
+			}
+		}
+	}
+	if err != nil {
 		return fail("retire: %v", err)
 	}
-	if err := d.setStateLocked(KindKEK, req.Cluster, req.KeyID, StateRetired); err != nil {
+	if _, err := d.setStateLocked(KindKEK, req.Cluster, req.KeyID, StateRetired); err != nil {
 		return fail("retire: the key is retired in memory, but the cache did not save: %v", err)
 	}
 	d.cfg.Log.Info("kmsd retired a key", "cluster", req.Cluster, "key_id", req.KeyID)
 	return CtlResponse{OK: true, KeyID: req.KeyID}
 }
 
-func (d *Daemon) retireTLSLocked(req CtlRequest) CtlResponse {
+func (d *Daemon) retireTLS(req CtlRequest) CtlResponse {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if err := d.ring.RetireTLS(req.KeyID); err != nil {
 		return fail("retire-tls: %v", err)
 	}
-	if err := d.setStateLocked(KindTLS, "-", req.KeyID, StateRetired); err != nil {
+	if _, err := d.setStateLocked(KindTLS, "-", req.KeyID, StateRetired); err != nil {
 		return fail("retire-tls: the key is retired in memory, but the cache did not save: %v", err)
 	}
 	return CtlResponse{OK: true, KeyID: req.KeyID}

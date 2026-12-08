@@ -17,9 +17,11 @@ const (
 	// KindKEK and KindTLS are the kinds of a cache entry.
 	KindKEK = "kek"
 	KindTLS = "tls"
-	// StateActive and StateRetired are the states of a cache entry.
-	StateActive  = "active"
-	StateRetired = "retired"
+	// States of a cache entry. A TLS key is pending until the nodes hold its pin. A KEK is retiring from its promote until its retire.
+	StateActive   = "active"
+	StateRetired  = "retired"
+	StatePending  = "pending"
+	StateRetiring = "retiring"
 	// TLSSection is the section of the remote name of a TLS key.
 	TLSSection = "kmsd-tls"
 
@@ -81,7 +83,11 @@ func (e CacheEntry) validate() error {
 	if !ValidKeyID(e.KeyID) {
 		return errors.New("invalid key_id in a cache entry")
 	}
-	if e.State != StateActive && e.State != StateRetired {
+	switch {
+	case e.State == StateActive || e.State == StateRetired:
+	case e.State == StatePending && e.Kind == KindTLS:
+	case e.State == StateRetiring && e.Kind == KindKEK:
+	default:
 		return errors.New("unknown state in a cache entry")
 	}
 	if !nameRE.MatchString(e.Name) {

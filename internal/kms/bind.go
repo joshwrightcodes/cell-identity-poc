@@ -2,7 +2,9 @@ package kms
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -111,6 +113,21 @@ func (b *Bindings) Bind(cluster, caPEM string) error {
 	b.entries[cluster] = parsed
 	b.mu.Unlock()
 	return nil
+}
+
+// Fingerprint returns the SHA-256 of the CA certificates of a cluster, as hex, and "" for a cluster that is not bound.
+func (b *Bindings) Fingerprint(cluster string) string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	e, ok := b.entries[cluster]
+	if !ok {
+		return ""
+	}
+	h := sha256.New()
+	for _, c := range e.certs {
+		h.Write(c.Raw)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Clusters returns the bound cluster names, sorted.

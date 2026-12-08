@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The key service kmsd on this Mac, which plays the cloud KMS: it holds the KEK of each cluster in memory only, and the KMS plugin of
 # each node wraps and unwraps through it over mTLS at 127.0.0.1:KMSD_PORT.
-# Usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek | rotate-tls
+# Usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek --cluster <name> | rotate-tls --all
 #   serve start    Build build/bin/kmsd and start it with nohup under env -i, with HOME, PATH, USER, TMPDIR, the OTEL_* variables and
 #                  POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD and POC_KMS_ITEM. Each command except stop and status runs under keep_awake.
 #                  The standard input of kmsd is a pipe. For each active key in build/kms/keys.env, one at a time, the pipe gets the
@@ -13,13 +13,15 @@
 #                  that has the component admission. kmsd writes it through POC_SECRET_WRITE_CMD to <POC_KMS_ITEM>/<cluster>-kek/<UTC>,
 #                  reads it back, and adds the public name to build/kms/keys.env. The first create-kek also makes the TLS key, and kmsd then
 #                  opens its listener. A cluster that has a KEK is refused with --cluster and skipped with --all.
-#   rotate-kek     CELL=<cluster>. New KEK, promote, canary, rewrite, a count of Secrets under the old key_id that must be 0, then retire.
-#                  The canary, the rewrite and the count belong to kms:encrypt (hook_canary, hook_rewrite, hook_count below).
-#                  With GATE_M12_ROTATE=1 it records each phase in build/gate/m12-rotation as "<cluster> <phase> <old key_id> <new key_id>",
-#                  and removes the lines when the rotation ends.
-#   rotate-tls     New TLS key, both pins to the nodes (hook_pins), restart on the new key, the old pin goes, and the old key retires.
+#   rotate-kek     --cluster <name>. A promote marks the replaced KEK retiring in the cache. When the cluster has a retiring KEK, rotate-kek
+#                  finishes it and stops: canary, rewrite, a count of Secrets under each retiring key_id that must be 0, then retire.
+#                  Otherwise it makes a new KEK, promotes it, and does the same for the old one. The canary, the rewrite and the count belong to
+#                  kms:encrypt (hook_canary, hook_rewrite, hook_count below). With GATE_M12_ROTATE=1 it records each phase in
+#                  build/gate/m12-rotation as "<cluster> <phase> <old key_id> <new key_id>", and removes the lines when the rotation ends.
+#   rotate-tls     --all. A new TLS key is pending. Both pins go to the nodes (hook_pins), and only then the key becomes active in the cache.
+#                  kmsd restarts on it, the old pin goes, and the old key retires. A failure before the activation retires the new key, so
+#                  kmsd and the cache stay on the old key.
 # Settings come from .envrc.local, as in .envrc.local.example: POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD and POC_KMS_ITEM.
-want_cell="${CELL:-}"
 CELL=management
 source "$(dirname "$0")/lib.sh"
 args=("$@")
@@ -66,12 +68,15 @@ ctl() { (cd "$ROOT" && "$bin" ctl "$1" --socket "$(rel "$sockfile")" "${@:2}"); 
 
 valid_cluster() { [[ "$1" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]]; }
 
-# cache_names prints the remote name of each active key of the cache, one on each line. The cache holds public data.
+# cache_names prints the remote name of each active or retiring KEK and each active TLS key of the cache, one on each line. The cache holds public data.
 cache_names() {
   local kind cluster state name
   [[ -f "$cachefile" ]] || return 0
   while read -r kind cluster _ state name; do
-    [[ -n "$kind" && "$state" == active ]] || continue
+    case "$kind $state" in
+      "kek active" | "kek retiring" | "tls active") ;;
+      *) continue ;;
+    esac
     [[ "$name" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/[0-9]{8}T[0-9]{6}Z$ ]] || die "$cachefile holds the invalid name '$name'"
     printf '%s\n' "$name"
   done <"$cachefile"
@@ -159,6 +164,7 @@ do_start() {
   {
     for name in ${names[@]+"${names[@]}"}; do
       bash -c "$POC_SECRET_READ_CMD" _ "$name" || exit 1
+      printf '\n'
     done
     printf '%s\n' KMS-END
   } | nohup env -i "${envs[@]}" "$bin" serve --listen "$addr" --socket "$(rel "$sockfile")" --bindings "$(rel "$bindingsfile")" \
@@ -247,32 +253,66 @@ gate_unmark() {
   if [[ -s "$rotation_file.tmp" ]]; then mv -f "$rotation_file.tmp" "$rotation_file"; else rm -f "$rotation_file.tmp" "$rotation_file"; fi
 }
 
+# finish_rotation <cluster> <new key_id> <old key_id>... runs the canary under the new key, the rewrite, the count of each old key and the
+# retire of each old key. It stops at the first failure and retires nothing before every count is 0.
+finish_rotation() {
+  local cluster="$1" new="$2" first="$3" old count
+  shift 2
+  hook_canary "$cluster" "$new" || die "the canary under $new failed, so nothing is rewritten and the old keys stay held"
+  gate_mark "$cluster" canary "$first" "$new"
+  hook_rewrite "$cluster" || die "the rewrite of the Secrets of $cluster failed, so the old keys stay held"
+  gate_mark "$cluster" rewritten "$first" "$new"
+  for old in "$@"; do
+    count="$(hook_count "$cluster" "$old")" || die "the count of Secrets under $old failed, so it stays held"
+    [[ "$count" =~ ^[0-9]+$ ]] || die "the count of Secrets under $old is not a number, so it stays held"
+    ((count == 0)) || die "$count Secrets of $cluster are still under $old, so it stays held. Run the same command again to finish"
+  done
+  for old in "$@"; do
+    ctl retire --cluster "$cluster" --key-id "$old" >/dev/null || die "retire of $old failed"
+  done
+  gate_unmark "$cluster"
+}
+
 do_rotate_kek() {
-  local cluster="${1:-$want_cell}" old new resp count
-  [[ -n "$cluster" ]] || die "name the cluster: CELL=<cluster> mise run kms:rotate-kek"
+  local cluster="" st active retiring=() k resp new
+  while (($#)); do
+    case "$1" in
+      --cluster) [[ $# -ge 2 ]] || die "--cluster needs a name"; cluster="$2"; shift 2 ;;
+      *) die "usage: kms.sh rotate-kek --cluster <name>" ;;
+    esac
+  done
+  [[ -n "$cluster" ]] || die "name the cluster: mise run kms:rotate-kek -- --cluster <name>"
   valid_cluster "$cluster" || die "'$cluster' is not a cluster name"
   need_up
-  old="$(ctl status --clusters "$cluster" | jq -r --arg c "$cluster" '.clusters[$c] | select(.state == "active") | .key_id // empty')"
-  [[ -n "$old" ]] || die "cluster $cluster has no active KEK. Make one with: mise run kms:create-kek -- --cluster $cluster"
+  st="$(ctl status --clusters "$cluster")"
+  active="$(jq -r --arg c "$cluster" '.clusters[$c] | select(.state == "active") | .key_id // empty' <<<"$st")"
+  [[ -n "$active" ]] || die "cluster $cluster has no active KEK. Make one with: mise run kms:create-kek -- --cluster $cluster"
+  while IFS= read -r k; do [[ -z "$k" ]] || retiring+=("$k"); done < <(jq -r --arg c "$cluster" '.clusters[$c].retiring // [] | .[]' <<<"$st")
+  if ((${#retiring[@]} > 0)); then
+    log "cluster $cluster has retiring KEKs (${retiring[*]}), so this run finishes them and makes no new KEK"
+    finish_rotation "$cluster" "$active" "${retiring[@]}"
+    jq -nc --arg c "$cluster" --arg new "$active" --arg old "${retiring[*]}" \
+      '{cluster: $c, old_key_ids: ($old | split(" ")), new_key_id: $new, retired: true, resumed: true}'
+    return
+  fi
   resp="$(ctl new-kek --cluster "$cluster")" || die "new-kek for $cluster failed: $(jq -r '.error // empty' <<<"$resp")"
   new="$(jq -r '.key_id' <<<"$resp")"
-  gate_mark "$cluster" created "$old" "$new"
-  ctl promote --cluster "$cluster" --key-id "$new" >/dev/null || die "promote of $new failed. The old KEK $old stays active"
-  gate_mark "$cluster" promoted "$old" "$new"
-  hook_canary "$cluster" "$new" || die "the canary under $new failed, so nothing is rewritten and $old stays held"
-  gate_mark "$cluster" canary "$old" "$new"
-  hook_rewrite "$cluster" || die "the rewrite of the Secrets of $cluster failed, so $old stays held"
-  gate_mark "$cluster" rewritten "$old" "$new"
-  count="$(hook_count "$cluster" "$old")" || die "the count of Secrets under $old failed, so $old stays held"
-  [[ "$count" =~ ^[0-9]+$ ]] || die "the count of Secrets under $old is not a number, so $old stays held"
-  ((count == 0)) || die "$count Secrets of $cluster are still under $old, so $old stays held"
-  ctl retire --cluster "$cluster" --key-id "$old" >/dev/null || die "retire of $old failed"
-  gate_unmark "$cluster"
-  jq -nc --arg c "$cluster" --arg old "$old" --arg new "$new" '{cluster: $c, old_key_id: $old, new_key_id: $new, retired: true}'
+  gate_mark "$cluster" created "$active" "$new"
+  ctl promote --cluster "$cluster" --key-id "$new" >/dev/null || die "promote of $new failed. The old KEK $active stays active"
+  gate_mark "$cluster" promoted "$active" "$new"
+  finish_rotation "$cluster" "$new" "$active"
+  jq -nc --arg c "$cluster" --arg old "$active" --arg new "$new" '{cluster: $c, old_key_ids: [$old], new_key_id: $new, retired: true, resumed: false}'
 }
 
 do_rotate_tls() {
-  local resp before after old new old_pin new_pin
+  local all=0 resp before after old new old_pin new_pin
+  while (($#)); do
+    case "$1" in
+      --all) all=1; shift ;;
+      *) die "usage: kms.sh rotate-tls --all. The TLS key serves every cluster, so every cluster takes its pin" ;;
+    esac
+  done
+  ((all)) || die "usage: kms.sh rotate-tls --all. The TLS key serves every cluster, so every cluster takes its pin"
   need_up
   before="$(ctl status)"
   old="$(jq -r '.tls_key_id // empty' <<<"$before")"
@@ -282,13 +322,20 @@ do_rotate_tls() {
   new="$(jq -r '.key_id' <<<"$resp")"
   after="$(ctl status)"
   new_pin="$(jq -r '.tls_pin_next // empty' <<<"$after")"
-  [[ -n "$new_pin" ]] || die "kmsd reports no pin for the new TLS key $new"
-  hook_pins "$old_pin" "$new_pin" || die "the nodes did not take both pins, so kmsd stays on $old"
+  [[ -n "$new_pin" ]] || { ctl retire-tls --key-id "$new" >/dev/null || true; die "kmsd reports no pin for the new TLS key $new"; }
+  if ! hook_pins "$old_pin" "$new_pin"; then
+    ctl retire-tls --key-id "$new" >/dev/null || log "could not retire the new TLS key $new in kmsd"
+    die "the nodes did not take both pins, so the new TLS key $new is retired and kmsd stays on $old"
+  fi
+  if ! ctl activate-tls --key-id "$new" >/dev/null; then
+    ctl retire-tls --key-id "$new" >/dev/null || true
+    die "the cache did not take the new TLS key $new, so it is retired and kmsd stays on $old"
+  fi
   do_stop
   do_start
   need_up
-  [[ "$(ctl status | jq -r '.tls_pin')" == "$new_pin" ]] || die "kmsd did not restart on the new TLS key $new"
-  hook_pins "$new_pin" || die "the nodes did not drop the old pin"
+  [[ "$(ctl status | jq -r '.tls_pin')" == "$new_pin" ]] || die "kmsd did not restart on the new TLS key $new. The nodes hold both pins, so either key serves safely"
+  hook_pins "$new_pin" || die "the nodes did not drop the old pin. They hold both pins, so kmsd serves safely. Run rotate-tls --all again to finish"
   ctl retire-tls --key-id "$old" >/dev/null || die "retire of the TLS key $old failed"
   jq -nc --arg old "$old" --arg new "$new" --arg pin "$new_pin" '{old_key_id: $old, new_key_id: $new, tls_pin: $pin}'
 }
@@ -304,6 +351,6 @@ case "${1:-}" in
     esac ;;
   create-kek) keep_awake "${args[@]}"; shift; do_create "$@" ;;
   rotate-kek) keep_awake "${args[@]}"; shift; do_rotate_kek "$@" ;;
-  rotate-tls) keep_awake "${args[@]}"; do_rotate_tls ;;
-  *) die "usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek | rotate-tls" ;;
+  rotate-tls) keep_awake "${args[@]}"; shift; do_rotate_tls "$@" ;;
+  *) die "usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek --cluster <name> | rotate-tls --all" ;;
 esac

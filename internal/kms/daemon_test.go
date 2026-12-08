@@ -3,12 +3,15 @@ package kms
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,9 +26,16 @@ type fakeSecrets struct {
 	writeErr   error
 	readBack   func(name string, stored []byte) []byte
 	writeOrder []string
+	// block, when set, makes Write wait until it is closed. entered gets one value when a Write starts to wait.
+	block   chan struct{}
+	entered chan struct{}
 }
 
 func (f *fakeSecrets) Write(_ context.Context, name string, line []byte) error {
+	if f.block != nil {
+		f.entered <- struct{}{}
+		<-f.block
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.writeErr != nil {
@@ -180,6 +190,15 @@ func TestDaemonRotateOrder(t *testing.T) {
 	if _, err := td.Ring().Unwrap("a", first.KeyID, wrapped); err != nil {
 		t.Fatalf("the old key must unwrap before retire: %v", err)
 	}
+	if st := td.Handle(ctx, CtlRequest{Cmd: "status"}).Clusters["a"]; len(st.Retiring) != 1 || st.Retiring[0] != first.KeyID {
+		t.Fatalf("after promote the old key is retiring: %+v", st)
+	}
+	mid, _ := LoadCache(filepath.Join(td.dir, "kms", "keys.env"))
+	for _, e := range mid {
+		if e.Kind == KindKEK && e.KeyID == first.KeyID && e.State != StateRetiring {
+			t.Fatalf("the cache state of the promoted-over key is %s, want retiring", e.State)
+		}
+	}
 	if got := td.Handle(ctx, CtlRequest{Cmd: "retire", Cluster: "a", KeyID: first.KeyID}); !got.OK {
 		t.Fatalf("retire: %+v", got)
 	}
@@ -317,7 +336,7 @@ func TestDaemonListenerServesAfterFirstKEK(t *testing.T) {
 	st, _ := Ctl(context.Background(), sock, CtlRequest{Cmd: "status"})
 	cert := ca.node(t, "a")
 	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}}, Timeout: 5 * time.Second}
-	resp, err := hc.Post("https://"+td.Addr()+PathStatus+"?cluster=a", "application/json", nil)
+	resp, err := hc.Post("https://"+td.Addr()+PathStatus, "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,8 +371,28 @@ func TestDaemonRotateTLSKeepsTheActivePinUntilRestart(t *testing.T) {
 	if got := td.Handle(ctx, CtlRequest{Cmd: "retire-tls", KeyID: first.KeyID}); got.OK {
 		t.Fatal("retire-tls of the serving key")
 	}
+	if got := td.cacheState(KindTLS, "-", second.KeyID); got != StatePending {
+		t.Fatalf("the new TLS key is %s in the cache, want pending", got)
+	}
 	if got := td.Handle(ctx, CtlRequest{Cmd: "retire-tls", KeyID: second.KeyID}); !got.OK {
 		t.Fatalf("retire-tls of the pending key: %+v", got)
+	}
+	if got := td.cacheState(KindTLS, "-", second.KeyID); got != StateRetired {
+		t.Fatalf("the rolled-back TLS key is %s, want retired", got)
+	}
+	*td.now = td.now.Add(time.Hour)
+	third := td.Handle(ctx, CtlRequest{Cmd: "create-tls"})
+	if got := td.Handle(ctx, CtlRequest{Cmd: "activate-tls", KeyID: third.KeyID}); !got.OK || td.cacheState(KindTLS, "-", third.KeyID) != StateActive {
+		t.Fatalf("activate-tls: %+v", got)
+	}
+	if got := td.Handle(ctx, CtlRequest{Cmd: "activate-tls", KeyID: third.KeyID}); got.OK {
+		t.Fatal("activate-tls of a key that is active")
+	}
+	if got := td.Handle(ctx, CtlRequest{Cmd: "activate-tls", KeyID: "20990101T000000Z"}); got.OK {
+		t.Fatal("activate-tls of an unknown key")
+	}
+	if now := td.Handle(ctx, CtlRequest{Cmd: "status"}); now.TLSPin != before.TLSPin {
+		t.Fatal("activate-tls changed the serving key before a restart")
 	}
 }
 
@@ -367,5 +406,159 @@ func TestExitTextHoldsNoOutput(t *testing.T) {
 	_, err = c.Read(context.Background(), "x")
 	if err == nil || strings.Contains(err.Error(), "leak") || !strings.Contains(err.Error(), "exit status 4") {
 		t.Fatalf("read error: %v", err)
+	}
+}
+
+func (td *testDaemon) cacheState(kind, cluster, id string) string {
+	cache, _ := LoadCache(filepath.Join(td.dir, "kms", "keys.env"))
+	for _, e := range cache {
+		if e.Kind == kind && e.Cluster == cluster && e.KeyID == id {
+			return e.State
+		}
+	}
+	return ""
+}
+
+// A write command that blocks does not delay a TLS handshake, a request of a node or a status answer.
+func TestDaemonBlockedWriteDelaysNothing(t *testing.T) {
+	t.Parallel()
+	td := newDaemon(t, NewKeyRing())
+	*td.now = time.Now()
+	ctx := context.Background()
+	ca := newCA(t, "kubernetes-a")
+	td.Handle(ctx, CtlRequest{Cmd: "bind", Cluster: "a", CA: ca.pem})
+	if got := td.Handle(ctx, CtlRequest{Cmd: "create-kek", Cluster: "a"}); !got.OK {
+		t.Fatalf("%+v", got)
+	}
+	td.secrets.block, td.secrets.entered = make(chan struct{}), make(chan struct{}, 4)
+	done := make(chan CtlResponse, 1)
+	go func() { done <- td.Handle(ctx, CtlRequest{Cmd: "create-kek", Cluster: "b"}) }()
+	select {
+	case <-td.secrets.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write command did not start")
+	}
+	cert := ca.node(t, "a")
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}, DisableKeepAlives: true}, Timeout: 1 * time.Second}
+	start := time.Now()
+	resp, err := hc.Post("https://"+td.Addr()+PathStatus, "application/json", nil)
+	if err != nil {
+		t.Fatalf("a request during a blocked write: %v", err)
+	}
+	resp.Body.Close()
+	st := make(chan CtlResponse, 1)
+	go func() { st <- td.Handle(ctx, CtlRequest{Cmd: "status"}) }()
+	select {
+	case got := <-st:
+		if !got.OK {
+			t.Fatalf("%+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("status waited for the blocked write")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("the handshake and status took %v", time.Since(start))
+	}
+	select {
+	case <-done:
+		t.Fatal("the create finished while its write was blocked")
+	default:
+	}
+	// A second key command waits its turn and does not interleave.
+	close(td.secrets.block)
+	if got := <-done; !got.OK {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestDaemonRefusesCacheKeyThatDidNotArrive(t *testing.T) {
+	t.Parallel()
+	dir := shortDir(t)
+	cache := filepath.Join(dir, "keys.env")
+	if err := SaveCache(cache, []CacheEntry{{Kind: KindKEK, Cluster: "a", KeyID: idA, State: StateActive, Name: "poc/a-kek/" + idA}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDaemon(Config{CachePath: cache}, NewKeyRing()); err == nil || !strings.Contains(err.Error(), "poc/a-kek/"+idA) {
+		t.Fatalf("a cache key that did not arrive: %v", err)
+	}
+	ring := NewKeyRing()
+	_ = ring.AddKEK("a", idA, key(1))
+	if _, err := NewDaemon(Config{CachePath: cache}, ring); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveCache(cache, []CacheEntry{
+		{Kind: KindKEK, Cluster: "a", KeyID: idA, State: StateRetired, Name: "poc/a-kek/" + idA},
+		{Kind: KindTLS, Cluster: "-", KeyID: idB, State: StatePending, Name: "poc/kmsd-tls/" + idB},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDaemon(Config{CachePath: cache}, NewKeyRing()); err != nil {
+		t.Fatalf("retired and pending keys need not arrive: %v", err)
+	}
+}
+
+// A new key_id rises above the retired key_ids of the cache too, after a restart that did not load them.
+func TestDaemonKeyIDRisesAboveCacheAfterRestart(t *testing.T) {
+	t.Parallel()
+	dir := shortDir(t)
+	cache := filepath.Join(dir, "keys.env")
+	future := "20301231T235959Z"
+	if err := SaveCache(cache, []CacheEntry{{Kind: KindKEK, Cluster: "a", KeyID: future, State: StateRetired, Name: "poc-kms/a-kek/" + future}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	d, err := NewDaemon(Config{CachePath: cache, Item: "poc-kms", Secrets: &fakeSecrets{}, Listen: "127.0.0.1:0", Now: func() time.Time { return now }}, NewKeyRing())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := d.Handle(context.Background(), CtlRequest{Cmd: "create-kek", Cluster: "a"})
+	if !resp.OK || resp.KeyID <= future {
+		t.Fatalf("create-kek: %+v", resp)
+	}
+	_ = d.httpSrv.Close()
+}
+
+func TestDaemonStatusReportsCAFingerprintAndRebindLogs(t *testing.T) {
+	t.Parallel()
+	td := newDaemon(t, NewKeyRing())
+	ctx := context.Background()
+	one, two := newCA(t, "one"), newCA(t, "two")
+	td.Handle(ctx, CtlRequest{Cmd: "bind", Cluster: "a", CA: one.pem})
+	first := td.Handle(ctx, CtlRequest{Cmd: "status"}).Clusters["a"].CASHA256
+	td.Handle(ctx, CtlRequest{Cmd: "bind", Cluster: "a", CA: two.pem})
+	second := td.Handle(ctx, CtlRequest{Cmd: "status"}).Clusters["a"].CASHA256
+	sum := sha256.Sum256(two.cert.Raw)
+	if first == "" || second == "" || first == second || second != hex.EncodeToString(sum[:]) {
+		t.Fatalf("fingerprints %q %q", first, second)
+	}
+}
+
+func TestCmdSecretsKillTheProcessGroup(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]CmdSecrets{
+		"a read that outlives its timeout":         {ReadCmd: "sleep 31.71 & sleep 31.71", Timeout: 300 * time.Millisecond},
+		"a read whose child holds the output":      {ReadCmd: "sleep 31.72 & echo x", Timeout: 5 * time.Second},
+		"a write that outlives its timeout":        {WriteCmd: "sleep 31.73 & sleep 31.73", Timeout: 300 * time.Millisecond},
+		"a write that closes early and leaves one": {WriteCmd: "sleep 31.74 &", Timeout: 5 * time.Second},
+	} {
+		start := time.Now()
+		var err error
+		if c.ReadCmd != "" {
+			_, err = c.Read(context.Background(), "n")
+		} else {
+			err = c.Write(context.Background(), "n", []byte("x"))
+		}
+		if time.Since(start) > 6*time.Second {
+			t.Errorf("%s: the call took %v", name, time.Since(start))
+		}
+		if name != "a write that closes early and leaves one" && err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	for _, n := range []string{"31.71", "31.72", "31.73", "31.74"} {
+		if out, _ := exec.Command("pgrep", "-f", "sleep "+n).Output(); len(strings.TrimSpace(string(out))) > 0 {
+			t.Errorf("a sleep %s outlives its command", n)
+		}
 	}
 }
