@@ -10,6 +10,19 @@ const defaultDenyShape = "(!has(params.spec.podSelector.matchLabels) || size(par
 	"has(params.spec.policyTypes) && 'Ingress' in params.spec.policyTypes && 'Egress' in params.spec.policyTypes && " +
 	"(!has(params.spec.ingress) || size(params.spec.ingress) == 0) && (!has(params.spec.egress) || size(params.spec.egress) == 0)"
 
+// DefaultDenyNetworkPolicy returns the NetworkPolicy default-deny of a namespace in the shape that
+// namespace-default-deny requires: every pod, Ingress and Egress, no rule.
+func DefaultDenyNetworkPolicy(ns string) map[string]any {
+	return map[string]any{
+		"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+		"metadata": map[string]any{"name": "default-deny", "namespace": ns},
+		"spec": map[string]any{
+			"podSelector": map[string]any{},
+			"policyTypes": []any{"Ingress", "Egress"},
+		},
+	}
+}
+
 func namespaceDefaultDeny(r Rules, in Inputs) []map[string]any {
 	spec := map[string]any{
 		"paramKind": map[string]any{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy"},

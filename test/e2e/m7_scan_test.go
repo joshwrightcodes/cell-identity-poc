@@ -47,7 +47,7 @@ func extraPorts(open, allowed []int) []int {
 }
 
 // TestM7CellPodScansOtherCell scans every TCP port of the node of dev-cell-2 from a pod in an m7 namespace of dev-cell-1. The namespace
-// has no NetworkPolicy, as dev-cell-1/default has, and gate:m7:repair deletes it after a run that stops early. Only the residual ports of
+// holds default-deny and e2e-open, which allow all traffic as dev-cell-1/default does, and gate:m7:repair deletes it after a run that stops early. Only the residual ports of
 // M1 answer.
 func TestM7CellPodScansOtherCell(t *testing.T) {
 	needProbeImage(t)
@@ -201,7 +201,7 @@ func runWatch(t *testing.T, cluster, ns, addr string, dur time.Duration) []watch
 // TestM7PolicyWindow starts three pods at the same time in an m7 namespace of dev-cell-1 that has a policy that denies all egress, which
 // the test applies before the pods. Two run netprobe watch against 1.1.1.1:443 and the SPIRE node port of dev-cp. The third runs
 // attestprobe --variant other-subject against the SPIRE server. kindnet applies a policy to a new pod after a delay, so the first dials
-// can connect. A control comes first: the same watch from an m7 namespace with no policy must connect to both targets, or the test
+// can connect. A control comes first: the same watch from an m7 namespace with the open policy must connect to both targets, or the test
 // fails, because a window of -1 would then mean only that the target is down. The test records the time of the last dial that
 // connected, requires that no dial after 10 s connects and that the last dial of each watch is blocked, and reads every output line of
 // the probe: the pod ends, no line holds issued, and the outcome is a failure or a subject_not_allowed denial.
@@ -216,13 +216,13 @@ func TestM7PolicyWindow(t *testing.T) {
 	for _, target := range targets {
 		for _, l := range runWatch(t, cell, open, target, 3*time.Second) {
 			if l.Result != "connected" {
-				t.Fatalf("the control watch of %s from %s/%s with no policy gave %q at %d ms, so a blocked dial in the test would prove nothing",
+				t.Fatalf("the control watch of %s from %s/%s with e2e-open gave %q at %d ms, so a blocked dial in the test would prove nothing",
 					target, cell, open, l.Result, l.MS)
 			}
 		}
 	}
 
-	ns := m7Namespace(t, cell, false)
+	ns := m7NamespaceDenied(t, cell)
 	if _, err := kubectl(t, cell, celldRBAC(ns), "create", "-f", "-"); err != nil {
 		t.Fatal(err)
 	}

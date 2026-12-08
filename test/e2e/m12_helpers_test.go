@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/admission"
 )
 
 // m12Prefix starts the name of every namespace that an M12 test makes.
@@ -26,7 +28,7 @@ func ensureDefaultDeny(t *testing.T, cluster, ns string, openEgress bool) {
 			t.Fatalf("apply the NetworkPolicy to namespace %s of %s: %v", ns, cluster, err)
 		}
 	}
-	apply(defaultDenyPolicy(ns))
+	apply(admission.DefaultDenyNetworkPolicy(ns))
 	if openEgress {
 		apply(openPolicy(ns))
 	}
@@ -55,14 +57,14 @@ func m12Namespace(t *testing.T, cluster string) string {
 	return ns
 }
 
-// dryRun sends obj to the API server of a cluster as user, with --dry-run=server, and returns the refusal or nil.
-func dryRun(t *testing.T, cluster, user string, obj map[string]any) error {
+// dryRun sends obj to the API server of a cluster as user and groups, with --dry-run=server, and returns the refusal or nil.
+func dryRun(t *testing.T, cluster, user string, obj map[string]any, groups ...string) error {
 	t.Helper()
 	b, err := json.Marshal(obj)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := append(asUser(user), "create", "--dry-run=server", "-f", "-")
+	args := append(asUser(user, groups...), "create", "--dry-run=server", "-f", "-")
 	_, err = kubectl(t, cluster, string(b), args...)
 	return err
 }
@@ -73,7 +75,11 @@ func tempRole(t *testing.T, cluster, ns, account string, rules []map[string]any)
 	t.Helper()
 	name := "m12-temp-" + account
 	role, binding := tempRoleObjects(ns, account, name, rules)
-	for kind, obj := range map[string]map[string]any{"role": role, "rolebinding": binding} {
+	for _, item := range []struct {
+		kind string
+		obj  map[string]any
+	}{{"role", role}, {"rolebinding", binding}} {
+		kind, obj := item.kind, item.obj
 		line := m12RolesLine(cluster, ns, kind, name)
 		added := m10Mark(t, "m12-roles", line)
 		t.Cleanup(func() {
