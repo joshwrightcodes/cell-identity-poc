@@ -152,7 +152,15 @@ func TestM12PodAsCelld(t *testing.T) {
 		return err
 	}
 	t.Run("istiod_refused", func(t *testing.T) { m12Refused(t, create(t, m12IstiodUser), "identity-pods") })
-	t.Run("argocd_refused", func(t *testing.T) { m12Refused(t, create(t, m12ArgoUser), "identity-pods", "bundles-spare-harness") })
+	t.Run("argocd_refused", func(t *testing.T) {
+		err := create(t, m12ArgoUser)
+		if err == nil {
+			t.Fatal("want a refusal by bundles-spare-harness or identity-pods, got allowed")
+		}
+		if refusedBy(err, "bundles-spare-harness", "Argo CD may not ", "identity-pods") == "" {
+			t.Errorf("want a refusal by bundles-spare-harness or identity-pods, got: %v", err)
+		}
+	})
 
 	ns, pod := m12ProbePod(t, cell, []map[string]any{
 		m12Rule("", "pods", "create"), m12Rule("apps", "deployments", "create"), m12Rule("batch", "jobs", "create"),
@@ -176,7 +184,7 @@ func TestM12PodAsCelld(t *testing.T) {
 			t.Errorf("the harness Job as %s printed %q, want issued:", celldAccount, res.out)
 		}
 	})
-	t.Run("gc_revision_ownerreferences_observed", func(t *testing.T) {
+	t.Run("gc_revision_ownerreferences_allowed", func(t *testing.T) {
 		for _, rev := range m12ListLive(t, cell, "get", "controllerrevisions", "-A", "-o", "json") {
 			meta, _ := rev["metadata"].(map[string]any)
 			revNs, _ := meta["namespace"].(string)
@@ -185,7 +193,9 @@ func TestM12PodAsCelld(t *testing.T) {
 			}
 			name, _ := meta["name"].(string)
 			err := m12Patch(t, cell, m12As(m12GCUser), "controllerrevision", revNs, name, map[string]any{"metadata": map[string]any{"ownerReferences": nil}})
-			t.Logf("the garbage collector clears ownerReferences of ControllerRevision %s/%s: %v", revNs, name, err)
+			if err != nil {
+				t.Errorf("the garbage collector cannot clear ownerReferences of ControllerRevision %s/%s: %v", revNs, name, err)
+			}
 			return
 		}
 		t.Skip("no ControllerRevision in istio-system")
@@ -324,8 +334,8 @@ func TestM12ControllerRole(t *testing.T) {
 		}
 		list.headers = append(list.headers, "Impersonate-User: kubernetes-admin", "Impersonate-Group: "+m12Masters)
 		err = m12Inside(t, cell, ns, pod, false, list)
-		if err == nil || !strings.Contains(err.Error(), "cannot impersonate resource") {
-			t.Errorf("the controller impersonates kubernetes-admin: want a refusal that names impersonate, got: %v", err)
+		if err == nil || !strings.Contains(err.Error(), "status 403") || !strings.Contains(err.Error(), m12ArgoUser) || !strings.Contains(err.Error(), "cannot impersonate") {
+			t.Errorf("the controller impersonates kubernetes-admin: want a 403 that names the controller and cannot impersonate, got: %v", err)
 		}
 	})
 }
