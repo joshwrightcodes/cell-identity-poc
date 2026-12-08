@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Connect the External Secrets Operator in the cluster $CELL to the secret manager.
 # Two settings come from the gitignored .envrc.local. .envrc.local.example shows the form.
-#   POC_SECRET_TOKEN_CMD       a command that prints the read-only access token on standard output
-#   POC_SECRET_STORE_PROVIDER  the provider block of the SecretStore, as JSON
+#   POC_SECRET_TOKEN_CMD       a command that prints the read-only access token of $CELL on standard
+#                              output. It gets the cluster name as $1.
+#   POC_SECRET_STORE_PROVIDER  a JSON object with one provider block for each cluster name. While
+#                              exactly one cluster has a store, one bare block is also accepted.
 # direnv loads .envrc.local. When a setting is still unset, the script reads the file itself.
 # For each namespace in SECRET_STORE_NAMESPACES from cells/$CELL.env, the script applies Secret
 # poc-secrets-token (key token), then SecretStore poc-secrets. A namespaced store reads the token
@@ -29,15 +31,31 @@ unset_hint="direnv loads .envrc.local after you run direnv allow, and this scrip
 [[ -n "${POC_SECRET_STORE_PROVIDER:-}" ]] || die "POC_SECRET_STORE_PROVIDER is not set. $example. $unset_hint."
 jq -e 'type == "object"' <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null 2>&1 \
   || die "POC_SECRET_STORE_PROVIDER is not a JSON object"
-jq -e 'length == 1 and (.[] | type == "object")' <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null \
-  || die "POC_SECRET_STORE_PROVIDER must hold exactly one provider block"
+clusters_json="$(yq -o=json -I=0 '[.clusters[].name]' "$ROOT/harness/topology.yaml")"
+form_error="POC_SECRET_STORE_PROVIDER must be one provider block, or an object with one provider block for each cluster name of harness/topology.yaml"
+if jq -e --argjson clusters "$clusters_json" 'length > 0 and all(keys[]; . as $k | $clusters | index($k))' \
+  <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null; then
+  jq -e 'all(.[]; type == "object" and length == 1)' <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null \
+    || die "$form_error, and each block holds exactly one provider key"
+  block="$(jq -c --arg cell "$CELL" '.[$cell] // empty' <<<"$POC_SECRET_STORE_PROVIDER")"
+  [[ -n "$block" ]] \
+    || die "POC_SECRET_STORE_PROVIDER has no block for cluster $CELL. Add a key $CELL with one provider block. $example"
+else
+  jq -e 'length == 1 and (.[] | type == "object")' <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null \
+    || die "$form_error"
+  stores="$(cd "$ROOT/cells" && grep -l '^SECRET_STORE_NAMESPACES=' -- *.env | wc -l | tr -d ' ')"
+  [[ "$stores" == 1 ]] \
+    || die "POC_SECRET_STORE_PROVIDER is the one-block form, which works for one cluster with a store. $stores clusters have one, so use one block for each cluster name"
+  log "store_settings_legacy: POC_SECRET_STORE_PROVIDER is the one-block form. Use one block for each cluster name"
+  block="$POC_SECRET_STORE_PROVIDER"
+fi
 jq -e --arg name "$secret" '[.. | objects | select(.name == $name and .key == "token")] | length > 0' \
-  <<<"$POC_SECRET_STORE_PROVIDER" >/dev/null \
+  <<<"$block" >/dev/null \
   || die "POC_SECRET_STORE_PROVIDER must refer to key token of Secret $secret"
 # A namespaced store reads the token Secret in its own namespace, so a namespace in the reference
 # has no use.
 provider="$(jq -c --arg name "$secret" '(.. | objects | select(.name == $name and .key == "token")) |= del(.namespace)' \
-  <<<"$POC_SECRET_STORE_PROVIDER")"
+  <<<"$block")"
 
 kubectl config get-contexts "kind-$CELL_NAME" -o name >/dev/null 2>&1 \
   || die "kubeconfig has no context kind-$CELL_NAME, so the cluster does not exist. Run: CELL=$CELL mise run cell:up"
@@ -59,7 +77,7 @@ until eso_ready; do
 done
 
 # The command runs in a child shell. Its standard error still reaches the terminal.
-token="$(bash -c "$POC_SECRET_TOKEN_CMD")" || die "POC_SECRET_TOKEN_CMD failed"
+token="$(bash -c "$POC_SECRET_TOKEN_CMD" _ "$CELL")" || die "POC_SECRET_TOKEN_CMD failed"
 [[ -n "$token" ]] || die "POC_SECRET_TOKEN_CMD printed no token"
 encoded="$(printf '%s' "$token" | base64 | tr -d '\n')"
 

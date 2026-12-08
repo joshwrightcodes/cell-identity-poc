@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -385,4 +386,111 @@ func TestSecretsConnectFailsClosed(t *testing.T) {
 		}
 		assertNoToken(t, r)
 	})
+}
+
+// perCluster wraps blocks in the per-cluster form. Each block names a stub provider and its own store.
+func perCluster(blocks map[string]string) string {
+	parts := make([]string, 0, len(blocks))
+	for cluster, block := range blocks {
+		parts = append(parts, `"`+cluster+`":`+block)
+	}
+	sort.Strings(parts)
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+const otherProvider = `{"stubProvider":{"store":"other","auth":{"secretRef":{"name":"poc-secrets-token","key":"token"}}}}`
+
+func TestSecretsConnectPerClusterBlock(t *testing.T) {
+	t.Parallel()
+	r := run(t, "POC_SECRET_TOKEN_CMD=printf %s "+token,
+		"POC_SECRET_STORE_PROVIDER="+perCluster(map[string]string{"dev-cp": provider, "management": otherProvider}))
+	if r.err != nil {
+		t.Fatalf("secrets-connect failed: %v\n%s", r.err, r.stderr)
+	}
+	assertNoToken(t, r)
+	var want any
+	if err := json.Unmarshal([]byte(provider), &want); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.applied) != 2 {
+		t.Fatalf("got %d applied manifests, want 2", len(r.applied))
+	}
+	if got := get(t, r.applied[1], "spec", "provider"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("provider is %v, want the block of dev-cp %v", got, want)
+	}
+	if strings.Contains(r.stderr, "store_settings_legacy") {
+		t.Fatalf("stderr %q logs the legacy form for the per-cluster form", r.stderr)
+	}
+}
+
+func TestSecretsConnectPassesClusterToTokenCmd(t *testing.T) {
+	t.Parallel()
+	r := run(t, `POC_SECRET_TOKEN_CMD=printf 'tok-%s' "$1"`,
+		"POC_SECRET_STORE_PROVIDER="+perCluster(map[string]string{"dev-cp": provider}))
+	if r.err != nil {
+		t.Fatalf("secrets-connect failed: %v\n%s", r.err, r.stderr)
+	}
+	got, err := base64.StdEncoding.DecodeString(get(t, r.applied[0], "data", "token").(string))
+	if err != nil || string(got) != "tok-dev-cp" {
+		t.Fatalf("Secret token decodes to %q (%v), want the command output for $1 = dev-cp", got, err)
+	}
+}
+
+func TestSecretsConnectOldFormOneStore(t *testing.T) {
+	t.Parallel()
+	r := run(t, both()...)
+	if r.err != nil {
+		t.Fatalf("secrets-connect failed: %v\n%s", r.err, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "store_settings_legacy") {
+		t.Fatalf("stderr %q does not log store_settings_legacy", r.stderr)
+	}
+}
+
+func TestSecretsConnectNoBlockForCluster(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ name, setting string }{
+		{"block for another cluster only", perCluster(map[string]string{"management": otherProvider})},
+		{"key that is no cluster", perCluster(map[string]string{"dev-cp": provider, "no-such-cluster": otherProvider})},
+		{"block with two provider keys", perCluster(map[string]string{"dev-cp": `{"a":{},"b":{}}`})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, "POC_SECRET_TOKEN_CMD=printf %s "+token, "POC_SECRET_STORE_PROVIDER="+tc.setting)
+			if r.err == nil {
+				t.Fatal("secrets-connect succeeded")
+			}
+			if !strings.Contains(r.stderr, "POC_SECRET_STORE_PROVIDER") {
+				t.Fatalf("stderr %q does not name POC_SECRET_STORE_PROVIDER", r.stderr)
+			}
+			if n := applies(r); n != 0 {
+				t.Fatalf("secrets-connect ran %d applies before it failed", n)
+			}
+			assertNoToken(t, r)
+		})
+	}
+}
+
+// The store lines of .envrc.local.example hold placeholders only, so no product name can slip in.
+func TestEnvrcExampleNamesNoProduct(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("../../.envrc.local.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeholder := regexp.MustCompile(`<[^<>]*>`)
+	found := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "export POC_SECRET_TOKEN_CMD=") && !strings.HasPrefix(line, "export POC_SECRET_STORE_PROVIDER=") {
+			continue
+		}
+		found++
+		value := strings.Trim(strings.TrimPrefix(line, line[:strings.Index(line, "=")+1]), "'")
+		if rest := placeholder.ReplaceAllString(value, ""); strings.Trim(rest, " \"$1") != "read" && strings.TrimSpace(rest) != "" {
+			t.Fatalf("store line %q holds text outside angle brackets: %q", line, rest)
+		}
+	}
+	if found != 2 {
+		t.Fatalf("found %d store lines, want 2", found)
+	}
 }
