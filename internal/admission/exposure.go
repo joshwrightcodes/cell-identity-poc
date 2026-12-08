@@ -52,6 +52,12 @@ func privilegedContainers(list string) string {
 	return fmt.Sprintf("(!has(variables.spec.%[1]s) || variables.spec.%[1]s.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged || variables.matched.exists(k, k in variables.exemptPrivileged && c.name in variables.exemptPrivileged[k])))", list)
 }
 
+// sysAdminContainers is the CEL check that no container in list adds the capability SYS_ADMIN, with or
+// without the CAP_ prefix, without an exemption.
+func sysAdminContainers(list string) string {
+	return fmt.Sprintf("(!has(variables.spec.%[1]s) || variables.spec.%[1]s.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || !c.securityContext.capabilities.add.exists(x, x.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN']) || variables.matched.exists(k, k in variables.exemptSysAdmin && c.name in variables.exemptSysAdmin[k])))", list)
+}
+
 func exposureLimits(r Rules, in Inputs) []map[string]any {
 	role := r.Roles[in.Role]
 	services := map[string][]int{}
@@ -63,6 +69,7 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 	paths := map[string][]string{}
 	ports := map[string][]int{}
 	privileged := map[string][]string{}
+	sysAdmin := map[string][]string{}
 	for _, w := range role.Exposure.Workloads {
 		key := w.Namespace + "/" + w.Kind + "/" + w.Name
 		accounts[key] = w.ServiceAccount
@@ -75,6 +82,9 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 		if len(w.HostPorts) > 0 {
 			ports[key] = w.HostPorts
 		}
+		if len(w.SysAdminContainers) > 0 {
+			sysAdmin[key] = w.SysAdminContainers
+		}
 		if len(w.PrivilegedContainers) > 0 {
 			privileged[key] = w.PrivilegedContainers
 		}
@@ -83,6 +93,10 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 	pathMap := make([]string, 0, len(paths))
 	for _, k := range sortedKeys(paths) {
 		pathMap = append(pathMap, celStr(k)+": "+celList(paths[k]))
+	}
+	sysAdminMap := make([]string, 0, len(sysAdmin))
+	for _, k := range sortedKeys(sysAdmin) {
+		sysAdminMap = append(sysAdminMap, celStr(k)+": "+celList(sysAdmin[k]))
 	}
 	privMap := make([]string, 0, len(privileged))
 	for _, k := range sortedKeys(privileged) {
@@ -131,6 +145,7 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 		variable("exemptPaths", "{"+strings.Join(pathMap, ", ")+"}"),
 		variable("exemptPorts", celIntMap(ports)),
 		variable("exemptPrivileged", "{"+strings.Join(privMap, ", ")+"}"),
+		variable("exemptSysAdmin", "{"+strings.Join(sysAdminMap, ", ")+"}"),
 		variable("account", "has(variables.spec.serviceAccountName) ? variables.spec.serviceAccountName : ''"),
 		variable("accountConsistent", "!has(variables.spec.serviceAccount) || variables.spec.serviceAccount == variables.account"),
 		variable("candidates", "[request.namespace + '/' + request.kind.kind + '/' + request.name] + (variables.controller && has(object.metadata.ownerReferences) ? "+
@@ -162,6 +177,8 @@ func exposureLimits(r Rules, in Inputs) []map[string]any {
 				"exposure-limits: hostIPC is not allowed"),
 			validation("request.kind.kind == 'Service' || variables.skipPrivileged || ((variables.ephemeralWrite || ("+privilegedContainers("containers")+" && "+privilegedContainers("initContainers")+")) && "+privilegedContainers("ephemeralContainers")+")",
 				"exposure-limits: a privileged container needs an exact workload entry with its container name"),
+			validation("request.kind.kind == 'Service' || variables.skipPrivileged || ((variables.ephemeralWrite || ("+sysAdminContainers("containers")+" && "+sysAdminContainers("initContainers")+")) && "+sysAdminContainers("ephemeralContainers")+")",
+				"exposure-limits: the capability SYS_ADMIN needs an exact workload entry with its container name"),
 			validation("request.kind.kind == 'Service' || variables.skip || !has(variables.spec.volumes) || variables.spec.volumes.all(v, !has(v.hostPath) || "+hostPath+")",
 				"exposure-limits: hostPath needs an exact workload entry or a listed pod creator"),
 		},

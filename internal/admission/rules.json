@@ -177,7 +177,7 @@
               "/var/run/istio-cni",
               "/var/run/netns"
             ],
-            "privilegedContainers": ["install-cni"]
+            "sysAdminContainers": ["install-cni"]
           },
           {
             "namespace": "kube-system",
@@ -537,7 +537,7 @@
               "/var/run/istio-cni",
               "/var/run/netns"
             ],
-            "privilegedContainers": ["install-cni"]
+            "sysAdminContainers": ["install-cni"]
           },
           {
             "namespace": "kube-system",
@@ -872,7 +872,7 @@
               "/var/run/istio-cni",
               "/var/run/netns"
             ],
-            "privilegedContainers": ["install-cni"]
+            "sysAdminContainers": ["install-cni"]
           },
           {
             "namespace": "kube-system",

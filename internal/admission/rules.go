@@ -116,6 +116,8 @@ type ExposedWorkload struct {
 	HostPorts      []int    `json:"hostPorts,omitempty"`
 	// PrivilegedContainers names the containers that may run privileged.
 	PrivilegedContainers []string `json:"privilegedContainers,omitempty"`
+	// SysAdminContainers names the containers that may add the capability SYS_ADMIN.
+	SysAdminContainers []string `json:"sysAdminContainers,omitempty"`
 }
 
 // PodCreator is a user that creates pods with host paths below a prefix.
@@ -282,6 +284,11 @@ func (x Role) validate(p string) error {
 	}
 	for i, v := range x.Exposure.Workloads {
 		if err := strictlySorted(fmt.Sprintf("%s.exposure.workloads[%d].privilegedContainers", p, i), v.PrivilegedContainers, identity); err != nil {
+			return err
+		}
+	}
+	for i, v := range x.Exposure.Workloads {
+		if err := strictlySorted(fmt.Sprintf("%s.exposure.workloads[%d].sysAdminContainers", p, i), v.SysAdminContainers, identity); err != nil {
 			return err
 		}
 	}
