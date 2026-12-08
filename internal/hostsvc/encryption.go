@@ -45,10 +45,12 @@ const (
 
 // Defaults of the waits of the encryption steps.
 const (
-	defaultEncWait   = 5 * time.Minute
+	defaultEncWait   = 3 * time.Minute
 	defaultEncPoll   = 3 * time.Second
 	defaultCanaryMax = 12 * time.Minute
 	defaultCanaryGap = 15 * time.Second
+	nodeShTimeout    = 2 * time.Minute
+	nodeBulkTimeout  = 5 * time.Minute
 )
 
 var (
@@ -319,6 +321,16 @@ func brief(out []byte) string {
 
 // nodeSh runs a script in the node. The scripts here hold no secret, and none of them prints one.
 func (s *Service) nodeSh(ctx context.Context, node, script string) ([]byte, error) {
+	return s.nodeShFor(ctx, node, script, nodeShTimeout)
+}
+
+// nodeShFor is nodeSh with its own time limit, so a hung kubectl or crictl cannot block a hook.
+func (s *Service) nodeShFor(ctx context.Context, node, script string, limit time.Duration) ([]byte, error) {
+	if s.NodeTimeout > 0 {
+		limit = s.NodeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	out, err := s.Docker(ctx, "exec", node, "sh", "-c", script)
 	if err != nil {
 		return out, fmt.Errorf("%w: %s", err, brief(out))
@@ -384,7 +396,7 @@ func etcdctl(node, args string) string {
 // scanScript counts the values under an etcd key or prefix inside the node. The values pass through a pipe in the node and
 // never reach the host service.
 func scanScript(node, getArgs string) string {
-	return "set -u; " + pluginID + etcdctl(node, "get "+getArgs+" -w json") + " | crictl exec -i \"$id\" " + pluginBinary + " scan"
+	return "set -u; set -o pipefail; " + pluginID + etcdctl(node, "get "+getArgs+" -w json") + " | crictl exec -i \"$id\" " + pluginBinary + " scan"
 }
 
 type scanOut struct {
@@ -399,7 +411,7 @@ func lastLine(out []byte) []byte {
 }
 
 func (s *Service) scan(ctx context.Context, node, getArgs string) (scanOut, error) {
-	out, err := s.nodeSh(ctx, node, scanScript(node, getArgs))
+	out, err := s.nodeShFor(ctx, node, scanScript(node, getArgs), nodeBulkTimeout)
 	if err != nil {
 		return scanOut{}, fmt.Errorf("scan etcd of %s: %w", node, err)
 	}
@@ -469,7 +481,7 @@ func (s *Service) encryptionStatus(ctx context.Context, cluster string) (Encrypt
 		return st, nil
 	}
 	st.KeyID, st.Plugin = id, true
-	r, err := s.scan(ctx, node, "/registry/secrets --prefix")
+	r, err := s.scan(ctx, node, "/registry/secrets/ --prefix")
 	if err != nil {
 		return st, err
 	}
@@ -498,10 +510,52 @@ func (s *Service) kekState(ctx context.Context, cluster string) (KMSState, error
 	return state, nil
 }
 
-// requireKEK refuses a create of a cluster that kmsd holds no KEK for.
-func (s *Service) requireKEK(ctx context.Context, cluster string) error {
-	_, err := s.kekState(ctx, cluster)
+// initInputs reads every input of init: the KEK state and the TLS pin of kmsd, and the plugin image. A missing input gives an error
+// that names it and the command that provides it.
+func (s *Service) initInputs(ctx context.Context, cluster string) (KMSState, string, error) {
+	if s.KMS == nil || s.PluginImage == nil {
+		return KMSState{}, "", errors.New("this host service has no connection to kmsd")
+	}
+	state, err := s.kekState(ctx, cluster)
+	if err != nil {
+		return KMSState{}, "", err
+	}
+	if !pinHexRE.MatchString(state.TLSPin) {
+		return KMSState{}, "", errors.New("kmsd reports no TLS pin. Run: mise run kms:create-kek -- --all")
+	}
+	image, err := s.PluginImage()
+	if err != nil {
+		return KMSState{}, "", err
+	}
+	return state, image, nil
+}
+
+// requireInputs refuses a create of a cluster when init could not run, so no cluster is made that stays unencrypted.
+func (s *Service) requireInputs(ctx context.Context, cluster string) error {
+	_, _, err := s.initInputs(ctx, cluster)
 	return err
+}
+
+// encryptionComplete tells that the node has the encryption flag, a plugin that answers, and no plain Secret.
+func (s *Service) encryptionComplete(ctx context.Context, cluster string) bool {
+	node := nodeOf(cluster)
+	cur, err := s.readNodeFile(ctx, node, apiManifestPath)
+	if err != nil || !strings.Contains(string(cur), "--encryption-provider-config="+encryptionConfig) {
+		return false
+	}
+	st, err := s.encryptionStatus(ctx, cluster)
+	return err == nil && st.Plugin && st.Plain == 0
+}
+
+// finishEncryption runs init on a cluster that exists, when its encryption is not complete.
+func (s *Service) finishEncryption(ctx context.Context, cluster string) error {
+	if s.encryptionComplete(ctx, cluster) {
+		return nil
+	}
+	if _, err := s.initEncryption(ctx, cluster); err != nil {
+		return fmt.Errorf("finish encryption at rest in %s: %w. After the fix, run: mise run kms:encrypt -- init --cluster %s", cluster, err, cluster)
+	}
+	return nil
 }
 
 func (s *Service) initEncryption(ctx context.Context, cluster string) (EncryptionStatus, error) {
@@ -509,14 +563,7 @@ func (s *Service) initEncryption(ctx context.Context, cluster string) (Encryptio
 	if s.KMS == nil || s.PluginImage == nil {
 		return EncryptionStatus{}, errors.New("this host service has no connection to kmsd")
 	}
-	state, err := s.kekState(ctx, cluster)
-	if err != nil {
-		return EncryptionStatus{}, err
-	}
-	if !pinHexRE.MatchString(state.TLSPin) {
-		return EncryptionStatus{}, errors.New("kmsd reports no TLS pin")
-	}
-	image, err := s.PluginImage()
+	state, image, err := s.initInputs(ctx, cluster)
 	if err != nil {
 		return EncryptionStatus{}, err
 	}
@@ -527,7 +574,14 @@ func (s *Service) initEncryption(ctx context.Context, cluster string) (Encryptio
 	if err := s.KMS.Bind(ctx, cluster, string(ca)); err != nil {
 		return EncryptionStatus{}, fmt.Errorf("bind %s in kmsd: %w", cluster, err)
 	}
-	pj, _ := json.Marshal(pluginJSON{Cluster: cluster, Kmsd: s.kmsdAddr(), Pins: []string{state.TLSPin}})
+	pins := []string{state.TLSPin}
+	if cur, err := s.readNodeFile(ctx, node, pluginConfigPath); err == nil {
+		var old pluginJSON
+		if json.Unmarshal(cur, &old) == nil && old.Cluster == cluster && len(old.Pins) <= 2 && slices.Contains(old.Pins, state.TLSPin) {
+			pins = old.Pins
+		}
+	}
+	pj, _ := json.Marshal(pluginJSON{Cluster: cluster, Kmsd: s.kmsdAddr(), Pins: pins})
 	if err := s.writeNodeFile(ctx, node, pluginConfigPath, "0644", append(pj, '\n')); err != nil {
 		return EncryptionStatus{}, err
 	}
@@ -577,7 +631,7 @@ func (s *Service) initEncryption(ctx context.Context, cluster string) (Encryptio
 	if err := s.Rewrite(ctx, cluster); err != nil {
 		return EncryptionStatus{}, err
 	}
-	r, err := s.scan(ctx, node, "/registry/secrets --prefix")
+	r, err := s.scan(ctx, node, "/registry/secrets/ --prefix")
 	if err != nil {
 		return EncryptionStatus{}, err
 	}
@@ -590,18 +644,26 @@ func (s *Service) initEncryption(ctx context.Context, cluster string) (Encryptio
 
 // rewriteScript rewrites each Secret with itself (K7). Each Secret passes through a shell variable and a pipe in the node.
 // A refusal prints one line, REFUSED <namespace> <name>: <first line of the error>, and stops the script.
-const rewriteScript = `set -u; K="` + kubectlNode + `"; n=0
+const rewriteScript = `set -u; set -o pipefail; K="` + kubectlNode + `"; n=0
 $K get secrets -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name | {
   while read -r ns name; do
     [ -n "$name" ] || continue
-    json=$($K get secret -n "$ns" "$name" -o json 2>/dev/null) || continue
+    if ! json=$($K get secret -n "$ns" "$name" -o json 2>/dev/null); then
+      err=$($K get secret -n "$ns" "$name" -o name 2>&1 >/dev/null)
+      case "$err" in
+        "Error from server (NotFound)"*) continue ;;
+        *) echo "REFUSED $ns $name: get failed: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3 ;;
+      esac
+    fi
     try=0
     while :; do
       err=$(printf '%s' "$json" | $K replace -f - 2>&1 >/dev/null) && break
       case "$err" in
-        *onflict*|*"has been modified"*) try=$((try+1)); [ "$try" -lt 3 ] || { echo "REFUSED $ns $name: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3; }
+        "Error from server (Conflict)"*)
+          try=$((try+1))
+          [ "$try" -lt 3 ] || { echo "REFUSED $ns $name: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3; }
           json=$($K get secret -n "$ns" "$name" -o json 2>/dev/null) || break ;;
-        *NotFound*|*"not found"*) break ;;
+        "Error from server (NotFound)"*) break ;;
         *) echo "REFUSED $ns $name: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3 ;;
       esac
     done
@@ -614,7 +676,7 @@ $K get secrets -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.me
 // admission policy refuses stops the run, and the error names the Secret and the policy.
 func (s *Service) Rewrite(ctx context.Context, cluster string) error {
 	node := nodeOf(cluster)
-	out, err := s.Docker(ctx, "exec", node, "sh", "-c", rewriteScript)
+	out, err := s.nodeShForRaw(ctx, node, rewriteScript, nodeBulkTimeout)
 	text := string(out)
 	for _, line := range strings.Split(text, "\n") {
 		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "REFUSED ")
@@ -640,6 +702,16 @@ func (s *Service) Rewrite(ctx context.Context, cluster string) error {
 	return nil
 }
 
+// nodeShForRaw runs a script and returns the output with the raw error, so a caller can read a REFUSED line.
+func (s *Service) nodeShForRaw(ctx context.Context, node, script string, limit time.Duration) ([]byte, error) {
+	if s.NodeTimeout > 0 {
+		limit = s.NodeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	return s.Docker(ctx, "exec", node, "sh", "-c", script)
+}
+
 // CountKeyID returns the number of Secrets that etcd holds under the key_id.
 func (s *Service) CountKeyID(ctx context.Context, cluster, keyID string) (int, error) {
 	if !kms.ValidKeyID(keyID) {
@@ -648,15 +720,18 @@ func (s *Service) CountKeyID(ctx context.Context, cluster, keyID string) (int, e
 	if _, err := s.lookup(cluster); err != nil {
 		return 0, err
 	}
-	r, err := s.scan(ctx, nodeOf(cluster), "/registry/secrets --prefix")
+	r, err := s.scan(ctx, nodeOf(cluster), "/registry/secrets/ --prefix")
 	if err != nil {
 		return 0, err
+	}
+	if r.ByKeyID["unknown"] > 0 || r.Other > 0 {
+		return 0, fmt.Errorf("etcd of %s holds %d values that the scan cannot place under a key_id, so no count is safe", cluster, r.ByKeyID["unknown"]+r.Other)
 	}
 	return r.ByKeyID[keyID], nil
 }
 
 // canaryScript writes the canary Secret. Its value is a time stamp, so it holds nothing secret.
-const canaryScript = `set -e; ` + kubectlNode + ` -n ` + canaryNamespace + ` create secret generic ` + canaryName +
+const canaryScript = `set -e; set -o pipefail; ` + kubectlNode + ` -n ` + canaryNamespace + ` create secret generic ` + canaryName +
 	` --from-literal=t="$(date +%s)" --dry-run=client -o yaml | ` + kubectlNode + ` apply -f - >/dev/null`
 
 // Canary writes a canary Secret again and again until etcd holds it under keyID. It owns the wait of K5, because the API server
@@ -720,7 +795,16 @@ func (s *Service) WritePins(ctx context.Context, pins []string) error {
 	var errs []error
 	for _, c := range s.topo.Clusters {
 		node := nodeOf(c.Name)
-		if out, err := s.Docker(ctx, "container", "inspect", "-f", "{{.State.Running}}", node); err != nil || strings.TrimSpace(string(out)) != "true" {
+		out, err := s.Docker(ctx, "container", "inspect", "-f", "{{.State.Running}}", node)
+		if err != nil {
+			if strings.Contains(string(out), "No such") {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("inspect %s: %w: %s", node, err, brief(out)))
+			continue
+		}
+		if strings.TrimSpace(string(out)) != "true" {
+			errs = append(errs, fmt.Errorf("the node %s exists and does not run, so its plugin keeps the old pins. Start it, then run: mise run kms:rotate-tls -- --all", node))
 			continue
 		}
 		cur, err := s.readNodeFile(ctx, node, pluginConfigPath)

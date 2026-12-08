@@ -264,7 +264,9 @@ func listen(path string) (net.Listener, error) {
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, errors.New("read the socket path failed")
 	}
+	old := syscall.Umask(0o177)
 	ln, err := net.Listen("unix", path)
+	syscall.Umask(old)
 	if err != nil {
 		return nil, errors.New("listen on the socket failed")
 	}

@@ -15,6 +15,9 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math/big"
 	"net"
 	"net/http"
@@ -539,8 +542,9 @@ func TestScanCountsWithoutValues(t *testing.T) {
 			{[]byte(keyMarker + "4"), []byte(`{"kind":"Secret","data":"` + marker + `"}`)},
 			{[]byte(keyMarker + "5"), []byte("k8s:enc:aescbc:v1:other:" + marker)},
 			{[]byte(keyMarker + "6"), encryptedObject("", nil)},
+			{[]byte(keyMarker + "7"), encryptedObject("not a key id", nil)},
 		},
-		"count": 6,
+		"count": 7,
 	}
 	raw, _ := json.Marshal(in)
 	var out bytes.Buffer
@@ -555,7 +559,7 @@ func TestScanCountsWithoutValues(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
 		t.Fatal(err)
 	}
-	want := scanResult{ByKeyID: map[string]int{idA: 2, idB: 1, "unknown": 1}, Plain: 1, Other: 1}
+	want := scanResult{ByKeyID: map[string]int{idA: 2, idB: 1, "unknown": 2}, Plain: 1, Other: 1}
 	if !reflect.DeepEqual(res, want) {
 		t.Fatalf("scan: %+v, want %+v", res, want)
 	}
@@ -594,5 +598,137 @@ func TestPluginConfigIsStrict(t *testing.T) {
 	}
 	if _, err := loadConfig(ok); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// leakRig runs the plugin through its socket with a kmsd that holds a marked DEK, and captures the log.
+func TestPluginEncryptHoldsNoDEK(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	dek := []byte("MARKED-DEK-FOR-ENCRYPT-0123456789")
+	b64 := []byte(base64.StdEncoding.EncodeToString(dek))
+	if _, err := r.b.Encrypt(context.Background(), "uid", bytes.Clone(dek)); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(t.TempDir(), "kms.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, r.b, sock) }()
+	var err error
+	for range 100 {
+		if _, err = probe(ctx, sock); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := grpc.NewClient("passthrough:///"+sock, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c := kmsapi.NewKeyManagementServiceClient(conn)
+	if _, err := c.Encrypt(ctx, &kmsapi.EncryptRequest{Plaintext: bytes.Clone(dek), Uid: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	<-done
+	for _, enc := range [][]byte{dek, b64} {
+		if bytes.Contains(r.logs.Bytes(), enc) {
+			t.Fatalf("the log holds the DEK of Encrypt: %s", r.logs)
+		}
+	}
+	if r.logs.Len() == 0 {
+		t.Fatal("no call was logged")
+	}
+}
+
+// A kmsd that answers with an error body that holds a marker must not reach the error that the API server logs.
+func TestPluginErrorsHoldNoKmsdBody(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	marker := "MARKED-KMSD-BODY-0123456789"
+	key, err := kms.GenerateTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := kms.SelfSigned(key, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, _ := kms.Pin(&key.PublicKey)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"` + marker + `"}`))
+	})}
+	go func() { _ = hs.Serve(ln) }()
+	t.Cleanup(func() { _ = hs.Close() })
+	writeConfig(t, r.cfg, "a", ln.Addr().String(), pin)
+	ctx := context.Background()
+	_, e1 := r.b.Status(ctx)
+	_, e2 := r.b.Encrypt(ctx, "u", []byte("a data key"))
+	_, e3 := r.b.Decrypt(ctx, "u", &service.DecryptRequest{KeyID: idA, Ciphertext: []byte("x")})
+	for _, e := range []error{e1, e2, e3} {
+		if e == nil || strings.Contains(e.Error(), marker) {
+			t.Fatalf("error %v", e)
+		}
+	}
+	if bytes.Contains(r.logs.Bytes(), []byte(marker)) {
+		t.Fatalf("the log holds the body: %s", r.logs)
+	}
+}
+
+// packageVars lists the package-level variables of the non-test files of dir that are not in allowed.
+func packageVars(t *testing.T, dir string, allowed map[string]bool) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, dir, func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, pkg := range pkgs {
+		for _, f := range pkg.Files {
+			for _, d := range f.Decls {
+				g, ok := d.(*ast.GenDecl)
+				if !ok || g.Tok != token.VAR {
+					continue
+				}
+				for _, sp := range g.Specs {
+					for _, n := range sp.(*ast.ValueSpec).Names {
+						if !allowed[n.Name] {
+							out = append(out, n.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// The package keeps no state between calls: no package-level variable other than the compiled patterns and one fixed error.
+func TestPluginHasNoPackageState(t *testing.T) {
+	t.Parallel()
+	allowed := map[string]bool{"clusterRE": true, "pinRE": true, "kmsdRE": true, "codeRE": true, "errScanInput": true, "_": true}
+	if got := packageVars(t, ".", allowed); len(got) != 0 {
+		t.Fatalf("package-level variables that a result could outlive a call in: %v", got)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x.go"), []byte("package main\n\nvar lastResult []byte\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := packageVars(t, dir, allowed); len(got) != 1 || got[0] != "lastResult" {
+		t.Fatalf("the check does not see a package variable: %v", got)
 	}
 }

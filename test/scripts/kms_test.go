@@ -91,6 +91,7 @@ const kmsMise = `#!/usr/bin/env bash
 [[ "$1 $2 $3" == "run kms:encrypt --" ]] || { echo "unexpected mise call: $*" >&2; exit 2; }
 sub="$4"
 shift 4
+if [[ "${1:-}" == --cluster ]]; then CELL="$2"; shift 2; fi
 st="$("$STUB_KMSD" ctl status --socket "$POC_BUILD_ROOT/kms/ctl.sock" --clusters "${CELL:-none}" 2>/dev/null || true)"
 echo "$sub CELL=${CELL:-} args=$* active=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].key_id // ""' <<<"$st") held=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].held // ""' <<<"$st")" >>"$STUB_DIR/calls"
 if [[ "$sub" == pins ]]; then
@@ -958,7 +959,7 @@ func TestKmsNodeRestartOneContainer(t *testing.T) {
 	t.Parallel()
 	r := newKmsRig(t)
 	r.nodeStubs()
-	if _, errOut, code := r.run([]string{"CELL=dev-cell-1"}, "node-restart"); code != 0 {
+	if _, errOut, code := r.run(nil, "node-restart", "--cluster", "dev-cell-1"); code != 0 {
 		t.Fatalf("node-restart: code %d: %s", code, errOut)
 	}
 	var docker []string
@@ -970,10 +971,10 @@ func TestKmsNodeRestartOneContainer(t *testing.T) {
 	if len(docker) != 1 || docker[0] != "docker restart dev-cell-1-control-plane" {
 		t.Fatalf("docker calls: %v, want one restart of dev-cell-1-control-plane", docker)
 	}
-	if _, errOut, code := r.run(nil, "node-restart"); code == 0 || !strings.Contains(errOut, "name the cluster") {
+	if _, errOut, code := r.run([]string{"CELL=dev-cell-1"}, "node-restart"); code == 0 || !strings.Contains(errOut, "name the cluster") {
 		t.Fatalf("with no CELL: code %d: %s", code, errOut)
 	}
-	if _, _, code := r.run([]string{"CELL=Bad;name"}, "node-restart"); code == 0 {
+	if _, _, code := r.run(nil, "node-restart", "--cluster", "Bad;name"); code == 0 {
 		t.Fatal("a bad cluster name restarts a container")
 	}
 	if n := strings.Count(strings.Join(r.callLines(), "\n"), "docker restart"); n != 1 {
@@ -985,7 +986,7 @@ func TestKmsNodeRestartRunsReaddressCheck(t *testing.T) {
 	t.Parallel()
 	r := newKmsRig(t)
 	r.nodeStubs()
-	if _, errOut, code := r.run([]string{"CELL=dev-cp"}, "node-restart"); code != 0 {
+	if _, errOut, code := r.run(nil, "node-restart", "--cluster", "dev-cp"); code != 0 {
 		t.Fatalf("node-restart: code %d: %s", code, errOut)
 	}
 	lines := r.callLines()
@@ -1029,14 +1030,14 @@ func TestKmsEncryptModes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.bin, "go"), []byte(encryptGo), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	out, errOut, code := r.run([]string{"CELL=dev-cell-1"}, "encrypt", "count", "--key-id", kmsOldID)
+	out, errOut, code := r.run(nil, "encrypt", "count", "--cluster", "dev-cell-1", "--key-id", kmsOldID)
 	if code != 0 || out != "7\n" {
 		t.Fatalf("count: code %d, stdout %q, stderr %s", code, out, errOut)
 	}
 	if last := r.callLines()[len(r.callLines())-1]; !strings.Contains(last, "encryption count --cluster dev-cell-1") || !strings.Contains(last, "--key-id "+kmsOldID) {
 		t.Fatalf("go call: %q", last)
 	}
-	out, _, code = r.run([]string{"CELL=dev-cell-1"}, "encrypt", "status")
+	out, _, code = r.run(nil, "encrypt", "status", "--cluster", "dev-cell-1")
 	if code != 0 || !strings.Contains(out, `"plugin":true`) || strings.Count(out, "\n") != 1 {
 		t.Fatalf("status: code %d, stdout %q", code, out)
 	}
@@ -1050,22 +1051,23 @@ func TestKmsEncryptModes(t *testing.T) {
 	for name, args := range map[string][]string{
 		"short pin":        {"encrypt", "pins", "abc"},
 		"three pins":       {"encrypt", "pins", pin, pin, pin},
-		"count no key id":  {"encrypt", "count"},
-		"canary bad id":    {"encrypt", "canary", "--key-id", "x"},
+		"count no key id":  {"encrypt", "count", "--cluster", "dev-cell-1"},
+		"canary bad id":    {"encrypt", "canary", "--cluster", "dev-cell-1", "--key-id", "x"},
 		"unknown mode":     {"encrypt", "wipe"},
-		"init with option": {"encrypt", "init", "--force"},
+		"init with option": {"encrypt", "init", "--cluster", "dev-cell-1", "--force"},
+		"init with key id": {"encrypt", "init", "--cluster", "dev-cell-1", "--key-id", kmsOldID},
 	} {
 		if _, _, code := r.run([]string{"CELL=dev-cell-1"}, args...); code == 0 {
 			t.Errorf("%s: the script accepts it", name)
 		}
 	}
-	if _, errOut, code := r.run(nil, "encrypt", "init"); code == 0 || !strings.Contains(errOut, "name the cluster") {
-		t.Fatalf("init with no CELL: code %d: %s", code, errOut)
+	if _, errOut, code := r.run([]string{"CELL=dev-cell-1"}, "encrypt", "init"); code == 0 || !strings.Contains(errOut, "name the cluster") {
+		t.Fatalf("init with only the default CELL: code %d: %s", code, errOut)
 	}
 	if err := os.WriteFile(filepath.Join(r.stub, "fail-encrypt"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, errOut, code := r.run([]string{"CELL=dev-cell-1"}, "encrypt", "rewrite"); code == 0 || !strings.Contains(errOut, "refused rewrite of argocd/x") {
+	if _, errOut, code := r.run(nil, "encrypt", "rewrite", "--cluster", "dev-cell-1"); code == 0 || !strings.Contains(errOut, "refused rewrite of argocd/x") {
 		t.Fatalf("a failed rewrite: code %d: %s", code, errOut)
 	}
 }
