@@ -84,6 +84,8 @@ type Service struct {
 	KMS         KMSControl
 	PluginImage func() (string, error)
 	KmsdAddr    string
+	// Log receives the log lines of the encryption steps. The default is slog.Default().
+	Log *slog.Logger
 	// EncWait and EncPoll bound each wait of the encryption steps. CanaryWait and CanaryGap bound the wait for the canary.
 	EncWait, EncPoll, CanaryWait, CanaryGap, NodeTimeout time.Duration
 
@@ -364,6 +366,11 @@ func (s *Service) bringUp(ctx context.Context, c topology.Cluster, found bool) (
 	slog.Info("creating cluster", "cluster", name)
 	if err := s.rt.Create(KindConfig(c, s.topo.NodeImage)); err != nil {
 		return Facts{}, fmt.Errorf("create cluster %s: %w", name, err)
+	}
+	if s.needsEncryption(name) {
+		if err := s.markEncryptionStarted(ctx, name); err != nil {
+			return Facts{}, err
+		}
 	}
 	if err := s.EnsureRegistry(ctx); err != nil {
 		return Facts{}, err
