@@ -289,43 +289,120 @@ func missing(have []held, rule any) []string {
 	return out
 }
 
+// builtinClusterRoles holds the rules of the ClusterRoles that a rendered binding references and no bundle
+// renders. The rules are those of Kubernetes v1.37.0 (kubectl get clusterrole, read from the kind clusters).
+// A reference to another name fails the tests, so that a new built-in role gets its rules pinned here.
+var builtinClusterRoles = map[string][]any{
+	"system:auth-delegator": {
+		map[string]any{"apiGroups": []any{"authentication.k8s.io"}, "resources": []any{"tokenreviews"}, "verbs": []any{"create"}},
+		map[string]any{"apiGroups": []any{"authorization.k8s.io"}, "resources": []any{"subjectaccessreviews"}, "verbs": []any{"create"}},
+	},
+}
+
+// coreResourceOfKind maps the kinds of the core group that the bundles render to their resource.
+var coreResourceOfKind = map[string]string{"ConfigMap": "configmaps", "Namespace": "namespaces", "Secret": "secrets",
+	"ServiceAccount": "serviceaccounts", "Service": "services"}
+
+type bundleRule struct {
+	from string
+	rule any
+}
+
+// bundleRules returns every rule of every Role and ClusterRole of the bundles of a cluster, apart from the
+// controller role, and the rules of the built-in ClusterRoles that a binding of the bundles references.
+func bundleRules(t *testing.T, cr *clusterRender) []bundleRule {
+	t.Helper()
+	var out []bundleRule
+	rendered := map[string]bool{}
+	referenced := map[string]bool{}
+	for _, c := range cr.components {
+		if c.kind != "bundle" {
+			continue
+		}
+		for _, o := range c.objs {
+			name := fmt.Sprint(lookupOr(o, "metadata", "name"))
+			switch o["kind"] {
+			case "ClusterRole", "Role":
+				if o["kind"] == "ClusterRole" {
+					rendered[name] = true
+				}
+				if o["kind"] == "ClusterRole" && name == "argocd-application-controller" {
+					continue
+				}
+				for _, rule := range anyList(o["rules"]) {
+					out = append(out, bundleRule{fmt.Sprintf("%s %s of %s", o["kind"], name, c.name), rule})
+				}
+			case "ClusterRoleBinding", "RoleBinding":
+				if lookupOr(o, "roleRef", "kind") == "ClusterRole" {
+					referenced[fmt.Sprint(lookupOr(o, "roleRef", "name"))] = true
+				}
+			}
+		}
+	}
+	for name := range referenced {
+		if rendered[name] {
+			continue
+		}
+		rules, ok := builtinClusterRoles[name]
+		if !ok {
+			t.Errorf("%s: a binding references the ClusterRole %s, which no bundle renders and builtinClusterRoles does not hold", cr.name, name)
+			continue
+		}
+		for _, rule := range rules {
+			out = append(out, bundleRule{"built-in ClusterRole " + name, rule})
+		}
+	}
+	return out
+}
+
 // TestControllerRoleCoversPlatformRoles checks that every rule of every ClusterRole and Role in the bundles
-// of a cell or cp cluster is a subset of the controller role. The API server refuses to create a role that
-// grants more than its writer holds, and the role of the controller has no escalate verb.
+// of every cluster, and of every built-in ClusterRole that a binding references, is a subset of the controller
+// role. The API server refuses to create a role that grants more than its writer holds, and the role of the
+// controller has no escalate verb.
 func TestControllerRoleCoversPlatformRoles(t *testing.T) {
 	t.Parallel()
 	for _, cr := range renderAll(t) {
-		if roleOf[cr.name] == "open" {
-			continue
-		}
 		t.Run(cr.name, func(t *testing.T) {
 			have := heldRules(controllerRoleOf(t, cr))
-			checked := 0
-			for _, c := range cr.components {
-				if c.kind != "bundle" {
-					continue
+			rules := bundleRules(t, cr)
+			for i, br := range rules {
+				if m := missing(have, br.rule); len(m) > 0 {
+					t.Errorf("%s rule %d: the controller role does not hold %v", br.from, i, m)
 				}
-				for _, o := range c.objs {
-					if o["kind"] != "ClusterRole" && o["kind"] != "Role" || o["kind"] == "ClusterRole" && lookupOr(o, "metadata", "name") == "argocd-application-controller" {
-						continue
-					}
-					for i, rule := range anyList(o["rules"]) {
-						checked++
-						if m := missing(have, rule); len(m) > 0 {
-							t.Errorf("%s %s of %s rule %d: the controller role does not hold %v", o["kind"], lookupOr(o, "metadata", "name"), c.name, i, m)
+			}
+			if len(rules) < 50 {
+				t.Errorf("checked %d rules, want at least 50", len(rules))
+			}
+		})
+	}
+}
+
+// TestControllerRoleReachesNoLeftOutSubresource checks that no rule of the controller role of any cluster,
+// the rules with the group * and the resource * included, grants a verb on a subresource that lets the
+// controller reach into a pod, a node or a token.
+func TestControllerRoleReachesNoLeftOutSubresource(t *testing.T) {
+	t.Parallel()
+	left := []string{"nodes/proxy", "pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "services/proxy", "serviceaccounts/token"}
+	verbs := []string{"get", "list", "watch", "create", "update", "patch", "delete", "deletecollection", "*"}
+	for _, cr := range renderAll(t) {
+		t.Run(cr.name, func(t *testing.T) {
+			have := heldRules(controllerRoleOf(t, cr))
+			for _, res := range left {
+				for _, v := range verbs {
+					for i, h := range have {
+						if h.covers("", res, "", v) {
+							t.Errorf("rule %d of the controller role grants %s on %s", i, v, res)
 						}
 					}
 				}
-			}
-			if checked < 50 {
-				t.Errorf("checked %d rules, want at least 50", checked)
 			}
 		})
 	}
 }
 
 // TestControllerRoleHoldsNoUnusedWriteGroup checks that each group of the write rule is the group of a
-// rendered object or of a rule that grants a write verb, and that every rendered object has a group the role writes.
+// rendered object or of a rule that grants a write verb, and that every rendered object has a group the role
+// writes. For the core group it checks the listed resources the same way, in both directions.
 func TestControllerRoleHoldsNoUnusedWriteGroup(t *testing.T) {
 	t.Parallel()
 	writes := []string{"create", "update", "patch", "delete", "deletecollection", "*"}
@@ -336,26 +413,54 @@ func TestControllerRoleHoldsNoUnusedWriteGroup(t *testing.T) {
 		t.Run(cr.name, func(t *testing.T) {
 			role := controllerRoleOf(t, cr)
 			used := map[string]bool{}
+			usedCore := map[string]bool{}
 			for _, c := range cr.components {
 				if c.kind != "bundle" {
 					continue
 				}
 				for _, o := range c.objs {
-					used[groupOf(o)] = true
-					if o["kind"] != "ClusterRole" && o["kind"] != "Role" || lookupOr(o, "metadata", "name") == "argocd-application-controller" {
-						continue
+					g := groupOf(o)
+					used[g] = true
+					if g == "" {
+						res, ok := coreResourceOfKind[fmt.Sprint(o["kind"])]
+						if !ok {
+							t.Errorf("the bundles render the core kind %v, which coreResourceOfKind does not know", o["kind"])
+						}
+						usedCore[res] = true
 					}
-					for _, rule := range anyList(o["rules"]) {
-						if slices.ContainsFunc(stringList(lookupOr(rule, "verbs")), func(v string) bool { return slices.Contains(writes, v) }) {
-							for _, g := range stringList(lookupOr(rule, "apiGroups")) {
-								used[g] = true
-							}
+				}
+			}
+			for _, br := range bundleRules(t, cr) {
+				if !slices.ContainsFunc(stringList(lookupOr(br.rule, "verbs")), func(v string) bool { return slices.Contains(writes, v) }) {
+					continue
+				}
+				for _, g := range stringList(lookupOr(br.rule, "apiGroups")) {
+					used[g] = true
+					if g == "" {
+						for _, r := range stringList(lookupOr(br.rule, "resources")) {
+							usedCore[r] = true
 						}
 					}
 				}
 			}
 			for _, h := range heldRules(role) {
-				if len(h.groups) == 1 && h.groups[0] == "*" || !slices.Contains(h.verbs, "create") || len(h.resources) != 1 || h.resources[0] != "*" {
+				if !slices.Contains(h.verbs, "create") || len(h.resources) == 1 && h.groups[0] == "admissionregistration.k8s.io" {
+					continue
+				}
+				if len(h.groups) == 1 && h.groups[0] == "" {
+					for _, r := range h.resources {
+						if !usedCore[r] {
+							t.Errorf("the controller role writes the core resource %q, which no object or rule of the bundles uses", r)
+						}
+					}
+					for r := range usedCore {
+						if !slices.Contains(h.resources, r) {
+							t.Errorf("the bundles use the core resource %q, which the controller role does not write", r)
+						}
+					}
+					continue
+				}
+				if len(h.resources) != 1 || h.resources[0] != "*" {
 					continue
 				}
 				for _, g := range h.groups {
@@ -364,7 +469,7 @@ func TestControllerRoleHoldsNoUnusedWriteGroup(t *testing.T) {
 					}
 				}
 				for g := range used {
-					if !slices.Contains(h.groups, g) && g != "admissionregistration.k8s.io" {
+					if g != "" && !slices.Contains(h.groups, g) && g != "admissionregistration.k8s.io" {
 						t.Errorf("the bundles use group %q, which the controller role does not write", g)
 					}
 				}

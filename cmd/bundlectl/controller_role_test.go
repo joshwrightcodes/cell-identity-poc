@@ -127,21 +127,57 @@ func TestControllerRoleGuardWritesByName(t *testing.T) {
 	}
 }
 
-func TestControllerRoleOpenKeepsEveryGroup(t *testing.T) {
+func TestControllerRoleOpenWritesAdmissionAndNoStarGroup(t *testing.T) {
 	r := printRole(t, "open")
-	var wide bool
+	var admission bool
 	for _, rule := range r.Rules {
-		if slices.Equal(rule.APIGroups, []string{"*"}) && slices.Contains(rule.Verbs, "create") && slices.Contains(rule.Verbs, "deletecollection") {
-			wide = true
+		if slices.Contains(rule.APIGroups, "*") && len(rule.NonResourceURLs) == 0 {
+			t.Errorf("a rule names every group: %+v", rule)
+		}
+		if slices.Equal(rule.APIGroups, []string{"admissionregistration.k8s.io"}) || slices.Contains(rule.APIGroups, "admissionregistration.k8s.io") &&
+			slices.Contains(rule.Resources, "*") && slices.Contains(rule.Verbs, "deletecollection") {
+			admission = true
 		}
 	}
-	if !wide {
-		t.Error("role open has no rule with every group and the write verbs")
+	if !admission {
+		t.Error("role open has no full write rule on the admission group")
 	}
 	if code, _ := runCLI(t, "", "controller-role", "--role", "nope"); code == 0 {
 		t.Error("an unknown role prints a role")
 	}
 	if code, _ := runCLI(t, "", "controller-role"); code == 0 {
 		t.Error("no role prints a role")
+	}
+}
+
+func TestControllerRoleHoldsIngressStatusStarForEveryRole(t *testing.T) {
+	for _, role := range []string{"cell", "cp", "open"} {
+		found := false
+		for _, rule := range printRole(t, role).Rules {
+			found = found || slices.Equal(rule.APIGroups, []string{"networking.k8s.io"}) && slices.Equal(rule.Resources, []string{"ingresses/status"}) &&
+				slices.Equal(rule.Verbs, []string{"*"})
+		}
+		if !found {
+			t.Errorf("role %s: no rule with the verb * on ingresses/status", role)
+		}
+	}
+}
+
+func TestControllerRoleCoreResourcesAreListed(t *testing.T) {
+	left := []string{"nodes/proxy", "pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "services/proxy", "serviceaccounts/token"}
+	for _, role := range []string{"cell", "cp", "open"} {
+		for _, rule := range printRole(t, role).Rules {
+			if !slices.Contains(rule.APIGroups, "") {
+				continue
+			}
+			if slices.Contains(rule.Resources, "*") {
+				t.Errorf("role %s: a core rule has resources *: %+v", role, rule)
+			}
+			for _, l := range left {
+				if slices.Contains(rule.Resources, l) {
+					t.Errorf("role %s: a core rule names %s", role, l)
+				}
+			}
+		}
 	}
 }
