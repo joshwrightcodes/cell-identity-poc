@@ -4,18 +4,18 @@ import "testing"
 
 // Exact text of every term of harness-writers for role cell.
 
-const writersMatchCondition = `request.namespace in ['cell-identity-system', 'cell-ops-system', 'mesh-view-system'] || (request.namespace + '/' + request.kind.kind + '/' + request.name) in ['argocd/ConfigMap/mgmt-root', 'argocd/ConfigMap/spire-agent-argocd-agent', 'argocd/ConfigMap/spire-trust-bundle-argocd-agent', 'argocd/Secret/argocd-redis', 'cell-identity-system/ConfigMap/spire-trust-bundle', 'kube-system/ConfigMap/poc-provisioned', 'mesh-view-system/ConfigMap/spire-trust-bundle-mesh-view', 'observability-system/ConfigMap/mgmt-root', 'observability-system/ConfigMap/spire-agent-otel-uplink', 'observability-system/ConfigMap/spire-trust-bundle-otel-uplink']`
+const writersMatchCondition = `request.namespace in ['cell-identity-system', 'cell-ops-system', 'mesh-view-system'] || ((request.operation == 'DELETE' ? oldObject.metadata.namespace : object.metadata.namespace) + '/' + request.kind.kind + '/' + (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)) in ['argocd/ConfigMap/mgmt-root', 'argocd/ConfigMap/spire-agent-argocd-agent', 'argocd/ConfigMap/spire-trust-bundle-argocd-agent', 'argocd/Secret/argocd-redis', 'cell-identity-system/ConfigMap/spire-trust-bundle', 'kube-system/ConfigMap/poc-provisioned', 'mesh-view-system/ConfigMap/spire-trust-bundle-mesh-view', 'observability-system/ConfigMap/mgmt-root', 'observability-system/ConfigMap/spire-agent-otel-uplink', 'observability-system/ConfigMap/spire-trust-bundle-otel-uplink']`
 
 var writersVariables = []struct{ name, expr string }{
 	{"harness", `request.userInfo.username == 'kubernetes-admin' && 'kubeadm:cluster-admins' in request.userInfo.groups`},
 	{"deleter", `request.operation == 'DELETE' && request.userInfo.username in ['system:serviceaccount:kube-system:generic-garbage-collector', 'system:serviceaccount:kube-system:namespace-controller']`},
 	{"objectUsers", `{'argocd/ConfigMap/spire-trust-bundle-argocd-agent': ['system:serviceaccount:cell-identity-system:celld'], 'argocd/Secret/argocd-redis': ['system:serviceaccount:argocd:argocd-redis'], 'cell-identity-system/ConfigMap/spire-trust-bundle': ['system:serviceaccount:cell-identity-system:celld'], 'mesh-view-system/ConfigMap/spire-trust-bundle-mesh-view': ['system:serviceaccount:cell-identity-system:celld'], 'observability-system/ConfigMap/spire-trust-bundle-otel-uplink': ['system:serviceaccount:cell-identity-system:celld']}`},
-	{"objectKey", `request.namespace + '/' + request.kind.kind + '/' + request.name`},
+	{"objectKey", `(request.operation == 'DELETE' ? oldObject.metadata.namespace : object.metadata.namespace) + '/' + request.kind.kind + '/' + (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)`},
 	{"objectWriter", `variables.objectKey in variables.objectUsers && request.userInfo.username in variables.objectUsers[variables.objectKey]`},
 	{"namespaceUsers", `{'cell-ops-system': ['system:serviceaccount:cell-identity-system:celld']}`},
 	{"namespaceWriter", `request.namespace in variables.namespaceUsers && request.userInfo.username in variables.namespaceUsers[request.namespace]`},
 	{"systemUsers", `{'ConfigMap/istio-ca-crl': ['system:serviceaccount:istio-system:istiod'], 'ConfigMap/istio-ca-root-cert': ['system:serviceaccount:istio-system:istiod'], 'ConfigMap/kube-root-ca.crt': ['system:serviceaccount:kube-system:root-ca-cert-publisher']}`},
-	{"systemKey", `request.kind.kind + '/' + request.name`},
+	{"systemKey", `request.kind.kind + '/' + (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)`},
 	{"systemWriter", `variables.systemKey in variables.systemUsers && request.userInfo.username in variables.systemUsers[variables.systemKey]`},
 }
 

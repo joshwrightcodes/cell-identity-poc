@@ -19,6 +19,8 @@ const (
 	harnessName  = "kubernetes-admin"
 )
 
+var requestName = regexp.MustCompile(`request\.name\b`)
+
 var (
 	quoted   = regexp.MustCompile(`'((?:[^'\\]|\\.)*)'`)
 	mapEntry = regexp.MustCompile(`'((?:[^'\\]|\\.)*)': \[([^\]]*)\]`)
@@ -55,6 +57,12 @@ func writersOf(t *testing.T, role string) renderedWriters {
 	if len(p.Spec.MatchConditions) != 1 {
 		t.Fatalf("match conditions = %d", len(p.Spec.MatchConditions))
 	}
+	if got := p.Spec.Validations[0].Expression; len(p.Spec.Validations) != 1 || got != writersValidationExpr {
+		t.Fatalf("role %s: validation = %q, the test model needs %q", role, got, writersValidationExpr)
+	}
+	if got := p.variable(t, "deleter"); !strings.HasPrefix(got, "request.operation == 'DELETE' && request.userInfo.username in [") {
+		t.Fatalf("role %s: deleter = %q", role, got)
+	}
 	lists := strings.SplitN(p.Spec.MatchConditions[0].Expression, "] || ", 2)
 	return renderedWriters{
 		namespaces: quotedAll(lists[0]),
@@ -80,6 +88,10 @@ func (w renderedWriters) admits(op, user, ns, kind, name string) bool {
 		slices.Contains(w.nsUsers[ns], user) ||
 		slices.Contains(w.system[kind+"/"+name], user)
 }
+
+const writersValidationExpr = "variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter"
+
+const deleteNameExpr = "(request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)"
 
 type writeCase struct {
 	role, ns, kind, name string
@@ -143,9 +155,14 @@ func TestWritersHarnessOnlyPinsRefuseEveryAccount(t *testing.T) {
 		{"cell", "cell-identity-system", "ConfigMap", "approvers-pin", nil},
 		{"cell", "cell-identity-system", "ConfigMap", "keysets-pin", nil},
 		{"cell", "cell-identity-system", "ConfigMap", "mgmt-op-key", nil},
-		{"cell", "cell-identity-system", "ConfigMap", "hostsvc-pin", nil},
 		{"open", "mgmt-system", "ConfigMap", "mgmt-intent", nil},
 		{"open", "mgmt-system", "ConfigMap", "hostsvc-pin", nil},
+		{"cp", "cell-controller-system", "ConfigMap", "hostsvc-pin", nil},
+		{"cp", "cell-controller-system", "ConfigMap", "mgmt-spec-key", nil},
+		{"open", "observability-system", "ConfigMap", "peer-root", nil},
+		{"open", "observability-system", "ConfigMap", "registry-signer", nil},
+		{"open", "observability-system", "ConfigMap", "spire-agent-telemetry-gateway", nil},
+		{"open", "observability-system", "ConfigMap", "spire-trust-bundle-telemetry-gateway", nil},
 		{"open", "mgmt-system", "ConfigMap", "operator-pub", nil},
 		{"cp", "envd-system", "ConfigMap", "local-revocations", nil},
 		{"cp", "envd-system", "ConfigMap", "recovery-pin", nil},
@@ -320,6 +337,9 @@ func TestWritersClusterControllers(t *testing.T) {
 				}
 			}
 		}
+		if got, want := pol.variable(t, "deleter"), "request.operation == 'DELETE' && request.userInfo.username in ['"+gc+"', '"+nsCtl+"']"; got != want {
+			t.Errorf("%s: deleter = %s, want %s", role, got, want)
+		}
 		if len(w.deleters) != 2 || !slices.Contains(w.deleters, gc) || !slices.Contains(w.deleters, nsCtl) {
 			t.Errorf("%s: deleters = %v", role, w.deleters)
 		}
@@ -401,6 +421,38 @@ func TestWritersEveryRoleRenders(t *testing.T) {
 		b, ok := docs["ValidatingAdmissionPolicyBinding/harness-writers"]
 		if !ok || b.Metadata.Labels[harnessLabelKey] != harnessLabelValue {
 			t.Errorf("role %s: binding %v", role, ok)
+		}
+	}
+}
+
+// A DELETE COLLECTION request has an empty request.name and a null object. The name of each item comes from oldObject.
+func TestWritersDeleteNamesFromOldObject(t *testing.T) {
+	argocdCtl := "system:serviceaccount:argocd:argocd-application-controller"
+	for _, role := range []string{RoleCell, RoleCP, RoleOpen} {
+		p := renderTest(t, role, false)["ValidatingAdmissionPolicy/harness-writers"]
+		for _, e := range []string{p.Spec.MatchConditions[0].Expression, p.variable(t, "objectKey"), p.variable(t, "systemKey")} {
+			if !strings.Contains(e, deleteNameExpr) || requestName.MatchString(e) {
+				t.Errorf("role %s: %s does not read the name through oldObject on DELETE", role, e)
+			}
+		}
+		if !strings.Contains(p.variable(t, "objectKey"), "(request.operation == 'DELETE' ? oldObject.metadata.namespace : object.metadata.namespace)") {
+			t.Errorf("role %s: objectKey reads no namespace from oldObject", role)
+		}
+	}
+	for _, c := range []struct{ role, ns, kind, name string }{
+		{"cell", "argocd", "ConfigMap", "mgmt-root"},
+		{"cell", "kube-system", "ConfigMap", "poc-provisioned"},
+		{"cp", "spire-system", "ConfigMap", "attest-hints"},
+		{"cp", "spire-system", "Secret", "spire-upstream"},
+		{"open", "observability-system", "Secret", "grafana-admin"},
+		{"open", "observability-system", "ConfigMap", "registry-signer"},
+	} {
+		w := writersOf(t, c.role)
+		if !w.guarded(c.ns, c.kind, c.name) {
+			t.Errorf("%s/%s/%s is not guarded for the name of oldObject", c.ns, c.kind, c.name)
+		}
+		if w.admits("DELETE", argocdCtl, c.ns, c.kind, c.name) || w.admits("DELETE", stranger, c.ns, c.kind, c.name) {
+			t.Errorf("%s/%s/%s: a DELETE by a user outside the entry is admitted", c.ns, c.kind, c.name)
 		}
 	}
 }
