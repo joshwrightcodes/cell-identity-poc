@@ -407,9 +407,7 @@ func TestControllerRoleHoldsNoUnusedWriteGroup(t *testing.T) {
 	t.Parallel()
 	writes := []string{"create", "update", "patch", "delete", "deletecollection", "*"}
 	for _, cr := range renderAll(t) {
-		if roleOf[cr.name] == "open" {
-			continue
-		}
+		open := roleOf[cr.name] == "open"
 		t.Run(cr.name, func(t *testing.T) {
 			role := controllerRoleOf(t, cr)
 			used := map[string]bool{}
@@ -444,12 +442,12 @@ func TestControllerRoleHoldsNoUnusedWriteGroup(t *testing.T) {
 				}
 			}
 			for _, h := range heldRules(role) {
-				if !slices.Contains(h.verbs, "create") || len(h.resources) == 1 && h.groups[0] == "admissionregistration.k8s.io" {
+				if !slices.Contains(h.verbs, "create") || len(h.groups) == 1 && h.groups[0] == "admissionregistration.k8s.io" {
 					continue
 				}
 				if len(h.groups) == 1 && h.groups[0] == "" {
 					for _, r := range h.resources {
-						if !usedCore[r] {
+						if !open && !usedCore[r] {
 							t.Errorf("the controller role writes the core resource %q, which no object or rule of the bundles uses", r)
 						}
 					}
@@ -464,7 +462,7 @@ func TestControllerRoleHoldsNoUnusedWriteGroup(t *testing.T) {
 					continue
 				}
 				for _, g := range h.groups {
-					if !used[g] {
+					if !open && !used[g] {
 						t.Errorf("the controller role writes group %q, which no object or rule of the bundles uses", g)
 					}
 				}
@@ -474,6 +472,80 @@ func TestControllerRoleHoldsNoUnusedWriteGroup(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+// readGroupsOf returns the groups that the controller role reads with the resource *, and whether the core
+// group is read through a resource list.
+func readGroupsOf(role object) (groups []string, core bool) {
+	for _, h := range heldRules(role) {
+		if !slices.Contains(h.verbs, "get") || len(h.urls) > 0 {
+			continue
+		}
+		if slices.Contains(h.groups, "") && len(h.resources) > 0 {
+			core = true
+		}
+		if slices.Contains(h.resources, "*") {
+			groups = append(groups, h.groups...)
+		}
+	}
+	return groups, core
+}
+
+// TestControllerRoleReadsEveryRenderedGroup checks that every spec.group of every CRD and every API group of
+// every object, in the bundle, harness and link renders of each cluster, is read by the controller role. A
+// group that the role does not read can stop the cluster cache of Argo CD.
+func TestControllerRoleReadsEveryRenderedGroup(t *testing.T) {
+	t.Parallel()
+	for _, cr := range renderAll(t) {
+		t.Run(cr.name, func(t *testing.T) {
+			groups, core := readGroupsOf(controllerRoleOf(t, cr))
+			if !core || len(groups) < 20 {
+				t.Fatalf("the role reads %d groups, core %v", len(groups), core)
+			}
+			seen := 0
+			for _, c := range cr.components {
+				for _, o := range c.objs {
+					seen++
+					want := []string{groupOf(o)}
+					if o["kind"] == "CustomResourceDefinition" {
+						want = append(want, fmt.Sprint(lookupOr(o, "spec", "group")))
+					}
+					for _, g := range want {
+						if g != "" && !slices.Contains(groups, g) {
+							t.Errorf("%s of %s: %v %v has the group %q, which the controller role does not read", c.name, cr.name, o["kind"], lookupOr(o, "metadata", "name"), g)
+						}
+					}
+				}
+			}
+			if seen < 200 {
+				t.Errorf("checked %d objects, want at least 200", seen)
+			}
+		})
+	}
+}
+
+// TestArgocdCMRespectsRBAC pins resource.respectRBAC: normal in argocd-cm of every cluster, so that a group
+// that the controller cannot list is skipped and does not stop the cluster cache.
+func TestArgocdCMRespectsRBAC(t *testing.T) {
+	t.Parallel()
+	for _, cr := range renderAll(t) {
+		t.Run(cr.name, func(t *testing.T) {
+			for _, c := range cr.components {
+				if c.name != "argocd" {
+					continue
+				}
+				for _, o := range c.objs {
+					if o["kind"] == "ConfigMap" && lookupOr(o, "metadata", "name") == "argocd-cm" {
+						if got := lookupOr(o, "data", "resource.respectRBAC"); got != "normal" {
+							t.Errorf("argocd-cm resource.respectRBAC = %v, want normal", got)
+						}
+						return
+					}
+				}
+			}
+			t.Error("the argocd component renders no argocd-cm")
 		})
 	}
 }
