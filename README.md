@@ -1482,6 +1482,7 @@ The gate makes these checks:
 2. `TestM11KeysetRules` serves five bad sets: a lower version, a set that only `mgmtd` signs, two quorum signatures, one key twice and a skipped counter. Each cell refuses each one with its detail. A valid change reaches each cell and envd.
 3. `TestM11OldBackupRefused` restores an old backup of `mgmtd`. It stays behind, envd refuses its spec, and a forced epoch and a statement with two signatures fail. A quorum bump lets it sign.
 4. `TestM11QueueRestore` restores the gateway store while `dev-cp` has no link to `management`. The queue epoch rises, no hello passes before `queue_restored`, and a local revocation applies a second time. An operation that applies once after the restore is no proof of a replay check. The copy holds that operation as done.
+5. Two recovery signatures fail where three are needed. `TestM11KeysetRules/two_quorum` serves a set with two, and each cell refuses it with `signers`. `TestM11OldBackupRefused/two_quorum` serves an epoch statement with two, and envd refuses it with `epoch_unproven quorum`.
 
 `TestM11PlannedKeyRotation` rotates the key of `mgmtd` with two approvers and no cell pass.
 `TestM11QuorumKeyRemoval` removes the key with the quorum while a cell is in an island.
