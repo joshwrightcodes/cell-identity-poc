@@ -68,8 +68,8 @@ func asUser(user string, groups ...string) []string {
 	return flags
 }
 
-// tempRoleObjects returns the Role and the RoleBinding of tempRole.
-func tempRoleObjects(ns, account, name string, rules []map[string]any) (role, binding map[string]any) {
+// tempRoleObjects returns the Role in ns and the RoleBinding to the account of subjectNs, as tempRole makes them.
+func tempRoleObjects(ns, subjectNs, account, name string, rules []map[string]any) (role, binding map[string]any) {
 	role = map[string]any{
 		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
 		"metadata": map[string]any{"name": name, "namespace": ns},
@@ -79,9 +79,64 @@ func tempRoleObjects(ns, account, name string, rules []map[string]any) (role, bi
 		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
 		"metadata": map[string]any{"name": name, "namespace": ns},
 		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
-		"subjects": []any{map[string]any{"kind": "ServiceAccount", "name": account, "namespace": ns}},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "name": account, "namespace": subjectNs}},
 	}
 	return role, binding
+}
+
+// clusterRoleObjects returns the ClusterRole and the ClusterRoleBinding of tempClusterRole.
+func clusterRoleObjects(subjectNs, account, name string, rules []map[string]any) (role, binding map[string]any) {
+	role = map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+		"metadata": map[string]any{"name": name},
+		"rules":    rules,
+	}
+	binding = map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+		"metadata": map[string]any{"name": name},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": name},
+		"subjects": []any{map[string]any{"kind": "ServiceAccount", "name": account, "namespace": subjectNs}},
+	}
+	return role, binding
+}
+
+// m12Request is one HTTP request that a probe pod sends to the API server.
+type m12Request struct {
+	method, path, contentType, body string
+	headers                         []string
+}
+
+func curlQuote(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// m12CurlConfig returns the curl config of a request. The config goes to curl on standard input, so no token reaches an argument list.
+func m12CurlConfig(r m12Request) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "url = %s\nrequest = %s\n", curlQuote("https://kubernetes.default.svc"+r.path), curlQuote(r.method))
+	if r.contentType != "" {
+		fmt.Fprintf(&b, "header = %s\n", curlQuote("Content-Type: "+r.contentType))
+	}
+	for _, h := range r.headers {
+		fmt.Fprintf(&b, "header = %s\n", curlQuote(h))
+	}
+	if r.body != "" {
+		fmt.Fprintf(&b, "data-binary = %s\n", curlQuote(r.body))
+	}
+	return b.String()
+}
+
+// m12ParseReply turns the output of curl with -w '\n%{http_code}' into an error: nil for a 2xx status, else the status and the body.
+func m12ParseReply(out string) error {
+	i := strings.LastIndex(out, "\n")
+	if i < 0 {
+		return fmt.Errorf("no status line in the reply %q", out)
+	}
+	code, body := strings.TrimSpace(out[i+1:]), out[:i]
+	if strings.HasPrefix(code, "2") {
+		return nil
+	}
+	return fmt.Errorf("status %s: %s", code, body)
 }
 
 // The line formats of the breadcrumbs build/gate/m12-*, which gate-m12-repair.sh reads.
@@ -367,13 +422,51 @@ func TestDryRunArgs(t *testing.T) {
 	if got := asUser("u", "g1", "g2"); !reflect.DeepEqual(got, []string{"--as", "u", "--as-group", "g1", "--as-group", "g2"}) {
 		t.Errorf("asUser with groups gave %v", got)
 	}
-	role, binding := tempRoleObjects("ns", "sa", "m12-temp-sa", []map[string]any{{"verbs": []string{"get"}}})
+	role, binding := tempRoleObjects("ns", "subject-ns", "sa", "m12-temp-sa", []map[string]any{{"verbs": []string{"get"}}})
 	if role["kind"] != "Role" || binding["kind"] != "RoleBinding" {
 		t.Errorf("tempRoleObjects gave %v and %v", role, binding)
 	}
 	subject := binding["subjects"].([]any)[0].(map[string]any)
-	if subject["name"] != "sa" || subject["namespace"] != "ns" {
+	if subject["name"] != "sa" || subject["namespace"] != "subject-ns" {
 		t.Errorf("the binding subject is %v", subject)
+	}
+	if role["metadata"].(map[string]any)["namespace"] != "ns" || binding["metadata"].(map[string]any)["namespace"] != "ns" {
+		t.Errorf("the Role and its binding are not in ns: %v and %v", role, binding)
+	}
+	crole, cbinding := clusterRoleObjects("subject-ns", "sa", "m12-temp-sa", []map[string]any{{"verbs": []string{"get"}}})
+	if crole["kind"] != "ClusterRole" || cbinding["kind"] != "ClusterRoleBinding" || cbinding["roleRef"].(map[string]any)["kind"] != "ClusterRole" {
+		t.Errorf("clusterRoleObjects gave %v and %v", crole, cbinding)
+	}
+	if subject := cbinding["subjects"].([]any)[0].(map[string]any); subject["namespace"] != "subject-ns" {
+		t.Errorf("the cluster binding subject is %v", subject)
+	}
+}
+
+func TestM12CurlConfig(t *testing.T) {
+	got := m12CurlConfig(m12Request{method: "POST", path: "/api/v1/x", contentType: "application/json", body: `{"a":"b\c"}`, headers: []string{"Authorization: Bearer t"}})
+	want := `url = "https://kubernetes.default.svc/api/v1/x"` + "\n" +
+		`request = "POST"` + "\n" +
+		`header = "Content-Type: application/json"` + "\n" +
+		`header = "Authorization: Bearer t"` + "\n" +
+		`data-binary = "{\"a\":\"b\\c\"}"` + "\n"
+	if got != want {
+		t.Errorf("config\n%q\nwant\n%q", got, want)
+	}
+	if strings.Contains(m12CurlConfig(m12Request{method: "GET", path: "/p"}), "data-binary") {
+		t.Error("a request with no body has a data-binary line")
+	}
+}
+
+func TestM12ParseReply(t *testing.T) {
+	if err := m12ParseReply("{}\n201"); err != nil {
+		t.Errorf("a 201 reply gave %v", err)
+	}
+	err := m12ParseReply(`{"message":"denied"}` + "\n403\n")
+	if err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "denied") {
+		t.Errorf("a 403 reply gave %v", err)
+	}
+	if m12ParseReply("") == nil {
+		t.Error("an empty reply gave no error")
 	}
 }
 
