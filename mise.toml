@@ -206,11 +206,11 @@ description = "Rotate the TLS key of kmsd (--all, required): a pending key, both
 run = "scripts/kms.sh rotate-tls"
 
 [tasks."kms:encrypt"]
-description = "Encryption at rest of the Secrets of the cluster CELL, inside its node, with the mode after --: init (bind the cluster in kmsd, start the KMS plugin, turn the API server on, rewrite every Secret, expect no plain value) or status (the plugin, the active key_id and the count of Secrets under each key_id). The modes canary --key-id <id>, rewrite, count --key-id <id> and pins <pin>... (no CELL) belong to kms:rotate-kek and kms:rotate-tls"
+description = "Encryption at rest of the Secrets of one cluster (--cluster <name>, required), inside its node, with the mode after --: init (bind the cluster in kmsd, start the KMS plugin, turn the API server on, rewrite every Secret, expect no plain value) or status (the plugin, the active key_id and the count of Secrets under each key_id). The modes canary, rewrite, count (each with --cluster <name>, and --key-id <id> for canary and count) and pins <pin>... (no cluster) belong to kms:rotate-kek and kms:rotate-tls"
 run = "scripts/kms.sh encrypt"
 
 [tasks."kms:node-restart"]
-description = "Restart the node container of the cluster CELL, wait for a Ready node, then run harness:readdress -- --check --advise, because a container restart can move the node address"
+description = "Restart the node container of one cluster (--cluster <name>, required), wait for a Ready node, then run harness:readdress -- --check --advise, because a container restart can move the node address"
 run = "scripts/kms.sh node-restart"
 
 [tasks.mgmt]

@@ -85,7 +85,7 @@ type Service struct {
 	PluginImage func() (string, error)
 	KmsdAddr    string
 	// EncWait and EncPoll bound each wait of the encryption steps. CanaryWait and CanaryGap bound the wait for the canary.
-	EncWait, EncPoll, CanaryWait, CanaryGap time.Duration
+	EncWait, EncPoll, CanaryWait, CanaryGap, NodeTimeout time.Duration
 
 	// lookups holds one token for each Facts call whose runtime calls have not returned.
 	lookups chan struct{}
@@ -348,11 +348,16 @@ func (s *Service) bringUp(ctx context.Context, c topology.Cluster, found bool) (
 		if err := s.configureNode(ctx, f.NodeName); err != nil {
 			return Facts{}, err
 		}
+		if s.needsEncryption(name) {
+			if err := s.finishEncryption(ctx, name); err != nil {
+				return Facts{}, err
+			}
+		}
 		slog.Info("cluster already matches the topology", "cluster", name)
 		return f, nil
 	}
 	if s.needsEncryption(name) {
-		if err := s.requireKEK(ctx, name); err != nil {
+		if err := s.requireInputs(ctx, name); err != nil {
 			return Facts{}, err
 		}
 	}

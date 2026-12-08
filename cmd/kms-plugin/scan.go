@@ -13,6 +13,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	kmsapi "k8s.io/kms/apis/v2"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/kms"
 )
 
 const kmsPrefix = "k8s:enc:kms:v2:poc-kms:"
@@ -72,7 +74,7 @@ func count(res *scanResult, v []byte) {
 	switch {
 	case bytes.HasPrefix(v, []byte(kmsPrefix)):
 		id, ok := keyIDOf(v[len(kmsPrefix):])
-		if !ok || id == "" {
+		if !ok || !kms.ValidKeyID(id) {
 			id = "unknown"
 		}
 		res.ByKeyID[id]++

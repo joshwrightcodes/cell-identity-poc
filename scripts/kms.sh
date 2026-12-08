@@ -21,13 +21,12 @@
 #   rotate-tls     --all. A new TLS key is pending. Both pins go to the nodes (hook_pins), and only then the key becomes active in the cache.
 #                  kmsd restarts on it, the old pin goes, and the old key retires. A failure before the activation retires the new key, so
 #                  kmsd and the cache stay on the old key.
-#   encrypt        init|status|rewrite with CELL=<cluster>, canary|count --key-id <id> with CELL=<cluster>, and pins <pin>... with no CELL. It runs
+#   encrypt        init|status|rewrite --cluster <name>, canary|count --cluster <name> --key-id <id>, and pins <pin>... with no cluster. It runs
 #                  cmd/hostsvc encryption, which works inside the node of the cluster. count prints one integer on standard output. canary owns the
 #                  wait of K5, and rewrite moves each Secret to the active KEK inside the node. pins writes exactly these kmsd pins into plugin.json
 #                  of each node with encryption.
-#   node-restart   With CELL=<cluster>: restart the container <cluster>-control-plane, wait for a Ready node, then run harness:readdress -- --check --advise.
+#   node-restart   --cluster <name>: restart the container <cluster>-control-plane, wait for a Ready node, then run harness:readdress -- --check --advise.
 # Settings come from .envrc.local, as in .envrc.local.example: POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD and POC_KMS_ITEM.
-target_cell="${CELL:-}"
 CELL=management
 source "$(dirname "$0")/lib.sh"
 args=("$@")
@@ -236,13 +235,13 @@ do_create() {
   jq -nc --argjson created "$out" --arg skipped "${skipped[*]:-}" '{created: $created, skipped: ($skipped | split(" ") | map(select(length > 0)))}'
 }
 
-# The hooks below belong to kms:encrypt. Each runs in the repository root with CELL set to the cluster.
+# The hooks below belong to kms:encrypt. Each runs in the repository root with --cluster.
 # hook_canary <cluster> <new key_id> waits until a canary Secret is stored under the new key_id.
-hook_canary() { (cd "$ROOT" && CELL="$1" mise run kms:encrypt -- canary --key-id "$2"); }
+hook_canary() { (cd "$ROOT" && mise run kms:encrypt -- canary --cluster "$1" --key-id "$2"); }
 # hook_rewrite <cluster> rewrites every Secret of the cluster inside its node.
-hook_rewrite() { (cd "$ROOT" && CELL="$1" mise run kms:encrypt -- rewrite); }
+hook_rewrite() { (cd "$ROOT" && mise run kms:encrypt -- rewrite --cluster "$1"); }
 # hook_count <cluster> <old key_id> prints the number of Secrets that the cluster still holds under the key_id.
-hook_count() { (cd "$ROOT" && CELL="$1" mise run kms:encrypt -- count --key-id "$2"); }
+hook_count() { (cd "$ROOT" && mise run kms:encrypt -- count --cluster "$1" --key-id "$2"); }
 # hook_pins <pin>... makes the host service write exactly these kmsd pins into the node of each cluster.
 hook_pins() { (cd "$ROOT" && mise run kms:encrypt -- pins "$@"); }
 
@@ -357,16 +356,23 @@ do_rotate_tls() {
   jq -nc --arg old "$old" --arg new "$new" --arg pin "$new_pin" '{old_key_id: $old, new_key_id: $new, tls_pin: $pin}'
 }
 
+# parse_cluster_key sets target_cell and target_key from --cluster <name> and --key-id <id>. Any other argument is refused.
+parse_cluster_key() {
+  target_cell="" target_key=""
+  while (($#)); do
+    case "$1" in
+      --cluster) [[ $# -ge 2 ]] || die "--cluster needs a name"; target_cell="$2"; shift 2 ;;
+      --key-id) [[ $# -ge 2 ]] || die "--key-id needs an id"; target_key="$2"; shift 2 ;;
+      *) die "unknown argument '$1'" ;;
+    esac
+  done
+}
+
 # do_encrypt <mode> [args...] runs one mode of cmd/hostsvc encryption from the repository root.
 do_encrypt() {
-  local mode="${1:-}" key="" rc=0 out last p
+  local mode="${1:-}" rc=0 out last p
   shift || true
   case "$mode" in
-    init | status | rewrite) (($# == 0)) || die "usage: CELL=<cluster> kms.sh encrypt $mode" ;;
-    canary | count)
-      [[ $# -eq 2 && "$1" == --key-id && "$2" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "usage: CELL=<cluster> kms.sh encrypt $mode --key-id <id>"
-      key="$2"
-      ;;
     pins)
       (($# >= 1 && $# <= 2)) || die "usage: kms.sh encrypt pins <pin> [<pin>]"
       for p in "$@"; do [[ "$p" =~ ^[0-9a-f]{64}$ ]] || die "'$p' is not a pin (a SHA-256 in lowercase hex)"; done
@@ -374,12 +380,17 @@ do_encrypt() {
       ((rc == 0)) || die "pins failed: $(tail -n 1 <<<"$out")"
       return 0
       ;;
-    *) die "usage: kms.sh encrypt init|status|rewrite|canary --key-id <id>|count --key-id <id>|pins <pin>..." ;;
+    init | status | rewrite | canary | count) parse_cluster_key "$@" ;;
+    *) die "usage: kms.sh encrypt init|status|rewrite --cluster <name> | canary|count --cluster <name> --key-id <id> | pins <pin>..." ;;
   esac
-  [[ -n "$target_cell" ]] || die "name the cluster: CELL=<cluster> mise run kms:encrypt -- $mode"
+  [[ -n "$target_cell" ]] || die "name the cluster: mise run kms:encrypt -- $mode --cluster <name>"
   valid_cluster "$target_cell" || die "'$target_cell' is not a cluster name"
+  case "$mode" in
+    canary | count) [[ "$target_key" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "usage: kms.sh encrypt $mode --cluster <name> --key-id <id>" ;;
+    *) [[ -z "$target_key" ]] || die "$mode takes no --key-id" ;;
+  esac
   local args=(--cluster "$target_cell" --kms-socket "$(rel "$sockfile")")
-  [[ -z "$key" ]] || args+=(--key-id "$key")
+  [[ -z "$target_key" ]] || args+=(--key-id "$target_key")
   out="$(cd "$ROOT" && go run ./cmd/hostsvc encryption "$mode" "${args[@]}")" || rc=$?
   last="$(tail -n 1 <<<"$out")"
   ((rc == 0)) || die "encryption $mode of $target_cell failed: $last"
@@ -394,7 +405,9 @@ do_encrypt() {
 
 do_node_restart() {
   local node end ready
-  [[ -n "$target_cell" ]] || die "name the cluster: CELL=<cluster> mise run kms:node-restart"
+  parse_cluster_key "$@"
+  [[ -z "$target_key" ]] || die "node-restart takes no --key-id"
+  [[ -n "$target_cell" ]] || die "name the cluster: mise run kms:node-restart -- --cluster <name>"
   valid_cluster "$target_cell" || die "'$target_cell' is not a cluster name"
   node="$target_cell-control-plane"
   docker restart "$node" >/dev/null || die "docker could not restart $node"
@@ -411,7 +424,7 @@ do_node_restart() {
 
 case "${1:-}" in
   encrypt) shift; do_encrypt "$@" ;;
-  node-restart) do_node_restart ;;
+  node-restart) shift; do_node_restart "$@" ;;
   serve)
     case "${2:-}" in
       start) keep_awake "${args[@]}"; do_start ;;

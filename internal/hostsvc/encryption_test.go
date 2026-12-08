@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -314,6 +315,9 @@ type nodeFake struct {
 	canaryUnder []string
 	canaryPolls int
 	rewrites    int
+	// probeFail is the number of probe calls that fail after the plugin manifest exists. probeKey replaces the key_id of the plugin.
+	probeFail int
+	probeKey  string
 }
 
 var writeRE = regexp.MustCompile(`printf '%s' '([A-Za-z0-9+/=]*)' \| base64 -d > (\S+); chmod (\d+) \S+; mv (\S+) (\S+)$`)
@@ -345,8 +349,8 @@ func (n *nodeFake) run(ctx context.Context, args ...string) ([]byte, error) {
 		}
 	}
 	if len(args) >= 5 && args[0] == "container" && args[1] == "inspect" && strings.Contains(args[3], "State.Running") {
-		if n.running[args[4]] {
-			return []byte("true\n"), nil
+		if v, ok := n.running[args[4]]; ok {
+			return []byte(strconv.FormatBool(v) + "\n"), nil
 		}
 		return []byte("Error: No such container"), errors.New("exit 1")
 	}
@@ -371,7 +375,16 @@ func (n *nodeFake) script(_, s string) ([]byte, error, bool) {
 		if _, ok := n.files[pluginManifest]; !ok {
 			return []byte("no running kms-plugin container"), errors.New("exit 4"), true
 		}
-		return []byte(`{"key_id":"` + encKeyID + `"}` + "\n"), nil, true
+		if n.probeFail > 0 {
+			n.probeFail--
+			return []byte("the plugin does not answer Status"), errors.New("exit 1"), true
+		}
+		n.event("probe-ok")
+		key := encKeyID
+		if n.probeKey != "" {
+			key = n.probeKey
+		}
+		return []byte(`{"key_id":"` + key + `"}` + "\n"), nil, true
 	case strings.Contains(s, "/healthz/kms-providers"):
 		if !strings.Contains(string(n.files[apiManifestPath]), "--encryption-provider-config=") {
 			return []byte("Error from server (NotFound)"), errors.New("exit 1"), true
@@ -441,13 +454,14 @@ func indexOf(order []string, e string) int { return slices.Index(order, e) }
 func TestInitOrder(t *testing.T) {
 	t.Parallel()
 	s, n, k, _, order := newEncService(t)
+	n.probeFail = 2
 	st, err := s.Encryption(context.Background(), "dev-cell-1", "init")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{
 		"kmsd-state", "read /etc/kubernetes/pki/ca.crt", "kmsd-bind", "write " + pluginConfigPath, "write " + pluginManifest,
-		"write " + encryptionConfig, "write " + apiManifestPath, "healthz", "rewrite", "scan",
+		"probe-ok", "write " + encryptionConfig, "write " + apiManifestPath, "healthz", "rewrite", "scan",
 	}
 	last := -1
 	for _, e := range want {
@@ -490,6 +504,20 @@ func TestInitOrder(t *testing.T) {
 			t.Fatalf("a second init wrote %q again", e)
 		}
 	}
+
+	t.Run("a plugin with another key_id stops init", func(t *testing.T) {
+		s, n, _, _, order := newEncService(t)
+		n.probeKey = "20250101T000000Z"
+		if _, err := s.Encryption(context.Background(), "dev-cell-1", "init"); err == nil || !strings.Contains(err.Error(), "reports key_id") {
+			t.Fatalf("err = %v", err)
+		}
+		for _, e := range *order {
+			if e == "write "+encryptionConfig || e == "write "+apiManifestPath {
+				t.Fatalf("init went on after a key_id that kmsd does not hold: %v", *order)
+			}
+		}
+
+	})
 }
 
 func TestInitRefusesWithoutKEK(t *testing.T) {
@@ -578,14 +606,72 @@ func TestCreateRunsInit(t *testing.T) {
 			t.Fatal("the cluster was created with no KEK")
 		}
 	})
-	t.Run("an existing cluster is not touched", func(t *testing.T) {
-		s, _, k, rt, order := newEncService(t)
+	t.Run("a missing image refuses before the cluster is made", func(t *testing.T) {
+		s, _, k, rt, _ := newEncService(t)
+		s.PluginImage = func() (string, error) {
+			return "", errors.New("build/images.env has no IMAGE_KMS_PLUGIN. Run: mise run images")
+		}
+		if _, err := s.Create(context.Background(), "dev-cell-1", false); err == nil || !strings.Contains(err.Error(), "mise run images") {
+			t.Fatalf("err = %v", err)
+		}
+		if len(rt.created) != 0 || len(k.bound) != 0 {
+			t.Fatalf("created %d, bound %v", len(rt.created), k.bound)
+		}
+	})
+	t.Run("a missing TLS pin refuses before the cluster is made", func(t *testing.T) {
+		s, _, k, rt, _ := newEncService(t)
+		k.pin = ""
+		if _, err := s.Create(context.Background(), "dev-cell-1", false); err == nil || !strings.Contains(err.Error(), "kms:create-kek") {
+			t.Fatalf("err = %v", err)
+		}
+		if len(rt.created) != 0 {
+			t.Fatal("the cluster was created")
+		}
+	})
+	t.Run("a rerun finishes an init that failed", func(t *testing.T) {
+		s, n, k, rt, _ := newEncService(t)
+		img := s.PluginImage
+		s.PluginImage = func() (string, error) { return "", errors.New("late failure") }
+		rt.clusters["dev-cell-1"] = true
+		if _, err := s.Up(context.Background(), "dev-cell-1"); err == nil {
+			t.Fatal("Up reports success over plain Secrets")
+		}
+		s.PluginImage = img
+		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
+			t.Fatal(err)
+		}
+		if k.bound["dev-cell-1"] == "" || n.rewrites != 1 || n.plain != 0 {
+			t.Fatalf("the rerun did not finish: bound %v, rewrites %d, plain %d", k.bound, n.rewrites, n.plain)
+		}
+	})
+	t.Run("a finished cluster is not touched", func(t *testing.T) {
+		s, n, k, rt, _ := newEncService(t)
+		if _, err := s.Encryption(context.Background(), "dev-cell-1", "init"); err != nil {
+			t.Fatal(err)
+		}
+		k.bound = map[string]string{}
 		rt.clusters["dev-cell-1"] = true
 		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
 			t.Fatal(err)
 		}
-		if len(k.bound) != 0 || slices.Contains(*order, "rewrite") {
-			t.Fatalf("an existing cluster got an encryption step: %v", *order)
+		if len(k.bound) != 0 || n.rewrites != 1 {
+			t.Fatalf("a finished cluster got init again: bound %v, rewrites %d", k.bound, n.rewrites)
+		}
+	})
+	t.Run("plain values after a flag still finish", func(t *testing.T) {
+		s, n, _, rt, _ := newEncService(t)
+		if _, err := s.Encryption(context.Background(), "dev-cell-1", "init"); err != nil {
+			t.Fatal(err)
+		}
+		n.mu.Lock()
+		n.plain = 2
+		n.mu.Unlock()
+		rt.clusters["dev-cell-1"] = true
+		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
+			t.Fatal(err)
+		}
+		if n.rewrites != 2 {
+			t.Fatalf("rewrites %d, want a second rewrite", n.rewrites)
 		}
 	})
 	t.Run("a cluster with no admission component", func(t *testing.T) {
@@ -689,5 +775,38 @@ func TestImageFromEnvFile(t *testing.T) {
 	}
 	if _, err := ImageFromEnvFile(f, PluginImageVar); err == nil {
 		t.Fatal("an image with no digest is accepted")
+	}
+}
+
+func TestWritePinsRefusesStoppedNode(t *testing.T) {
+	t.Parallel()
+	s, n, _, _, _ := newEncService(t)
+	pj, _ := json.Marshal(pluginJSON{Cluster: "dev-cell-1", Kmsd: "h:1", Pins: []string{encPin}})
+	n.files[pluginConfigPath] = pj
+	n.running["rogue-control-plane"] = false
+	err := s.WritePins(context.Background(), []string{strings.Repeat("b", 64)})
+	if err == nil || !strings.Contains(err.Error(), "does not run") {
+		t.Fatalf("err = %v", err)
+	}
+	var got pluginJSON
+	_ = json.Unmarshal(n.files[pluginConfigPath], &got)
+	if got.Pins[0] != strings.Repeat("b", 64) {
+		t.Fatalf("a running node was not written: %+v", got)
+	}
+}
+
+func TestInitKeepsTwoPinsOfRotation(t *testing.T) {
+	t.Parallel()
+	s, n, _, _, _ := newEncService(t)
+	other := strings.Repeat("b", 64)
+	pj, _ := json.Marshal(pluginJSON{Cluster: "dev-cell-1", Kmsd: "host.docker.internal:17447", Pins: []string{encPin, other}})
+	n.files[pluginConfigPath] = pj
+	if _, err := s.Encryption(context.Background(), "dev-cell-1", "init"); err != nil {
+		t.Fatal(err)
+	}
+	var got pluginJSON
+	_ = json.Unmarshal(n.files[pluginConfigPath], &got)
+	if !slices.Equal(got.Pins, []string{encPin, other}) {
+		t.Fatalf("pins: %v", got.Pins)
 	}
 }
