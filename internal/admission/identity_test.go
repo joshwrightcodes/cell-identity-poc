@@ -175,7 +175,7 @@ func TestBindingActionFollowsWarnOnly(t *testing.T) {
 				t.Errorf("warn=%v: actions = %v", warn, actions)
 			}
 		}
-		if bindings != 5 {
+		if bindings != 6 {
 			t.Errorf("bindings = %d", bindings)
 		}
 	}
