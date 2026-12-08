@@ -601,6 +601,9 @@ func TestRevisionAndStatusWritesGuarded(t *testing.T) {
 			t.Errorf("revision validation lacks %s: %s", term, e)
 		}
 	}
+	if !strings.Contains(e, "variables.revisionMetadataOnly") {
+		t.Errorf("revision validation lacks the metadata-only clause: %s", e)
+	}
 	e = validationOf(t, p, "identity-pods: only the harness or the workload controller writes the status")
 	if !strings.HasPrefix(e, "!variables.statusWrite || !(request.namespace in [") || !strings.HasSuffix(e, ") || variables.harness || variables.revisionController") {
 		t.Errorf("status validation = %s", e)
@@ -674,5 +677,32 @@ func TestIdentityWorkloadNamesInComponents(t *testing.T) {
 		} else if acc != "" && acc != n {
 			t.Errorf("workload %s runs as account %s, so the prefix %s- misses its pods", n, acc, acc)
 		}
+	}
+}
+
+func TestRevisionGarbageCollectorMetadataOnly(t *testing.T) {
+	p := policyOf(t, "identity-pods")
+	e := p.variable(t, "revisionMetadataOnly")
+	const want = "request.operation == 'UPDATE' && request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' && " +
+		"object.revision == oldObject.revision && has(object.data) == has(oldObject.data) && (!has(object.data) || object.data == oldObject.data)"
+	if e != want {
+		t.Errorf("revisionMetadataOnly = %s", e)
+	}
+	for name, term := range map[string]string{
+		"update only":        "request.operation == 'UPDATE'",
+		"garbage collector":  "generic-garbage-collector",
+		"revision unchanged": "object.revision == oldObject.revision",
+		"data presence":      "has(object.data) == has(oldObject.data)",
+		"data unchanged":     "object.data == oldObject.data",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.Contains(e, term) {
+				t.Errorf("clause lacks %s", term)
+			}
+		})
+	}
+	v := validationOf(t, p, "identity-pods: only the harness or a workload controller writes a revision")
+	if strings.Count(v, "variables.revisionMetadataOnly") != 1 {
+		t.Errorf("revision validation: %s", v)
 	}
 }
