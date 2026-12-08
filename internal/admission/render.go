@@ -35,7 +35,11 @@ func Render(r Rules, in Inputs) ([]map[string]any, error) {
 	docs = append(docs, exposureLimits(r, in)...)
 	docs = append(docs, namespaceDefaultDeny(r, in)...)
 	docs = append(docs, harnessWriters(r, in)...)
-	docs = append(docs, platformClusterObjects(in)...)
+	clusterObjects, err := platformClusterObjects(in)
+	if err != nil {
+		return nil, err
+	}
+	docs = append(docs, clusterObjects...)
 	sortDocs(docs)
 	return append([]map[string]any{}, docs...), nil
 }

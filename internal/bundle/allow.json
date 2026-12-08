@@ -45,7 +45,7 @@
         {
           "kind": "ClusterRole",
           "name": "argocd-application-controller",
-          "contentSHA256": "2335f0ef0f24aad07fa51623b999695aa310c8b91bc93554f7dbc573668907a1"
+          "contentSHA256": "27e1bd734ea1dc290b7cecdf0851f61daa4c2f0da1c1f571d4b35cf1389efb18"
         },
         {
           "kind": "ClusterRole",
@@ -344,7 +344,7 @@
         {
           "kind": "ClusterRole",
           "name": "argocd-application-controller",
-          "contentSHA256": "359e7bfa2ee4eb6a9667809cfd3855f0732a39153597f6cb83fcf279eb7ff720"
+          "contentSHA256": "656066dd6e46d0c4fe9ff111c43d4f11dd06b3bbf313a758a765d5346ff25a55"
         },
         {
           "kind": "ClusterRole",
