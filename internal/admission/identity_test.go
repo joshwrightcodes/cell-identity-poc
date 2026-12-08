@@ -280,8 +280,15 @@ func TestIdentityPodsPodCreators(t *testing.T) {
 	if e := validationOf(t, p, "identity-pods: only a workload controller"); !strings.Contains(e, "variables.selfPodCreator") {
 		t.Errorf("privileged pod validation lacks selfPodCreator: %s", e)
 	}
-	if sc := p.variable(t, "selfPodCreator"); sc != "request.userInfo.username in ['system:serviceaccount:local-path-storage:local-path-provisioner-service-account']" {
+	const wantSelf = "(request.namespace + '|' + request.userInfo.username) in ['local-path-storage|system:serviceaccount:local-path-storage:local-path-provisioner-service-account']" +
+		" && variables.accounts.all(a, a == '' || request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':' + a)"
+	if sc := p.variable(t, "selfPodCreator"); sc != wantSelf {
 		t.Errorf("selfPodCreator = %s", sc)
+	}
+	for _, term := range []string{"request.namespace + '|' + request.userInfo.username", "variables.accounts.all(a, a == ''", "'system:serviceaccount:' + request.namespace + ':' + a"} {
+		if !strings.Contains(p.variable(t, "selfPodCreator"), term) {
+			t.Errorf("selfPodCreator lacks %s", term)
+		}
 	}
 	if e := validationOf(t, p, "identity-pods: only the harness or a workload controller"); !strings.Contains(e, "variables.harness") || !strings.Contains(e, "variables.podCreator") {
 		t.Errorf("identity pod validation = %s", e)
