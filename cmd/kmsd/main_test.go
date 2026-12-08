@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -109,6 +110,49 @@ type running struct {
 	done   chan int
 	cancel context.CancelFunc
 	once   sync.Once
+	proc   *exec.Cmd
+}
+
+// TestMain lets the test binary play kmsd: a child that runs it with KMSD_TEST_AS_MAIN=1 runs main, with a real stdout, stderr and standard input.
+func TestMain(m *testing.M) {
+	if os.Getenv("KMSD_TEST_AS_MAIN") == "1" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// startProc runs kmsd as a child process. out holds everything that the child writes to its own standard output and standard error.
+func startProc(t *testing.T, st *store, stdin *bytes.Buffer) *running {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "kp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	r := &running{socket: filepath.Join(dir, "ctl.sock"), out: &syncBuf{}, done: make(chan int, 1)}
+	cmd := exec.Command(os.Args[0], "serve", "--listen", "127.0.0.1:0", "--socket", r.socket, "--bindings", filepath.Join(dir, "b.json"), "--cache", filepath.Join(dir, "keys.env"))
+	cmd.Env = []string{"KMSD_TEST_AS_MAIN=1", "PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "POC_SECRET_READ_CMD=" + st.read, "POC_SECRET_WRITE_CMD=" + st.write, "POC_KMS_ITEM=poc-kms"}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, r.out, r.out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.proc = cmd
+	go func() { _ = cmd.Wait(); r.done <- 0 }()
+	r.cancel = func() { _ = cmd.Process.Signal(syscall.SIGTERM) }
+	for range 300 {
+		if _, err := os.Stat(r.socket); err == nil {
+			t.Cleanup(r.stop)
+			return r
+		}
+		select {
+		case <-r.done:
+			t.Fatalf("kmsd exited: %s", r.out.String())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	t.Fatal("the control socket did not appear")
+	return nil
 }
 
 func start(t *testing.T, st *store, stdin *bytes.Buffer, extra map[string]string) *running {
@@ -219,7 +263,7 @@ func forms(raw []byte) []string {
 func TestKmsdNeverLogsKeyBytes(t *testing.T) {
 	st := newStore(t)
 	st.put(t, "poc-kms/dev-cp-kek/"+id1, marked())
-	r := start(t, st, st.pipeRead(t, "poc-kms/dev-cp-kek/"+id1), nil)
+	r := startProc(t, st, st.pipeRead(t, "poc-kms/dev-cp-kek/"+id1))
 
 	var answers []string
 	ask := func(req kms.CtlRequest) kms.CtlResponse {

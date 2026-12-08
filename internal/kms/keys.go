@@ -256,15 +256,33 @@ func (k KeyRing) Unwrap(cluster, keyID string, wrapped []byte) ([]byte, error) {
 	return out, nil
 }
 
-// Counts returns the number of held keys and of retired keys for each cluster.
-func (k KeyRing) Counts() map[string][2]int {
+// KeyCounts is the key count of one cluster: Held keys in memory, Active (1 when Wrap has a key, else 0) and Retired since start.
+type KeyCounts struct{ Held, Active, Retired int }
+
+// Counts returns the key counts of each cluster.
+func (k KeyRing) Counts() map[string]KeyCounts {
 	k.s.mu.RLock()
 	defer k.s.mu.RUnlock()
-	out := make(map[string][2]int, len(k.s.clusters))
+	out := make(map[string]KeyCounts, len(k.s.clusters))
 	for name, ck := range k.s.clusters {
-		out[name] = [2]int{len(ck.keys), len(ck.retired)}
+		c := KeyCounts{Held: len(k.s.clusters[name].keys), Retired: len(ck.retired)}
+		if ck.active != "" {
+			c.Active = 1
+		}
+		out[name] = c
 	}
 	return out
+}
+
+// Holds reports whether the ring holds the KEK with keyID for cluster.
+func (k KeyRing) Holds(cluster, keyID string) bool {
+	k.s.mu.RLock()
+	defer k.s.mu.RUnlock()
+	if ck := k.s.clusters[cluster]; ck != nil {
+		_, ok := ck.keys[keyID]
+		return ok
+	}
+	return false
 }
 
 // Clusters returns the names of the clusters that hold or held a KEK, sorted.
@@ -490,7 +508,7 @@ func readKeys(r io.Reader) (KeyRing, bool, error) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		if string(bytes.TrimSpace(line)) == EndMarker {
+		if bytes.Equal(bytes.TrimSpace(line), []byte(EndMarker)) {
 			end = true
 			clear(line)
 			break
@@ -498,16 +516,18 @@ func readKeys(r io.Reader) (KeyRing, bool, error) {
 		parts := bytes.Split(line, []byte(":"))
 		switch {
 		case string(parts[0]) == KEKPrefix && len(parts) == 4:
-			key, err := base64.StdEncoding.DecodeString(string(parts[3]))
+			dst := make([]byte, base64.StdEncoding.DecodedLen(len(parts[3])))
+			n, err := base64.StdEncoding.Decode(dst, parts[3])
+			key := dst[:n]
 			if err != nil || len(key) != KEKSize {
 				wipe()
-				clear(key)
+				clear(dst)
 				clear(line)
 				return KeyRing{}, false, fmt.Errorf("line %d: invalid KEK encoding", lineNo)
 			}
 			if !ValidCluster(string(parts[1])) || !ValidKeyID(string(parts[2])) {
 				wipe()
-				clear(key)
+				clear(dst)
 				clear(line)
 				return KeyRing{}, false, fmt.Errorf("line %d: invalid cluster or key_id", lineNo)
 			}
@@ -566,11 +586,13 @@ func duplicateOr(err error) error {
 }
 
 func parseTLSKey(b64 []byte) (*ecdsa.PrivateKey, error) {
-	pemBytes, err := base64.StdEncoding.DecodeString(string(b64))
+	dst := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+	defer clear(dst)
+	n, err := base64.StdEncoding.Decode(dst, b64)
 	if err != nil {
 		return nil, errors.New("encoding")
 	}
-	defer clear(pemBytes)
+	pemBytes := dst[:n]
 	block, rest := pem.Decode(pemBytes)
 	if block == nil || block.Type != "PRIVATE KEY" || len(bytes.TrimSpace(rest)) != 0 {
 		return nil, errors.New("pem")

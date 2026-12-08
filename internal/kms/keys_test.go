@@ -319,3 +319,21 @@ func TestRingIsSafeForConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Equal key bytes under two key_ids still do not open each other's wrapped keys: the key_id is authenticated data.
+func TestWrapIsBoundToKeyID(t *testing.T) {
+	t.Parallel()
+	ring := NewKeyRing()
+	_ = ring.AddKEK("a", idA, key(7))
+	_ = ring.AddKEK("a", idB, key(7))
+	_, wrapped, _ := ring.Wrap("a", []byte("dek"))
+	if err := ring.Promote("a", idB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ring.Unwrap("a", idB, wrapped); !errors.Is(err, ErrUnwrap) {
+		t.Fatalf("a wrap under %s opened under %s: %v", idA, idB, err)
+	}
+	if got, err := ring.Unwrap("a", idA, wrapped); err != nil || string(got) != "dek" {
+		t.Fatalf("under its own key_id: %q %v", got, err)
+	}
+}

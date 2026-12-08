@@ -29,11 +29,11 @@ func NewMetrics(m metric.Meter, ring KeyRing) (*Metrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = m.Int64ObservableGauge("kmsd.keys", metric.WithDescription("Keys held by cluster and state"),
+	_, err = m.Int64ObservableGauge("kmsd.keys", metric.WithDescription("Keys by cluster and state: active is 1 while the cluster has an active KEK, retired counts the keys retired since start"),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
 			for cluster, n := range ring.Counts() {
-				o.Observe(int64(n[0]), metric.WithAttributes(attribute.String("cluster", cluster), attribute.String("state", StateActive)))
-				o.Observe(int64(n[1]), metric.WithAttributes(attribute.String("cluster", cluster), attribute.String("state", StateRetired)))
+				o.Observe(int64(n.Active), metric.WithAttributes(attribute.String("cluster", cluster), attribute.String("state", StateActive)))
+				o.Observe(int64(n.Retired), metric.WithAttributes(attribute.String("cluster", cluster), attribute.String("state", StateRetired)))
 			}
 			return nil
 		}))

@@ -198,11 +198,11 @@ description = "Make the KEK of one cluster (--cluster <name>) or of each cluster
 run = "scripts/kms.sh create-kek"
 
 [tasks."kms:rotate-kek"]
-description = "Rotate the KEK of the cluster CELL: a new KEK, promote, canary, rewrite of every Secret, a count of zero under the old key_id, then retire"
+description = "Rotate the KEK of one cluster (--cluster <name>, required): finish any retiring key first, else a new KEK, promote, canary, rewrite of every Secret, a count of zero under the old key_id, then retire"
 run = "scripts/kms.sh rotate-kek"
 
 [tasks."kms:rotate-tls"]
-description = "Rotate the TLS key of kmsd: a new key, both pins to the nodes, a restart on the new key, and the old pin goes"
+description = "Rotate the TLS key of kmsd (--all, required): a pending key, both pins to the nodes, activate and restart on the new key, and the old pin goes. A failure keeps the old key"
 run = "scripts/kms.sh rotate-tls"
 
 [tasks.mgmt]
