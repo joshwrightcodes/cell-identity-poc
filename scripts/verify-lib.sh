@@ -1268,3 +1268,231 @@ check_agent_ban() {
   esac
   return 1
 }
+
+# The checks of the least privilege policies (admission_bound to store_settings_legacy) read the render of the component admission in
+# build/<cluster>/bundles/admission and the rules file internal/admission/rules.json (ADMISSION_RULES_JSON names another one).
+
+# admission_binding_names prints the name of each ValidatingAdmissionPolicyBinding that the render of admission holds for $CELL, one on each line.
+# The count follows the render of the bundle role, so no check holds a number.
+admission_binding_names() {
+  local bundle="$BUNDLES/admission/manifests.yaml"
+  [[ -f "$bundle" ]] || { echo "no $bundle. Run: $(fix_command admission)"; return 1; }
+  yq -N 'select(.kind == "ValidatingAdmissionPolicyBinding") | .metadata.name' "$bundle" | sort
+}
+
+# admission_bindings_live prints the ValidatingAdmissionPolicyBindings with the harness label admission, as one JSON list.
+admission_bindings_live() {
+  k get validatingadmissionpolicybindings -l "$HARNESS_LABEL=admission" -o json || { echo "could not list the admission bindings of $CELL_NAME"; return 1; }
+}
+
+# check_admission_bound succeeds when each binding of the render of admission exists in the cluster and its actions include Deny.
+check_admission_bound() {
+  local names live bad
+  names="$(admission_binding_names)" || { echo "$names"; return 1; }
+  [[ -n "$names" ]] || { echo "the render of admission holds no ValidatingAdmissionPolicyBinding. Run: $(fix_command admission)"; return 1; }
+  live="$(admission_bindings_live)" || { echo "$live"; return 1; }
+  bad="$(jq -r --arg names "$names" '. as $l | ($names | split("\n") | map(select(. != ""))) | .[]
+    | . as $n | ([$l.items[] | select(.metadata.name == $n)][0]) as $b
+    | if $b == null then "binding \($n) is missing"
+      elif ((($b.spec.validationActions // []) | index("Deny")) == null) then "binding \($n) has the actions \(($b.spec.validationActions // []) | join(","))" else empty end' <<<"$live")" \
+    || { echo "could not read the admission bindings"; return 1; }
+  [[ -z "$bad" ]] && return 0
+  printf '%s\n' "$bad"
+  if grep -q 'namespace-default-deny is missing' <<<"$bad"; then
+    echo "A missing binding namespace-default-deny is the break glass of default deny, or the second stage of cell:up did not run."
+  fi
+  echo "Run: HARNESS_ONLY=admission $(fix_command admission)"
+  return 1
+}
+
+# check_admission_warn_only fails while a binding of admission carries the action Warn, which ADMISSION_WARN_ONLY=1 in cell:up writes.
+check_admission_warn_only() {
+  local live warn
+  live="$(admission_bindings_live)" || { echo "$live"; return 1; }
+  warn="$(jq -r '[.items[] | select((.spec.validationActions // []) | index("Warn") != null) | .metadata.name] | join(" ")' <<<"$live")" \
+    || { echo "could not read the admission bindings"; return 1; }
+  [[ -z "$warn" ]] && return 0
+  echo "the bindings $warn warn and do not only deny. Run, with ADMISSION_WARN_ONLY unset: HARNESS_ONLY=admission $(fix_command admission)"
+  return 1
+}
+
+# check_default_deny_everywhere fails for each live namespace with no NetworkPolicy default-deny of the required shape. It covers the binding
+# namespace-default-deny, whose refusal counter does not count a missing policy.
+check_default_deny_everywhere() {
+  local gaps
+  gaps="$(default_deny_gaps)" || { echo "$gaps"; return 1; }
+  [[ -z "$gaps" ]] && return 0
+  printf 'namespace %s has no default-deny that selects every pod, lists Ingress and Egress and holds no rule\n' $gaps
+  echo "Add the policy to each namespace, then run: HARNESS_ONLY=admission $(fix_command admission)"
+  return 1
+}
+
+# identity_accounts prints the accounts that the platform trusts as workload identity for $CELL, as <namespace>/<account>, one on each line:
+# SPIRE_CELL_SUBJECTS of SPIRE_SERVER_CLUSTER for the role cell, and SPIRE_LOCAL_WORKLOADS for the others.
+identity_accounts() {
+  local list
+  if [[ "$(bundle_role)" == cell ]]; then
+    [[ -f "$ROOT/cells/${SPIRE_SERVER_CLUSTER:-}.env" ]] || { echo "no cells/${SPIRE_SERVER_CLUSTER:-}.env for SPIRE_SERVER_CLUSTER"; return 1; }
+    list="$(set -a; source "$ROOT/cells/$SPIRE_SERVER_CLUSTER.env"; printf '%s' "${SPIRE_CELL_SUBJECTS:-}")"
+    printf '%s\n' $list | sed -e 's/=.*$//'
+  else
+    printf '%s\n' ${SPIRE_LOCAL_WORKLOADS:-} | sed -e 's/^[^=]*=//'
+  fi
+}
+
+# check_privileged_listed fails for each ServiceAccount that a binding (not named system:*) ties to a role with a right of the list below,
+# when the rules file lists the account neither in privileged of the role nor as an identity account. The rights are: pod create, read of
+# Secrets in all namespaces (a ClusterRoleBinding), serviceaccounts/token create, a verb *, a write of RBAC objects, impersonate, escalate
+# and bind, a write of admission policies and webhook configurations, and nodes/proxy.
+check_privileged_listed() {
+  local role rules identity crb rb cr rl found
+  role="$(bundle_role)"
+  rules="$(jq -c --arg r "$role" '.roles[$r].privileged // empty | map(.namespace + "/" + .account)' "$(admission_rules)")" \
+    || { echo "could not read the privileged list of $(admission_rules)"; return 1; }
+  [[ -n "$rules" ]] || { echo "$(admission_rules) has no role $role"; return 1; }
+  identity="$(identity_accounts)" || { echo "$identity"; return 1; }
+  crb="$(k get clusterrolebindings -o json)" && rb="$(k get rolebindings -A -o json)" && cr="$(k get clusterroles -o json)" && rl="$(k get roles -A -o json)" \
+    || { echo "could not read the RBAC objects of $CELL_NAME"; return 1; }
+  found="$(jq -rn --argjson crb "$crb" --argjson rb "$rb" --argjson cr "$cr" --argjson rl "$rl" --argjson listed "$rules" \
+    --arg identity "$identity" '
+    def has($a; $x): ($a // []) | index($x) != null;
+    def hasAny($a; $xs): any($xs[]; . as $x | has($a; $x));
+    def wild($a): has($a; "*");
+    def on($r; $res; $groups): (wild($r.resources) or hasAny($r.resources; $res)) and (($r.apiGroups // []) | (index("*") != null or any(. as $g | $groups | index($g) != null)));
+    def verb($r; $vs): wild($r.verbs) or hasAny($r.verbs; $vs);
+    def strong($r; $cluster):
+      ($r.nonResourceURLs // null) == null and (
+        wild($r.verbs)
+        or (on($r; ["pods"]; [""]) and verb($r; ["create"]))
+        or ($cluster and on($r; ["secrets"]; [""]) and verb($r; ["get", "list", "watch"]))
+        or (on($r; ["serviceaccounts/token"]; [""]) and verb($r; ["create"]))
+        or (on($r; ["roles", "clusterroles", "rolebindings", "clusterrolebindings"]; ["rbac.authorization.k8s.io"]) and verb($r; ["create", "update", "patch", "delete", "escalate", "bind"]))
+        or (on($r; ["users", "groups", "serviceaccounts", "uids"]; [""]) and verb($r; ["impersonate"]))
+        or (on($r; ["validatingadmissionpolicies", "validatingadmissionpolicybindings", "validatingwebhookconfigurations", "mutatingwebhookconfigurations"]; ["admissionregistration.k8s.io"]) and verb($r; ["create", "update", "patch", "delete"]))
+        or (on($r; ["nodes/proxy"]; [""]) and verb($r; ["get", "create", "update", "patch", "delete"])));
+    ([$cr.items[] | {key: .metadata.name, value: .rules}] | from_entries) as $croles
+    | ([$rl.items[] | {key: (.metadata.namespace + "/" + .metadata.name), value: .rules}] | from_entries) as $roles
+    | ($identity | split("\n") | map(select(. != ""))) as $ids
+    | ([$crb.items[] | . as $b | select(($b.metadata.name | startswith("system:")) | not)
+        | select([($croles[$b.roleRef.name] // [])[] | strong(.; true)] | any)
+        | ($b.subjects // [])[] | select(.kind == "ServiceAccount") | {account: (.namespace + "/" + .name), via: "ClusterRoleBinding/\($b.metadata.name)"}]
+      + [$rb.items[] | . as $b | select(($b.metadata.name | startswith("system:")) | not)
+        | select([(if $b.roleRef.kind == "ClusterRole" then ($croles[$b.roleRef.name] // []) else ($roles[$b.metadata.namespace + "/" + $b.roleRef.name] // []) end)[] | strong(.; false)] | any)
+        | ($b.subjects // [])[] | select(.kind == "ServiceAccount") | {account: ((.namespace // $b.metadata.namespace) + "/" + .name), via: "RoleBinding/\($b.metadata.namespace)/\($b.metadata.name)"}])
+    | map(select(. as $o | (($listed | index($o.account)) == null) and (($ids | index($o.account)) == null)))
+    | unique_by(.account + .via) | .[] | "\(.account) holds a strong right through \(.via), and the rules file lists it neither as privileged nor as an identity account"')" \
+    || { echo "could not evaluate the RBAC objects of $CELL_NAME"; return 1; }
+  [[ -z "$found" ]] && return 0
+  printf '%s\n' "$found"
+  echo "Delete the binding, or list the account in privileged of role $role in internal/admission/rules.json."
+  return 1
+}
+
+# check_exposure_listed fails for each Service of type NodePort or LoadBalancer, each Service with externalIPs, and each pod with hostNetwork, hostPort,
+# hostPath, hostPID or hostIPC that the exposure list of the role does not name. A pod belongs to the entry of its workload, or of its Deployment
+# through its ReplicaSet. A mirror pod (owner Node) and a pod of a namespace with the label cell.poc.internal/e2e=true are skipped, as the policy does,
+# and so is a pod in the namespace of a pod creator with host paths below its prefix.
+check_exposure_listed() {
+  local role exposure svcs pods rss nss found
+  role="$(bundle_role)"
+  exposure="$(jq -c --arg r "$role" '.roles[$r].exposure // empty' "$(admission_rules)")" \
+    || { echo "could not read the exposure list of $(admission_rules)"; return 1; }
+  [[ -n "$exposure" ]] || { echo "$(admission_rules) has no exposure list for role $role"; return 1; }
+  svcs="$(k get services -A -o json)" && pods="$(k get pods -A -o json)" && rss="$(k get replicasets -A -o json)" && nss="$(k get namespaces -o json)" \
+    || { echo "could not read the Services and pods of $CELL_NAME"; return 1; }
+  found="$(jq -rn --argjson e "$exposure" --argjson svcs "$svcs" --argjson pods "$pods" --argjson rss "$rss" --argjson nss "$nss" '
+    ([$nss.items[] | select(.metadata.labels["cell.poc.internal/e2e"] == "true") | .metadata.name]) as $e2e
+    | ([$rss.items[] | {key: (.metadata.namespace + "/" + .metadata.name), value: ([(.metadata.ownerReferences // [])[] | select(.kind == "Deployment")][0].name // "")}] | from_entries) as $rsowner
+    | ([$e.workloads[] | {key: (.namespace + "/" + .kind + "/" + .name), value: .}] | from_entries) as $wl
+    | ([$svcs.items[] | select((.metadata.namespace as $n | $e2e | index($n)) == null)
+        | . as $s | ($s.spec.type // "ClusterIP") as $t
+        | ($s.metadata.namespace + "/" + $s.metadata.name) as $key
+        | (([$e.services[] | select(.namespace + "/" + .name == $key)][0]) // null) as $entry
+        | if ((($s.spec.externalIPs // []) | length) > 0) then "Service \($key) sets externalIPs"
+          elif ($t == "NodePort" or $t == "LoadBalancer") then
+            if $entry == null then "Service \($key) is a \($t) and the exposure list has no entry for it"
+            elif $t == "LoadBalancer" then "Service \($key) is a LoadBalancer"
+            elif any(($s.spec.ports // [])[]; (.nodePort // 0) as $p | ($entry.nodePorts | index($p)) == null) then "Service \($key) uses a node port that its entry does not list (\([($s.spec.ports // [])[].nodePort] | join(",")))"
+            else empty end
+          else empty end])
+    + ([$pods.items[] | select((.metadata.namespace as $n | $e2e | index($n)) == null)
+        | select(([(.metadata.ownerReferences // [])[] | select(.kind == "Node")] | length) == 0)
+        | . as $p | ($p.metadata.namespace) as $ns | ($p.spec) as $s
+        | ([($s.volumes // [])[] | select(.hostPath != null) | .hostPath.path]) as $paths
+        | ([($s.containers // [])[], ($s.initContainers // [])[] | (.ports // [])[] | select((.hostPort // 0) != 0) | .hostPort]) as $hports
+        | (($s.hostNetwork // false) or ($paths | length) > 0 or ($hports | length) > 0 or ($s.hostPID // false) or ($s.hostIPC // false)) as $host
+        | select($host)
+        | ([(.metadata.ownerReferences // [])[] | select(.controller == true)][0]) as $o
+        | ([$ns + "/Pod/" + $p.metadata.name]
+          + (if $o == null then [] elif $o.kind == "ReplicaSet" then (($rsowner[$ns + "/" + $o.name] // "") | if . == "" then [] else [$ns + "/Deployment/" + .] end) else [$ns + "/" + $o.kind + "/" + $o.name] end)) as $keys
+        | ([$keys[] | $wl[.] | select(. != null)][0]) as $w
+        | ([$e.podCreators[] | select(.namespace == $ns)][0]) as $creator
+        | ($ns + "/" + $p.metadata.name) as $name
+        | (if ($s.hostPID // false) or ($s.hostIPC // false) then ["pod \($name) uses hostPID or hostIPC"] else [] end)
+          + (if $w == null and ($creator == null) then ["pod \($name) uses host fields, and no exposure entry names its workload \($keys | join(" or "))"]
+             elif $w == null then
+               [$paths[] | select(. as $path | ($creator.hostPathPrefix as $pre | $path == $pre or ($path | startswith($pre + "/")) | not)) | "pod \($name) mounts the host path \(.) outside \($creator.hostPathPrefix)"]
+               + (if ($s.hostNetwork // false) or ($hports | length) > 0 then ["pod \($name) uses hostNetwork or a hostPort, and no exposure entry names its workload"] else [] end)
+             else
+               (if ($s.hostNetwork // false) and ($w.hostNetwork | not) then ["pod \($name) uses hostNetwork, and the entry of \($keys[0]) does not allow it"] else [] end)
+               + [$paths[] | select(. as $path | (($w.hostPaths // []) | index($path)) == null) | "pod \($name) mounts the host path \(.), and the entry of its workload does not list it"]
+               + [$hports[] | select(. as $hp | (($w.hostPorts // []) | index($hp)) == null) | "pod \($name) uses the host port \(.), and the entry of its workload does not list it"]
+             end)
+        | .[]])
+    | unique | .[]')" || { echo "could not evaluate the Services and pods of $CELL_NAME"; return 1; }
+  [[ -z "$found" ]] && return 0
+  printf '%s\n' "$found"
+  echo "Delete the object, or list it in exposure of role $role in internal/admission/rules.json."
+  return 1
+}
+
+# check_controller_role_narrow fails when the application controller of Argo CD may impersonate, escalate or bind.
+check_controller_role_narrow() {
+  local who="system:serviceaccount:argocd:argocd-application-controller" verb res out bad=()
+  for verb in impersonate escalate bind; do
+    case "$verb" in
+      impersonate) set -- users groups serviceaccounts uids ;;
+      *) set -- clusterroles roles ;;
+    esac
+    for res in "$@"; do
+      out="$(k auth can-i "$verb" "$res" --as="$who" 2>&1)" || true
+      case "$out" in
+        no) ;;
+        yes) bad+=("$verb $res") ;;
+        *) echo "could not ask whether $who may $verb $res: $out"; return 1 ;;
+      esac
+    done
+  done
+  ((${#bad[@]} == 0)) && return 0
+  echo "the controller of Argo CD in $CELL_NAME may ${bad[*]}, and its ClusterRole must not grant impersonate, escalate or bind. Run: $(fix_command argocd)"
+  return 1
+}
+
+# check_encryption_active succeeds when the plugin of the cluster answers and etcd holds no plain Secret (kms:encrypt -- status).
+check_encryption_active() {
+  local out st
+  out="$(cd "$ROOT" && mise run kms:encrypt -- status --cluster "$CELL_NAME" 2>/dev/null)" || { echo "kms:encrypt -- status failed for $CELL_NAME. Run: mise run kms:encrypt -- status --cluster $CELL_NAME"; return 1; }
+  st="$(tail -n 1 <<<"$out")"
+  jq -e 'type == "object" and .plugin == true and (.plain == 0)' >/dev/null 2>&1 <<<"$st" && return 0
+  jq -e 'type == "object"' >/dev/null 2>&1 <<<"$st" || { echo "kms:encrypt -- status printed no JSON object for $CELL_NAME"; return 1; }
+  echo "encryption at rest in $CELL_NAME is not active: plugin $(jq -r '.plugin' <<<"$st"), plain Secrets $(jq -r '.plain' <<<"$st"). Run: mise run kms:encrypt -- init --cluster $CELL_NAME"
+  return 1
+}
+
+# store_settings_legacy_warning prints a warning, and succeeds, while POC_SECRET_STORE_PROVIDER has the one-block form. It never prints the value.
+store_settings_legacy_warning() {
+  local clusters
+  load_local_settings POC_SECRET_STORE_PROVIDER 2>/dev/null
+  [[ -n "${POC_SECRET_STORE_PROVIDER:-}" ]] || return 0
+  clusters="$(yq -o=json -I=0 '[.clusters[].name]' "$ROOT/harness/topology.yaml")" || return 0
+  if jq -e --argjson clusters "$clusters" 'type == "object" and length > 0 and all(keys[]; . as $k | $clusters | index($k))' >/dev/null 2>&1 <<<"$POC_SECRET_STORE_PROVIDER"; then
+    return 0
+  fi
+  echo "store_settings_legacy: POC_SECRET_STORE_PROVIDER is the one-block form. Use one block for each cluster name"
+}
+
+# admission_namespaces prints each namespace that the render of admission holds an object in, plus kube-system, one on each line.
+admission_namespaces() {
+  local bundle="$BUNDLES/admission/manifests.yaml"
+  { echo kube-system; [[ -f "$bundle" ]] && yq -N -r '.metadata.namespace // ""' "$bundle"; } | sed '/^$/d' | sort -u
+}

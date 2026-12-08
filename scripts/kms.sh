@@ -8,6 +8,8 @@
 #                  output of `bash -c "$POC_SECRET_READ_CMD" _ "<name>"`, and then the line KMS-END. No shell variable, argument, file or log
 #                  holds a key. A failed read ends the stream with no KMS-END, and kmsd then refuses to start. With an empty cache, kmsd
 #                  starts with no key and serves only its control socket build/kms/ctl.sock (mode 0600).
+#                  OTEL_EXPORTER_OTLP_ENDPOINT, when the caller sets none, is http://<first node address of build/management/facts.env>:
+#                  KMSD_OTLP_NODE_PORT (flow N54), so a start after the node address moves needs a restart.
 #   serve stop     Stop kmsd. It zeroes its keys at exit. serve restart does stop and start. serve status prints one JSON line.
 #   create-kek     Needs a running kmsd. It asks kmsd for a new random KEK of each named cluster, or of each cluster of harness/topology.yaml
 #                  that has the component admission. kmsd writes it through POC_SECRET_WRITE_CMD to <POC_KMS_ITEM>/<cluster>-kek/<UTC>,
@@ -135,8 +137,20 @@ do_stop() {
   log "stopped kmsd, process $pid"
 }
 
+# otlp_endpoint prints the OTLP endpoint of flow N54: the first node address in build/management/facts.env and KMSD_OTLP_NODE_PORT of
+# cells/common.env. It prints nothing when the file is absent, and then kmsd exports no telemetry.
+otlp_endpoint() {
+  local facts="$BUILD_ROOT/management/facts.env" ip
+  [[ -f "$facts" ]] || return 0
+  ip="$(set -a; source "$facts"; set +a; printf '%s' "${NODE_IPS:-}")"
+  ip="${ip%% *}"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { log "$facts holds no node address, so kmsd exports no telemetry"; return 0; }
+  : "${KMSD_OTLP_NODE_PORT:?}"
+  printf 'http://%s:%s' "$ip" "$KMSD_OTLP_NODE_PORT"
+}
+
 do_start() {
-  local pid holders names=() name envs end n listed
+  local pid holders names=() name envs end n listed otlp
   pid="$(running_pid)"
   holders="$(port_holders)"
   if [[ -n "$holders" && "$holders" != "$pid" ]]; then
@@ -164,6 +178,10 @@ do_start() {
     [[ -z "${!n:-}" ]] || envs+=("$n=${!n}")
   done
   for n in $(compgen -e | grep '^OTEL_' || true); do envs+=("$n=${!n}"); done
+  if [[ -z "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]]; then
+    otlp="$(otlp_endpoint)" || exit 1
+    [[ -z "$otlp" ]] || envs+=("OTEL_EXPORTER_OTLP_ENDPOINT=$otlp")
+  fi
   cd "$ROOT" || exit 1
   set -m
   {
@@ -252,8 +270,10 @@ gate_mark() {
   printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >>"$rotation_file"
 }
 
+# gate_unmark <cluster> removes the lines of the cluster from build/gate/m12-rotation, whether or not this run has GATE_M12_ROTATE=1, so a
+# plain run that finishes a rotation of a gate run leaves no stale line.
 gate_unmark() {
-  [[ "${GATE_M12_ROTATE:-}" == 1 && -f "$rotation_file" ]] || return 0
+  [[ -f "$rotation_file" ]] || return 0
   { grep -v "^$1 " "$rotation_file" || true; } >"$rotation_file.tmp"
   if [[ -s "$rotation_file.tmp" ]]; then mv -f "$rotation_file.tmp" "$rotation_file"; else rm -f "$rotation_file.tmp" "$rotation_file"; fi
 }

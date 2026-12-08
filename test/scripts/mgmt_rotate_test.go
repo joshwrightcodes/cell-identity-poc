@@ -312,6 +312,7 @@ func TestUpAppliesHarnessThroughTheOwnerCheck(t *testing.T) {
 		t.Fatal("scripts/up.sh has no wait for apps_at_published")
 	}
 	loop := `for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+  [[ "${entry%%:*}" != admission ]] || continue
   harness_apply "${entry%%:*}"
 done`
 	if !strings.Contains(after, loop) {

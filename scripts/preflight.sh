@@ -23,5 +23,12 @@ check kubectl "$KUBECTL_VERSION" "$(kubectl version --client -o json | jq -r '.c
 profile="$(colima list --profile "$COLIMA_PROFILE" --json 2>/dev/null | jq -r --arg p "$COLIMA_PROFILE" 'select(.name == $p) | .status + " " + .runtime')"
 check "colima profile $COLIMA_PROFILE" "Running $COLIMA_RUNTIME" "$profile"
 
+if msg="$(kmsd_check --keys)"; then
+  log "ok: kmsd runs and holds a KEK for each cluster with admission"
+else
+  printf 'FAIL: %s\n' "$msg" >&2
+  failed=1
+fi
+
 [[ "$failed" == 0 ]] || die "preflight failed"
 log "preflight passed"

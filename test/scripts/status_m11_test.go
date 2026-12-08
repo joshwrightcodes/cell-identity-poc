@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +39,9 @@ func cellAtMgmtd(over map[string]any) map[string]any {
 func statusRoot(t *testing.T, files map[string]string) (string, string) {
 	t.Helper()
 	root := t.TempDir()
+	for _, c := range []string{"management", "dev-cp", "dev-cell-1", "dev-cell-2"} {
+		files = mapsMerge(files, map[string]string{c + "/bundles/admission/manifests.yaml": admissionRenderStub})
+	}
 	for name, body := range files {
 		p := filepath.Join(root, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -48,6 +52,13 @@ func statusRoot(t *testing.T, files map[string]string) (string, string) {
 		}
 	}
 	return root, "POC_BUILD_ROOT=" + root
+}
+
+func mapsMerge(a, b map[string]string) map[string]string {
+	out := map[string]string{}
+	maps.Copy(out, b)
+	maps.Copy(out, a)
+	return out
 }
 
 func lagFile(entries map[string]time.Duration) string {

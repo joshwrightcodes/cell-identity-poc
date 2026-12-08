@@ -1071,3 +1071,92 @@ func TestKmsEncryptModes(t *testing.T) {
 		t.Fatalf("a failed rewrite: code %d: %s", code, errOut)
 	}
 }
+
+// kmsdOtlpStub stands in for the kmsd binary: serve records the OTEL_ variables of its environment and then sleeps, and ctl answers
+// only after that record exists.
+const kmsdOtlpStub = `#!/usr/bin/env bash
+STUB_DIR="$(cd "$(dirname "$0")/../../stub" && pwd)"
+case "$1" in
+  ctl) [[ -e "$STUB_DIR/otel-env" ]] && echo '{}' ;;
+  serve)
+    read -r _ || true
+    env | grep '^OTEL_' | sort >"$STUB_DIR/otel-env.tmp"
+    mv "$STUB_DIR/otel-env.tmp" "$STUB_DIR/otel-env"
+    exec sleep 600 ;;
+esac
+`
+
+// TestKmsdOtlpEndpointFromFacts: serve start gives kmsd OTEL_EXPORTER_OTLP_ENDPOINT from the first node address of build/management/facts.env and
+// KMSD_OTLP_NODE_PORT (flow N54). An endpoint that the caller sets wins, and with no facts file kmsd gets none.
+func TestKmsdOtlpEndpointFromFacts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, facts string
+		env         []string
+		want        []string
+	}{
+		{name: "from the facts", facts: "NODE_IPS='172.18.0.3 172.18.0.4'\nPOD_CIDR='10.10.0.0/16'\n", want: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://172.18.0.3:31447"}},
+		{name: "the caller wins", facts: "NODE_IPS='172.18.0.3'\n", env: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://caller:4317"}, want: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://caller:4317"}},
+		{name: "other variables pass", facts: "NODE_IPS='172.18.0.9'\n", env: []string{"OTEL_SERVICE_NAME=kmsd-test"},
+			want: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://172.18.0.9:31447", "OTEL_SERVICE_NAME=kmsd-test"}},
+		{name: "no facts file", want: nil},
+		{name: "facts with no node address", facts: "NODE_IPS=''\n", want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newKmsRig(t)
+			if err := os.Remove(filepath.Join(r.stub, "kmsd")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(r.stub, "kmsd"), []byte(kmsdOtlpStub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.facts != "" {
+				if err := os.MkdirAll(filepath.Join(r.build, "management"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(r.build, "management", "facts.env"), []byte(tc.facts), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if out, errOut, code := r.run(tc.env, "serve", "start"); code != 0 {
+				t.Fatalf("serve start: %d\n%s\n%s", code, out, errOut)
+			}
+			b, err := os.ReadFile(filepath.Join(r.stub, "otel-env"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(string(b)); fmt.Sprint(got) != fmt.Sprint(tc.want) && !(len(got) == 0 && len(tc.want) == 0) {
+				t.Errorf("kmsd got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKmsRotationBreadcrumbEndsWithAPlainRun: a gate run that stops in the middle of a rotation leaves its lines in build/gate/m12-rotation, and a
+// plain resume with no GATE_M12_ROTATE removes them, and only the lines of its own cluster.
+func TestKmsRotationBreadcrumbEndsWithAPlainRun(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.mustRun("serve", "start")
+	r.mustRun("create-kek", "--cluster", "dev-cp")
+	gate := filepath.Join(r.build, "gate", "m12-rotation")
+	if err := os.WriteFile(filepath.Join(r.stub, "count"), []byte("3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code := r.run([]string{"GATE_M12_ROTATE=1"}, "rotate-kek", "--cluster", "dev-cp"); code == 0 {
+		t.Fatal("rotate with Secrets left succeeded")
+	}
+	b, _ := os.ReadFile(gate)
+	if err := os.WriteFile(gate, append(b, []byte("dev-cell-1 canary 20261201T000000Z 20261201T000001Z\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(r.stub, "count"))
+	if out, errOut, code := r.run(nil, "rotate-kek", "--cluster", "dev-cp"); code != 0 {
+		t.Fatalf("resume: %d\n%s\n%s", code, out, errOut)
+	}
+	left, err := os.ReadFile(gate)
+	if err != nil || strings.TrimSpace(string(left)) != "dev-cell-1 canary 20261201T000000Z 20261201T000001Z" {
+		t.Fatalf("breadcrumb after a plain resume: %v %q, want only the line of dev-cell-1", err, left)
+	}
+}
