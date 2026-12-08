@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The key service kmsd on this Mac, which plays the cloud KMS: it holds the KEK of each cluster in memory only, and the KMS plugin of
 # each node wraps and unwraps through it over mTLS at 127.0.0.1:KMSD_PORT.
-# Usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek --cluster <name> | rotate-tls --all
+# Usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek --cluster <name> | rotate-tls --all | encrypt <mode> | node-restart
 #   serve start    Build build/bin/kmsd and start it with nohup under env -i, with HOME, PATH, USER, TMPDIR, the OTEL_* variables and
 #                  POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD and POC_KMS_ITEM. Each command except stop and status runs under keep_awake.
 #                  The standard input of kmsd is a pipe. For each active key in build/kms/keys.env, one at a time, the pipe gets the
@@ -21,7 +21,13 @@
 #   rotate-tls     --all. A new TLS key is pending. Both pins go to the nodes (hook_pins), and only then the key becomes active in the cache.
 #                  kmsd restarts on it, the old pin goes, and the old key retires. A failure before the activation retires the new key, so
 #                  kmsd and the cache stay on the old key.
+#   encrypt        init|status|rewrite with CELL=<cluster>, canary|count --key-id <id> with CELL=<cluster>, and pins <pin>... with no CELL. It runs
+#                  cmd/hostsvc encryption, which works inside the node of the cluster. count prints one integer on standard output. canary owns the
+#                  wait of K5, and rewrite moves each Secret to the active KEK inside the node. pins writes exactly these kmsd pins into plugin.json
+#                  of each node with encryption.
+#   node-restart   With CELL=<cluster>: restart the container <cluster>-control-plane, wait for a Ready node, then run harness:readdress -- --check --advise.
 # Settings come from .envrc.local, as in .envrc.local.example: POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD and POC_KMS_ITEM.
+target_cell="${CELL:-}"
 CELL=management
 source "$(dirname "$0")/lib.sh"
 args=("$@")
@@ -351,7 +357,61 @@ do_rotate_tls() {
   jq -nc --arg old "$old" --arg new "$new" --arg pin "$new_pin" '{old_key_id: $old, new_key_id: $new, tls_pin: $pin}'
 }
 
+# do_encrypt <mode> [args...] runs one mode of cmd/hostsvc encryption from the repository root.
+do_encrypt() {
+  local mode="${1:-}" key="" rc=0 out last p
+  shift || true
+  case "$mode" in
+    init | status | rewrite) (($# == 0)) || die "usage: CELL=<cluster> kms.sh encrypt $mode" ;;
+    canary | count)
+      [[ $# -eq 2 && "$1" == --key-id && "$2" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "usage: CELL=<cluster> kms.sh encrypt $mode --key-id <id>"
+      key="$2"
+      ;;
+    pins)
+      (($# >= 1 && $# <= 2)) || die "usage: kms.sh encrypt pins <pin> [<pin>]"
+      for p in "$@"; do [[ "$p" =~ ^[0-9a-f]{64}$ ]] || die "'$p' is not a pin (a SHA-256 in lowercase hex)"; done
+      out="$(cd "$ROOT" && go run ./cmd/hostsvc encryption pins "$@")" || rc=$?
+      ((rc == 0)) || die "pins failed: $(tail -n 1 <<<"$out")"
+      return 0
+      ;;
+    *) die "usage: kms.sh encrypt init|status|rewrite|canary --key-id <id>|count --key-id <id>|pins <pin>..." ;;
+  esac
+  [[ -n "$target_cell" ]] || die "name the cluster: CELL=<cluster> mise run kms:encrypt -- $mode"
+  valid_cluster "$target_cell" || die "'$target_cell' is not a cluster name"
+  local args=(--cluster "$target_cell" --kms-socket "$(rel "$sockfile")")
+  [[ -z "$key" ]] || args+=(--key-id "$key")
+  out="$(cd "$ROOT" && go run ./cmd/hostsvc encryption "$mode" "${args[@]}")" || rc=$?
+  last="$(tail -n 1 <<<"$out")"
+  ((rc == 0)) || die "encryption $mode of $target_cell failed: $last"
+  case "$mode" in
+    count)
+      [[ "$last" =~ ^[0-9]+$ ]] || die "the count of $target_cell is not a number"
+      printf '%s\n' "$last"
+      ;;
+    init | status) printf '%s\n' "$last" ;;
+  esac
+}
+
+do_node_restart() {
+  local node end ready
+  [[ -n "$target_cell" ]] || die "name the cluster: CELL=<cluster> mise run kms:node-restart"
+  valid_cluster "$target_cell" || die "'$target_cell' is not a cluster name"
+  node="$target_cell-control-plane"
+  docker restart "$node" >/dev/null || die "docker could not restart $node"
+  end=$((SECONDS + ${KMS_NODE_WAIT:-300}))
+  while :; do
+    ready="$(kubectl --context "kind-$target_cell" get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+    [[ "$ready" == True ]] && break
+    ((SECONDS < end)) || die "node $node is not Ready ${KMS_NODE_WAIT:-300}s after the restart"
+    sleep "${KMS_NODE_POLL:-3}"
+  done
+  log "node $node is Ready"
+  (cd "$ROOT" && mise run harness:readdress -- --check --advise) || die "harness:readdress --check failed"
+}
+
 case "${1:-}" in
+  encrypt) shift; do_encrypt "$@" ;;
+  node-restart) do_node_restart ;;
   serve)
     case "${2:-}" in
       start) keep_awake "${args[@]}"; do_start ;;
@@ -363,5 +423,5 @@ case "${1:-}" in
   create-kek) keep_awake "${args[@]}"; shift; do_create "$@" ;;
   rotate-kek) keep_awake "${args[@]}"; shift; do_rotate_kek "$@" ;;
   rotate-tls) keep_awake "${args[@]}"; shift; do_rotate_tls "$@" ;;
-  *) die "usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek --cluster <name> | rotate-tls --all" ;;
+  *) die "usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek --cluster <name> | rotate-tls --all | encrypt <mode> | node-restart" ;;
 esac
