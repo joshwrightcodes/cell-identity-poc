@@ -66,9 +66,19 @@ func TestM2AttestProbeIssued(t *testing.T) {
 	})
 }
 
+// TestM2RejectNotPodBound sends a token without a bound object. The harness mints it, because
+// identity-tokens refuses that request from celld. The plugin checks the binding before the audience.
 func TestM2RejectNotPodBound(t *testing.T) {
 	t.Parallel()
-	rejectInCell(t, "not-pod-bound", "not_pod_bound")
+	needProbeImage(t)
+	token, err := kubectl(t, rejectCell, "", "-n", celldNamespace, "create", "token", celldAccount,
+		"--audience", clusterjwt.Audience(pocEnv, "not-pod-bound"), "--duration", "10m")
+	if err != nil {
+		t.Fatalf("TokenRequest for %s/%s: %v", celldNamespace, celldAccount, err)
+	}
+	secret := storeProbeToken(t, rejectCell, "m2-unbound-token-", strings.TrimSpace(token))
+	res := runAttestProbe(t, probe{cell: rejectCell, namespace: celldNamespace, account: celldAccount, variant: "good", tokenSecret: secret})
+	expectRefusal(t, res, rejectCell, "not_pod_bound", cellKIDs(t, rejectCell))
 }
 
 func TestM2RejectLongLifetime(t *testing.T) {
@@ -149,23 +159,7 @@ func TestM2RejectRogueKey(t *testing.T) {
 	}
 	t.Logf("rogue token with key ID %s", kid)
 
-	secret := "m2-rogue-token-" + randomHex(t, 4)
-	manifest, err := json.Marshal(map[string]any{
-		"apiVersion": "v1", "kind": "Secret",
-		"metadata": map[string]any{"name": secret, "namespace": celldNamespace, "labels": map[string]string{probeLabel: secret}},
-		"data":     map[string]string{"token": base64.StdEncoding.EncodeToString([]byte(token))},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := kubectl(t, rejectCell, string(manifest), "create", "-f", "-"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := kubectl(t, rejectCell, "", "-n", celldNamespace, "delete", "secret", secret, "--ignore-not-found"); err != nil {
-			t.Errorf("cleanup of Secret %s: %v", secret, err)
-		}
-	})
+	secret := storeProbeToken(t, rejectCell, "m2-rogue-token-", token)
 	res := runAttestProbe(t, probe{cell: rejectCell, namespace: celldNamespace, account: celldAccount, variant: "good", tokenSecret: secret})
 	expectRefusal(t, res, rejectCell, "unknown_kid", []string{kid})
 }
@@ -330,6 +324,30 @@ func TestM2AgentRestartKeepsID(t *testing.T) {
 		}
 	}
 	expectOneAttestation(t, pod)
+}
+
+// storeProbeToken writes the token into a Secret in the celld namespace through stdin and deletes
+// the Secret when the test ends. It returns the name of the Secret.
+func storeProbeToken(t *testing.T, cell, prefix, token string) string {
+	t.Helper()
+	secret := prefix + randomHex(t, 4)
+	manifest, err := json.Marshal(map[string]any{
+		"apiVersion": "v1", "kind": "Secret",
+		"metadata": map[string]any{"name": secret, "namespace": celldNamespace, "labels": map[string]string{probeLabel: secret}},
+		"data":     map[string]string{"token": base64.StdEncoding.EncodeToString([]byte(token))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kubectl(t, cell, string(manifest), "create", "-f", "-"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := kubectl(t, cell, "", "-n", celldNamespace, "delete", "secret", secret, "--ignore-not-found"); err != nil {
+			t.Errorf("cleanup of Secret %s: %v", secret, err)
+		}
+	})
+	return secret
 }
 
 func rejectInCell(t *testing.T, variant, reason string) {
