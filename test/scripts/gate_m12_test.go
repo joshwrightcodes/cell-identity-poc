@@ -383,11 +383,11 @@ var m12Mise = strings.Replace(strings.Replace(strings.Replace(m11Mise, `      "k
     [[ ! -e "$d/publish-nodigest" ]] || exit 0
     echo "{\"target\":\"$6\",\"rootDigest\":\"$(cat "$d/new-digest" 2>/dev/null || echo `+m12Digest+`)\"}" ;;
   "run kmsd --")
-    [[ "$4 $5 $6 $8" == "ctl promote --cluster --key-id" && ! -e "$d/promote-fail" ]] || exit 1
-    old="$(awk -v c="$7" '$1 == c { print $2 }' "$d/active")"
-    grep -v "^$7\( \|\$\)" "$d/pending" >"$d/pending.new"; mv "$d/pending.new" "$d/pending"
-    grep -v "^$7\( \|\$\)" "$d/active" >"$d/active.new"; mv "$d/active.new" "$d/active"
-    echo "$7 $9" >>"$d/active"; echo "$7 ${old:-20260101T000000Z}" >>"$d/retiring" ;;
+    [[ "$4 $5 $6 $8 ${10}" == "ctl promote --socket --cluster --key-id" && "$7" == "build/kms/ctl.sock" && ! -e "$d/promote-fail" ]] || exit 1
+    old="$(awk -v c="$9" '$1 == c { print $2 }' "$d/active")"
+    grep -v "^$9\( \|\$\)" "$d/pending" >"$d/pending.new"; mv "$d/pending.new" "$d/pending"
+    grep -v "^$9\( \|\$\)" "$d/active" >"$d/active.new"; mv "$d/active.new" "$d/active"
+    echo "$9 ${11}" >>"$d/active"; echo "$9 ${old:-20260101T000000Z}" >>"$d/retiring" ;;
   "run kms:rotate-kek --")
     [[ "$4" == --cluster && ! -e "$d/rotate-kek-fail" ]] || exit 1
     grep -v "^$5\( \|\$\)" "$d/retiring" >"$d/retiring.new"; mv "$d/retiring.new" "$d/retiring" ;;
@@ -512,12 +512,13 @@ func TestGateM12RepairSteps(t *testing.T) {
 			for _, retiring := range []bool{true, false} {
 				r := newRepairM12Rig(t)
 				r.write("build/gate/m12-rotation", "dev-cell-2 "+phase+" 20261207T010101Z 20261207T020202Z\n")
+				r.state("active", "dev-cell-2 20261207T020202Z\n")
 				if retiring {
 					r.state("retiring", "dev-cell-2 20261207T010101Z\n")
 				}
 				_, errOut, code := r.run("gate-m12-repair.sh", m12Env)
 				rotated := strings.Contains(r.calls(), "mise run kms:rotate-kek -- --cluster dev-cell-2")
-				if code != 0 || rotated != retiring || r.exists("build/gate/m12-rotation") {
+				if code != 0 || rotated != retiring || r.exists("build/gate/m12-rotation") || strings.Contains(r.calls(), "ctl promote") {
 					t.Errorf("phase %s retiring %v: exit %d, rotated %v, file %v, stderr %s", phase, retiring, code, rotated, r.exists("build/gate/m12-rotation"), errOut)
 				}
 			}
@@ -624,7 +625,7 @@ func TestGateM12RepairSteps(t *testing.T) {
 		r.state("pending", "dev-cell-2 20261207T020202Z\n")
 		_, errOut, code := r.run("gate-m12-repair.sh", m12Env)
 		calls := r.calls()
-		p, k := callAt(calls, "mise run kmsd -- ctl promote --cluster dev-cell-2 --key-id 20261207T020202Z"), callAt(calls, "mise run kms:rotate-kek -- --cluster dev-cell-2")
+		p, k := callAt(calls, "mise run kmsd -- ctl promote --socket build/kms/ctl.sock --cluster dev-cell-2 --key-id 20261207T020202Z"), callAt(calls, "mise run kms:rotate-kek -- --cluster dev-cell-2")
 		if code != 0 || p < 0 || k < p || r.exists("build/gate/m12-rotation") || strings.Contains(calls, "create-kek") || strings.Contains(calls, "new-kek") {
 			t.Fatalf("exit %d, stderr %s; want the promote of the pending key, then rotate-kek, and no new KEK:\n%s", code, errOut, calls)
 		}
@@ -638,6 +639,9 @@ func TestGateM12RepairSteps(t *testing.T) {
 		_, errOut, code = r.run("gate-m12-repair.sh", m12Env)
 		if code == 0 || strings.Contains(r.calls(), "rotate-kek") || !r.exists("build/gate/m12-rotation") || !strings.Contains(errOut, "mise run gate:m12:repair again") {
 			t.Errorf("a failed promote: exit %d, stderr %q; want a stop that keeps the file", code, errOut)
+		}
+		if !strings.Contains(errOut, "Promote the newest KEK by hand: mise run kmsd -- ctl promote --socket build/kms/ctl.sock") {
+			t.Errorf("a failed promote: stderr %q; want the manual command", errOut)
 		}
 		r = newRepairM12Rig(t)
 		r.write("build/gate/m12-rotation", "dev-cell-2 created 20261207T010101Z notakey\n")
@@ -718,6 +722,17 @@ func TestGateM12RepairSteps(t *testing.T) {
 		_, errOut, code = r.run("gate-m12-repair.sh", []string{m10Approver})
 		if code == 0 || !strings.Contains(errOut, "bundle_open") || strings.Contains(errOut, "cell:hydrate") {
 			t.Errorf("a refused publish: exit %d, stderr %q; want bundle_open and no hydrate hint", code, errOut)
+		}
+	})
+	t.Run("a failed operation list", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM12Rig(t)
+		r.write("build/gate/m12-sets", "dev-cell-1 "+m12Digest+"\n")
+		r.write("bin/mise", strings.Replace(m12Mise, `"op list") cat`, `"op list") [[ ! -e "$d/oplist-fail" ]] || exit 1; cat`, 1))
+		r.state("oplist-fail", "")
+		_, errOut, code := r.run("gate-m12-repair.sh", []string{m10Approver})
+		if code == 0 || strings.Contains(r.calls(), "bundle -- publish") || !strings.Contains(errOut, "could not list the operations") || strings.Contains(errOut, "still open") {
+			t.Errorf("exit %d, stderr %q; want a stop before the publish", code, errOut)
 		}
 	})
 	t.Run("bad lines", func(t *testing.T) {
@@ -840,6 +855,7 @@ func TestGateM12RepairCheck(t *testing.T) {
 		t.Parallel()
 		r := newRepairM12Rig(t)
 		r.write("build/gate/m12-rotation", "dev-cell-2 promoted a b\ndev-cell-2 retired a b\n")
+		r.state("active", "dev-cell-2 20261207T020202Z\n")
 		if _, errOut, code := r.run("gate-m12-repair.sh", nil, "--check"); code != 0 {
 			t.Fatalf("exit %d, stderr %s; want a pass, because kmsd shows no retiring KEK", code, errOut)
 		}

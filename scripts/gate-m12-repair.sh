@@ -194,7 +194,10 @@ if [[ -n "$clusters" ]]; then
     if (($(pending_count "$status" "$c") > 0)); then
       id="$(pending_id "$c")" || exit 1
       log "$c holds a KEK that no promote made active, so $id is promoted"
-      (cd "$ROOT" && mise run kmsd -- ctl promote --cluster "$c" --key-id "$id") || die "promote of $id in $c failed"
+      sock="$BUILD_ROOT/kms/ctl.sock"
+      [[ "$sock" != "$ROOT/"* ]] || sock="${sock#"$ROOT"/}"
+      (cd "$ROOT" && mise run kmsd -- ctl promote --socket "$sock" --cluster "$c" --key-id "$id") \
+        || die "promote of $id in $c failed, and the line of m12-rotation may be stale. Promote the newest KEK by hand: mise run kmsd -- ctl promote --socket $sock --cluster $c --key-id <newest key_id>, then run the repair"
       mise run kms:rotate-kek -- --cluster "$c" || die "mise run kms:rotate-kek -- --cluster $c failed"
     elif [[ -n "$(retiring_of "$status" "$c")" ]]; then
       log "$c has retiring KEKs, so its rotation finishes"
@@ -283,8 +286,9 @@ op_ids() {
 }
 no_open() { local out; out="$(op_ids '.state == "open"' 2>/dev/null)" && [[ -z "$out" ]]; }
 close_expired() {
-  local id
-  for id in $(op_ids '.state == "expired"'); do
+  local id ids
+  ids="$(op_ids '.state == "expired"')" || exit 1
+  for id in $ids; do
     log "closing the expired operation $id"
     mise run mgmt -- op close "$id" >/dev/null || die "could not close the operation $id. Run: mise run mgmt -- op close $id"
   done
@@ -294,6 +298,7 @@ close_expired() {
 out="$(lines "$sets_file" 2)" || exit 1
 if [[ -n "$out" ]]; then
   require_approver
+  close_expired
   wait_until "$open_wait" "no bundle.apply operation is open" no_open \
     || die "a bundle.apply operation is still open after ${open_wait}s, and mgmtd refuses a new set until it ends. Read it with: mise run mgmt -- op list"
   close_expired
