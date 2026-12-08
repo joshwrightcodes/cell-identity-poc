@@ -607,7 +607,11 @@ func m12ExposureRows(e *m12Env) []m12Row {
 		m12Row{"service_clusterip_argocd", m12Allowed(), svc(e.argo, "", nil)},
 		m12Row{"service_status_patch_argocd", denied, func(t *testing.T) error {
 			patch := map[string]any{"status": map[string]any{"loadBalancer": map[string]any{"ingress": []any{map[string]any{"ip": "192.0.2.10"}}}}}
-			return m12Patch(t, e.cluster, e.argo, "service", "default", "kubernetes", patch, "--subresource=status")
+			name := "m12-lb-" + e.suffix
+			if err := m12Do(t, e.cluster, e.harness, m12JSON(t, m12Service(name, ns, "LoadBalancer", nil)), "create", "-f", "-"); err != nil {
+				t.Fatalf("the harness could not make the LoadBalancer Service %s/%s: %v", ns, name, err)
+			}
+			return m12Patch(t, e.cluster, e.argo, "service", ns, name, patch, "--subresource=status")
 		}},
 		m12Row{"pod_host_network_argocd", denied, pod(e.argo, func(s, _ map[string]any) { s["hostNetwork"] = true })},
 		m12Row{"pod_host_network_harness_e2e", m12Allowed(), pod(e.harness, func(s, _ map[string]any) { s["hostNetwork"] = true })},
@@ -902,9 +906,9 @@ func m12FinalizerPatch() map[string]any {
 func m12MiscRows(e *m12Env) []m12Row {
 	return []m12Row{
 		{"argocd_cannot_proxy_nodes", m12Allowed(), func(t *testing.T) error {
-			out, err := kubectl(t, e.cluster, "", "auth", "can-i", "get", "nodes/proxy", "--as", m12ArgoUser)
+			out, err := kubectl(t, e.cluster, "", "auth", "can-i", "get", "nodes", "--subresource=proxy", "--as", m12ArgoUser)
 			if strings.TrimSpace(out) != "no" {
-				return fmt.Errorf("can-i get nodes/proxy as the Argo CD controller said %q (error: %v), want no", strings.TrimSpace(out), err)
+				return fmt.Errorf("can-i get nodes --subresource=proxy as the Argo CD controller said %q (error: %v), want no", strings.TrimSpace(out), err)
 			}
 			return nil
 		}},
