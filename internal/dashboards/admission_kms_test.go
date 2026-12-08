@@ -91,7 +91,7 @@ func TestKmsUnhealthyRuleFiresWhenStatusCallsStop(t *testing.T) {
 	sel := func(w string) string {
 		return `max by (cluster) (increase(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + w + `])) > 0`
 	}
-	guard := `label_replace(max by (k8s_cluster_name) (last_over_time(up{job="apiserver", k8s_cluster_name!=""}[5m])) == 1, "cluster", "$1", "k8s_cluster_name", "(.+)")`
+	guard := `label_replace(max by (k8s_cluster_name) (last_over_time(up{job="apiserver", k8s_cluster_name!=""}[2m])) == 1, "cluster", "$1", "k8s_cluster_name", "(.+)")`
 	if want := "((" + sel("6h") + ") unless (" + sel("5m") + ")) and on (cluster) " + guard; !strings.Contains(e, want) {
 		t.Errorf("expr lacks the absence branch %s: %s", want, e)
 	}
