@@ -56,7 +56,7 @@ func TestKmsPanelQuery(t *testing.T) {
 func TestAdmissionWarnRule(t *testing.T) {
 	r := ruleByUID(t, "poc-admission-warn-only")
 	e := ruleExpr(r)
-	born := Born(`apiserver_validating_admission_policy_check_total{enforcement_action="warn", k8s_cluster_name!=""}`, "10m")
+	born := Born(`apiserver_validating_admission_policy_check_total{enforcement_action="warn", policy!~"m12-probe-.+", k8s_cluster_name!=""}`, "10m")
 	if !strings.Contains(e, born) || !strings.Contains(e, "sum by (k8s_cluster_name, policy)") {
 		t.Errorf("expr = %s", e)
 	}
@@ -70,7 +70,7 @@ func TestKmsUnhealthyRule(t *testing.T) {
 	r := ruleByUID(t, "poc-kms-unhealthy")
 	e := ruleExpr(r)
 	born := Born(`kmsd_requests_total{k8s_cluster_name="management", outcome=~"error|no_kek|denied"}`, "5m")
-	keys := fresh(`kmsd_keys{k8s_cluster_name="management", state="active"}`, freshFast)
+	keys := fresh(`kmsd_keys{k8s_cluster_name="management", state="active"}`, freshSlow)
 	for _, want := range []string{born, "sum by (cluster)", keys, "max by (cluster)", " or "} {
 		if !strings.Contains(e, want) {
 			t.Errorf("expr lacks %s: %s", want, e)
@@ -82,5 +82,19 @@ func TestKmsUnhealthyRule(t *testing.T) {
 	ev := r.Data[1].Model["conditions"].([]any)[0].(map[string]any)["evaluator"].(map[string]any)
 	if ev["type"] != "gt" || ev["params"].([]float64)[0] != 0 || r.Labels["severity"] != "critical" {
 		t.Errorf("rule = %+v %v", r, ev)
+	}
+}
+
+func TestKmsUnhealthyRuleFiresWhenStatusCallsStop(t *testing.T) {
+	r := ruleByUID(t, "poc-kms-unhealthy")
+	e := ruleExpr(r)
+	sel := func(w string) string {
+		return `max by (cluster) (last_over_time(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + w + `]))`
+	}
+	if want := "(" + sel("6h") + " unless " + sel("3m") + ") > 0"; !strings.Contains(e, want) {
+		t.Errorf("expr lacks the absence branch %s: %s", want, e)
+	}
+	if !strings.Contains(r.Annotations["summary"], "telemetry stops") {
+		t.Errorf("summary does not say that the rule fires when kmsd telemetry stops: %s", r.Annotations["summary"])
 	}
 }

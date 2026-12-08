@@ -766,7 +766,7 @@ func TestCollectorEgressToAPIServer(t *testing.T) {
 		t.Run(cl.name, func(t *testing.T) {
 			objs := clusterComponent(t, cl.name, "observability-system")
 			out := peerRules(t, objs["NetworkPolicy observability-system/collector-egress"], "egress")
-			for _, port := range []string{"6443", "443"} {
+			for port, cidr := range map[string]string{"6443": "172.18.0.4/32", "443": "10.111.0.1/32"} {
 				var rules []policyRule
 				for _, r := range out {
 					if strings.Join(r.ports, ",") == port {
@@ -776,9 +776,8 @@ func TestCollectorEgressToAPIServer(t *testing.T) {
 				if len(rules) != 1 {
 					t.Fatalf("collector egress has %d rules on %s, want exactly one: %v", len(rules), port, out)
 				}
-				if !strings.Contains(rules[0].peers, "ipBlock:map[cidr:") || !strings.Contains(rules[0].peers, "/32") ||
-					strings.Contains(rules[0].peers, "namespaceSelector") || strings.Contains(rules[0].peers, "podSelector") {
-					t.Errorf("the rule on %s is %q, want /32 ipBlock peers only", port, rules[0])
+				if want := "[map[ipBlock:map[cidr:" + cidr + "]]]"; rules[0].peers != want {
+					t.Errorf("the rule on %s admits %s, want %s", port, rules[0].peers, want)
 				}
 			}
 		})
