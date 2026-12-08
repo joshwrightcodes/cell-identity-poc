@@ -729,6 +729,8 @@ webhook_proj(w) := {
 	"namespaceSelector": object.get(w, "namespaceSelector", null), "objectSelector": object.get(w, "objectSelector", null),
 	"failurePolicy": object.get(w, "failurePolicy", null), "matchPolicy": object.get(w, "matchPolicy", null),
 	"sideEffects": object.get(w, "sideEffects", null), "service": svc_proj(w),
+	"reinvocationPolicy": object.get(w, "reinvocationPolicy", null), "timeoutSeconds": object.get(w, "timeoutSeconds", null),
+	"matchConditions": object.get(w, "matchConditions", null),
 }
 
 deny contains entry("component_not_allowed", "cluster_content") if {
@@ -752,7 +754,7 @@ aggregate_prefix := "rbac.authorization.k8s.io/aggregate-to-"
 
 deny contains entry("component_not_allowed", "cluster_role_aggregation") if {
 	class_name
-	input.kind == "ClusterRole"
+	input.kind in {"ClusterRole", "Role"}
 	group == "rbac.authorization.k8s.io"
 	object.get(input, "aggregationRule", "__absent") != "__absent"
 }

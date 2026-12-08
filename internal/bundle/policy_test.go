@@ -423,3 +423,28 @@ func TestParsePolicyRefusesClusterObjects(t *testing.T) {
 		t.Error("ParsePolicy accepts a cluster object that is also a harness object")
 	}
 }
+
+func TestParsePolicyRoleBindingClusterRoles(t *testing.T) {
+	list := func(entries string) string {
+		return `{"version":1,"classes":{"c":{"roleBindingClusterRoles":[` + entries + `]}},"roles":{}}`
+	}
+	e := func(ns, name, cr string) string {
+		return `{"namespace":` + strconv.Quote(ns) + `,"name":` + strconv.Quote(name) + `,"clusterRole":` + strconv.Quote(cr) + `}`
+	}
+	if _, err := bundle.ParsePolicy([]byte(list(e("a", "b", "view") + "," + e("a", "c", "view")))); err != nil {
+		t.Fatalf("a sorted list is refused: %v", err)
+	}
+	for name, in := range map[string]string{
+		"glob name":    list(e("a", "b*", "view")),
+		"glob role":    list(e("a", "b", "v[")),
+		"backslash":    list(e("a", `b\`, "view")),
+		"empty":        list(e("", "b", "view")),
+		"no name":      list(e("a", "", "view")),
+		"duplicate":    list(e("a", "b", "view") + "," + e("a", "b", "view")),
+		"out of order": list(e("a", "c", "view") + "," + e("a", "b", "view")),
+	} {
+		if _, err := bundle.ParsePolicy([]byte(in)); err == nil {
+			t.Errorf("%s: ParsePolicy accepts it", name)
+		}
+	}
+}
