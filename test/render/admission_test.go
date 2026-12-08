@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/admission"
 )
 
 func renderAdmission(t *testing.T, cluster string, env ...string) result {
@@ -21,6 +23,50 @@ func mustRenderAdmission(t *testing.T, cluster string, env ...string) map[string
 		t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
 	}
 	return objectsIn(t, r.stdout)
+}
+
+// cellsEnvValue reads KEY="value" from cells/<file>.env.
+func cellsEnvValue(t *testing.T, file, key string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "cells", file+".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, key+"="); ok {
+			return strings.Trim(v, `"`)
+		}
+	}
+	t.Fatalf("cells/%s.env sets no %s", file, key)
+	return ""
+}
+
+// expectedAdmission is the output of bundlectl admission for the role, keyed like objectsIn.
+func expectedAdmission(t *testing.T, cluster, role string) map[string]object {
+	t.Helper()
+	rules, err := admission.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cell, local := "", ""
+	if role == admission.RoleCell {
+		cell = cellsEnvValue(t, "dev-cp", "SPIRE_CELL_SUBJECTS")
+	} else {
+		local = cellsEnvValue(t, cluster, "SPIRE_LOCAL_WORKLOADS")
+	}
+	subjects, err := admission.ParseSubjects(cell, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := admission.Render(rules, admission.Inputs{Role: role, Cluster: cluster, Subjects: subjects})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]object{}
+	for _, d := range docs {
+		out[objName(object(d))] = object(d)
+	}
+	return out
 }
 
 var admissionNamespaces = []string{"default", "kube-public", "kube-node-lease", "kube-system", "local-path-storage"}
@@ -43,6 +89,16 @@ func TestAdmissionRenderEachRole(t *testing.T) {
 			}
 			if policies != 6 || bindings != 6 {
 				t.Errorf("%s (role %s) has %d policies and %d bindings, want 6 and 6: %v", cluster, role, policies, bindings, keysOfObjects(objs))
+			}
+			for key, want := range expectedAdmission(t, cluster, role) {
+				got := objs[key]
+				if got == nil {
+					t.Errorf("%s: the render has no %s", cluster, key)
+					continue
+				}
+				if jsonOf(t, got) != jsonOf(t, want) {
+					t.Errorf("%s: %s differs from the output of bundlectl admission for role %s", cluster, key, role)
+				}
 			}
 			for _, ns := range admissionNamespaces {
 				if objs["NetworkPolicy "+ns+"/default-deny"] == nil {
@@ -82,17 +138,15 @@ func TestAdmissionRenderEachRole(t *testing.T) {
 }
 
 // policyText prints the objects of one kind as text, for a search of account names.
-func policyText(objs map[string]object, kind string) string {
+func policyText(t *testing.T, objs map[string]object, kind string) string {
 	var b strings.Builder
 	for key, o := range objs {
 		if strings.HasPrefix(key, kind+" ") {
-			fmt.Fprint(&b, jsonOf2(o))
+			fmt.Fprint(&b, jsonOf(t, o))
 		}
 	}
 	return b.String()
 }
-
-func jsonOf2(o object) string { return fmt.Sprintf("%v", map[string]any(o)) }
 
 // TestAdmissionRenderSubjectsFromEnv: role cell reads SPIRE_CELL_SUBJECTS of cells/<SPIRE_SERVER_CLUSTER>.env, and roles cp and open read
 // SPIRE_LOCAL_WORKLOADS of the cluster.
@@ -100,7 +154,7 @@ func TestAdmissionRenderSubjectsFromEnv(t *testing.T) {
 	t.Parallel()
 	t.Run("role cell takes the subjects of the server cluster", func(t *testing.T) {
 		t.Parallel()
-		text := policyText(mustRenderAdmission(t, "dev-cell-1"), "ValidatingAdmissionPolicy")
+		text := policyText(t, mustRenderAdmission(t, "dev-cell-1"), "ValidatingAdmissionPolicy")
 		for _, want := range []string{"cell-identity-system", "celld", "argocd-agent", "otel-uplink", "mesh-view"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("the policies of dev-cell-1 do not mention %q", want)
@@ -124,14 +178,14 @@ func TestAdmissionRenderSubjectsFromEnv(t *testing.T) {
 	})
 	t.Run("role cp takes the local workloads", func(t *testing.T) {
 		t.Parallel()
-		text := policyText(mustRenderAdmission(t, "dev-cp", "SPIRE_LOCAL_WORKLOADS=zz/probe=probe-system/probe-account"), "ValidatingAdmissionPolicy")
+		text := policyText(t, mustRenderAdmission(t, "dev-cp", "SPIRE_LOCAL_WORKLOADS=zz/probe=probe-system/probe-account"), "ValidatingAdmissionPolicy")
 		if !strings.Contains(text, "probe-account") {
 			t.Errorf("the policies of dev-cp do not follow SPIRE_LOCAL_WORKLOADS")
 		}
 	})
 	t.Run("role open takes the local workloads", func(t *testing.T) {
 		t.Parallel()
-		text := policyText(mustRenderAdmission(t, "management", "SPIRE_LOCAL_WORKLOADS=zz/probe=probe-system/probe-account"), "ValidatingAdmissionPolicy")
+		text := policyText(t, mustRenderAdmission(t, "management", "SPIRE_LOCAL_WORKLOADS=zz/probe=probe-system/probe-account"), "ValidatingAdmissionPolicy")
 		if !strings.Contains(text, "probe-account") {
 			t.Errorf("the policies of management do not follow SPIRE_LOCAL_WORKLOADS")
 		}
@@ -172,32 +226,62 @@ func TestAdmissionRenderWarnOnly(t *testing.T) {
 	}
 }
 
-// flowRules prints the rules of a policy direction as "<peers> <protocol/port list>".
-func flowRules(t *testing.T, objs map[string]object, key, direction, peerKey string) []string {
+// flow is one rule of a NetworkPolicy: the exact JSON of its peers, and its ports in order.
+type flow struct{ peers, ports string }
+
+func flowsOf(t *testing.T, objs map[string]object, key, direction, peerKey string) []flow {
 	t.Helper()
-	var out []string
+	var out []flow
 	for _, rule := range get[[]any](t, objs[key], "spec", direction) {
-		var ports []string
-		for _, p := range get[[]any](t, rule, "ports") {
-			ports = append(ports, fmt.Sprintf("%v/%v", get[string](t, p, "protocol"), get[float64](t, p, "port")))
-		}
-		peers := "any"
-		if ps := get[[]any](t, rule, peerKey); len(ps) > 0 {
-			if _, ok := lookup(ps[0], "ipBlock"); ok {
-				peers = peerList(t, rule, peerKey)
-			}
-		}
-		out = append(out, peers+" "+strings.Join(ports, ","))
+		out = append(out, flow{jsonOf(t, lookupOr(rule, peerKey)), jsonOf(t, lookupOr(rule, "ports"))})
 	}
 	return out
 }
 
-// TestKubeSystemDefaultDenyFlows: flows N49 to N52 of the policies of kube-system and local-path-storage, with the exact peers.
+func ipBlocks(t *testing.T, cidrs ...string) string {
+	t.Helper()
+	var peers []any
+	for _, c := range cidrs {
+		peers = append(peers, map[string]any{"ipBlock": map[string]any{"cidr": c}})
+	}
+	return jsonOf(t, peers)
+}
+
+func portsOf(t *testing.T, ports ...any) string {
+	t.Helper()
+	var out []any
+	for i := 0; i < len(ports); i += 2 {
+		out = append(out, map[string]any{"protocol": ports[i], "port": ports[i+1]})
+	}
+	return jsonOf(t, out)
+}
+
+func policyTypes(t *testing.T, objs map[string]object, key string) string {
+	t.Helper()
+	return jsonOf(t, get[[]any](t, objs[key], "spec", "policyTypes"))
+}
+
+// TestKubeSystemDefaultDenyFlows: flows N49 to N52 of the policies of kube-system and local-path-storage, with the exact peers, ports and policy types.
 func TestKubeSystemDefaultDenyFlows(t *testing.T) {
 	t.Parallel()
-	objs := mustRenderAdmission(t, "dev-cell-1", "NODE_IPS=172.18.0.4 172.18.0.5", "API_SERVER_IPS=172.18.0.4")
+	objs := mustRenderAdmission(t, "dev-cell-1", "NODE_IPS=172.18.0.4 172.18.0.5", "API_SERVER_IPS=172.18.0.4", "NODE_DNS_UDP_PORT=49560", "NODE_DNS_TCP_PORT=38155")
+	t.Run("the NetworkPolicies are exactly seven", func(t *testing.T) {
+		var got []string
+		for key := range objs {
+			if strings.HasPrefix(key, "NetworkPolicy ") {
+				got = append(got, key)
+			}
+		}
+		slices.Sort(got)
+		want := []string{"NetworkPolicy default/default-deny", "NetworkPolicy kube-node-lease/default-deny", "NetworkPolicy kube-public/default-deny",
+			"NetworkPolicy kube-system/coredns", "NetworkPolicy kube-system/default-deny", "NetworkPolicy local-path-storage/default-deny",
+			"NetworkPolicy local-path-storage/local-path-provisioner"}
+		if !slices.Equal(got, want) {
+			t.Errorf("NetworkPolicies are %q, want %q", got, want)
+		}
+	})
 	deny := objs["NetworkPolicy kube-system/default-deny"]
-	if deny == nil || len(get[[]any](t, deny, "spec", "policyTypes")) != 2 || len(get[map[string]any](t, deny, "spec", "podSelector")) != 0 {
+	if deny == nil || policyTypes(t, objs, "NetworkPolicy kube-system/default-deny") != jsonOf(t, []any{"Ingress", "Egress"}) || len(get[map[string]any](t, deny, "spec", "podSelector")) != 0 {
 		t.Errorf("kube-system/default-deny is %v, want every pod, Ingress and Egress, no rule", deny)
 	}
 	if _, ok := lookup(deny, "spec", "ingress"); ok {
@@ -207,26 +291,28 @@ func TestKubeSystemDefaultDenyFlows(t *testing.T) {
 		t.Errorf("kube-system/default-deny holds an egress rule")
 	}
 	key := "NetworkPolicy kube-system/coredns"
-	if sel := get[string](t, objs[key], "spec", "podSelector", "matchLabels", "k8s-app"); sel != "kube-dns" {
-		t.Errorf("coredns selects k8s-app=%s, want kube-dns", sel)
+	if sel := jsonOf(t, get[map[string]any](t, objs[key], "spec", "podSelector")); sel != jsonOf(t, map[string]any{"matchLabels": map[string]any{"k8s-app": "kube-dns"}}) {
+		t.Errorf("coredns selects %s, want k8s-app=kube-dns", sel)
+	}
+	if got := policyTypes(t, objs, key); got != jsonOf(t, []any{"Ingress", "Egress"}) {
+		t.Errorf("coredns policy types are %s, want Ingress and Egress", got)
 	}
 	t.Run("N49 and N52 ingress", func(t *testing.T) {
-		want := []string{"any TCP/53,UDP/53", "172.18.0.4/32,172.18.0.5/32 TCP/8080,TCP/8181"}
-		got := flowRules(t, objs, key, "ingress", "from")
-		for i := range got {
-			got[i] = sortPorts(got[i])
+		want := []flow{
+			{jsonOf(t, []any{map[string]any{"namespaceSelector": map[string]any{}}}), portsOf(t, "UDP", 53, "TCP", 53)},
+			{ipBlocks(t, "172.18.0.4/32", "172.18.0.5/32"), portsOf(t, "TCP", 8080, "TCP", 8181)},
 		}
-		if !slices.Equal(got, want) && !slices.Equal(got, []string{"any UDP/53,TCP/53", want[1]}) {
+		if got := flowsOf(t, objs, key, "ingress", "from"); !slices.Equal(got, want) {
 			t.Errorf("ingress rules are %q, want %q", got, want)
 		}
 	})
 	t.Run("N50 and N51 egress", func(t *testing.T) {
-		want := []string{"192.168.5.2/32 TCP/53,UDP/53", "172.18.0.4/32 TCP/6443"}
-		got := flowRules(t, objs, key, "egress", "to")
-		for i := range got {
-			got[i] = sortPorts(got[i])
+		want := []flow{
+			{ipBlocks(t, "192.168.5.2/32"), portsOf(t, "UDP", 53, "TCP", 53)},
+			{ipBlocks(t, "127.0.0.11/32"), portsOf(t, "UDP", 49560, "TCP", 38155)},
+			{ipBlocks(t, "172.18.0.4/32"), portsOf(t, "TCP", 6443)},
 		}
-		if !slices.Equal(got, want) {
+		if got := flowsOf(t, objs, key, "egress", "to"); !slices.Equal(got, want) {
 			t.Errorf("egress rules are %q, want %q", got, want)
 		}
 	})
@@ -237,9 +323,12 @@ func TestKubeSystemDefaultDenyFlows(t *testing.T) {
 	})
 	t.Run("N51 of the provisioner", func(t *testing.T) {
 		pkey := "NetworkPolicy local-path-storage/local-path-provisioner"
-		got := flowRules(t, objs, pkey, "egress", "to")
-		if !slices.Equal(got, []string{"172.18.0.4/32 TCP/6443"}) {
-			t.Errorf("provisioner egress is %q, want the API server on 6443", got)
+		want := []flow{{ipBlocks(t, "172.18.0.4/32"), portsOf(t, "TCP", 6443)}}
+		if got := flowsOf(t, objs, pkey, "egress", "to"); !slices.Equal(got, want) {
+			t.Errorf("provisioner egress is %q, want %q", got, want)
+		}
+		if got := policyTypes(t, objs, pkey); got != jsonOf(t, []any{"Egress"}) {
+			t.Errorf("provisioner policy types are %s, want Egress", got)
 		}
 		if _, ok := lookup(objs[pkey], "spec", "ingress"); ok {
 			t.Errorf("provisioner policy holds an ingress rule")
@@ -247,11 +336,14 @@ func TestKubeSystemDefaultDenyFlows(t *testing.T) {
 	})
 }
 
-func sortPorts(s string) string {
-	peers, ports, _ := strings.Cut(s, " ")
-	list := strings.Split(ports, ",")
-	slices.Sort(list)
-	return peers + " " + strings.Join(list, ",")
+// TestAdmissionRenderDnsPorts: the node DNS ports must be port numbers.
+func TestAdmissionRenderDnsPorts(t *testing.T) {
+	t.Parallel()
+	for _, env := range []string{"NODE_DNS_UDP_PORT=", "NODE_DNS_UDP_PORT=0", "NODE_DNS_UDP_PORT=70000", "NODE_DNS_TCP_PORT=x", "NODE_DNS_TCP_PORT=1-2"} {
+		if r := renderAdmission(t, "dev-cell-1", env); r.err == nil {
+			t.Errorf("render succeeded with %s", env)
+		}
+	}
 }
 
 // TestAdmissionHarnessLabel: every object carries the harness label admission.

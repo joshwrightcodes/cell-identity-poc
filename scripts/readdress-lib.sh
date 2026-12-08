@@ -31,6 +31,22 @@ readdress_moved() {
   printf '%s\n' "$moved"
 }
 
+# readdress_dns_moved prints [{cluster, from, to}] for each cluster whose DNS ports (node_dns_ports) differ from NODE_DNS_UDP_PORT and NODE_DNS_TCP_PORT
+# in build/<cluster>/facts.env, each as "<udp>/<tcp>". A facts.env without both ports is skipped, because the next facts.sh writes them. It returns 1 when
+# a read fails.
+readdress_dns_moved() {
+  local c old new moved='[]'
+  for c in $(existing_clusters); do
+    [[ -f "$BUILD_ROOT/$c/facts.env" ]] || continue
+    old="$(source "$BUILD_ROOT/$c/facts.env" && printf '%s' "${NODE_DNS_UDP_PORT:-}/${NODE_DNS_TCP_PORT:-}")" || { echo "error: could not read $BUILD_ROOT/$c/facts.env" >&2; return 1; }
+    [[ "$old" =~ ^[0-9]+/[0-9]+$ ]] || continue
+    new="$(node_dns_ports "$c")" || return 1
+    new="${new% *}/${new#* }"
+    [[ "$old" == "$new" ]] || moved="$(jq -c --arg c "$c" --arg f "$old" --arg t "$new" '. + [{cluster: $c, from: $f, to: $t}]' <<<"$moved")"
+  done
+  printf '%s\n' "$moved"
+}
+
 # readdress_record <moved> adds each move to READDRESS_RECORD. An entry with the same cluster and the same new address keeps its time, because a repair that
 # runs again continues the same incident. Any other entry for the address gets the new time. It returns 1 when no node answers for the time.
 readdress_record() {
@@ -45,6 +61,7 @@ readdress_record() {
 }
 
 # readdress_scan prints one JSON object:
+#   dns      [{cluster, from, to}]: the DNS ports of the node differ from facts.env (readdress_dns_moved), so the rules of N50 are stale
 #   moved    [{cluster, from, to}]: the node address of a cluster differs from NODE_IPS in build/<cluster>/facts.env
 #   stale    [{cluster, role, namespace, policy, address, reason, holder}]: an ipBlock /32 of a cluster with components that names
 #            - an old address of a cluster that moved, from facts.env or from READDRESS_RECORD, in a policy that was written before the record (reason moved),
@@ -55,7 +72,7 @@ readdress_record() {
 # The reason unheld needs the address of the registry mirror, and it is skipped when docker does not answer for it.
 # It returns 1 with the reason on standard error when a read fails.
 readdress_scan() {
-  local existing comps_json c out addrs moved record='{}' stale='[]' reg="" reg_known=false policies role
+  local dns existing comps_json c out addrs moved record='{}' stale='[]' reg="" reg_known=false policies role
   existing="$(existing_clusters)" || return 1
   comps_json="$(yq -o=json -I=0 '[.clusters[] | select(.components | length > 0) | .name]' "$ROOT/harness/topology.yaml")" || return 1
   addrs="$(readdress_addrs)" || return 1
@@ -84,7 +101,8 @@ readdress_scan() {
         | select($why != null)
         | {cluster: $c, role: $role, namespace: $m.namespace, policy: $m.name, address: $ip, reason: $why, holder: $h}]' <<<"$policies")" || return 1
   done
-  jq -nc --argjson moved "$moved" --argjson stale "$stale" '{moved: $moved, stale: $stale,
+  dns="$(readdress_dns_moved)" || return 1
+  jq -nc --argjson moved "$moved" --argjson stale "$stale" --argjson dns "$dns" '{moved: $moved, dns: $dns, stale: $stale,
     foreign: ([$stale[] | select(.holder != null) | {address, cluster: .holder}] | unique)}'
 }
 
@@ -108,7 +126,8 @@ readdress_problems() {
     return 0
   fi
   rm -f "$err"
-  out="$(jq -c '[.moved[] | {cluster, problem: "the node of \(.cluster) moved from \(.from) to \(.to). Run: mise run harness:readdress"}]' <<<"$scan")"
+  out="$(jq -c '[.moved[] | {cluster, problem: "the node of \(.cluster) moved from \(.from) to \(.to). Run: mise run harness:readdress"}]
+    + [.dns[]? | {cluster, problem: "the DNS ports of the node of \(.cluster) changed from \(.from) to \(.to), so the NetworkPolicy kube-system/coredns is stale. Run: mise run harness:readdress"}]' <<<"$scan")"
   while IFS=$'\t' read -r role cl text; do
     [[ -n "$cl" ]] || continue
     fix="$(readdress_fix "$role" "$cl")"
