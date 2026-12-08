@@ -30,6 +30,9 @@ export POC_SECRET_STORE_PROVIDER='<provider block JSON for your secret manager>'
 # A seed that an earlier write stored as an item still reads through its item title.
 export POC_SECRET_READ_CMD='<your secret CLI> read "$1"'
 export POC_SECRET_WRITE_CMD='<your secret CLI> write "$1"'
+# kms:serve and kms:create-kek only. The item that holds the KEK of each cluster and the TLS key of kmsd, as one word with no slash.
+# Each key lives at <item>/<cluster>-kek/<UTC time> or <item>/kmsd-tls/<UTC time>, a new field at each write.
+export POC_KMS_ITEM='<item for the KMS keys>'
 # operator:create-key, operator:check-key, operator:rotate-key and revoke only. The prefix of the
 # remote keys that hold the operator key.
 export POC_OPERATOR_KEY='<remote key prefix for the operator key>'

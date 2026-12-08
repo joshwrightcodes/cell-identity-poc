@@ -185,6 +185,26 @@ description = "Run the host service on this Mac, which answers the key requests 
 env = { CELL = "management" }
 run = "scripts/hostsvc-serve.sh"
 
+[tasks.kmsd]
+description = "Run kmsd, the key service of this Mac: ctl status|bind|create-kek|new-kek|create-tls|promote|retire|retire-tls on the control socket, with the arguments after --. kms:serve starts the service"
+run = "go run ./cmd/kmsd"
+
+[tasks."kms:serve"]
+description = "Run kmsd on this Mac, which holds the KEK of each cluster in memory only and answers the KMS plugin of each node over mTLS on 127.0.0.1:17447. The argument is start (read each key of build/kms/keys.env through POC_SECRET_READ_CMD into a pipe), stop, restart or status"
+run = "scripts/kms.sh serve"
+
+[tasks."kms:create-kek"]
+description = "Make the KEK of one cluster (--cluster <name>) or of each cluster with the admission component (--all) in the running kmsd, and store it through POC_SECRET_WRITE_CMD. The first one also makes the TLS key of kmsd"
+run = "scripts/kms.sh create-kek"
+
+[tasks."kms:rotate-kek"]
+description = "Rotate the KEK of the cluster CELL: a new KEK, promote, canary, rewrite of every Secret, a count of zero under the old key_id, then retire"
+run = "scripts/kms.sh rotate-kek"
+
+[tasks."kms:rotate-tls"]
+description = "Rotate the TLS key of kmsd: a new key, both pins to the nodes, a restart on the new key, and the old pin goes"
+run = "scripts/kms.sh rotate-tls"
+
 [tasks.mgmt]
 description = "Run mgmtd ctl in the pod mgmtd-0 of management, with the arguments after --: status, records, pubkey, keys, keycheck, revoke, unrevoke, restore or rotate-key, reset-state to start with a new state and a new signing key, or rotate-signing-key to rotate the signing key and render it"
 env = { CELL = "management" }

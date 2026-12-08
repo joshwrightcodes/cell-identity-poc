@@ -1,0 +1,777 @@
+package scripts
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/kms"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool"
+)
+
+const (
+	kmsMarkedKey = "MARKED-KEY-BYTES-0123456789-ABCD"
+	kmsOldID     = "20261201T000000Z"
+)
+
+var (
+	kmsdBinOnce sync.Once
+	kmsdBinPath string
+	kmsdBinErr  error
+)
+
+// kmsdBinary builds the real kmsd once. The stub go of each rig copies it, so the script tests run the real service.
+func kmsdBinary(t *testing.T) string {
+	t.Helper()
+	kmsdBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "kmsd-bin")
+		if err != nil {
+			kmsdBinErr = err
+			return
+		}
+		kmsdBinPath = filepath.Join(dir, "kmsd")
+		cmd := exec.Command("go", "build", "-o", kmsdBinPath, "./cmd/kmsd")
+		cmd.Dir = "../.."
+		if out, err := cmd.CombinedOutput(); err != nil {
+			kmsdBinErr = fmt.Errorf("build kmsd: %v: %s", err, out)
+		}
+	})
+	if kmsdBinErr != nil {
+		t.Fatal(kmsdBinErr)
+	}
+	return kmsdBinPath
+}
+
+// kmsGo stands in for go: it copies the real kmsd to the output path.
+const kmsGo = `#!/usr/bin/env bash
+[[ "$1 $2 $4" == "build -o ./cmd/kmsd" ]] || { echo "unexpected go call: $*" >&2; exit 2; }
+echo "go build" >>"$STUB_DIR/calls"
+mkdir -p "$(dirname "$3")"
+cp "$STUB_KMSD" "$3"
+chmod +x "$3"
+`
+
+// kmsSecretRead stands in for the read command. It records the start and the end of each read, and sleeps between them, so that a test
+// sees two reads that overlap. STUB_READ_FAIL names a remote key that it refuses.
+const kmsSecretRead = `#!/usr/bin/env bash
+STUB_DIR="$(cd "$(dirname "$0")/../stub" && pwd)"
+echo "read $1 start" >>"$STUB_DIR/calls"
+sleep 0.1
+if [[ "${STUB_READ_FAIL:-}" == "$1" ]]; then echo "read refused" >&2; echo "read $1 end" >>"$STUB_DIR/calls"; exit 1; fi
+cat "$STUB_DIR/secrets/$(printf '%s' "$1" | tr / _)"
+echo "read $1 end" >>"$STUB_DIR/calls"
+`
+
+// kmsSecretWrite stands in for the write command. It keeps the standard input as the value of the remote key, with the newline dropped.
+const kmsSecretWrite = `#!/usr/bin/env bash
+STUB_DIR="$(cd "$(dirname "$0")/../stub" && pwd)"
+echo "write $1" >>"$STUB_DIR/calls"
+printf '%s\n' "$(cat)" >"$STUB_DIR/secrets/$(printf '%s' "$1" | tr / _)"
+`
+
+// kmsMise stands in for the kms:encrypt hooks of Task 11 and records the state of kmsd at each call.
+const kmsMise = `#!/usr/bin/env bash
+[[ "$1 $2 $3" == "run kms:encrypt --" ]] || { echo "unexpected mise call: $*" >&2; exit 2; }
+sub="$4"
+shift 4
+st="$("$STUB_KMSD" ctl status --socket "$POC_BUILD_ROOT/kms/ctl.sock" --clusters "${CELL:-none}" 2>/dev/null || true)"
+echo "$sub CELL=${CELL:-} args=$* active=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].key_id // ""' <<<"$st") held=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].held // ""' <<<"$st")" >>"$STUB_DIR/calls"
+[[ ! -e "$STUB_DIR/fail-$sub" ]] || { echo "$sub failed" >&2; exit 1; }
+[[ "$sub" != count ]] || { cat "$STUB_DIR/count" 2>/dev/null || echo 0; }
+exit 0
+`
+
+const kmsCaffeinate = `#!/usr/bin/env bash
+echo "caffeinate $*" >>"$STUB_DIR/calls"
+`
+
+type kmsRig struct {
+	t               *testing.T
+	root, stub, bin string
+	build           string
+	port            int
+}
+
+func newKmsRig(t *testing.T) *kmsRig {
+	t.Helper()
+	testtool.Need(t, "jq", "yq", "bash")
+	root, err := os.MkdirTemp("", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	r := &kmsRig{t: t, root: root, stub: filepath.Join(root, "stub"), bin: filepath.Join(root, "bin"), build: filepath.Join(root, "build")}
+	for _, d := range []string{r.stub, filepath.Join(r.stub, "secrets"), r.bin, filepath.Join(root, "harness")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyFiles(t, root, "scripts")
+	copyFiles(t, root, "cells")
+	copyFiles(t, root, "components/lib")
+	topo, err := os.ReadFile("../../harness/topology.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "harness", "topology.yaml"), topo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.port = ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	common := filepath.Join(root, "cells", "common.env")
+	b, _ := os.ReadFile(common)
+	b = regexp.MustCompile(`(?m)^KMSD_PORT=.*$`).ReplaceAll(b, []byte("KMSD_PORT="+strconv.Itoa(r.port)))
+	if err := os.WriteFile(common, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(kmsdBinary(t), filepath.Join(r.stub, "kmsd")); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"go": kmsGo, "secret-read": kmsSecretRead, "secret-write": kmsSecretWrite, "mise": kmsMise, "caffeinate": kmsCaffeinate} {
+		if err := os.WriteFile(filepath.Join(r.bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(filepath.Join(r.build, "kms", "serve.pid")); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	return r
+}
+
+func (r *kmsRig) env(extra ...string) []string {
+	return append([]string{
+		"PATH=" + r.bin + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "TMPDIR=" + os.TempDir(),
+		"POC_BUILD_ROOT=" + r.build, "POC_ENVRC_LOCAL=/dev/null", "STUB_DIR=" + r.stub, "STUB_KMSD=" + filepath.Join(r.stub, "kmsd"),
+		`POC_SECRET_READ_CMD=secret-read "$1"`, `POC_SECRET_WRITE_CMD=secret-write "$1"`, "POC_KMS_ITEM=poc-kms", "KMSD_SERVE_WAIT=20", "POC_KEEP_AWAKE=1",
+	}, extra...)
+}
+
+func (r *kmsRig) bash(env []string, args ...string) (stdout, stderr string, code int) {
+	r.t.Helper()
+	cmd := exec.Command("bash", append([]string{filepath.Join(r.root, "scripts", "kms.sh")}, args...)...)
+	cmd.Env = r.env(env...)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
+	if err := cmd.Run(); err != nil {
+		ee, ok := err.(*exec.ExitError)
+		if !ok {
+			r.t.Fatal(err)
+		}
+		code = ee.ExitCode()
+	}
+	return out.String(), errBuf.String(), code
+}
+
+func (r *kmsRig) run(env []string, args ...string) (string, string, int) { return r.bash(env, args...) }
+
+func (r *kmsRig) mustRun(args ...string) string {
+	r.t.Helper()
+	out, errOut, code := r.run(nil, args...)
+	if code != 0 {
+		r.t.Fatalf("kms.sh %v: code %d\nstdout: %s\nstderr: %s", args, code, out, errOut)
+	}
+	return out
+}
+
+func (r *kmsRig) callLines() []string {
+	b, _ := os.ReadFile(filepath.Join(r.stub, "calls"))
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func (r *kmsRig) putSecret(name, value string) {
+	r.t.Helper()
+	if err := os.WriteFile(filepath.Join(r.stub, "secrets", strings.ReplaceAll(name, "/", "_")), []byte(value+"\n"), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *kmsRig) writeCache(lines ...string) {
+	r.t.Helper()
+	if err := os.MkdirAll(filepath.Join(r.build, "kms"), 0o700); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.build, "kms", "keys.env"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *kmsRig) status() map[string]any {
+	r.t.Helper()
+	var st map[string]any
+	if err := json.Unmarshal([]byte(r.mustRun("serve", "status")), &st); err != nil {
+		r.t.Fatal(err)
+	}
+	return st
+}
+
+func (r *kmsRig) cluster(name string) map[string]any {
+	k, _ := r.status()["kmsd"].(map[string]any)
+	cs, _ := k["clusters"].(map[string]any)
+	c, _ := cs[name].(map[string]any)
+	return c
+}
+
+func (r *kmsRig) cacheText() string {
+	b, _ := os.ReadFile(filepath.Join(r.build, "kms", "keys.env"))
+	return string(b)
+}
+
+// keyForms returns every form of the key bytes of each KMS-KEK line and the payload of each KMS-TLS line that the stub secret manager holds.
+func (r *kmsRig) keyForms() [][]string {
+	r.t.Helper()
+	entries, _ := os.ReadDir(filepath.Join(r.stub, "secrets"))
+	var out [][]string
+	for _, e := range entries {
+		b, _ := os.ReadFile(filepath.Join(r.stub, "secrets", e.Name()))
+		parts := strings.Split(strings.TrimSpace(string(b)), ":")
+		switch {
+		case len(parts) == 4 && parts[0] == kms.KEKPrefix:
+			raw, err := base64.StdEncoding.DecodeString(parts[3])
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			out = append(out, []string{string(raw), hex.EncodeToString(raw), parts[3], strings.TrimRight(parts[3], "=")})
+		case len(parts) == 3 && parts[0] == kms.TLSPrefix:
+			out = append(out, []string{parts[2]})
+		}
+	}
+	return out
+}
+
+// assertNoKey fails when any form of a stored key, or a private key block, appears in a text, a file of the build root or the repository copy.
+func (r *kmsRig) assertNoKey(texts ...string) {
+	r.t.Helper()
+	forms := r.keyForms()
+	for _, text := range texts {
+		for _, key := range forms {
+			for _, f := range key {
+				if f != "" && strings.Contains(text, f) {
+					r.t.Errorf("an output holds key bytes: %.10q...", f)
+				}
+			}
+		}
+		if strings.Contains(text, "PRIVATE KEY") {
+			r.t.Error("an output holds a private key block")
+		}
+	}
+	_ = filepath.WalkDir(r.root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasPrefix(path, r.stub) || strings.HasPrefix(path, r.bin) || path == filepath.Join(r.build, "bin", "kmsd") {
+			return nil
+		}
+		if d.Type()&fs.ModeSocket != 0 {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		for _, key := range forms {
+			for _, f := range key {
+				if f != "" && bytes.Contains(b, []byte(f)) {
+					r.t.Errorf("the file %s holds key bytes: %.10q...", path, f)
+				}
+			}
+		}
+		if bytes.Contains(b, []byte("PRIVATE KEY")) && !strings.HasPrefix(path, filepath.Join(r.root, "scripts")) {
+			r.t.Errorf("the file %s holds a private key block", path)
+		}
+		return nil
+	})
+}
+
+func kmsKEKLine(cluster, id, key string) string {
+	return string(kms.FormatKEKLine(cluster, id, []byte(key)))
+}
+
+func TestKmsServeStartsWithNoKeys(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	out, errOut, code := r.run(nil, "serve", "start")
+	if code != 0 {
+		t.Fatalf("start: %d\n%s\n%s", code, out, errOut)
+	}
+	for _, l := range r.callLines() {
+		if strings.HasPrefix(l, "read ") {
+			t.Fatalf("start ran a read command with an empty cache: %s", l)
+		}
+	}
+	st := r.status()
+	if st["running"] != true {
+		t.Fatalf("status: %v", st)
+	}
+	if got := r.cluster("dev-cp"); got != nil {
+		t.Fatalf("a cluster with no KEK shows up: %v", got)
+	}
+	fi, err := os.Stat(filepath.Join(r.build, "kms", "ctl.sock"))
+	if err != nil || fi.Mode().Perm() != 0o600 || fi.Mode()&fs.ModeSocket == 0 {
+		t.Fatalf("control socket: %v %v", fi, err)
+	}
+	if _, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(r.port)); err == nil {
+		t.Fatal("the TLS listener is open before any TLS key")
+	}
+	if _, _, code := r.run(nil, "serve", "start"); code != 0 {
+		t.Fatalf("a second start: %d", code)
+	}
+	r.mustRun("serve", "stop")
+	if _, err := os.Stat(filepath.Join(r.build, "kms", "serve.pid")); err == nil {
+		t.Fatal("the pid file stays after stop")
+	}
+	if r.status()["running"] != false {
+		t.Fatal("kmsd runs after stop")
+	}
+}
+
+// With no guard in the environment, start and create-kek run again under caffeinate -ims on macOS, and stop and status do not.
+func TestKmsKeepsAwake(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	if err := os.WriteFile(filepath.Join(r.bin, "caffeinate"), []byte(`#!/usr/bin/env bash
+echo "caffeinate $1 $2" >>"$STUB_DIR/calls"
+shift
+exec "$@"
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guardless := []string{"POC_KEEP_AWAKE="}
+	for _, args := range [][]string{{"serve", "start"}, {"create-kek", "--cluster", "dev-cp"}, {"serve", "status"}, {"serve", "stop"}} {
+		if _, errOut, code := r.run(guardless, args...); code != 0 {
+			t.Fatalf("%v: %d %s", args, code, errOut)
+		}
+	}
+	var got []string
+	for _, l := range r.callLines() {
+		if strings.HasPrefix(l, "caffeinate ") {
+			got = append(got, l)
+		}
+	}
+	want := []string{"caffeinate -ims bash"}
+	if runtime.GOOS == "darwin" {
+		want = []string{"caffeinate -ims bash", "caffeinate -ims bash"}
+	} else {
+		want = nil
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("caffeinate calls %v, want %v", got, want)
+	}
+}
+
+func TestKmsServeReadsEachKeyThroughPipe(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	names := []string{"poc-kms/dev-cp-kek/" + kmsOldID, "poc-kms/dev-cell-1-kek/" + kmsOldID}
+	r.putSecret(names[0], kmsKEKLine("dev-cp", kmsOldID, kmsMarkedKey))
+	r.putSecret(names[1], kmsKEKLine("dev-cell-1", kmsOldID, "OTHER-MARKED-KEY-0123456789-ABCD"))
+	r.putSecret("poc-kms/dev-cp-kek/20260101T000000Z", kmsKEKLine("dev-cp", "20260101T000000Z", "RETIRED-KEY-BYTES-0123456789-ABC"))
+	r.writeCache(
+		"kek dev-cp 20260101T000000Z retired poc-kms/dev-cp-kek/20260101T000000Z",
+		"kek dev-cp "+kmsOldID+" active "+names[0],
+		"kek dev-cell-1 "+kmsOldID+" active "+names[1],
+	)
+	out, errOut, code := r.run(nil, "serve", "start")
+	if code != 0 {
+		t.Fatalf("start: %d\n%s\n%s", code, out, errOut)
+	}
+	var reads []string
+	open := 0
+	for _, l := range r.callLines() {
+		f := strings.Fields(l)
+		if len(f) == 3 && f[0] == "read" {
+			switch f[2] {
+			case "start":
+				open++
+				reads = append(reads, f[1])
+			case "end":
+				open--
+			}
+			if open > 1 {
+				t.Fatalf("two reads ran at the same time: %v", r.callLines())
+			}
+		}
+	}
+	if fmt.Sprint(reads) != fmt.Sprint([]string{names[1], names[0]}) && fmt.Sprint(reads) != fmt.Sprint(names) {
+		t.Fatalf("reads %v, want each active key once", reads)
+	}
+	if len(reads) != 2 {
+		t.Fatalf("reads %v: the retired key was read, or a key was read twice", reads)
+	}
+	if got := r.cluster("dev-cp"); got["key_id"] != kmsOldID || got["state"] != "active" {
+		t.Fatalf("dev-cp: %v", got)
+	}
+	if got := r.cluster("dev-cell-1"); got["key_id"] != kmsOldID {
+		t.Fatalf("dev-cell-1: %v", got)
+	}
+	r.assertNoKey(out, errOut, r.mustRun("serve", "status"))
+}
+
+func TestKmsServeFailedReadStartsNothing(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	a, b := "poc-kms/a-kek/"+kmsOldID, "poc-kms/b-kek/"+kmsOldID
+	r.putSecret(a, kmsKEKLine("a", kmsOldID, kmsMarkedKey))
+	r.putSecret(b, kmsKEKLine("b", kmsOldID, "OTHER-MARKED-KEY-0123456789-ABCD"))
+	r.writeCache("kek a "+kmsOldID+" active "+a, "kek b "+kmsOldID+" active "+b)
+	_, errOut, code := r.run([]string{"STUB_READ_FAIL=" + b}, "serve", "start")
+	if code == 0 || !strings.Contains(errOut, "kmsd exited at start") {
+		t.Fatalf("start with a failed read: %d %s", code, errOut)
+	}
+	if r.status()["running"] != false {
+		t.Fatal("kmsd runs on a partial stream")
+	}
+	if _, err := os.Stat(filepath.Join(r.build, "kms", "ctl.sock")); err == nil {
+		t.Fatal("the control socket stays")
+	}
+	_, errOut, code = r.run([]string{"POC_SECRET_READ_CMD="}, "serve", "start")
+	if code == 0 || !strings.Contains(errOut, "POC_SECRET_READ_CMD is not set") {
+		t.Fatalf("start with no read command: %d %s", code, errOut)
+	}
+	r.writeCache("kek a " + kmsOldID + " active not/three")
+	if _, errOut, code = r.run(nil, "serve", "start"); code == 0 || !strings.Contains(errOut, "invalid name") {
+		t.Fatalf("start with a bad cache name: %d %s", code, errOut)
+	}
+}
+
+func TestKmsCreateNeedsRunningKmsd(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	for _, args := range [][]string{{"create-kek", "--cluster", "dev-cp"}, {"create-kek", "--all"}, {"rotate-kek"}, {"rotate-tls"}} {
+		_, errOut, code := r.run([]string{"CELL=dev-cp"}, args...)
+		if code == 0 || !strings.Contains(errOut, "mise run kms:serve -- start") {
+			t.Fatalf("%v with no kmsd: %d %s", args, code, errOut)
+		}
+	}
+	for _, l := range r.callLines() {
+		if strings.HasPrefix(l, "write ") {
+			t.Fatalf("a write ran with no kmsd: %s", l)
+		}
+	}
+}
+
+func TestKmsCreateWritesCache(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.mustRun("serve", "start")
+	out, errOut, code := r.run(nil, "create-kek", "--all")
+	if code != 0 {
+		t.Fatalf("create-kek --all: %d\n%s\n%s", code, out, errOut)
+	}
+	var res struct {
+		Created []struct{ Cluster, Key_id, Name string } `json:"created"`
+		Skipped []string                                 `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	want := []string{"dev-cell-1", "dev-cell-2", "dev-cp", "management"}
+	var got []string
+	for _, c := range res.Created {
+		got = append(got, c.Cluster)
+		if c.Name != "poc-kms/"+c.Cluster+"-kek/"+c.Key_id {
+			t.Errorf("name %q for key_id %q", c.Name, c.Key_id)
+		}
+	}
+	if len(got) != 4 {
+		t.Fatalf("created %v, want %v", got, want)
+	}
+	cache := r.cacheText()
+	for _, c := range res.Created {
+		if !strings.Contains(cache, "kek "+c.Cluster+" "+c.Key_id+" active "+c.Name+"\n") {
+			t.Errorf("the cache has no line for %s:\n%s", c.Cluster, cache)
+		}
+	}
+	if !regexp.MustCompile(`(?m)^tls - [0-9TZ]{16} active poc-kms/kmsd-tls/[0-9TZ]{16}$`).MatchString(cache) {
+		t.Fatalf("the cache has no TLS line:\n%s", cache)
+	}
+	entries, _ := os.ReadDir(filepath.Join(r.stub, "secrets"))
+	if len(entries) != 5 {
+		t.Fatalf("the secret manager holds %d keys, want 4 KEKs and 1 TLS key", len(entries))
+	}
+	fi, _ := os.Stat(filepath.Join(r.build, "kms", "keys.env"))
+	if fi.Size() > 600 {
+		t.Fatalf("the cache is %d bytes", fi.Size())
+	}
+	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(r.port))
+	if err != nil {
+		t.Fatalf("the listener did not open: %v", err)
+	}
+	conn.Close()
+	if r.cluster("dev-cp")["state"] != "active" {
+		t.Fatalf("dev-cp: %v", r.cluster("dev-cp"))
+	}
+	r.assertNoKey(out, errOut, r.mustRun("serve", "status"))
+
+	// A restart reads the keys back through the pipe, and a new kmsd answers with the same key_ids.
+	r.mustRun("serve", "restart")
+	if r.cluster("dev-cp")["key_id"] != res.Created[2].Key_id && r.cluster("dev-cp")["state"] != "active" {
+		t.Fatalf("after restart: %v", r.cluster("dev-cp"))
+	}
+	if r.status()["kmsd"].(map[string]any)["serving"] != true {
+		t.Fatal("kmsd does not serve its TLS listener after a restart")
+	}
+}
+
+func TestKmsCreateRefusesKnownCluster(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.mustRun("serve", "start")
+	r.mustRun("create-kek", "--cluster", "dev-cp")
+	writes := len(r.callLines())
+	_, errOut, code := r.run(nil, "create-kek", "--cluster", "dev-cp")
+	if code == 0 || !strings.Contains(errOut, "has a KEK already") || !strings.Contains(errOut, "kms:rotate-kek") {
+		t.Fatalf("create-kek for a known cluster: %d %s", code, errOut)
+	}
+	if len(r.callLines()) != writes {
+		t.Fatal("a refused create-kek wrote")
+	}
+	out := r.mustRun("create-kek", "--all")
+	var res struct {
+		Created []any    `json:"created"`
+		Skipped []string `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || len(res.Created) != 3 || len(res.Skipped) != 1 || res.Skipped[0] != "dev-cp" {
+		t.Fatalf("--all with a known cluster: %v %s", err, out)
+	}
+	if _, _, code := r.run(nil, "create-kek", "--cluster", "Bad_Name"); code == 0 {
+		t.Fatal("create-kek took an invalid name")
+	}
+	if _, _, code := r.run(nil, "create-kek"); code == 0 {
+		t.Fatal("create-kek with no cluster")
+	}
+}
+
+func TestKmsRotateOrder(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.mustRun("serve", "start")
+	r.mustRun("create-kek", "--cluster", "dev-cp")
+	old := r.cluster("dev-cp")["key_id"].(string)
+	gate := filepath.Join(r.build, "gate", "m12-rotation")
+
+	// A count above zero stops before the retire, and the breadcrumb stays.
+	if err := os.WriteFile(filepath.Join(r.stub, "count"), []byte("3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, errOut, code := r.run([]string{"CELL=dev-cp", "GATE_M12_ROTATE=1"}, "rotate-kek")
+	if code == 0 || !strings.Contains(errOut, "3 Secrets") {
+		t.Fatalf("rotate with 3 Secrets left: %d %s", code, errOut)
+	}
+	if got := r.cluster("dev-cp"); got["held"] != float64(2) || got["retired"] != float64(0) {
+		t.Fatalf("the old key retired with Secrets left: %v", got)
+	}
+	b, _ := os.ReadFile(gate)
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 4 || !strings.HasPrefix(lines[0], "dev-cp created "+old+" ") || !strings.HasPrefix(lines[3], "dev-cp rewritten "+old+" ") {
+		t.Fatalf("breadcrumb:\n%s", b)
+	}
+	newID := strings.Fields(lines[0])[3]
+	if got := r.cluster("dev-cp")["key_id"]; got != newID {
+		t.Fatalf("the new key is not active after the promote: %v", got)
+	}
+
+	// The next rotation starts from the new key. The first old key stays held, because its rotation never retired it.
+	_ = os.Remove(filepath.Join(r.stub, "count"))
+	prior := len(r.callLines())
+	out, errOut, code := r.run([]string{"CELL=dev-cp", "GATE_M12_ROTATE=1"}, "rotate-kek")
+	if code != 0 {
+		t.Fatalf("rotate: %d\n%s\n%s", code, out, errOut)
+	}
+	if _, err := os.Stat(gate); err == nil {
+		b, _ := os.ReadFile(gate)
+		t.Fatalf("a finished rotation leaves its breadcrumb:\n%s", b)
+	}
+	var res map[string]any
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res["retired"] != true || res["old_key_id"] != newID {
+		t.Fatalf("%v %s", err, out)
+	}
+	calls := r.callLines()[prior:]
+	var order []string
+	for _, l := range calls {
+		f := strings.Fields(l)
+		if len(f) > 0 && (f[0] == "canary" || f[0] == "rewrite" || f[0] == "count") {
+			order = append(order, f[0])
+		}
+	}
+	if fmt.Sprint(order) != "[canary rewrite count]" {
+		t.Fatalf("hook order %v in\n%s", order, strings.Join(calls, "\n"))
+	}
+	final := r.cluster("dev-cp")
+	if got := final["key_id"].(string); got <= newID {
+		t.Fatalf("the active key_id %s did not rise above %s", got, newID)
+	}
+	for _, l := range calls {
+		f := strings.Fields(l)
+		if len(f) < 5 {
+			continue
+		}
+		active, held := strings.TrimPrefix(f[len(f)-2], "active="), strings.TrimPrefix(f[len(f)-1], "held=")
+		switch f[0] {
+		case "canary", "rewrite":
+			if active != final["key_id"] || held != "3" {
+				t.Errorf("%s ran with active %s and %s keys held, want the new key active and three held: %s", f[0], active, held, l)
+			}
+		case "count":
+			if held != "3" {
+				t.Errorf("count ran with %s keys held, want 3 (retire comes after): %s", held, l)
+			}
+		}
+		if f[0] == "canary" && !strings.Contains(l, "--key-id "+final["key_id"].(string)) {
+			t.Errorf("canary names the wrong key_id: %s", l)
+		}
+	}
+	if final["held"] != float64(2) || final["retired"] != float64(1) {
+		t.Fatalf("after the rotation: %v", final)
+	}
+	if !strings.Contains(r.cacheText(), "kek dev-cp "+newID+" retired ") {
+		t.Fatalf("the cache does not mark the old key retired:\n%s", r.cacheText())
+	}
+
+	// A failed canary rewrites nothing and retires nothing. A rotation with no gate flag writes no breadcrumb.
+	for _, sub := range []string{"canary", "rewrite"} {
+		if err := os.WriteFile(filepath.Join(r.stub, "fail-"+sub), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		before := len(r.callLines())
+		retiredBefore := r.cluster("dev-cp")["retired"]
+		if _, _, code := r.run([]string{"CELL=dev-cp"}, "rotate-kek"); code == 0 {
+			t.Fatalf("rotate with a failed %s succeeded", sub)
+		}
+		for _, l := range r.callLines()[before:] {
+			if sub == "canary" && (strings.HasPrefix(l, "rewrite") || strings.HasPrefix(l, "count")) {
+				t.Fatalf("a failed canary was followed by %s", l)
+			}
+			if sub == "rewrite" && strings.HasPrefix(l, "count") {
+				t.Fatalf("a failed rewrite was followed by %s", l)
+			}
+		}
+		if got := r.cluster("dev-cp"); got["retired"] != retiredBefore {
+			t.Fatalf("a failed %s retired a key: %v", sub, got)
+		}
+		_ = os.Remove(filepath.Join(r.stub, "fail-"+sub))
+		// Complete the stuck rotation so the next loop starts with one key held.
+		if _, _, code := r.run([]string{"CELL=dev-cp"}, "rotate-kek"); code != 0 {
+			t.Fatalf("rotate after %s: %d", sub, code)
+		}
+	}
+	if _, err := os.Stat(gate); err == nil {
+		t.Fatal("a rotation with no gate flag wrote a breadcrumb")
+	}
+	if _, _, code := r.run(nil, "rotate-kek"); code == 0 {
+		t.Fatal("rotate-kek with no CELL")
+	}
+	if _, errOut, code := r.run([]string{"CELL=dev-cell-2"}, "rotate-kek"); code == 0 || !strings.Contains(errOut, "no active KEK") {
+		t.Fatalf("rotate for a cluster with no KEK: %d %s", code, errOut)
+	}
+}
+
+func TestKmsRotateTLS(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.mustRun("serve", "start")
+	r.mustRun("create-kek", "--cluster", "dev-cp")
+	before := r.status()["kmsd"].(map[string]any)
+	oldPin, oldID := before["tls_pin"].(string), before["tls_key_id"].(string)
+	out, errOut, code := r.run(nil, "rotate-tls")
+	if code != 0 {
+		t.Fatalf("rotate-tls: %d\n%s\n%s", code, out, errOut)
+	}
+	after := r.status()["kmsd"].(map[string]any)
+	newPin := after["tls_pin"].(string)
+	if newPin == oldPin || after["tls_pin_next"] != nil {
+		t.Fatalf("pins: old %s, new %s, next %v", oldPin, newPin, after["tls_pin_next"])
+	}
+	var pins []string
+	for _, l := range r.callLines() {
+		if strings.HasPrefix(l, "pins ") {
+			pins = append(pins, l)
+		}
+	}
+	if len(pins) != 2 || !strings.Contains(pins[0], oldPin) || !strings.Contains(pins[0], newPin) || strings.Contains(pins[1], oldPin) || !strings.Contains(pins[1], newPin) {
+		t.Fatalf("pins calls: %v", pins)
+	}
+	if !strings.Contains(r.cacheText(), "tls - "+oldID+" retired ") {
+		t.Fatalf("the old TLS key is not retired in the cache:\n%s", r.cacheText())
+	}
+	if after["serving"] != true {
+		t.Fatal("kmsd does not serve after the rotation")
+	}
+	r.assertNoKey(out, errOut)
+}
+
+func TestKmsScriptsHoldNoKeyVariable(t *testing.T) {
+	t.Parallel()
+	script, err := os.ReadFile("../../scripts/kms.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code []string
+	for _, l := range strings.Split(string(script), "\n") {
+		if t := strings.TrimSpace(l); t != "" && !strings.HasPrefix(t, "#") {
+			code = append(code, l)
+		}
+	}
+	text := strings.Join(code, "\n")
+	assign := regexp.MustCompile(`(?i)^\s*(local\s+|export\s+|declare\s+)?[a-z_]*(kek|tls_?key|keyline|key_?bytes|seed|secret|plain|value)[a-z_]*=`)
+	for _, l := range code {
+		if assign.MatchString(l) {
+			t.Errorf("the script assigns a variable that could hold a key: %s", l)
+		}
+		if strings.Contains(l, "SECRET_READ_CMD") && regexp.MustCompile(`\$\(|<<<|\bread\b -|=\s*"?\$\{?POC`).MatchString(l) {
+			t.Errorf("a read command line captures its output or its text: %s", l)
+		}
+		if strings.Contains(l, "SECRET_WRITE_CMD") && strings.Contains(l, "bash -c") {
+			t.Errorf("the script runs the write command, which only kmsd runs: %s", l)
+		}
+	}
+	reads := regexp.MustCompile(`bash -c "\$POC_SECRET_READ_CMD"`).FindAllString(text, -1)
+	if len(reads) != 1 || !strings.Contains(text, `bash -c "$POC_SECRET_READ_CMD" _ "$name" || exit 1
+    done
+    printf '%s\n' KMS-END
+  } | nohup env -i`) {
+		t.Fatalf("the read command must run once, in a pipe that ends at kmsd: %v", reads)
+	}
+	if regexp.MustCompile(`--(keys?|key-file|kek)[ =]`).MatchString(text) || strings.Contains(text, "KMS-KEK") {
+		t.Error("the script names a key flag or a key line")
+	}
+
+	// Under bash -x, no trace line holds a key either.
+	r := newKmsRig(t)
+	name := "poc-kms/dev-cp-kek/" + kmsOldID
+	r.putSecret(name, kmsKEKLine("dev-cp", kmsOldID, kmsMarkedKey))
+	r.writeCache("kek dev-cp " + kmsOldID + " active " + name)
+	var traces []string
+	for _, args := range [][]string{{"serve", "start"}, {"create-kek", "--cluster", "dev-cell-1"}, {"rotate-kek"}, {"rotate-tls"}, {"serve", "restart"}} {
+		cmd := exec.Command("bash", append([]string{"-x", filepath.Join(r.root, "scripts", "kms.sh")}, args...)...)
+		cmd.Env = r.env("CELL=dev-cp")
+		var out, errBuf bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("%v: %v\n%s\n%s", args, err, out.String(), errBuf.String())
+		}
+		traces = append(traces, out.String(), errBuf.String())
+	}
+	r.assertNoKey(traces...)
+	if !strings.Contains(strings.Join(traces, "\n"), "secret-read") && !strings.Contains(strings.Join(traces, "\n"), "POC_SECRET_READ_CMD") {
+		t.Fatal("the trace does not show the read command, so the test saw nothing")
+	}
+}
