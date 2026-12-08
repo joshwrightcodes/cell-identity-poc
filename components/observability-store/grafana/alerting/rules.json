@@ -1068,7 +1068,7 @@
                   "type": "prometheus",
                   "uid": "prometheus"
                 },
-                "expr": "label_replace(sum by (cluster) (((kmsd_requests_total{k8s_cluster_name=\"management\", outcome=~\"error|no_kek|denied\"} unless kmsd_requests_total{k8s_cluster_name=\"management\", outcome=~\"error|no_kek|denied\"} offset 5m) or increase(kmsd_requests_total{k8s_cluster_name=\"management\", outcome=~\"error|no_kek|denied\"}[5m]))) > 0 or (1 - clamp_max(max by (cluster) (last_over_time(kmsd_keys{k8s_cluster_name=\"management\", state=\"active\"}[2m])), 1)) > 0 or (max by (cluster) (last_over_time(kmsd_requests_total{k8s_cluster_name=\"management\", op=\"status\", cluster!=\"unknown\"}[6h])) unless max by (cluster) (last_over_time(kmsd_requests_total{k8s_cluster_name=\"management\", op=\"status\", cluster!=\"unknown\"}[3m]))) > 0, \"synthetic\", \"true\", \"cluster\", \"m15-.+\")",
+                "expr": "label_replace(sum by (cluster) (((kmsd_requests_total{k8s_cluster_name=\"management\", outcome=~\"error|no_kek|denied\"} unless kmsd_requests_total{k8s_cluster_name=\"management\", outcome=~\"error|no_kek|denied\"} offset 5m) or increase(kmsd_requests_total{k8s_cluster_name=\"management\", outcome=~\"error|no_kek|denied\"}[5m]))) > 0 or (1 - clamp_max(max by (cluster) (last_over_time(kmsd_keys{k8s_cluster_name=\"management\", state=\"active\"}[2m])), 1)) > 0 or ((max by (cluster) (increase(kmsd_requests_total{k8s_cluster_name=\"management\", op=\"status\", cluster!=\"unknown\"}[6h])) > 0) unless (max by (cluster) (increase(kmsd_requests_total{k8s_cluster_name=\"management\", op=\"status\", cluster!=\"unknown\"}[5m])) > 0)) and on (cluster) label_replace(max by (k8s_cluster_name) (last_over_time(up{job=\"apiserver\", k8s_cluster_name!=\"\"}[5m])) == 1, \"cluster\", \"$1\", \"k8s_cluster_name\", \"(.+)\"), \"synthetic\", \"true\", \"cluster\", \"m15-.+\")",
                 "instant": true,
                 "intervalMs": 1000,
                 "maxDataPoints": 43200,
@@ -1106,7 +1106,7 @@
             "severity": "critical"
           },
           "annotations": {
-            "summary": "The KMS service failed requests of cluster {{ $labels.cluster }} in 5 minutes, the cluster has no active key, or the status calls of the cluster stopped. It also fires when kmsd telemetry stops."
+            "summary": "The KMS service failed requests of cluster {{ $labels.cluster }} in 5 minutes, the cluster has no active key, or the status calls of the cluster stopped reaching kmsd. It also fires when kmsd or its telemetry stops."
           }
         }
       ]

@@ -20,8 +20,10 @@ func islandRuleExpr() string {
 }
 
 func kmsStatus(window string) string {
-	return `max by (cluster) (last_over_time(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + window + `]))`
+	return `max by (cluster) (increase(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + window + `])) > 0`
 }
+
+const kmsScraped = `label_replace(max by (k8s_cluster_name) (last_over_time(up{job="apiserver", k8s_cluster_name!=""}[5m])) == 1, "cluster", "$1", "k8s_cluster_name", "(.+)")`
 
 func ruleSpecs() []ruleSpec {
 	return []ruleSpec{
@@ -82,8 +84,8 @@ func ruleSpecs() []ruleSpec {
 		{"poc-kms-unhealthy", "KMS unhealthy",
 			`sum by (cluster) (` + Born(`kmsd_requests_total{k8s_cluster_name="management", outcome=~"error|no_kek|denied"}`, "5m") + `) > 0 or ` +
 				`(1 - clamp_max(max by (cluster) (` + fresh(`kmsd_keys{k8s_cluster_name="management", state="active"}`, freshSlow) + `), 1)) > 0 or ` +
-				`(` + kmsStatus("6h") + ` unless ` + kmsStatus("3m") + `) > 0`,
-			"gt", "The KMS service failed requests of cluster {{ $labels.cluster }} in 5 minutes, the cluster has no active key, or the status calls of the cluster stopped. It also fires when kmsd telemetry stops.", "critical", "0s", 0},
+				`((` + kmsStatus("6h") + `) unless (` + kmsStatus("5m") + `)) and on (cluster) ` + kmsScraped,
+			"gt", "The KMS service failed requests of cluster {{ $labels.cluster }} in 5 minutes, the cluster has no active key, or the status calls of the cluster stopped reaching kmsd. It also fires when kmsd or its telemetry stops.", "critical", "0s", 0},
 	}
 }
 
