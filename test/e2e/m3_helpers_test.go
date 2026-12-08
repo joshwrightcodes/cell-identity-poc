@@ -139,8 +139,9 @@ func portForward(t *testing.T, cluster, ns, target string, port int) string {
 	return ""
 }
 
-// freshNamespace makes namespace m3-probe-<random> with Pod Security restricted and no
-// NetworkPolicy. It goes away when the test ends.
+// freshNamespace makes namespace m3-probe-<random> with Pod Security restricted, the NetworkPolicy
+// default-deny and the open policy e2e-open, so the namespace allows all traffic as before.
+// It goes away when the test ends.
 func freshNamespace(t *testing.T, cluster string) string {
 	t.Helper()
 	ns := "m3-probe-" + randomHex(t, 4)
