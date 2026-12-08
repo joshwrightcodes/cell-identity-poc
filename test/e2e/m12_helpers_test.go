@@ -5,6 +5,7 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/admission"
@@ -69,22 +70,38 @@ func dryRun(t *testing.T, cluster, user string, obj map[string]any, groups ...st
 	return err
 }
 
-// tempRole gives a service account the rules, through a Role and a RoleBinding named m12-temp-<account> in ns.
+// tempRole gives the service account of subjectNs the rules in ns, through a Role and a RoleBinding named m12-temp-<account> in ns.
 // It records both in build/gate/m12-roles before it creates them and removes them when the test ends.
-func tempRole(t *testing.T, cluster, ns, account string, rules []map[string]any) {
+func tempRole(t *testing.T, cluster, ns, subjectNs, account string, rules []map[string]any) {
 	t.Helper()
 	name := "m12-temp-" + account
-	role, binding := tempRoleObjects(ns, account, name, rules)
-	for _, item := range []struct {
-		kind string
-		obj  map[string]any
-	}{{"role", role}, {"rolebinding", binding}} {
-		kind, obj := item.kind, item.obj
+	role, binding := tempRoleObjects(ns, subjectNs, account, name, rules)
+	tempObjects(t, cluster, ns, name, [2]string{"role", "rolebinding"}, role, binding)
+}
+
+// tempClusterRole is tempRole with a ClusterRole and a ClusterRoleBinding, for a resource such as nodes/proxy.
+func tempClusterRole(t *testing.T, cluster, subjectNs, account string, rules []map[string]any) {
+	t.Helper()
+	name := "m12-temp-" + account
+	role, binding := clusterRoleObjects(subjectNs, account, name, rules)
+	tempObjects(t, cluster, subjectNs, name, [2]string{"clusterrole", "clusterrolebinding"}, role, binding)
+}
+
+// tempObjects applies two RBAC objects of one name, each recorded in m12-roles first, and deletes them when the test ends.
+// ns is the namespace of namespaced objects, and only a field of the breadcrumb for cluster objects.
+func tempObjects(t *testing.T, cluster, ns, name string, kinds [2]string, first, second map[string]any) {
+	t.Helper()
+	for i, obj := range []map[string]any{first, second} {
+		kind := kinds[i]
 		line := m12RolesLine(cluster, ns, kind, name)
 		added := m10Mark(t, "m12-roles", line)
 		t.Cleanup(func() {
-			if _, err := kubectl(t, cluster, "", "-n", ns, "delete", kind, name, "--ignore-not-found"); err != nil {
-				t.Logf("cleanup of %s %s/%s in %s failed: %v", kind, ns, name, cluster, err)
+			args := []string{"delete", kind, name, "--ignore-not-found"}
+			if !strings.HasPrefix(kind, "cluster") {
+				args = append([]string{"-n", ns}, args...)
+			}
+			if _, err := kubectl(t, cluster, "", args...); err != nil {
+				t.Logf("cleanup of %s %s in %s failed: %v", kind, name, cluster, err)
 				return
 			}
 			if added {
@@ -96,7 +113,7 @@ func tempRole(t *testing.T, cluster, ns, account string, rules []map[string]any)
 			t.Fatal(err)
 		}
 		if _, err := kubectl(t, cluster, string(b), "apply", "-f", "-"); err != nil {
-			t.Fatal(fmt.Errorf("create %s %s/%s in %s: %w", kind, ns, name, cluster, err))
+			t.Fatal(fmt.Errorf("create %s %s in %s: %w", kind, name, cluster, err))
 		}
 	}
 }
