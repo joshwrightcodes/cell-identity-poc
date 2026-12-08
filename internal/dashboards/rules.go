@@ -23,7 +23,7 @@ func kmsStatus(window string) string {
 	return `max by (cluster) (increase(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + window + `])) > 0`
 }
 
-const kmsScraped = `label_replace(max by (k8s_cluster_name) (last_over_time(up{job="apiserver", k8s_cluster_name!=""}[5m])) == 1, "cluster", "$1", "k8s_cluster_name", "(.+)")`
+var kmsScraped = `label_replace(max by (k8s_cluster_name) (` + fresh(`up{job="apiserver", k8s_cluster_name!=""}`, freshSlow) + `) == 1, "cluster", "$1", "k8s_cluster_name", "(.+)")`
 
 func ruleSpecs() []ruleSpec {
 	return []ruleSpec{
