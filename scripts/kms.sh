@@ -149,14 +149,22 @@ do_stop() {
   log "stopped kmsd, process $pid"
 }
 
-# forward_pid prints the pid of the supervisor of the OTLP port-forward, and nothing when it does not run.
+# forward_pid prints the pid of the supervisor of the OTLP port-forward, and nothing when it does not run. The pid file counts only when the
+# process leads its own process group and its command line carries the marker kmsd-otlp-forward, so a stale file never names an unrelated
+# process. A file that fails the test is removed.
 forward_pid() {
-  local pid
+  local pid pgid cmd
   [[ -f "$fwdpidfile" ]] || return 0
   pid="$(tr -d '[:space:]' <"$fwdpidfile")"
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-  kill -0 "$pid" 2>/dev/null || return 0
-  echo "$pid"
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then
+    pgid="$(ps -p "$pid" -o pgid= 2>/dev/null | tr -d '[:space:]')"
+    cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null || true)"
+    if [[ "$pgid" == "$pid" && "$cmd" == *kmsd-otlp-forward* ]]; then
+      echo "$pid"
+      return 0
+    fi
+  fi
+  rm -f "$fwdpidfile"
 }
 
 # management_collector_exists succeeds when Service otel-collector of observability-system exists in the cluster management.
@@ -164,17 +172,21 @@ management_collector_exists() {
   kubectl --context kind-management -n observability-system get service otel-collector -o name >/dev/null 2>&1
 }
 
-# start_forward starts the supervisor: a loop that runs the port-forward to the collector of management and runs it again, after
-# KMSD_FORWARD_RETRY seconds (default 2), each time that it exits. The supervisor has its own process group, so stop_forward ends it and kubectl.
+# start_forward starts the supervisor: bash -c with the marker kmsd-otlp-forward as its name. It runs the port-forward to the collector of
+# management and runs it again each time that it exits, after a pause that starts at KMSD_FORWARD_RETRY seconds (default 2), doubles up to 30
+# seconds after each run shorter than 60 seconds, and resets after a longer run. The supervisor leads its own process group, so stop_forward
+# ends it and kubectl together.
 start_forward() {
-  local pid
+  local pid loop
+  loop='delay="$2"
+while :; do
+  started=$SECONDS
+  kubectl --context kind-management -n observability-system port-forward --address 127.0.0.1 svc/otel-collector "$1:4317" >>"$3" 2>&1 || true
+  sleep "$delay"
+  if ((SECONDS - started >= 60)); then delay="$2"; else delay="$(awk -v d="$delay" "BEGIN { d *= 2; if (d > 30) d = 30; print d }")"; fi
+done'
   set -m
-  (
-    while :; do
-      kubectl --context kind-management -n observability-system port-forward --address 127.0.0.1 svc/otel-collector "$otlp_port:4317" >>"$fwdlogfile" 2>&1 || true
-      sleep "${KMSD_FORWARD_RETRY:-2}"
-    done
-  ) >/dev/null 2>&1 &
+  bash -c "$loop" kmsd-otlp-forward "$otlp_port" "${KMSD_FORWARD_RETRY:-2}" "$fwdlogfile" >/dev/null 2>&1 &
   pid=$!
   set +m
   disown "$pid" 2>/dev/null || true
@@ -186,8 +198,11 @@ stop_forward() {
   local pid
   pid="$(forward_pid)"
   if [[ -n "$pid" ]]; then
-    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
-    log "stopped the OTLP port-forward, supervisor process $pid"
+    if kill -- "-$pid" 2>/dev/null; then
+      log "stopped the OTLP port-forward, supervisor process $pid"
+    else
+      log "could not signal the process group of the OTLP port-forward, supervisor process $pid. Check port $otlp_port with: lsof -nP -iTCP:$otlp_port -sTCP:LISTEN"
+    fi
   fi
   rm -f "$fwdpidfile"
 }

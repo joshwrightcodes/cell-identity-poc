@@ -1309,3 +1309,77 @@ func TestKmsRotationLinesStayAfterAPlainRun(t *testing.T) {
 		t.Errorf("a resume with GATE_M12_ROTATE=1 removed lines:\n%s\nwas:\n%s", got, want)
 	}
 }
+
+// TestKmsdForwardIgnoresAStalePidFile: a pid file that names a live process that is no forward supervisor (it leads its own process group, as an
+// application does) is removed, so status shows no forward, and serve start and serve stop never signal that process or its group.
+func TestKmsdForwardIgnoresAStalePidFile(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.management()
+	other := exec.Command("sleep", "300")
+	other.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-other.Process.Pid, syscall.SIGKILL); _ = other.Wait() })
+	if err := os.MkdirAll(filepath.Join(r.build, "kms"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(r.build, "kms", "otlp-forward.pid")
+	writeStale := func() {
+		if err := os.WriteFile(stale, []byte(strconv.Itoa(other.Process.Pid)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStale()
+	out, _, _ := r.run(nil, "serve", "status")
+	if !strings.Contains(out, `"forward":{"running":false`) {
+		t.Errorf("status with a stale pid file: %s", out)
+	}
+	if _, err := os.Stat(stale); err == nil {
+		t.Error("the stale pid file remains after status")
+	}
+	writeStale()
+	if _, errOut, code := r.run(nil, "serve", "stop"); code != 0 {
+		t.Fatalf("serve stop: %d %s", code, errOut)
+	}
+	if err := syscall.Kill(other.Process.Pid, 0); err != nil {
+		t.Fatalf("serve stop signalled the unrelated process: %v", err)
+	}
+	writeStale()
+	if _, errOut, code := r.run(nil, "serve", "start"); code != 0 {
+		t.Fatalf("serve start: %d %s", code, errOut)
+	}
+	if err := syscall.Kill(other.Process.Pid, 0); err != nil {
+		t.Fatalf("serve start signalled the unrelated process: %v", err)
+	}
+	pid := r.forwardPid()
+	if pid == 0 || pid == other.Process.Pid || !alive(pid) {
+		t.Fatalf("the forward supervisor is %d, want a new live process", pid)
+	}
+	if _, errOut, code := r.run(nil, "serve", "stop"); code != 0 {
+		t.Fatalf("serve stop: %d %s", code, errOut)
+	}
+	waitFor(t, "the supervisor ends", func() bool { return !alive(pid) })
+	if err := syscall.Kill(other.Process.Pid, 0); err != nil {
+		t.Fatalf("the second stop signalled the unrelated process: %v", err)
+	}
+}
+
+// TestKmsdForwardBacksOff: a forward that keeps failing runs again after pauses that grow, so the log does not grow at a fixed rate.
+func TestKmsdForwardBacksOff(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.management()
+	if err := os.WriteFile(filepath.Join(r.stub, "pf-fail-calls"), []byte("1000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, code := r.run([]string{"KMSD_FORWARD_RETRY=0.2"}, "serve", "start"); code != 0 {
+		t.Fatalf("serve start: %d %s", code, errOut)
+	}
+	time.Sleep(3 * time.Second)
+	// Pauses of 0.2, 0.4, 0.8 and 1.6 seconds allow at most 5 calls in 3 seconds, where a fixed pause of 0.2 seconds allows about 15.
+	if n := len(r.pfCalls()); n < 3 || n > 6 {
+		t.Errorf("%d port-forward calls in 3 seconds, want 3 to 6 with a growing pause", n)
+	}
+}

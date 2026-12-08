@@ -1231,11 +1231,11 @@ harness_prune() {
 # admission_clusters prints the clusters of harness/topology.yaml that have the component admission, one on each line.
 admission_clusters() { yq -r '.clusters[] | select((.components // []) | contains(["admission"])) | .name' "$ROOT/harness/topology.yaml"; }
 
-# kmsd_check [--keys] prints nothing and returns 0 when kmsd runs and answers on its control socket. With --keys it also needs an active KEK for
-# each cluster with the component admission. It prints the reason and the command, and returns 1, otherwise. KMS_SERVE names another kms.sh.
 # kmsd_status_up <kms.sh serve status output> succeeds when the status says that kmsd runs and answers on its control socket.
 kmsd_status_up() { jq -e '.running == true and ((.kmsd // null) | type) == "object"' >/dev/null 2>&1 <<<"$1"; }
 
+# kmsd_check [--keys] prints nothing and returns 0 when kmsd runs and answers on its control socket. With --keys it also needs an active KEK for
+# each cluster with the component admission. It prints the reason and the command, and returns 1, otherwise. KMS_SERVE names another kms.sh.
 kmsd_check() {
   local serve="${KMS_SERVE:-$ROOT/scripts/kms.sh}" st c missing=()
   st="$("$serve" serve status 2>/dev/null)" || st=""

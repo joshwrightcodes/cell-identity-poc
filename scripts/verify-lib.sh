@@ -1366,6 +1366,9 @@ privileged_listed_in() {
     || { echo "could not read the RBAC objects of $CELL_NAME"; return 1; }
   found="$(jq -rn --slurpfile crb "$dir/crb" --slurpfile rb "$dir/rb" --slurpfile cr "$dir/cr" --slurpfile rl "$dir/rl" --argjson listed "$rules" \
     --arg identity "$identity" '
+    def bootstrap($b): ($b.metadata.labels["kubernetes.io/bootstrapping"] // "") == "rbac-defaults"
+      and all(($b.subjects // [])[]; if .kind == "ServiceAccount" then (.namespace // $b.metadata.namespace) == "kube-system"
+        elif .kind == "Group" then (.name | startswith("system:serviceaccounts") | not) else true end);
     def has($a; $x): ($a // []) | index($x) != null;
     def hasAny($a; $xs): any($xs[]; . as $x | has($a; $x));
     def wild($a): has($a; "*");
@@ -1384,11 +1387,11 @@ privileged_listed_in() {
     ([$cr[0].items[] | {key: .metadata.name, value: .rules}] | from_entries) as $croles
     | ([$rl[0].items[] | {key: (.metadata.namespace + "/" + .metadata.name), value: .rules}] | from_entries) as $roles
     | ($identity | split("\n") | map(select(. != ""))) as $ids
-    | ([$crb[0].items[] | . as $b | select(($b.metadata.labels["kubernetes.io/bootstrapping"] // "") != "rbac-defaults")
+    | ([$crb[0].items[] | . as $b | select(bootstrap($b) | not)
         | select([($croles[$b.roleRef.name] // [])[] | strong(.; true)] | any)
         | ($b.subjects // [])[] | select(.kind == "ServiceAccount" or (.kind == "Group" and (.name | startswith("system:serviceaccounts"))))
         | {account: (if .kind == "Group" then "group " + .name else .namespace + "/" + .name end), via: "ClusterRoleBinding/\($b.metadata.name)"}]
-      + [$rb[0].items[] | . as $b | select(($b.metadata.labels["kubernetes.io/bootstrapping"] // "") != "rbac-defaults")
+      + [$rb[0].items[] | . as $b | select(bootstrap($b) | not)
         | select([(if $b.roleRef.kind == "ClusterRole" then ($croles[$b.roleRef.name] // []) else ($roles[$b.metadata.namespace + "/" + $b.roleRef.name] // []) end)[] | strong(.; false)] | any)
         | ($b.subjects // [])[] | select(.kind == "ServiceAccount" or (.kind == "Group" and (.name | startswith("system:serviceaccounts"))))
         | {account: (if .kind == "Group" then "group " + .name else (.namespace // $b.metadata.namespace) + "/" + .name end), via: "RoleBinding/\($b.metadata.namespace)/\($b.metadata.name)"}])
