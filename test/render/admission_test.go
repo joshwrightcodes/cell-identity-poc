@@ -285,8 +285,19 @@ func TestKubeSystemDefaultDenyFlows(t *testing.T) {
 		}
 	})
 	deny := objs["NetworkPolicy kube-system/default-deny"]
-	if deny == nil || policyTypes(t, objs, "NetworkPolicy kube-system/default-deny") != jsonOf(t, []any{"Ingress", "Egress"}) || len(get[map[string]any](t, deny, "spec", "podSelector")) != 0 {
-		t.Errorf("kube-system/default-deny is %v, want every pod, Ingress and Egress, no rule", deny)
+	if deny == nil || policyTypes(t, objs, "NetworkPolicy kube-system/default-deny") != jsonOf(t, []any{"Ingress", "Egress"}) {
+		t.Errorf("kube-system/default-deny is %v, want Ingress and Egress, no rule", deny)
+	}
+	wantSelector := jsonOf(t, map[string]any{"matchExpressions": []any{
+		map[string]any{"key": "tier", "operator": "DoesNotExist"},
+		map[string]any{"key": "k8s-app", "operator": "NotIn", "values": []any{"kube-proxy"}}}})
+	if got := jsonOf(t, get[map[string]any](t, deny, "spec", "podSelector")); got != wantSelector {
+		t.Errorf("kube-system/default-deny selects %s, want %s", got, wantSelector)
+	}
+	for _, ns := range []string{"default", "kube-public", "kube-node-lease", "local-path-storage"} {
+		if got := jsonOf(t, get[map[string]any](t, objs["NetworkPolicy "+ns+"/default-deny"], "spec", "podSelector")); got != "{}" {
+			t.Errorf("%s/default-deny selects %s, want every pod", ns, got)
+		}
 	}
 	if _, ok := lookup(deny, "spec", "ingress"); ok {
 		t.Errorf("kube-system/default-deny holds an ingress rule")

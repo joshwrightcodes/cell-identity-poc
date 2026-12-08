@@ -1003,6 +1003,7 @@ if has_harness admission; then
   check "Each admission binding of the bundle exists and denies" check_admission_bound
   check "No admission binding only warns" check_admission_warn_only
   check "Every namespace holds a default-deny NetworkPolicy of the required shape" check_default_deny_everywhere
+  check "No NetworkPolicy selects a hostNetwork pod" check_hostnetwork_not_in_policy
   check "Every ServiceAccount with a strong right is listed as privileged or as an identity account" check_privileged_listed
   check "Every NodePort, LoadBalancer, host network, host port and host path object is in the exposure list" check_exposure_listed
   check "The application controller of Argo CD cannot impersonate, escalate or bind" check_controller_role_narrow

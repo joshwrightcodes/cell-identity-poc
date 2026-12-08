@@ -1262,7 +1262,7 @@ admission_refusal_hint() {
   echo "namespace-default-deny refused the pod in $1/$2, because $2 holds no default-deny NetworkPolicy of the required shape. Add it, then run: HARNESS_ONLY=admission CELL=$1 mise run cell:up"
 }
 
-# default_deny_gaps prints each live namespace that has no NetworkPolicy default-deny of the required shape (every pod, Ingress and Egress, no rule),
+# default_deny_gaps prints each live namespace that has no NetworkPolicy default-deny of the required shape (every pod, or in kube-system the pods without tier and not kube-proxy; Ingress and Egress, no rule),
 # one on each line. A namespace in deletion needs none. It returns 1 when it cannot read the cluster.
 default_deny_gaps() {
   local dir rc=0
@@ -1279,8 +1279,12 @@ default_deny_gaps_in() {
   k get namespaces -o json >"$dir/ns" || { echo "could not list the namespaces of $CELL_NAME"; return 1; }
   k get networkpolicies -A -o json >"$dir/np" || { echo "could not list the NetworkPolicies of $CELL_NAME"; return 1; }
   jq -rn --slurpfile ns "$dir/ns" --slurpfile np "$dir/np" '
+    def exact: (.spec.podSelector.matchExpressions // []) as $e
+        | ($e | length) == 2 and .metadata.namespace == "kube-system"
+        and ([$e[] | select(.key == "tier" and .operator == "DoesNotExist" and ((.values // []) | length) == 0)] | length) == 1
+        and ([$e[] | select(.key == "k8s-app" and .operator == "NotIn" and (.values // []) == ["kube-proxy"])] | length) == 1;
     [$np[0].items[] | select(.metadata.name == "default-deny"
-      and ((.spec.podSelector.matchLabels // {}) | length) == 0 and ((.spec.podSelector.matchExpressions // []) | length) == 0
+      and ((.spec.podSelector.matchLabels // {}) | length) == 0 and (((.spec.podSelector.matchExpressions // []) | length) == 0 or exact)
       and ((.spec.policyTypes // []) | (index("Ingress") != null and index("Egress") != null))
       and ((.spec.ingress // []) | length) == 0 and ((.spec.egress // []) | length) == 0) | .metadata.namespace] as $ok
     | $ns[0].items[] | select(.status.phase != "Terminating") | .metadata.name | select(. as $n | $ok | index($n) | not)' || return 1
