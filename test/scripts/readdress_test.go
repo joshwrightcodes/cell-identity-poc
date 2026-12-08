@@ -379,12 +379,30 @@ func TestReaddressReappliesAdmission(t *testing.T) {
 	}
 }
 
-// TestReaddressCheckFindsDnsPortMove: no node moved, and the node of dev-cell-1 has new DNS ports. --check exits 1 and names the cluster with both port
-// pairs, and the repair applies admission in dev-cell-1 again.
+// corednsPolicy is a NetworkPolicies list with kube-system/coredns of the admission component. Its egress rule to 127.0.0.11/32 holds the ports udp and tcp,
+// and no such rule when both are 0.
+func corednsPolicy(udp, tcp int) string {
+	egress := []any{map[string]any{"to": []any{map[string]any{"ipBlock": map[string]string{"cidr": "192.168.5.2/32"}}}, "ports": []any{map[string]any{"protocol": "UDP", "port": 53}}}}
+	if udp != 0 {
+		egress = append(egress, map[string]any{"to": []any{map[string]any{"ipBlock": map[string]string{"cidr": "127.0.0.11/32"}}},
+			"ports": []any{map[string]any{"protocol": "UDP", "port": udp}, map[string]any{"protocol": "TCP", "port": tcp}}})
+	}
+	b, _ := json.Marshal(map[string]any{"items": []any{map[string]any{
+		"metadata": map[string]any{"namespace": "kube-system", "name": "coredns", "labels": map[string]string{"cell.poc.internal/harness": "admission"},
+			"managedFields": []any{map[string]string{"time": "2026-01-01T00:00:00Z"}}},
+		"spec": map[string]any{"egress": egress},
+	}}})
+	return string(b)
+}
+
+// TestReaddressCheckFindsDnsPortMove: no node moved, and facts.env of dev-cell-1 holds the current DNS ports of its node, as after a narrow cell:up. The live
+// coredns policy still holds the old ports. --check exits 1 and names the cluster with both port pairs, and the repair applies admission in dev-cell-1 again.
 func TestReaddressCheckFindsDnsPortMove(t *testing.T) {
 	t.Parallel()
 	r := newReaddressRig(t)
 	r.state("dns-dev-cell-1", "50000 38155\n")
+	r.write("build/dev-cell-1/facts.env", "NODE_IPS='172.18.0.5'\nNODE_DNS_UDP_PORT='50000'\nNODE_DNS_TCP_PORT='38155'\n")
+	r.state("np-dev-cell-1", corednsPolicy(49560, 38155))
 	m, code := checkOut(t, r)
 	if code != 1 {
 		t.Fatalf("exit %d, want 1: %v", code, m)
@@ -396,6 +414,9 @@ func TestReaddressCheckFindsDnsPortMove(t *testing.T) {
 	if moved := m["moved"].([]any); len(moved) != 0 {
 		t.Errorf("moved = %v, want none", moved)
 	}
+	if _, errOut, code := r.run("readdress.sh", nil, "--check", "--advise"); code != 0 || !strings.Contains(errOut, "DNS ports of the node of dev-cell-1 changed") {
+		t.Errorf("--advise: exit %d, stderr %q, want exit 0 and the DNS ports of dev-cell-1", code, errOut)
+	}
 	if _, errOut, code := r.run("readdress.sh", nil); code != 0 {
 		t.Fatalf("repair exit %d, stderr %s", code, errOut)
 	}
@@ -404,13 +425,34 @@ func TestReaddressCheckFindsDnsPortMove(t *testing.T) {
 	}
 }
 
-// TestReaddressCheckDnsPortsCurrent: facts.env of each cluster holds the live DNS ports, so --check reports an empty dns list.
+// TestReaddressCheckDnsPortsCurrent: the live coredns policies hold the node DNS ports, or no cluster has the policy, so --check reports an empty dns list.
 func TestReaddressCheckDnsPortsCurrent(t *testing.T) {
 	t.Parallel()
+	for name, setup := range map[string]func(*m9Rig){
+		"no policy":       func(*m9Rig) {},
+		"matching policy": func(r *m9Rig) { r.state("np-dev-cell-1", corednsPolicy(49560, 38155)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newReaddressRig(t)
+			setup(r)
+			m, code := checkOut(t, r)
+			if dns, ok := m["dns"].([]any); !ok || len(dns) != 0 || code != 0 {
+				t.Errorf("dns = %v, exit %d, want an empty list and exit 0", m["dns"], code)
+			}
+		})
+	}
+}
+
+// TestReaddressCheckPolicyWithoutDnsRule: the coredns policy has no rule to 127.0.0.11 while the node has the DNAT rules.
+func TestReaddressCheckPolicyWithoutDnsRule(t *testing.T) {
+	t.Parallel()
 	r := newReaddressRig(t)
+	r.state("np-dev-cp", corednsPolicy(0, 0))
 	m, code := checkOut(t, r)
-	if dns, ok := m["dns"].([]any); !ok || len(dns) != 0 || code != 0 {
-		t.Errorf("dns = %v, exit %d, want an empty list and exit 0", m["dns"], code)
+	dns := m["dns"].([]any)
+	if code != 1 || len(dns) != 1 || dns[0].(map[string]any)["cluster"] != "dev-cp" || dns[0].(map[string]any)["from"] != "none/none" {
+		t.Errorf("exit %d, dns = %v, want dev-cp from none/none", code, dns)
 	}
 }
 

@@ -961,7 +961,7 @@ node_dns_ports() {
   udp="$(sed -n 's/^-A DOCKER_OUTPUT .*-d 192\.168\.5\.2\/32 .*-p udp .*--dport 53 .*--to-destination 127\.0\.0\.11:\([0-9][0-9]*\)$/\1/p' <<<"$rules")"
   tcp="$(sed -n 's/^-A DOCKER_OUTPUT .*-d 192\.168\.5\.2\/32 .*-p tcp .*--dport 53 .*--to-destination 127\.0\.0\.11:\([0-9][0-9]*\)$/\1/p' <<<"$rules")"
   [[ "$udp" =~ ^[0-9]+$ && "$tcp" =~ ^[0-9]+$ ]] \
-    || { echo "the DOCKER_OUTPUT chain of $1-control-plane has no DNAT of 192.168.5.2 port 53 to 127.0.0.11 for UDP ('$udp') or TCP ('$tcp'), so the DNS ports of the node are unknown" >&2; return 1; }
+    || { echo "the DOCKER_OUTPUT chain of $1-control-plane has no single DNAT of 192.168.5.2 port 53 to 127.0.0.11 for UDP ('$udp') or TCP ('$tcp'), so the DNS ports of the node are unknown" >&2; return 1; }
   printf '%s %s\n' "$udp" "$tcp"
 }
 

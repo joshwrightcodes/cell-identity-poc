@@ -31,22 +31,6 @@ readdress_moved() {
   printf '%s\n' "$moved"
 }
 
-# readdress_dns_moved prints [{cluster, from, to}] for each cluster whose DNS ports (node_dns_ports) differ from NODE_DNS_UDP_PORT and NODE_DNS_TCP_PORT
-# in build/<cluster>/facts.env, each as "<udp>/<tcp>". A facts.env without both ports is skipped, because the next facts.sh writes them. It returns 1 when
-# a read fails.
-readdress_dns_moved() {
-  local c old new moved='[]'
-  for c in $(existing_clusters); do
-    [[ -f "$BUILD_ROOT/$c/facts.env" ]] || continue
-    old="$(source "$BUILD_ROOT/$c/facts.env" && printf '%s' "${NODE_DNS_UDP_PORT:-}/${NODE_DNS_TCP_PORT:-}")" || { echo "error: could not read $BUILD_ROOT/$c/facts.env" >&2; return 1; }
-    [[ "$old" =~ ^[0-9]+/[0-9]+$ ]] || continue
-    new="$(node_dns_ports "$c")" || return 1
-    new="${new% *}/${new#* }"
-    [[ "$old" == "$new" ]] || moved="$(jq -c --arg c "$c" --arg f "$old" --arg t "$new" '. + [{cluster: $c, from: $f, to: $t}]' <<<"$moved")"
-  done
-  printf '%s\n' "$moved"
-}
-
 # readdress_record <moved> adds each move to READDRESS_RECORD. An entry with the same cluster and the same new address keeps its time, because a repair that
 # runs again continues the same incident. Any other entry for the address gets the new time. It returns 1 when no node answers for the time.
 readdress_record() {
@@ -61,7 +45,8 @@ readdress_record() {
 }
 
 # readdress_scan prints one JSON object:
-#   dns      [{cluster, from, to}]: the DNS ports of the node differ from facts.env (readdress_dns_moved), so the rules of N50 are stale
+#   dns      [{cluster, from, to}]: the egress rule of the live NetworkPolicy kube-system/coredns (label cell.poc.internal/harness=admission) to 127.0.0.11/32 holds
+#            other ports than the node DNS ports (node_dns_ports), each pair as "<udp>/<tcp>" and "none" for an absent port. A cluster with no such policy is skipped.
 #   moved    [{cluster, from, to}]: the node address of a cluster differs from NODE_IPS in build/<cluster>/facts.env
 #   stale    [{cluster, role, namespace, policy, address, reason, holder}]: an ipBlock /32 of a cluster with components that names
 #            - an old address of a cluster that moved, from facts.env or from READDRESS_RECORD, in a policy that was written before the record (reason moved),
@@ -72,7 +57,7 @@ readdress_record() {
 # The reason unheld needs the address of the registry mirror, and it is skipped when docker does not answer for it.
 # It returns 1 with the reason on standard error when a read fails.
 readdress_scan() {
-  local dns existing comps_json c out addrs moved record='{}' stale='[]' reg="" reg_known=false policies role
+  local dns='[]' live new existing comps_json c out addrs moved record='{}' stale='[]' reg="" reg_known=false policies role
   existing="$(existing_clusters)" || return 1
   comps_json="$(yq -o=json -I=0 '[.clusters[] | select(.components | length > 0) | .name]' "$ROOT/harness/topology.yaml")" || return 1
   addrs="$(readdress_addrs)" || return 1
@@ -85,6 +70,16 @@ readdress_scan() {
     jq -e --arg c "$c" 'index($c) != null' >/dev/null <<<"$comps_json" || continue
     role="$(bundle_role_of "$c" 2>/dev/null)" || role=open
     policies="$(kubectl --context "kind-$c" --request-timeout=20s get networkpolicy -A -o json --show-managed-fields)" || { echo "error: could not read the NetworkPolicies of $c" >&2; return 1; }
+    live="$(jq -r '(first(.items[]? | select(.metadata.namespace == "kube-system" and .metadata.name == "coredns"
+        and .metadata.labels["cell.poc.internal/harness"] == "admission")) // null) as $p
+      | if $p == null then "absent" else
+        [$p.spec.egress[]? | select(any(.to[]?; .ipBlock.cidr? == "127.0.0.11/32")) | .ports[]?] as $ports
+        | "\(([$ports[] | select(.protocol == "UDP") | .port] | first) // "none")/\(([$ports[] | select(.protocol == "TCP") | .port] | first) // "none")" end' <<<"$policies")" || return 1
+    if [[ "$live" != absent ]]; then
+      new="$(node_dns_ports "$c")" || return 1
+      new="${new% *}/${new#* }"
+      [[ "$live" == "$new" ]] || dns="$(jq -c --arg c "$c" --arg f "$live" --arg t "$new" '. + [{cluster: $c, from: $f, to: $t}]' <<<"$dns")"
+    fi
     stale="$(jq -c --arg c "$c" --arg role "$role" --argjson addrs "$addrs" --argjson comps "$comps_json" --argjson moved "$moved" --argjson record "$record" \
       --arg reg "$reg" --argjson regKnown "$reg_known" --argjson acc "$stale" '
       ($addrs | to_entries | map({key: .value, value: .key}) | from_entries) as $holder
@@ -101,7 +96,6 @@ readdress_scan() {
         | select($why != null)
         | {cluster: $c, role: $role, namespace: $m.namespace, policy: $m.name, address: $ip, reason: $why, holder: $h}]' <<<"$policies")" || return 1
   done
-  dns="$(readdress_dns_moved)" || return 1
   jq -nc --argjson moved "$moved" --argjson stale "$stale" --argjson dns "$dns" '{moved: $moved, dns: $dns, stale: $stale,
     foreign: ([$stale[] | select(.holder != null) | {address, cluster: .holder}] | unique)}'
 }
