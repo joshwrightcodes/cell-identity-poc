@@ -93,8 +93,15 @@ sub="$4"
 shift 4
 st="$("$STUB_KMSD" ctl status --socket "$POC_BUILD_ROOT/kms/ctl.sock" --clusters "${CELL:-none}" 2>/dev/null || true)"
 echo "$sub CELL=${CELL:-} args=$* active=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].key_id // ""' <<<"$st") held=$(jq -r --arg c "${CELL:-none}" '.clusters[$c].held // ""' <<<"$st")" >>"$STUB_DIR/calls"
-[[ ! -e "$STUB_DIR/fail-$sub" ]] || { echo "$sub failed" >&2; exit 1; }
-[[ "$sub" != pins || ! -e "$STUB_DIR/fail-pins-second" || "$(( $(grep -c '^pins ' "$STUB_DIR/calls") - $(cat "$STUB_DIR/fail-pins-second") ))" != 2 ]] || { echo "second pins failed" >&2; exit 1; }
+if [[ "$sub" == pins ]]; then
+  mkdir -p "$STUB_DIR/nodes"
+  printf '%s\n' "$*" >"$STUB_DIR/nodes/n1"
+  [[ ! -e "$STUB_DIR/fail-pins" || $# -lt 2 ]] || { echo "pins failed on n2" >&2; exit 1; }
+  [[ ! -e "$STUB_DIR/fail-pins-second" || "$(( $(grep -c '^pins ' "$STUB_DIR/calls") - $(cat "$STUB_DIR/fail-pins-second") ))" != 2 ]] || { echo "second pins failed on n2" >&2; exit 1; }
+  printf '%s\n' "$*" >"$STUB_DIR/nodes/n2"
+else
+  [[ ! -e "$STUB_DIR/fail-$sub" ]] || { echo "$sub failed" >&2; exit 1; }
+fi
 [[ "$sub" != count ]] || { cat "$STUB_DIR/count" 2>/dev/null || echo 0; }
 exit 0
 `
@@ -747,6 +754,15 @@ func (r *kmsRig) pinCalls() []string {
 	return pins
 }
 
+func (r *kmsRig) nodePins() []string {
+	var out []string
+	for _, n := range []string{"n1", "n2"} {
+		b, _ := os.ReadFile(filepath.Join(r.stub, "nodes", n))
+		out = append(out, strings.TrimSpace(string(b)))
+	}
+	return out
+}
+
 func (r *kmsRig) tls() (id, pin string) {
 	k := r.status()["kmsd"].(map[string]any)
 	id, _ = k["tls_key_id"].(string)
@@ -780,6 +796,9 @@ func TestKmsRotateTLS(t *testing.T) {
 	if strings.Count(r.cacheText(), "tls - ") != 2 || !strings.Contains(r.cacheText(), "tls - "+oldID+" active ") || !strings.Contains(r.cacheText(), " retired ") {
 		t.Fatalf("the cache after the failed rotation:\n%s", r.cacheText())
 	}
+	if got := r.nodePins(); got[0] != oldPin || got[1] != oldPin {
+		t.Fatalf("a node kept the new pin after the rollback: %q", got)
+	}
 	r.mustRun("serve", "restart")
 	if id, pin := r.tls(); id != oldID || pin != oldPin {
 		t.Fatalf("a restart after the failed rotation serves %s %s, want the old key", id, pin)
@@ -792,8 +811,9 @@ func TestKmsRotateTLS(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.stub, "fail-pins-second"), []byte(fmt.Sprint(len(r.pinCalls()))), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, errOut, code := r.run(nil, "rotate-tls", "--all"); code == 0 || !strings.Contains(errOut, "hold both pins") {
-		t.Fatalf("a failed second pin write: %d %s", code, errOut)
+	_, errOut2, code := r.run(nil, "rotate-tls", "--all")
+	if code == 0 || !strings.Contains(errOut2, "hold both pins") {
+		t.Fatalf("a failed second pin write: %d %s", code, errOut2)
 	}
 	if id, pin := r.tls(); id == oldID || pin == oldPin {
 		t.Fatalf("kmsd did not move to the new key: %s %s", id, pin)
@@ -804,6 +824,29 @@ func TestKmsRotateTLS(t *testing.T) {
 		t.Fatal("a restart went back to the old key while the nodes hold both pins")
 	}
 	_ = os.Remove(filepath.Join(r.stub, "fail-pins-second"))
+	if !strings.Contains(errOut2, "rotate-tls --all again to finish") {
+		t.Fatalf("the failure message does not name the finishing command: %s", errOut2)
+	}
+	if strings.Count(r.status()["kmsd"].(map[string]any)["tls_stale_key_ids"].([]any)[0].(string), oldID) != 1 {
+		t.Fatal("status does not list the older TLS key as stale")
+	}
+	from0 := len(r.pinCalls())
+	out0, errOut0, code0 := r.run(nil, "rotate-tls", "--all")
+	if code0 != 0 || !strings.Contains(out0, `"resumed":true`) {
+		t.Fatalf("the finishing run: %d\n%s\n%s", code0, out0, errOut0)
+	}
+	if pc := r.pinCalls()[from0:]; len(pc) != 1 || !strings.Contains(pc[0], midPin) || strings.Contains(pc[0], oldPin) {
+		t.Fatalf("the finishing run pin calls: %v", pc)
+	}
+	if got := r.nodePins(); got[0] != midPin || got[1] != midPin {
+		t.Fatalf("node pins after the finishing run: %q", got)
+	}
+	if !strings.Contains(r.cacheText(), "tls - "+oldID+" retired ") || !strings.Contains(r.cacheText(), "tls - "+midID+" active ") {
+		t.Fatalf("the cache after the finishing run:\n%s", r.cacheText())
+	}
+	if id, _ := r.tls(); id != midID {
+		t.Fatalf("serving %s after the finishing run", id)
+	}
 
 	// A full rotation: both pins, then the new pin alone, and the old key retired.
 	from := len(r.pinCalls())

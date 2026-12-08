@@ -175,6 +175,21 @@ func (k KeyRing) Promote(cluster, keyID string) error {
 	return nil
 }
 
+// Restore makes keyID the active key again after a failed promote. It is not a rotation: it takes any held key.
+func (k KeyRing) Restore(cluster, keyID string) error {
+	k.s.mu.Lock()
+	defer k.s.mu.Unlock()
+	ck := k.s.clusters[cluster]
+	if ck == nil {
+		return ErrNoKEK
+	}
+	if _, ok := ck.keys[keyID]; !ok {
+		return ErrUnknownKey
+	}
+	ck.active = keyID
+	return nil
+}
+
 // Retire zeroes the key with keyID. The active key cannot retire. A retired key_id stays refused until the process ends.
 func (k KeyRing) Retire(cluster, keyID string) error {
 	k.s.mu.Lock()
