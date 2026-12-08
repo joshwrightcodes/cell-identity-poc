@@ -50,9 +50,23 @@ func jsonOf(t *testing.T, v any) string {
 // blacklistNames are the harness cluster objects that each role keeps out of every project, written here
 // as the target design gives them, apart from allow.json.
 var blacklistNames = map[string][]string{
-	"cell": {"ValidatingAdmissionPolicy/bundles-spare-harness", "ValidatingAdmissionPolicyBinding/bundles-spare-harness",
-		"ValidatingAdmissionPolicy/bundles-app-limits", "ValidatingAdmissionPolicyBinding/bundles-app-limits"},
-	"cp": {"ValidatingAdmissionPolicy/bundles-spare-harness", "ValidatingAdmissionPolicyBinding/bundles-spare-harness"},
+	"cell": {"ClusterRole/argocd-agent-read", "ClusterRole/celld-netpol-read", "ClusterRole/mesh-view-read",
+		"ClusterRoleBinding/argocd-agent-read", "ClusterRoleBinding/celld-netpol-read", "ClusterRoleBinding/mesh-view-read",
+		"ValidatingAdmissionPolicy/argocd-agent-read-only", "ValidatingAdmissionPolicy/bundles-app-limits", "ValidatingAdmissionPolicy/bundles-spare-harness",
+		"ValidatingAdmissionPolicy/celld-owner-restart-only", "ValidatingAdmissionPolicy/exposure-limits", "ValidatingAdmissionPolicy/harness-writers",
+		"ValidatingAdmissionPolicy/identity-connect", "ValidatingAdmissionPolicy/identity-pods", "ValidatingAdmissionPolicy/identity-tokens",
+		"ValidatingAdmissionPolicy/mesh-view-read-only", "ValidatingAdmissionPolicy/namespace-default-deny",
+		"ValidatingAdmissionPolicyBinding/argocd-agent-read-only", "ValidatingAdmissionPolicyBinding/bundles-app-limits", "ValidatingAdmissionPolicyBinding/bundles-spare-harness",
+		"ValidatingAdmissionPolicyBinding/celld-owner-restart-only", "ValidatingAdmissionPolicyBinding/exposure-limits", "ValidatingAdmissionPolicyBinding/harness-writers",
+		"ValidatingAdmissionPolicyBinding/identity-connect", "ValidatingAdmissionPolicyBinding/identity-pods", "ValidatingAdmissionPolicyBinding/identity-tokens",
+		"ValidatingAdmissionPolicyBinding/mesh-view-read-only", "ValidatingAdmissionPolicyBinding/namespace-default-deny"},
+	"cp": {"ClusterRole/envd-netpol-read", "ClusterRoleBinding/envd-netpol-read",
+		"ValidatingAdmissionPolicy/bundles-spare-harness", "ValidatingAdmissionPolicy/exposure-limits", "ValidatingAdmissionPolicy/harness-writers",
+		"ValidatingAdmissionPolicy/identity-connect", "ValidatingAdmissionPolicy/identity-pods", "ValidatingAdmissionPolicy/identity-tokens",
+		"ValidatingAdmissionPolicy/namespace-default-deny",
+		"ValidatingAdmissionPolicyBinding/bundles-spare-harness", "ValidatingAdmissionPolicyBinding/exposure-limits", "ValidatingAdmissionPolicyBinding/harness-writers",
+		"ValidatingAdmissionPolicyBinding/identity-connect", "ValidatingAdmissionPolicyBinding/identity-pods", "ValidatingAdmissionPolicyBinding/identity-tokens",
+		"ValidatingAdmissionPolicyBinding/namespace-default-deny"},
 }
 
 // TestAppProjectsRepeatAllowList checks that each project of the roles cell and cp equals the spec that
@@ -109,8 +123,8 @@ func TestAppProjectsRepeatAllowList(t *testing.T) {
 				var names []string
 				for _, e := range get[[]any](t, p, "spec", "clusterResourceBlacklist") {
 					names = append(names, fmt.Sprintf("%v/%v", lookupOr(e, "kind"), lookupOr(e, "name")))
-					if lookupOr(e, "group") != "admissionregistration.k8s.io" {
-						t.Errorf("project %s blacklists group %v", name, lookupOr(e, "group"))
+					if g := lookupOr(e, "group"); g != "admissionregistration.k8s.io" && g != "rbac.authorization.k8s.io" {
+						t.Errorf("project %s blacklists group %v", name, g)
 					}
 				}
 				if !reflect.DeepEqual(names, blacklistNames[role]) {

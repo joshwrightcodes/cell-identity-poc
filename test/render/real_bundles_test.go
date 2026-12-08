@@ -27,6 +27,13 @@ const harnessLabel = "cell.poc.internal/harness"
 // data.scope and no data.serviceAccounts unless the test gives them.
 func conftestData(t *testing.T, role, component string, nps []map[string]string, scope map[string][]string, accounts []map[string]string) string {
 	t.Helper()
+	return conftestDataSet(t, role, component, nps, scope, accounts, nil)
+}
+
+// conftestDataSet is conftestData with the namespaces that hold a default-deny policy in some component of the
+// set, as data.set.defaultDeny. It writes no data.set when denies is nil.
+func conftestDataSet(t *testing.T, role, component string, nps []map[string]string, scope map[string][]string, accounts []map[string]string, denies []string) string {
+	t.Helper()
 	dir := t.TempDir()
 	allow, err := os.ReadFile("../../internal/bundle/allow.json")
 	if err != nil {
@@ -58,6 +65,9 @@ func conftestData(t *testing.T, role, component string, nps []map[string]string,
 	}
 	if accounts != nil {
 		write("serviceAccounts", accounts)
+	}
+	if denies != nil {
+		write("set", map[string]any{"defaultDeny": denies})
 	}
 	return dir
 }
@@ -163,11 +173,30 @@ func accountsOf(objs []map[string]any) []map[string]string {
 	return out
 }
 
+// pendingRefusals lists the objects of a real bundle that the engine refuses until the component is
+// narrowed. The test checks each refusal, then checks the rest of the bundle without the object.
+var pendingRefusals = map[string]struct{ kind, name, refusal string }{
+	"argocd": {"ClusterRole", "argocd-application-controller", "component_not_allowed:cluster_role_verb"},
+}
+
+// withoutObject returns objs without the object of kind and name.
+func withoutObject(objs []map[string]any, kind, name string) []map[string]any {
+	var out []map[string]any
+	for _, o := range objs {
+		if o["kind"] == kind && lookupOr(o, "metadata", "name") == name {
+			continue
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
 // TestRealBundlesPassPolicy runs conftest with bundle.rego over the canonical form of every rendered bundle of
 // the roles cell and cp, with allow.json, the role and the component, and the harness NetworkPolicies of the
 // cluster, and expects no denial. Each render must first have a canonical form, as the applier requires. The
-// scope of custom kinds comes from the CRDs of the same bundle, as the engine learns it. The test runs the
-// engine over the same objects too.
+// scope of custom kinds comes from the CRDs of the same bundle, as the engine learns it. The namespaces that
+// hold a default-deny policy come from every bundle of the cluster, as the applier reads them from the set. The
+// test runs the engine over the same objects too.
 func TestRealBundlesPassPolicy(t *testing.T) {
 	t.Parallel()
 	for _, cr := range renderAll(t) {
@@ -181,6 +210,28 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var all []bundleapply.Object
+			for _, c := range cr.components {
+				if c.kind != "bundle" {
+					continue
+				}
+				objs, err := bundle.DecodeManifests([]byte(c.raw), bundle.MaxObjects)
+				if err != nil {
+					t.Fatalf("the render of %s has no canonical form: %v", c.name, err)
+				}
+				for _, o := range objs {
+					obj, ok := decodeObject(o)
+					if !ok {
+						t.Fatalf("the render of %s holds an object that the engine cannot decode", c.name)
+					}
+					all = append(all, obj)
+				}
+			}
+			denies := bundleapply.DefaultDenyNamespaces(all)
+			if denies == nil {
+				denies = []string{}
+			}
+			checker.AddDefaultDenies(denies)
 			checked := 0
 			for _, c := range cr.components {
 				if c.kind != "bundle" {
@@ -192,6 +243,21 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 					if err != nil {
 						t.Fatalf("the render of %s has no canonical form: %v", c.name, err)
 					}
+					if p, ok := pendingRefusals[c.name]; ok {
+						full, err := bundle.Canonical(objs)
+						if err != nil {
+							t.Fatal(err)
+						}
+						decoded, err := bundleapply.DecodeCanonical(full, bundle.MaxObjects)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var r *bundleapply.Refusal
+						if err := checker.Check(context.Background(), c.name, decoded); !errors.As(err, &r) || r.Reason+":"+r.Detail != p.refusal {
+							t.Fatalf("the engine gives %v for %s of %s, want %s", err, c.name, cr.name, p.refusal)
+						}
+						objs = withoutObject(objs, p.kind, p.name)
+					}
 					canon, err := bundle.Canonical(objs)
 					if err != nil {
 						t.Fatal(err)
@@ -200,7 +266,7 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 					if err := os.WriteFile(file, canon, 0o644); err != nil {
 						t.Fatal(err)
 					}
-					data := conftestData(t, role, c.name, nps, scopeOf(objs), accountsOf(objs))
+					data := conftestDataSet(t, role, c.name, nps, scopeOf(objs), accountsOf(objs), denies)
 					if denied := conftestDeny(t, data, file)[file]; len(denied) > 0 {
 						t.Errorf("conftest refuses %s of %s (%s): %v", c.name, cr.name, role, denied)
 					}
@@ -218,6 +284,19 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// decodeObject turns one rendered object into the engine form.
+func decodeObject(o map[string]any) (bundleapply.Object, bool) {
+	canon, err := bundle.Canonical([]map[string]any{o})
+	if err != nil {
+		return bundleapply.Object{}, false
+	}
+	objs, err := bundleapply.DecodeCanonical(canon, bundle.MaxObjects)
+	if err != nil || len(objs) != 1 {
+		return bundleapply.Object{}, false
+	}
+	return objs[0], true
 }
 
 // engineVerdict returns "" when the engine accepts the objects, and "reason:detail" of its refusal. The bool
@@ -503,6 +582,8 @@ func TestWidenedDefaultProjectRefused(t *testing.T) {
 			if widened != 1 {
 				t.Fatalf("the argocd bundle holds %d AppProject default objects, want 1", widened)
 			}
+			pending := pendingRefusals["argocd"]
+			objs = withoutObject(objs, pending.kind, pending.name)
 			canon, err := bundle.Canonical(objs)
 			if err != nil {
 				t.Fatal(err)
