@@ -8,6 +8,7 @@
 //	bundlectl attach --target <t> --digest <sha256:hex> --bundle <file> --registry <host:port> [--lock <file>] [--lock-wait <d>]
 //	bundlectl projects --role <role> [--root <dir>]
 //	bundlectl admission --role <role> --cluster <name> [--warn-only]
+//	bundlectl controller-role --role <role>
 //	bundlectl pubkey-pem
 //
 // Each entry names a hydrated bundle in <build>/<target>/bundles/<component>/manifests.yaml, as in
@@ -56,7 +57,7 @@ import (
 )
 
 const (
-	usage = "usage: bundlectl set|push|bootstrap|push-root|compose|attach|projects|admission|pubkey-pem (see the package comment of cmd/bundlectl)"
+	usage = "usage: bundlectl set|push|bootstrap|push-root|compose|attach|projects|admission|controller-role|pubkey-pem (see the package comment of cmd/bundlectl)"
 
 	appProjectFile  = "components/argocd/project.yaml"
 	allowAnnotation = "poc.internal/allow-sha256"
@@ -114,6 +115,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 		return cmdProjects(f, out)
 	case "admission":
 		return cmdAdmission(f, out)
+	case "controller-role":
+		return cmdControllerRole(f, out)
 	case "pubkey-pem":
 		if len(rest) != 0 {
 			return errors.New("pubkey-pem takes no arguments: the key comes on standard input")

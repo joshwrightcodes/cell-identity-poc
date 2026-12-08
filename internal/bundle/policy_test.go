@@ -92,7 +92,7 @@ func wantClusterObjects(cp bool, got []bundle.ClusterObject) []bundle.ClusterObj
 
 var (
 	refusedVerbs   = []string{"*", "bind", "escalate", "impersonate"}
-	istiodVerbPass = []bundle.VerbException{{Name: "istiod-clusterrole-istio-system", APIGroup: "networking.k8s.io", Resource: "ingresses/status", Verbs: []string{"*"}, Reason: "upstream istiod role"}}
+	istiodVerbPass = []bundle.VerbException{{Name: "argocd-application-controller", APIGroup: "networking.k8s.io", Resource: "ingresses/status", Verbs: []string{"*"}, Reason: "the controller holds what the istiod role grants"}, {Name: "istiod-clusterrole-istio-system", APIGroup: "networking.k8s.io", Resource: "ingresses/status", Verbs: []string{"*"}, Reason: "upstream istiod role"}}
 )
 
 func harnessObjects(rbac []string, extra ...string) []bundle.ObjectRef {

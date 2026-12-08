@@ -173,24 +173,6 @@ func accountsOf(objs []map[string]any) []map[string]string {
 	return out
 }
 
-// pendingRefusals lists the objects of a real bundle that the engine refuses until the component is
-// narrowed. The test checks each refusal, then checks the rest of the bundle without the object.
-var pendingRefusals = map[string]struct{ kind, name, refusal string }{
-	"argocd": {"ClusterRole", "argocd-application-controller", "component_not_allowed:cluster_role_verb"},
-}
-
-// withoutObject returns objs without the object of kind and name.
-func withoutObject(objs []map[string]any, kind, name string) []map[string]any {
-	var out []map[string]any
-	for _, o := range objs {
-		if o["kind"] == kind && lookupOr(o, "metadata", "name") == name {
-			continue
-		}
-		out = append(out, o)
-	}
-	return out
-}
-
 // TestRealBundlesPassPolicy runs conftest with bundle.rego over the canonical form of every rendered bundle of
 // the roles cell and cp, with allow.json, the role and the component, and the harness NetworkPolicies of the
 // cluster, and expects no denial. Each render must first have a canonical form, as the applier requires. The
@@ -242,21 +224,6 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 					objs, err := bundle.DecodeManifests([]byte(c.raw), bundle.MaxObjects)
 					if err != nil {
 						t.Fatalf("the render of %s has no canonical form: %v", c.name, err)
-					}
-					if p, ok := pendingRefusals[c.name]; ok {
-						full, err := bundle.Canonical(objs)
-						if err != nil {
-							t.Fatal(err)
-						}
-						decoded, err := bundleapply.DecodeCanonical(full, bundle.MaxObjects)
-						if err != nil {
-							t.Fatal(err)
-						}
-						var r *bundleapply.Refusal
-						if err := checker.Check(context.Background(), c.name, decoded); !errors.As(err, &r) || r.Reason+":"+r.Detail != p.refusal {
-							t.Fatalf("the engine gives %v for %s of %s, want %s", err, c.name, cr.name, p.refusal)
-						}
-						objs = withoutObject(objs, p.kind, p.name)
 					}
 					canon, err := bundle.Canonical(objs)
 					if err != nil {
@@ -582,8 +549,6 @@ func TestWidenedDefaultProjectRefused(t *testing.T) {
 			if widened != 1 {
 				t.Fatalf("the argocd bundle holds %d AppProject default objects, want 1", widened)
 			}
-			pending := pendingRefusals["argocd"]
-			objs = withoutObject(objs, pending.kind, pending.name)
 			canon, err := bundle.Canonical(objs)
 			if err != nil {
 				t.Fatal(err)
