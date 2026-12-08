@@ -3,27 +3,32 @@
 # `bundlectl admission` prints for the bundle role of the cluster, and the NetworkPolicies of default deny outside our
 # namespaces:
 #   - default-deny in default, kube-public, kube-node-lease, kube-system and local-path-storage.
-#   - kube-system/coredns: flow N49 (every pod to CoreDNS on 53), N50 (CoreDNS to the Lima host resolver on 53), N51 (CoreDNS
-#     to the API server) and N52 (the node addresses to CoreDNS on the probe ports 8080 and 8181). Port 9153 has no rule.
+#   - kube-system/coredns: flow N49 (every pod to CoreDNS on 53), N50 (CoreDNS to the Lima host resolver 192.168.5.2 on 53, and to
+#     the Docker DNS forward of the node on 127.0.0.11, where the node DNATs 192.168.5.2 before the policy engine sees the packet),
+#     N51 (CoreDNS to the API server) and N52 (the node addresses to CoreDNS on the probe ports 8080 and 8181). Port 9153 has no rule.
 #   - local-path-storage/local-path-provisioner: flow N51 for the provisioner.
 # The role comes from the topology (bundle_role_of). A cell env file has no SPIRE_CELL_SUBJECTS, so a render of role cell reads
 # it from cells/$SPIRE_SERVER_CLUSTER.env. ADMISSION_WARN_ONLY=1 binds the policies with Warn.
-# The N50 to N52 rules hold node /32 addresses, so harness:readdress renders this component again after a node moves.
-# Inputs: CELL_NAME, and the cluster facts NODE_IPS, API_SERVER_IPS and API_SERVER_PORT.
+# The N51 and N52 rules hold node /32 addresses, and the second N50 rule holds the DNS ports of the node, which change at each start of
+# the node container. So harness:readdress renders this component again after either changes.
+# Inputs: CELL_NAME, and the cluster facts NODE_IPS, API_SERVER_IPS, API_SERVER_PORT, NODE_DNS_UDP_PORT and NODE_DNS_TCP_PORT.
 set -euo pipefail
-: "${CELL_NAME:?}" "${NODE_IPS:?}" "${API_SERVER_IPS:?}" "${API_SERVER_PORT:?}"
+: "${CELL_NAME:?}" "${NODE_IPS:?}" "${API_SERVER_IPS:?}" "${API_SERVER_PORT:?}" "${NODE_DNS_UDP_PORT:?}" "${NODE_DNS_TCP_PORT:?}"
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 component=admission
 host_resolver=192.168.5.2
+docker_dns=127.0.0.11
 
 die() { printf 'error: admission render: %s\n' "$*" >&2; exit 1; }
 
 source "$root/components/lib/addresses.sh"
 source "$root/components/lib/bundle-role.sh"
 
-[[ "$API_SERVER_PORT" =~ ^[0-9]+$ ]] || die "API_SERVER_PORT '$API_SERVER_PORT' is not a port number"
+for port in API_SERVER_PORT NODE_DNS_UDP_PORT NODE_DNS_TCP_PORT; do
+  [[ "${!port}" =~ ^[0-9]+$ ]] && ((${!port} >= 1 && ${!port} <= 65535)) || die "$port '${!port}' is not a port number"
+done
 node_ips="$(ipv4_list NODE_IPS)" || exit 1
 api_ips="$(ipv4_list API_SERVER_IPS)" || exit 1
 role="$(bundle_role_of "$CELL_NAME")" || exit 1
@@ -45,7 +50,8 @@ admission="$(cd "$root" && mise run bundlectl -- admission --role "$role" --clus
 peers() { for ip in "$@"; do printf '{"ipBlock":{"cidr":"%s/32"}}\n' "$ip"; done | jq -cs .; }
 dns_ports='[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]'
 policies="$(jq -n --argjson nodes "$(peers $node_ips)" --argjson api "$(peers $api_ips)" --argjson apiport "$API_SERVER_PORT" \
-  --argjson resolver "$(peers "$host_resolver")" --argjson dns "$dns_ports" '
+  --argjson resolver "$(peers "$host_resolver")" --argjson forward "$(peers "$docker_dns")" --argjson dns "$dns_ports" \
+  --argjson fwdports "[{\"protocol\":\"UDP\",\"port\":$NODE_DNS_UDP_PORT},{\"protocol\":\"TCP\",\"port\":$NODE_DNS_TCP_PORT}]" '
   def deny($ns): {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "default-deny", namespace: $ns},
     spec: {podSelector: {}, policyTypes: ["Ingress", "Egress"]}};
   [("default", "kube-public", "kube-node-lease", "kube-system", "local-path-storage") | deny(.)]
@@ -56,6 +62,7 @@ policies="$(jq -n --argjson nodes "$(peers $node_ips)" --argjson api "$(peers $a
           {from: $nodes, ports: [{protocol: "TCP", port: 8080}, {protocol: "TCP", port: 8181}]}],
         egress: [
           {to: $resolver, ports: $dns},
+          {to: $forward, ports: $fwdports},
           {to: $api, ports: [{protocol: "TCP", port: $apiport}]}]}},
      {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "local-path-provisioner", namespace: "local-path-storage"},
       spec: {podSelector: {matchLabels: {app: "local-path-provisioner"}}, policyTypes: ["Egress"],

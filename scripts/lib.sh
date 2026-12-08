@@ -952,6 +952,19 @@ partition_peer_ip() {
   printf '%s\n' "${out//[[:space:]]/}"
 }
 
+# node_dns_ports <cluster> prints "<udp port> <tcp port>": the ports on 127.0.0.11 to which the node of the cluster forwards 192.168.5.2 port 53,
+# read from the DOCKER_OUTPUT chain of its nat table. They change at each start of the node container. It returns 1 with the reason on standard
+# error when a port is absent.
+node_dns_ports() {
+  local rules udp tcp
+  rules="$(docker exec "$1-control-plane" iptables -t nat -S DOCKER_OUTPUT 2>&1)" || { echo "could not read the DOCKER_OUTPUT chain of $1-control-plane: $rules" >&2; return 1; }
+  udp="$(sed -n 's/^-A DOCKER_OUTPUT .*-d 192\.168\.5\.2\/32 .*-p udp .*--dport 53 .*--to-destination 127\.0\.0\.11:\([0-9][0-9]*\)$/\1/p' <<<"$rules")"
+  tcp="$(sed -n 's/^-A DOCKER_OUTPUT .*-d 192\.168\.5\.2\/32 .*-p tcp .*--dport 53 .*--to-destination 127\.0\.0\.11:\([0-9][0-9]*\)$/\1/p' <<<"$rules")"
+  [[ "$udp" =~ ^[0-9]+$ && "$tcp" =~ ^[0-9]+$ ]] \
+    || { echo "the DOCKER_OUTPUT chain of $1-control-plane has no DNAT of 192.168.5.2 port 53 to 127.0.0.11 for UDP ('$udp') or TCP ('$tcp'), so the DNS ports of the node are unknown" >&2; return 1; }
+  printf '%s %s\n' "$udp" "$tcp"
+}
+
 # partition_rules <node container> [tag] prints each rule of the partition tool in the chains FORWARD, INPUT and OUTPUT of the node,
 # as the tool that holds it and its arguments for -D, for example "ip6tables -D FORWARD -d fc00::3/128 -m comment --comment
 # gate-m9-cut-0a1b2c3d -j DROP". A rule is a rule of the tool when its comment starts with gate-m9-cut-. With a tag, only the rules of

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Repair the harness after the kind node containers get new addresses on the Docker network, for example after a restart of the VM.
-# NetworkPolicies hold node addresses as ipBlock /32 rules, so a move leaves rules that name the old addresses.
+# NetworkPolicies hold node addresses as ipBlock /32 rules, so a move leaves rules that name the old addresses. The rule of N50 for the node DNS forward
+# holds two ports that change at each start of the node container (NODE_DNS_UDP_PORT and NODE_DNS_TCP_PORT of facts.env), and --check reports a change.
 #
 # Usage: readdress.sh [--check [--advise]]
 #   --check    reads the node address of each cluster (docker inspect of <cluster>-control-plane), compares it with build/<cluster>/facts.env, and lists
@@ -48,7 +49,7 @@ if ((check)); then
     json_fail harness:readdress "could not read the node addresses or the NetworkPolicies. Run: mise run harness:status"
   fi
   printf '%s\n' "$scan"
-  if jq -e '(.moved | length) > 0 or (.stale | length) > 0' >/dev/null <<<"$scan"; then
+  if jq -e '(.moved | length) > 0 or (.dns | length) > 0 or (.stale | length) > 0' >/dev/null <<<"$scan"; then
     if ((advise)); then
       log "the node addresses moved, and the NetworkPolicies name old ones. Run: $repair"
       exit 0
@@ -145,7 +146,7 @@ if scan="$(readdress_scan)"; then
     log "the NetworkPolicies of $cluster change only in a signed set. $(readdress_fix "$role" "$cluster")"
     published=1
   done < <(jq -r '[.stale[] | [.role, .cluster]] | unique[] | @tsv' <<<"$scan")
-  if jq -e '(.moved | length) == 0 and (.stale | length) == 0' >/dev/null <<<"$scan"; then
+  if jq -e '(.moved | length) == 0 and (.dns | length) == 0 and (.stale | length) == 0' >/dev/null <<<"$scan"; then
     rm -f "$READDRESS_RECORD"
   elif ((published)); then
     log "After the publish, run $repair again. A run that finds no stale rule removes build/status/readdress-moved.json"

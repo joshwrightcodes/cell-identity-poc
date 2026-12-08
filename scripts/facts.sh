@@ -14,6 +14,9 @@ api_port="$(k get endpointslices -n default -l kubernetes.io/service-name=kubern
 api_service_ip="$(k -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')"
 dns_service_ip="$(k -n kube-system get service kube-dns -o jsonpath='{.spec.clusterIP}')"
 
+dns_ports="$(node_dns_ports "$CELL_NAME")" || die "could not read the DNS ports of the node of $CELL_NAME"
+read -r node_dns_udp node_dns_tcp <<<"$dns_ports"
+
 [[ -n "$pod_cidr" && -n "$service_cidr" && -n "$node_ips" && -n "$api_ips" && -n "$dns_service_ip" ]] || die "could not read the cluster facts"
 
 # A render and the publish check read the time of facts.env, so the file keeps its time when the facts are the same.
@@ -27,6 +30,8 @@ API_SERVER_IPS='${api_ips% }'
 API_SERVER_PORT='$api_port'
 API_SERVICE_IP='$api_service_ip'
 DNS_SERVICE_IP='$dns_service_ip'
+NODE_DNS_UDP_PORT='$node_dns_udp'
+NODE_DNS_TCP_PORT='$node_dns_tcp'
 EOF
 if [[ -f "$FACTS" ]] && cmp -s "$tmp" "$FACTS"; then
   log "$FACTS is unchanged"
