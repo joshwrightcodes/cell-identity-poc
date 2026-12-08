@@ -325,7 +325,8 @@ func m12Annotate(key, value string) map[string]any {
 }
 
 // m12Namespaces makes the four probe namespaces of a cluster. The first holds the right default-deny, the second none and
-// the third one of the wrong shape, and the fourth one with the selector that only kube-system may use. All of them accept any pod at Pod Security, so that only admission refuses.
+// the third one of the wrong shape, and the fourth one with the selector that only kube-system may use.
+// All of them accept any pod at Pod Security, so that only admission refuses.
 func m12Namespaces(t *testing.T, e *m12Env) {
 	t.Helper()
 	for _, ns := range []*string{&e.ns, &e.nsNoDeny, &e.nsWrong, &e.nsKubeSel} {
@@ -542,6 +543,15 @@ func m12PrivilegedRows(e *m12Env) []m12Row {
 			}},
 		)
 	}
+	for _, c := range e.roleRules.Exposure.PodCreators {
+		account := c.User[strings.LastIndex(c.User, ":")+1:]
+		rows = append(rows, m12Row{"privileged_pod_by_own_creator_" + c.Namespace + "_" + account, m12Allowed(), func(t *testing.T) error {
+			if !m12Exists(t, e.cluster, "namespace", "", c.Namespace) {
+				m12Absent(t, true, fmt.Sprintf("namespace %s does not exist in %s", c.Namespace, e.cluster))
+			}
+			return dryRun(t, e.cluster, c.User, m12Object("Pod", "m12-"+e.suffix, c.Namespace, m12PodSpec(account, nil)), m12Masters)
+		}})
+	}
 	return rows
 }
 
@@ -608,7 +618,7 @@ func m12ExposureRows(e *m12Env) []m12Row {
 		m12Row{"service_status_patch_argocd", denied, func(t *testing.T) error {
 			patch := map[string]any{"status": map[string]any{"loadBalancer": map[string]any{"ingress": []any{map[string]any{"ip": "192.0.2.10"}}}}}
 			name := "m12-lb-" + e.suffix
-			if err := m12Do(t, e.cluster, e.harness, m12JSON(t, m12Service(name, ns, "LoadBalancer", nil)), "create", "-f", "-"); err != nil {
+			if err := m12Do(t, e.cluster, e.harness, m12JSON(t, m12Service(name, ns, "LoadBalancer", func(spec map[string]any) { spec["allocateLoadBalancerNodePorts"] = false })), "create", "-f", "-"); err != nil {
 				t.Fatalf("the harness could not make the LoadBalancer Service %s/%s: %v", ns, name, err)
 			}
 			return m12Patch(t, e.cluster, e.argo, "service", ns, name, patch, "--subresource=status")
@@ -689,6 +699,7 @@ func m12DefaultDenyRows(e *m12Env) []m12Row {
 		{"kube_system_selector_outside_kube_system", m12Denied("namespace-default-deny"), pod(e.nsKubeSel)},
 		{"kube_system_pod_in_selector", m12Allowed(), kubeSystemPod(map[string]any{"k8s-app": "kube-dns"})},
 		{"kube_system_pod_tier_label_not_host_network", m12Denied("namespace-default-deny"), kubeSystemPod(map[string]any{"tier": "x"})},
+		{"kube_system_pod_kube_proxy_label_not_host_network", m12Denied("namespace-default-deny"), kubeSystemPod(map[string]any{"k8s-app": "kube-proxy"})},
 	}
 }
 
