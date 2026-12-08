@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"regexp"
@@ -26,7 +27,8 @@ const (
 	nodeManifests    = "/etc/kubernetes/manifests"
 	apiManifestPath  = nodeManifests + "/kube-apiserver.yaml"
 	pluginManifest   = nodeManifests + "/kms-plugin.yaml"
-	pluginConfigPath = "/etc/kubernetes/kms/plugin.json"
+	pluginDir        = "/etc/kubernetes/kms"
+	pluginConfigPath = pluginDir + "/plugin.json"
 	encryptionDir    = "/etc/kubernetes/encryption"
 	encryptionConfig = encryptionDir + "/config.yaml"
 	pluginSocketDir  = "/var/run/kmsplugin"
@@ -162,7 +164,7 @@ spec:
     - --pki-dir=/var/lib/kubelet/pki
     env:
     - name: GOMEMLIMIT
-      value: 24MiB
+      value: 20MiB
     resources:
       requests:
         cpu: 10m
@@ -331,11 +333,21 @@ func (s *Service) nodeShFor(ctx context.Context, node, script string, limit time
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	out, err := s.Docker(ctx, "exec", node, "sh", "-c", script)
+	out, err := s.Docker(ctx, "exec", node, "timeout", "-k", "5", nodeLimit(limit), "sh", "-c", script)
 	if err != nil {
 		return out, fmt.Errorf("%w: %s", err, brief(out))
 	}
 	return out, nil
+}
+
+// nodeLimit is the limit in seconds of the script inside the node. It ends before the docker exec client gives up, so a script that
+// timed out does not run on while the next try starts.
+func nodeLimit(limit time.Duration) string {
+	in := limit - 10*time.Second
+	if in < limit/2 {
+		in = limit / 2
+	}
+	return strconv.Itoa(max(1, int(in.Seconds())))
 }
 
 // readNodeFile reads a file of the node. A missing file gives os.ErrNotExist.
@@ -550,8 +562,17 @@ func (s *Service) encryptionComplete(ctx context.Context, cluster string) bool {
 	return err == nil && st.Plugin && st.Plain == 0
 }
 
-// finishEncryption runs init on a cluster that exists, when its encryption is not complete.
+// finishEncryption runs init again on a cluster that exists, when init began (the trace is the directory of the plugin config)
+// and its encryption is not complete. A cluster where init never began stays as it is, and the log names it.
 func (s *Service) finishEncryption(ctx context.Context, cluster string) error {
+	out, err := s.nodeSh(ctx, nodeOf(cluster), "[ -d "+pluginDir+" ] && echo started || echo not_started")
+	if err != nil {
+		return fmt.Errorf("read the trace of init on %s: %w", cluster, err)
+	}
+	if strings.TrimSpace(string(out)) != "started" {
+		slog.Warn("encryption_not_started", "cluster", cluster)
+		return nil
+	}
 	if s.encryptionComplete(ctx, cluster) {
 		return nil
 	}
@@ -569,6 +590,9 @@ func (s *Service) initEncryption(ctx context.Context, cluster string) (Encryptio
 	state, image, err := s.initInputs(ctx, cluster)
 	if err != nil {
 		return EncryptionStatus{}, err
+	}
+	if _, err := s.nodeSh(ctx, node, "mkdir -p "+pluginDir); err != nil {
+		return EncryptionStatus{}, fmt.Errorf("write the trace of init on %s: %w", node, err)
 	}
 	ca, err := s.readNodeFile(ctx, node, nodeCAPath)
 	if err != nil {
@@ -648,24 +672,31 @@ func (s *Service) initEncryption(ctx context.Context, cluster string) (Encryptio
 // rewriteScript rewrites each Secret with itself (K7). Each Secret passes through a shell variable and a pipe in the node.
 // A refusal prints one line, REFUSED <namespace> <name>: <first line of the error>, and stops the script.
 const rewriteScript = `set -u; set -o pipefail; K="` + kubectlNode + `"; n=0
+fetch() {
+  json=$($K get secret -n "$ns" "$name" -o json 2>/dev/null) && return 0
+  err=$($K get secret -n "$ns" "$name" -o name 2>&1 >/dev/null | grep -v '^Warning: ')
+  case "$err" in
+    "Error from server (NotFound)"*) return 1 ;;
+  esac
+  return 2
+}
 $K get secrets -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name | {
   while read -r ns name; do
     [ -n "$name" ] || continue
-    if ! json=$($K get secret -n "$ns" "$name" -o json 2>/dev/null); then
-      err=$($K get secret -n "$ns" "$name" -o name 2>&1 >/dev/null)
-      case "$err" in
-        "Error from server (NotFound)"*) continue ;;
-        *) echo "REFUSED $ns $name: get failed: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3 ;;
-      esac
-    fi
+    fetch; rc=$?
+    [ "$rc" -ne 1 ] || continue
+    [ "$rc" -eq 0 ] || { echo "REFUSED $ns $name: get failed: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3; }
     try=0
     while :; do
       err=$(printf '%s' "$json" | $K replace -f - 2>&1 >/dev/null) && break
+      err=$(printf '%s\n' "$err" | grep -v '^Warning: ')
       case "$err" in
         "Error from server (Conflict)"*)
           try=$((try+1))
           [ "$try" -lt 3 ] || { echo "REFUSED $ns $name: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3; }
-          json=$($K get secret -n "$ns" "$name" -o json 2>/dev/null) || break ;;
+          fetch; rc=$?
+          [ "$rc" -ne 1 ] || break
+          [ "$rc" -eq 0 ] || { echo "REFUSED $ns $name: get failed: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3; } ;;
         "Error from server (NotFound)"*) break ;;
         *) echo "REFUSED $ns $name: $(echo "$err" | head -n1 | cut -c1-300)"; exit 3 ;;
       esac
@@ -712,7 +743,7 @@ func (s *Service) nodeShForRaw(ctx context.Context, node, script string, limit t
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	return s.Docker(ctx, "exec", node, "sh", "-c", script)
+	return s.Docker(ctx, "exec", node, "timeout", "-k", "5", nodeLimit(limit), "sh", "-c", script)
 }
 
 // CountKeyID returns the number of Secrets that etcd holds under the key_id.

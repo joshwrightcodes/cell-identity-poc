@@ -776,8 +776,7 @@ func (r *bigRange) Read(p []byte) (int, error) {
 }
 
 func TestScanMemoryStaysBounded(t *testing.T) {
-	// Not parallel: the measure reads the heap of the whole process.
-	limitScanMemory()
+	// Not parallel: the measure reads the heap of the whole process. The limit comes from execute, never from the test.
 	t.Cleanup(func() { debug.SetMemoryLimit(math.MaxInt64) })
 	runtime.GC()
 	var base runtime.MemStats
@@ -803,6 +802,9 @@ func TestScanMemoryStaysBounded(t *testing.T) {
 	code := execute(context.Background(), []string{"scan"}, &bigRange{n: 20000, size: 2000}, &out, &bytes.Buffer{})
 	close(stop)
 	<-done
+	if got := debug.SetMemoryLimit(-1); got != scanMemoryLimit {
+		t.Fatalf("scan did not set its own memory limit: %d", got)
+	}
 	if code != 0 {
 		t.Fatalf("scan exit %d: %s", code, out.String())
 	}

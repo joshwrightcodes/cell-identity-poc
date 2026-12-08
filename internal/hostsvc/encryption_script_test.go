@@ -31,6 +31,17 @@ case "$1 $2" in
   "replace -f")
     in="$(cat)"
     name="$(printf '%s' "$in" | sed 's/.*"name":"\([^"]*\)".*/\1/')"
+    [[ ! -e "$FAKE/warnfirst" ]] || echo "Warning: ValidatingAdmissionPolicy 'warn-only-policy' with binding 'w' denied request: warn" >&2
+    if [[ -e "$FAKE/conflict-$name" ]]; then
+      rm "$FAKE/conflict-$name"
+      echo 'Error from server (Conflict): Operation cannot be fulfilled on secrets "'$name'": the object has been modified' >&2
+      exit 1
+    fi
+    if [[ -e "$FAKE/conflict-then-getfail-$name" ]]; then
+      rm "$FAKE/conflict-then-getfail-$name"; : >"$FAKE/getfail-$name"
+      echo 'Error from server (Conflict): the object has been modified' >&2
+      exit 1
+    fi
     [[ "$in" != *"` + scriptMarker + `"* ]] || echo "replace $name with a value" >>"$FAKE/calls"
     if [[ -e "$FAKE/refuse-$name" ]]; then
       echo "Error from server (Forbidden): error when replacing \"STDIN\": secrets \"$name\" is forbidden: ValidatingAdmissionPolicy 'argocd-secrets-allowed' with binding 'b' denied request: the Secret was not found in the list" >&2
@@ -95,6 +106,9 @@ func dashService(t *testing.T) (*Service, string) {
 	put("scan.json", `{"by_key_id":{"20261201T000000Z":2,"20260101T000000Z":1},"plain":0,"other":0}`+"\n")
 	s, _, _, _, _ := newEncService(t)
 	s.Docker = func(ctx context.Context, args ...string) ([]byte, error) {
+		if len(args) >= 8 && args[0] == "exec" && args[2] == "timeout" && args[3] == "-k" {
+			args = append([]string{args[0], args[1]}, args[6:]...)
+		}
 		if len(args) < 5 || args[0] != "exec" || args[2] != "sh" {
 			t.Fatalf("unexpected docker call %v", args)
 		}
@@ -158,6 +172,31 @@ func TestRewriteScriptUnderDash(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 		assertNoValueOutside(t, dir)
+	})
+	t.Run("a warning before a refusal does not name the warning policy", func(t *testing.T) {
+		s, dir := dashService(t)
+		flag(t, dir, "warnfirst")
+		flag(t, dir, "refuse-b")
+		err := s.Rewrite(context.Background(), "dev-cell-1")
+		if err == nil || !strings.Contains(err.Error(), "ns2/b") || !strings.Contains(err.Error(), "argocd-secrets-allowed") || strings.Contains(err.Error(), "warn-only-policy") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("a warning before a conflict still retries", func(t *testing.T) {
+		s, dir := dashService(t)
+		flag(t, dir, "warnfirst")
+		flag(t, dir, "conflict-a")
+		if err := s.Rewrite(context.Background(), "dev-cell-1"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("a failed get after a conflict is a refusal", func(t *testing.T) {
+		s, dir := dashService(t)
+		flag(t, dir, "conflict-then-getfail-a")
+		err := s.Rewrite(context.Background(), "dev-cell-1")
+		if err == nil || !strings.Contains(err.Error(), "ns1/a") || !strings.Contains(err.Error(), "get failed") {
+			t.Fatalf("err = %v", err)
+		}
 	})
 	t.Run("a failed list fails the rewrite", func(t *testing.T) {
 		s, dir := dashService(t)
