@@ -1821,3 +1821,28 @@ Result: cosign verifies the Ed25519 envelope of `record.SignEnvelope`. Verify ro
   refused the connection. With `--allow-http-registry`, cosign tries HTTPS on `localhost:5001` first and then HTTP.
 - Signatures in the spike: `cosign attest` ran only with test keys, `--use-signing-config=false` and `--tlog-upload=false`.
   No run used Fulcio, Rekor or a keyless flow.
+
+## k8s.io/kms v0.37.1 (2026-12-08)
+
+The review cloned `https://github.com/kubernetes/kms` at tag `v0.37.1`, commit `7be9038b2e29ea3a03a005dd77e80f97dd75c10d`
+(2026-09-23), in a scratch directory. Nothing ran. The tag matches `k8s.io/client-go` v0.37.1. The newest release is v0.37.3.
+The module is the plugin contract of the API server, from the Kubernetes project. The KMS plugin of M12 imports it. `kmsd` does not.
+
+- No hidden Unicode in code. The only non-ASCII character is the warning emoji on line 1 of `README.md`. No bidirectional or
+  zero-width character.
+- Long encoded strings: only the protobuf raw descriptors in `apis/v1beta1/api.pb.go` and `apis/v2/api.pb.go`.
+- Network: `pkg/service/grpc_service.go` listens on a unix socket only (`net.Listen("unix", addr)`). It has no `net/http` import and
+  no outbound dial. The URLs are license and documentation links.
+- The non-test packages have no `os/exec`, `sudo`, environment read, file write, persistence or credential access. `unsafe`
+  appears only in the generated `.pb.go` files, as protoc-gen-go writes it.
+- Imports of the non-test code: `context`, `fmt`, `net`, `net/url`, `strings`, `time`, `reflect`, `sync`, `unsafe`, gRPC
+  (`grpc`, `codes`, `status`) and the protobuf runtime.
+- Module graph: it requires `google.golang.org/grpc` v1.82.1 and `google.golang.org/protobuf`. Its indirect modules are
+  `go.opentelemetry.io/otel` and `otel/sdk/metric` v1.44.0, `golang.org/x/net`, `x/sys`, `x/text` and
+  `genproto/googleapis/rpc`. `go.mod` holds each of them at a higher version already (otel v1.47.0, grpc v1.84.0, x/net v0.60.0),
+  so the module adds only its own line. The mock plugin is a separate module (`internal/plugins/_mock/go.mod`, with `crypto11` and
+  `pkcs11`) and stays out of the graph.
+- Fit: `service.Service` has `Encrypt(ctx, uid, data)`, `Decrypt(ctx, uid, *DecryptRequest)` and `Status(ctx)`.
+  `NewGRPCService(addr, timeout, svc).ListenAndServe()` serves `apis/v2` on the socket with `grpc.ConnectionTimeout` only. It does not
+  remove a stale socket file, and it takes no server option or interceptor. The plugin unlinks the socket before it starts, and counts
+  `kms_plugin.requests` inside its own `Service`.

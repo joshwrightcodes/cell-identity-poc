@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# The key service kmsd on this Mac, which plays the cloud KMS: it holds the KEK of each cluster in memory only, and the KMS plugin of
+# each node wraps and unwraps through it over mTLS at 127.0.0.1:KMSD_PORT.
+# Usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek | rotate-tls
+#   serve start    Build build/bin/kmsd and start it with nohup under env -i, with HOME, PATH, USER, TMPDIR, the OTEL_* variables and
+#                  POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD and POC_KMS_ITEM. Each command except stop and status runs under keep_awake.
+#                  The standard input of kmsd is a pipe. For each active key in build/kms/keys.env, one at a time, the pipe gets the
+#                  output of `bash -c "$POC_SECRET_READ_CMD" _ "<name>"`, and then the line KMS-END. No shell variable, argument, file or log
+#                  holds a key. A failed read ends the stream with no KMS-END, and kmsd then refuses to start. With an empty cache, kmsd
+#                  starts with no key and serves only its control socket build/kms/ctl.sock (mode 0600).
+#   serve stop     Stop kmsd. It zeroes its keys at exit. serve restart does stop and start. serve status prints one JSON line.
+#   create-kek     Needs a running kmsd. It asks kmsd for a new random KEK of each named cluster, or of each cluster of harness/topology.yaml
+#                  that has the component admission. kmsd writes it through POC_SECRET_WRITE_CMD to <POC_KMS_ITEM>/<cluster>-kek/<UTC>,
+#                  reads it back, and adds the public name to build/kms/keys.env. The first create-kek also makes the TLS key, and kmsd then
+#                  opens its listener. A cluster that has a KEK is refused with --cluster and skipped with --all.
+#   rotate-kek     CELL=<cluster>. New KEK, promote, canary, rewrite, a count of Secrets under the old key_id that must be 0, then retire.
+#                  The canary, the rewrite and the count belong to kms:encrypt (hook_canary, hook_rewrite, hook_count below).
+#                  With GATE_M12_ROTATE=1 it records each phase in build/gate/m12-rotation as "<cluster> <phase> <old key_id> <new key_id>",
+#                  and removes the lines when the rotation ends.
+#   rotate-tls     New TLS key, both pins to the nodes (hook_pins), restart on the new key, the old pin goes, and the old key retires.
+# Settings come from .envrc.local, as in .envrc.local.example: POC_SECRET_READ_CMD, POC_SECRET_WRITE_CMD and POC_KMS_ITEM.
+want_cell="${CELL:-}"
+CELL=management
+source "$(dirname "$0")/lib.sh"
+args=("$@")
+
+dir="$BUILD_ROOT/kms"
+bin="$BUILD_ROOT/bin/kmsd"
+pidfile="$dir/serve.pid"
+logfile="$dir/serve.log"
+sockfile="$dir/ctl.sock"
+cachefile="$dir/keys.env"
+bindingsfile="$dir/bindings.json"
+: "${KMSD_PORT:?}"
+port="$KMSD_PORT"
+addr="127.0.0.1:$port"
+wait_seconds="${KMSD_SERVE_WAIT:-15}"
+stop_seconds="${KMSD_STOP_WAIT:-20}"
+rotation_file="$BUILD_ROOT/gate/m12-rotation"
+
+cmd_of() { ps -ww -p "$1" -o command= 2>/dev/null || true; }
+
+# rel <path> prints the path relative to the repository root when it lies under it. kmsd runs there, and a unix socket path stays under 104 bytes.
+rel() { if [[ "$1" == "$ROOT/"* ]]; then printf '%s\n' "${1#"$ROOT"/}"; else printf '%s\n' "$1"; fi; }
+
+is_service_cmd() { [[ "$1" == "$bin serve" || "$1" == "$bin serve "* ]]; }
+
+# running_pid prints the pid of kmsd of the pid file, and nothing when no process with the command line "$bin serve" has that pid.
+running_pid() {
+  local pid
+  [[ -f "$pidfile" ]] || return 0
+  pid="$(tr -d '[:space:]' <"$pidfile")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  is_service_cmd "$(cmd_of "$pid")" && echo "$pid"
+  return 0
+}
+
+port_holders() {
+  command -v lsof >/dev/null 2>&1 || return 0
+  { lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true; } | sort -un | paste -sd' ' -
+}
+
+# ctl <command> [args...] runs kmsd ctl on the control socket, from the repository root. The answer holds public data only.
+ctl() { (cd "$ROOT" && "$bin" ctl "$1" --socket "$(rel "$sockfile")" "${@:2}"); }
+
+valid_cluster() { [[ "$1" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]]; }
+
+# cache_names prints the remote name of each active key of the cache, one on each line. The cache holds public data.
+cache_names() {
+  local kind cluster state name
+  [[ -f "$cachefile" ]] || return 0
+  while read -r kind cluster _ state name; do
+    [[ -n "$kind" && "$state" == active ]] || continue
+    [[ "$name" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/[0-9]{8}T[0-9]{6}Z$ ]] || die "$cachefile holds the invalid name '$name'"
+    printf '%s\n' "$name"
+  done <"$cachefile"
+}
+
+last_log_line() { tail -n 1 "$logfile" 2>/dev/null || true; }
+
+do_status() {
+  local pid running=false st=null
+  pid="$(running_pid)"
+  if [[ -n "$pid" ]]; then
+    running=true
+    st="$(ctl status 2>/dev/null)" || st=null
+  fi
+  jq -nc --argjson running "$running" --arg pid "$pid" --argjson kmsd "$st" --arg err "$([[ "$running" == true ]] || last_log_line)" \
+    '{running: $running, pid: (if $pid == "" then null else ($pid | tonumber) end), kmsd: $kmsd, last_log: $err}'
+}
+
+# need_up fails with the start command when kmsd does not run or does not answer.
+need_up() {
+  [[ -n "$(running_pid)" ]] && ctl status >/dev/null 2>&1 \
+    || die "kmsd does not run. Run: mise run kms:serve -- start"
+}
+
+do_stop() {
+  local pid cmd waited
+  [[ -f "$pidfile" ]] || { log "kmsd has no pid file, so nothing stops"; return 0; }
+  pid="$(tr -d '[:space:]' <"$pidfile")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || die "$pidfile holds '$pid', not a pid. Remove the file if it is stale"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$pidfile"
+    log "process $pid of kmsd is gone already"
+    return 0
+  fi
+  cmd="$(cmd_of "$pid")"
+  is_service_cmd "$cmd" || die "process $pid is not kmsd: its command line is '$cmd', and kmsd runs '$bin serve'. Remove $pidfile if it is stale"
+  kill "$pid"
+  waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((waited >= stop_seconds * 5)); then
+      log "process $pid did not stop within ${stop_seconds}s, so it gets KILL"
+      kill -9 "$pid" 2>/dev/null || true
+      sleep 0.2
+      break
+    fi
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then die "process $pid did not end after KILL"; fi
+  rm -f "$pidfile"
+  log "stopped kmsd, process $pid"
+}
+
+do_start() {
+  local pid holders names=() name envs end n listed
+  pid="$(running_pid)"
+  holders="$(port_holders)"
+  if [[ -n "$holders" && "$holders" != "$pid" ]]; then
+    die "port $port is held by process $holders ($(cmd_of "${holders%% *}")), and the pid file names ${pid:-no kmsd}. Stop that process, then run: mise run kms:serve -- start"
+  fi
+  if [[ -n "$pid" ]]; then
+    if ctl status >/dev/null 2>&1; then
+      log "kmsd runs already, process $pid"
+      return 0
+    fi
+    die "process $pid is kmsd, but the control socket does not answer. Run: mise run kms:serve -- restart"
+  fi
+  load_local_settings POC_SECRET_READ_CMD POC_SECRET_WRITE_CMD POC_KMS_ITEM
+  listed="$(cache_names)" || exit 1
+  while IFS= read -r name; do [[ -z "$name" ]] || names+=("$name"); done <<<"$listed"
+  if ((${#names[@]} > 0)) && [[ -z "${POC_SECRET_READ_CMD:-}" ]]; then
+    die "POC_SECRET_READ_CMD is not set, and $cachefile names ${#names[@]} keys. Copy it from .envrc.local.example to .envrc.local and complete it"
+  fi
+  mkdir -p "$dir" "$(dirname "$bin")"
+  chmod 700 "$dir"
+  (cd "$ROOT" && go build -o "$bin" ./cmd/kmsd) || die "could not build $bin"
+  [[ ! -f "$logfile" ]] || mv -f "$logfile" "$logfile.1"
+  envs=("HOME=$HOME" "PATH=$PATH" "USER=${USER:-$(id -un)}" "TMPDIR=${TMPDIR:-/tmp}")
+  for n in POC_SECRET_READ_CMD POC_SECRET_WRITE_CMD POC_KMS_ITEM; do
+    [[ -z "${!n:-}" ]] || envs+=("$n=${!n}")
+  done
+  for n in $(compgen -e | grep '^OTEL_' || true); do envs+=("$n=${!n}"); done
+  cd "$ROOT" || exit 1
+  set -m
+  {
+    for name in ${names[@]+"${names[@]}"}; do
+      bash -c "$POC_SECRET_READ_CMD" _ "$name" || exit 1
+    done
+    printf '%s\n' KMS-END
+  } | nohup env -i "${envs[@]}" "$bin" serve --listen "$addr" --socket "$(rel "$sockfile")" --bindings "$(rel "$bindingsfile")" \
+    --cache "$(rel "$cachefile")" >"$logfile" 2>&1 &
+  pid=$!
+  set +m
+  disown "$pid" 2>/dev/null || true
+  echo "$pid" >"$pidfile"
+  end=$((SECONDS + wait_seconds))
+  while :; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$pidfile"
+      die "kmsd exited at start. Last log line: $(last_log_line)"
+    fi
+    if ctl status >/dev/null 2>&1; then
+      log "kmsd runs on $addr, process $pid, with ${#names[@]} keys"
+      return 0
+    fi
+    if ((SECONDS >= end)); then
+      kill "$pid" 2>/dev/null || true
+      rm -f "$pidfile"
+      die "after ${wait_seconds}s the control socket of kmsd does not answer. Last log line: $(last_log_line)"
+    fi
+    sleep 0.2
+  done
+}
+
+# topology_clusters prints the clusters that carry the component admission.
+topology_clusters() {
+  command -v yq >/dev/null 2>&1 || die "yq is not on PATH, so --all cannot read harness/topology.yaml"
+  yq -r '.clusters[] | select((.components // []) | contains(["admission"])) | .name' "$ROOT/harness/topology.yaml"
+}
+
+# cluster_state <cluster> prints the state of a cluster in the status of kmsd: active or no_kek.
+cluster_state() { ctl status --clusters "$1" | jq -r --arg c "$1" '.clusters[$c].state // "no_kek"'; }
+
+do_create() {
+  local clusters=() all=0 c created=() skipped=() resp out
+  while (($#)); do
+    case "$1" in
+      --cluster) [[ $# -ge 2 ]] || die "--cluster needs a name"; clusters+=("$2"); shift 2 ;;
+      --all) all=1; shift ;;
+      *) die "usage: kms.sh create-kek --cluster <name>|--all" ;;
+    esac
+  done
+  if ((all)); then
+    while IFS= read -r c; do [[ -z "$c" ]] || clusters+=("$c"); done < <(topology_clusters)
+  fi
+  ((${#clusters[@]} > 0)) || die "usage: kms.sh create-kek --cluster <name>|--all"
+  need_up
+  for c in "${clusters[@]}"; do valid_cluster "$c" || die "'$c' is not a cluster name"; done
+  for c in "${clusters[@]}"; do
+    if [[ "$(cluster_state "$c")" == active ]]; then
+      ((all)) || die "cluster $c has a KEK already. Rotate it with: CELL=$c mise run kms:rotate-kek"
+      skipped+=("$c")
+      continue
+    fi
+    resp="$(ctl create-kek --cluster "$c")" || die "create-kek for $c failed: $(jq -r '.error // empty' <<<"$resp")"
+    created+=("$(jq -c --arg c "$c" '{cluster: $c, key_id, name}' <<<"$resp")")
+    log "made the KEK of $c"
+  done
+  out="$(printf '%s\n' ${created[@]+"${created[@]}"} | jq -sc 'map(select(. != null))')"
+  jq -nc --argjson created "$out" --arg skipped "${skipped[*]:-}" '{created: $created, skipped: ($skipped | split(" ") | map(select(length > 0)))}'
+}
+
+# The hooks below belong to kms:encrypt. Each runs in the repository root with CELL set to the cluster.
+# hook_canary <cluster> <new key_id> waits until a canary Secret is stored under the new key_id.
+hook_canary() { (cd "$ROOT" && CELL="$1" mise run kms:encrypt -- canary --key-id "$2"); }
+# hook_rewrite <cluster> rewrites every Secret of the cluster inside its node.
+hook_rewrite() { (cd "$ROOT" && CELL="$1" mise run kms:encrypt -- rewrite); }
+# hook_count <cluster> <old key_id> prints the number of Secrets that the cluster still holds under the key_id.
+hook_count() { (cd "$ROOT" && CELL="$1" mise run kms:encrypt -- count --key-id "$2"); }
+# hook_pins <pin>... makes the host service write exactly these kmsd pins into the node of each cluster.
+hook_pins() { (cd "$ROOT" && mise run kms:encrypt -- pins "$@"); }
+
+# gate_mark <cluster> <phase> <old key_id> <new key_id> records a phase in build/gate/m12-rotation, when a gate runs the rotation.
+gate_mark() {
+  [[ "${GATE_M12_ROTATE:-}" == 1 ]] || return 0
+  mkdir -p "$(dirname "$rotation_file")"
+  printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >>"$rotation_file"
+}
+
+gate_unmark() {
+  [[ "${GATE_M12_ROTATE:-}" == 1 && -f "$rotation_file" ]] || return 0
+  { grep -v "^$1 " "$rotation_file" || true; } >"$rotation_file.tmp"
+  if [[ -s "$rotation_file.tmp" ]]; then mv -f "$rotation_file.tmp" "$rotation_file"; else rm -f "$rotation_file.tmp" "$rotation_file"; fi
+}
+
+do_rotate_kek() {
+  local cluster="${1:-$want_cell}" old new resp count
+  [[ -n "$cluster" ]] || die "name the cluster: CELL=<cluster> mise run kms:rotate-kek"
+  valid_cluster "$cluster" || die "'$cluster' is not a cluster name"
+  need_up
+  old="$(ctl status --clusters "$cluster" | jq -r --arg c "$cluster" '.clusters[$c] | select(.state == "active") | .key_id // empty')"
+  [[ -n "$old" ]] || die "cluster $cluster has no active KEK. Make one with: mise run kms:create-kek -- --cluster $cluster"
+  resp="$(ctl new-kek --cluster "$cluster")" || die "new-kek for $cluster failed: $(jq -r '.error // empty' <<<"$resp")"
+  new="$(jq -r '.key_id' <<<"$resp")"
+  gate_mark "$cluster" created "$old" "$new"
+  ctl promote --cluster "$cluster" --key-id "$new" >/dev/null || die "promote of $new failed. The old KEK $old stays active"
+  gate_mark "$cluster" promoted "$old" "$new"
+  hook_canary "$cluster" "$new" || die "the canary under $new failed, so nothing is rewritten and $old stays held"
+  gate_mark "$cluster" canary "$old" "$new"
+  hook_rewrite "$cluster" || die "the rewrite of the Secrets of $cluster failed, so $old stays held"
+  gate_mark "$cluster" rewritten "$old" "$new"
+  count="$(hook_count "$cluster" "$old")" || die "the count of Secrets under $old failed, so $old stays held"
+  [[ "$count" =~ ^[0-9]+$ ]] || die "the count of Secrets under $old is not a number, so $old stays held"
+  ((count == 0)) || die "$count Secrets of $cluster are still under $old, so $old stays held"
+  ctl retire --cluster "$cluster" --key-id "$old" >/dev/null || die "retire of $old failed"
+  gate_unmark "$cluster"
+  jq -nc --arg c "$cluster" --arg old "$old" --arg new "$new" '{cluster: $c, old_key_id: $old, new_key_id: $new, retired: true}'
+}
+
+do_rotate_tls() {
+  local resp before after old new old_pin new_pin
+  need_up
+  before="$(ctl status)"
+  old="$(jq -r '.tls_key_id // empty' <<<"$before")"
+  old_pin="$(jq -r '.tls_pin // empty' <<<"$before")"
+  [[ -n "$old" ]] || die "kmsd has no TLS key yet. Run: mise run kms:create-kek -- --all"
+  resp="$(ctl create-tls)" || die "create-tls failed: $(jq -r '.error // empty' <<<"$resp")"
+  new="$(jq -r '.key_id' <<<"$resp")"
+  after="$(ctl status)"
+  new_pin="$(jq -r '.tls_pin_next // empty' <<<"$after")"
+  [[ -n "$new_pin" ]] || die "kmsd reports no pin for the new TLS key $new"
+  hook_pins "$old_pin" "$new_pin" || die "the nodes did not take both pins, so kmsd stays on $old"
+  do_stop
+  do_start
+  need_up
+  [[ "$(ctl status | jq -r '.tls_pin')" == "$new_pin" ]] || die "kmsd did not restart on the new TLS key $new"
+  hook_pins "$new_pin" || die "the nodes did not drop the old pin"
+  ctl retire-tls --key-id "$old" >/dev/null || die "retire of the TLS key $old failed"
+  jq -nc --arg old "$old" --arg new "$new" --arg pin "$new_pin" '{old_key_id: $old, new_key_id: $new, tls_pin: $pin}'
+}
+
+case "${1:-}" in
+  serve)
+    case "${2:-}" in
+      start) keep_awake "${args[@]}"; do_start ;;
+      stop) do_stop ;;
+      restart) keep_awake "${args[@]}"; do_stop; do_start ;;
+      status) do_status ;;
+      *) die "usage: kms.sh serve start|stop|restart|status" ;;
+    esac ;;
+  create-kek) keep_awake "${args[@]}"; shift; do_create "$@" ;;
+  rotate-kek) keep_awake "${args[@]}"; shift; do_rotate_kek "$@" ;;
+  rotate-tls) keep_awake "${args[@]}"; do_rotate_tls ;;
+  *) die "usage: kms.sh serve start|stop|restart|status | create-kek --cluster <name>|--all | rotate-kek | rotate-tls" ;;
+esac
