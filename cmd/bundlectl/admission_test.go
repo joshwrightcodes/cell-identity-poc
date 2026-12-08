@@ -16,6 +16,21 @@ func TestBundlectlAdmissionPrintsYAML(t *testing.T) {
 	}
 	mustRun(t, "", "admission", "--role", "cell", "--cluster", "dev-cell-1", "--warn-only")
 
+	t.Setenv("SPIRE_CELL_SUBJECTS", "")
+	code, out := runCLI(t, "", "admission", "--role", "cell", "--cluster", "dev-cell-1")
+	if code == 0 || !strings.Contains(errorLine(t, out), "SPIRE_CELL_SUBJECTS") {
+		t.Errorf("role cell with no cell subjects: exit %d, output %q", code, out)
+	}
+	t.Setenv("SPIRE_CELL_SUBJECTS", "argocd/argocd-agent=argocd-agent")
+	t.Setenv("SPIRE_LOCAL_WORKLOADS", "")
+	code, out = runCLI(t, "", "admission", "--role", "cp", "--cluster", "dev-cp")
+	if code == 0 || !strings.Contains(errorLine(t, out), "SPIRE_LOCAL_WORKLOADS") {
+		t.Errorf("role cp with no local workloads: exit %d, output %q", code, out)
+	}
+	t.Setenv("SPIRE_LOCAL_WORKLOADS", "envd=envd-system/envd")
+	t.Setenv("SPIRE_CELL_SUBJECTS", "celld")
+	mustRun(t, "", "admission", "--role", "cp", "--cluster", "dev-cp")
+
 	for name, args := range map[string][]string{
 		"unknown role":   {"admission", "--role", "nope", "--cluster", "dev-cell-1"},
 		"no cluster":     {"admission", "--role", "cell"},
@@ -28,8 +43,7 @@ func TestBundlectlAdmissionPrintsYAML(t *testing.T) {
 		}
 	}
 
-	t.Setenv("SPIRE_CELL_SUBJECTS", "celld")
-	code, out := runCLI(t, "", "admission", "--role", "cell", "--cluster", "dev-cell-1")
+	code, out = runCLI(t, "", "admission", "--role", "cell", "--cluster", "dev-cell-1")
 	if code == 0 || !strings.Contains(errorLine(t, out), "cell subject") {
 		t.Errorf("bad subject list: exit %d, output %q", code, out)
 	}

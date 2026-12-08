@@ -46,7 +46,8 @@ type Controllers struct {
 	Templates   []TemplateController `json:"templates"`
 }
 
-// TemplateController is the user of the controller that writes the templates of one kind.
+// TemplateController is the user of the controller that creates objects of one kind, the kind that
+// admission sees: ReplicaSet for a Deployment and Job for a CronJob.
 type TemplateController struct {
 	Kind string `json:"kind"`
 	User string `json:"user"`
@@ -141,6 +142,9 @@ func Load() (Rules, error) { return parse(rulesJSON) }
 
 func parse(raw []byte) (Rules, error) {
 	var r Rules
+	if err := refuseRepeatedKeys(raw); err != nil {
+		return Rules{}, fmt.Errorf("rules file: %w", err)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&r); err != nil {
@@ -153,6 +157,50 @@ func parse(raw []byte) (Rules, error) {
 		return Rules{}, fmt.Errorf("rules file: %w", err)
 	}
 	return r, nil
+}
+
+// refuseRepeatedKeys walks the JSON tokens and fails on a key that an object repeats. The typed
+// decode would keep the last value and drop the first.
+func refuseRepeatedKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func(path string) error
+	walk = func(path string) error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		d, ok := tok.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch d {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				k, _ := kt.(string)
+				if seen[k] {
+					return fmt.Errorf("key %q is repeated in %s", k, path)
+				}
+				seen[k] = true
+				if err := walk(path + "." + k); err != nil {
+					return err
+				}
+			}
+		case '[':
+			for i := 0; dec.More(); i++ {
+				if err := walk(fmt.Sprintf("%s[%d]", path, i)); err != nil {
+					return err
+				}
+			}
+		}
+		_, err = dec.Token()
+		return err
+	}
+	return walk("$")
 }
 
 func (r Rules) validate() error {
@@ -231,6 +279,11 @@ func (x Role) validate(p string) error {
 	for i, v := range x.Writers.Objects {
 		if err := strictlySorted(fmt.Sprintf("%s.writers.objects[%d].users", p, i), v.Users, identity); err != nil {
 			return err
+		}
+	}
+	for _, ns := range x.HarnessOnlyNamespaces {
+		if _, ok := x.Writers.Namespaces[ns]; !ok {
+			return fmt.Errorf("%s.harnessOnlyNamespaces: %q has no entry in writers.namespaces", p, ns)
 		}
 	}
 	for ns, users := range x.Writers.Namespaces {
