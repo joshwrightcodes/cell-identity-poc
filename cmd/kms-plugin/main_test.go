@@ -18,12 +18,16 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -730,5 +734,90 @@ func TestPluginHasNoPackageState(t *testing.T) {
 	}
 	if got := packageVars(t, dir, allowed); len(got) != 1 || got[0] != "lastResult" {
 		t.Fatalf("the check does not see a package variable: %v", got)
+	}
+}
+
+// bigRange streams an etcdctl range of n values of size bytes, with a few under each of two key_ids and some plain.
+type bigRange struct {
+	n, size, i int
+	buf        []byte
+	stage      int
+}
+
+func (r *bigRange) Read(p []byte) (int, error) {
+	for len(r.buf) == 0 {
+		switch {
+		case r.stage == 0:
+			r.buf, r.stage = []byte(`{"header":{},"kvs":[`), 1
+		case r.stage == 1 && r.i < r.n:
+			var v []byte
+			switch r.i % 3 {
+			case 0:
+				v = encryptedObject(idA, bytes.Repeat([]byte{'x'}, r.size))
+			case 1:
+				v = encryptedObject(idB, bytes.Repeat([]byte{'y'}, r.size))
+			default:
+				v = bytes.Repeat([]byte{'z'}, r.size)
+			}
+			kv, _ := json.Marshal(map[string]any{"key": []byte(fmt.Sprintf("/registry/secrets/ns/s%d", r.i)), "value": v})
+			if r.i > 0 {
+				kv = append([]byte(","), kv...)
+			}
+			r.buf, r.i = kv, r.i+1
+		case r.stage == 1:
+			r.buf, r.stage = []byte(fmt.Sprintf(`],"count":%d}`, r.n)), 2
+		default:
+			return 0, io.EOF
+		}
+	}
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
+}
+
+func TestScanMemoryStaysBounded(t *testing.T) {
+	// Not parallel: the measure reads the heap of the whole process.
+	limitScanMemory()
+	t.Cleanup(func() { debug.SetMemoryLimit(math.MaxInt64) })
+	runtime.GC()
+	var base runtime.MemStats
+	runtime.ReadMemStats(&base)
+	var peak uint64
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var m runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				runtime.ReadMemStats(&m)
+				peak = max(peak, m.HeapAlloc)
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	var out bytes.Buffer
+	code := execute(context.Background(), []string{"scan"}, &bigRange{n: 20000, size: 2000}, &out, &bytes.Buffer{})
+	close(stop)
+	<-done
+	if code != 0 {
+		t.Fatalf("scan exit %d: %s", code, out.String())
+	}
+	var res scanResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ByKeyID[idA] != 6667 || res.ByKeyID[idB] != 6667 || res.Plain != 6666 {
+		t.Fatalf("counts: %+v", res)
+	}
+	if out.Len() > 200 || strings.Contains(out.String(), "xxxx") {
+		t.Fatalf("the output is not counts only (%d bytes)", out.Len())
+	}
+	grown := int64(peak) - int64(base.HeapAlloc)
+	if grown > scanMemoryLimit {
+		t.Fatalf("the heap grew by %d bytes for a range of about 40 MB, and the limit is %d", grown, scanMemoryLimit)
 	}
 }
