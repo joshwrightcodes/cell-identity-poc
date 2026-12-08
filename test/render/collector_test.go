@@ -140,11 +140,11 @@ func TestCollectorRender(t *testing.T) {
 			var jobs []string
 			for _, j := range get[[]any](t, conf, "receivers", "prometheus", "config", "scrape_configs") {
 				jobs = append(jobs, get[string](t, j, "job_name"))
-				if !strings.Contains(fmt.Sprint(j), "target_label:pod") || !strings.Contains(fmt.Sprint(j), "target_label:namespace") {
+				if get[string](t, j, "job_name") != "apiserver" && (!strings.Contains(fmt.Sprint(j), "target_label:pod") || !strings.Contains(fmt.Sprint(j), "target_label:namespace")) {
 					t.Errorf("job %v does not copy pod and namespace", lookupOr(j, "job_name"))
 				}
 			}
-			wantJobs := append([]string{"envoy", "istio-agent", "istiod", "argocd"}, cl.jobs...)
+			wantJobs := append(append([]string{"envoy", "istio-agent", "istiod", "argocd"}, cl.jobs...), "apiserver")
 			if !slices.Equal(jobs, wantJobs) {
 				t.Errorf("scrape jobs %v, want %v", jobs, wantJobs)
 			}
@@ -699,6 +699,87 @@ func TestArgoCDMetricsPortsAdmitOnlyTheCollector(t *testing.T) {
 			}
 			if !seen["8082"] || !seen["8084"] {
 				t.Errorf("the argocd component has no rule for 8082 or 8084: %v", seen)
+			}
+		})
+	}
+}
+
+// TestCollectorScrapesAPIServer pins the scrape of the API server metrics: the job reads the endpoints of the
+// kubernetes Service name over HTTPS with the token of the collector, keeps only the admission policy counter, and
+// the ClusterRole grants get on the non-resource URL /metrics and nothing else.
+func TestCollectorScrapesAPIServer(t *testing.T) {
+	t.Parallel()
+	for _, cl := range collectorClusters {
+		t.Run(cl.name, func(t *testing.T) {
+			objs := clusterComponent(t, cl.name, "observability-system")
+			var job map[string]any
+			for _, j := range get[[]any](t, collectorConfig(t, objs), "receivers", "prometheus", "config", "scrape_configs") {
+				if get[string](t, j, "job_name") == "apiserver" {
+					job = j.(map[string]any)
+				}
+			}
+			if job == nil {
+				t.Fatal("no scrape job apiserver")
+			}
+			if job["scheme"] != "https" || get[string](t, job, "authorization", "credentials_file") != "/var/run/secrets/kubernetes.io/serviceaccount/token" ||
+				get[string](t, job, "tls_config", "ca_file") != "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt" {
+				t.Errorf("the job does not use HTTPS with the token and the CA of the collector: %v", job)
+			}
+			if job["kubernetes_sd_configs"] != nil {
+				t.Errorf("the job lists endpoints, which the pinned ClusterRole otel-collector does not allow: %v", job)
+			}
+			targets := get[[]any](t, get[[]any](t, job, "static_configs")[0], "targets")
+			if got := fmt.Sprint(targets); got != "[kubernetes.default.svc:443]" {
+				t.Errorf("the job scrapes %s, want [kubernetes.default.svc:443]", got)
+			}
+			if job["metrics_path"] != nil && job["metrics_path"] != "/metrics" {
+				t.Errorf("metrics_path %v, want /metrics", job["metrics_path"])
+			}
+			if got := fmt.Sprint(get[[]any](t, job, "metric_relabel_configs")); !strings.Contains(got, "regex:apiserver_validating_admission_policy_check_total") || !strings.Contains(got, "action:keep") {
+				t.Errorf("the job does not keep only the admission policy counter: %s", got)
+			}
+
+			role := objs["ClusterRole otel-collector-apiserver-metrics"]
+			if got, want := fmt.Sprint(lookupOr(role, "rules")), "[map[nonResourceURLs:[/metrics] verbs:[get]]]"; got != want {
+				t.Errorf("ClusterRole rules %s, want %s", got, want)
+			}
+			bind := objs["ClusterRoleBinding otel-collector-apiserver-metrics"]
+			if got, want := fmt.Sprint(lookupOr(bind, "roleRef"), lookupOr(bind, "subjects")),
+				"map[apiGroup:rbac.authorization.k8s.io kind:ClusterRole name:otel-collector-apiserver-metrics] [map[kind:ServiceAccount name:otel-collector namespace:observability-system]]"; got != want {
+				t.Errorf("binding %s, want %s", got, want)
+			}
+			for _, o := range []object{role, bind} {
+				if lookupOr(o, "metadata", "namespace") != nil {
+					t.Errorf("%v has a namespace", lookupOr(o, "metadata", "name"))
+				}
+			}
+		})
+	}
+}
+
+// TestCollectorEgressToAPIServer pins the rules that the scrape of the API server uses (flow N16): one rule to the
+// node addresses of the API server on 6443, where the Service address ends after the translation, and one rule to
+// the Service address on 443. The scrape needs no second rule.
+func TestCollectorEgressToAPIServer(t *testing.T) {
+	t.Parallel()
+	for _, cl := range collectorClusters {
+		t.Run(cl.name, func(t *testing.T) {
+			objs := clusterComponent(t, cl.name, "observability-system")
+			out := peerRules(t, objs["NetworkPolicy observability-system/collector-egress"], "egress")
+			for _, port := range []string{"6443", "443"} {
+				var rules []policyRule
+				for _, r := range out {
+					if strings.Join(r.ports, ",") == port {
+						rules = append(rules, r)
+					}
+				}
+				if len(rules) != 1 {
+					t.Fatalf("collector egress has %d rules on %s, want exactly one: %v", len(rules), port, out)
+				}
+				if !strings.Contains(rules[0].peers, "ipBlock:map[cidr:") || !strings.Contains(rules[0].peers, "/32") ||
+					strings.Contains(rules[0].peers, "namespaceSelector") || strings.Contains(rules[0].peers, "podSelector") {
+					t.Errorf("the rule on %s is %q, want /32 ipBlock peers only", port, rules[0])
+				}
 			}
 		})
 	}

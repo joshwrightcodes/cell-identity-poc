@@ -995,6 +995,55 @@
           }
         }
       ]
+    },
+    {
+      "id": 14,
+      "type": "bargauge",
+      "title": "KMS requests by outcome",
+      "description": "Requests that kmsd answered in the time range (kmsd_requests_total), by outcome. kmsd runs on the Mac and exports through the collector of the management cluster. The panel stays empty while kmsd exports nothing. Reads kmsd_requests_total.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (outcome) (((kmsd_requests_total{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"} unless kmsd_requests_total{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"} offset $__range) or increase(kmsd_requests_total{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{outcome}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "color": {
+            "fixedColor": "#6e7f96",
+            "mode": "fixed"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      }
     }
   ]
 }
