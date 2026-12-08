@@ -29,6 +29,9 @@ func Render(r Rules, in Inputs) ([]map[string]any, error) {
 		return []map[string]any{}, nil
 	}
 	var docs []map[string]any
+	docs = append(docs, identityPods(r, in)...)
+	docs = append(docs, identityTokens(r, in)...)
+	docs = append(docs, identityConnect(r, in)...)
 	sortDocs(docs)
 	return append([]map[string]any{}, docs...), nil
 }
