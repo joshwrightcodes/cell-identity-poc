@@ -57,6 +57,7 @@ type TemplateController struct {
 type Role struct {
 	Privileged            []Privileged     `json:"privileged"`
 	ConnectPrefixes       []ConnectPrefix  `json:"connectPrefixes"`
+	ConnectHarnessOnly    []ConnectPrefix  `json:"connectHarnessOnly"`
 	HarnessOnlyNamespaces []string         `json:"harnessOnlyNamespaces"`
 	TemplateWriters       []TemplateWriter `json:"templateWriters,omitempty"`
 	Exposure              Exposure         `json:"exposure"`
@@ -240,6 +241,7 @@ func (x Role) validate(p string) error {
 	checks := []error{
 		strictlySorted(p+".privileged", x.Privileged, func(v Privileged) string { return v.Namespace + "/" + v.Account }),
 		strictlySorted(p+".connectPrefixes", x.ConnectPrefixes, func(v ConnectPrefix) string { return v.Namespace + "/" + v.Prefix }),
+		strictlySorted(p+".connectHarnessOnly", x.ConnectHarnessOnly, func(v ConnectPrefix) string { return v.Namespace + "/" + v.Prefix }),
 		strictlySorted(p+".harnessOnlyNamespaces", x.HarnessOnlyNamespaces, identity),
 		strictlySorted(p+".templateWriters", x.TemplateWriters, func(v TemplateWriter) string {
 			return strings.Join([]string{v.Namespace, v.Kind, v.Name, v.User}, "/")

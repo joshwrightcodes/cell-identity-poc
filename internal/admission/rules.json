@@ -134,6 +134,28 @@
           "prefix": "local-path-provisioner-"
         }
       ],
+      "connectHarnessOnly": [
+        {
+          "namespace": "kube-system",
+          "prefix": "etcd-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kms-plugin-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-apiserver-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-controller-manager-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-scheduler-"
+        }
+      ],
       "harnessOnlyNamespaces": [
         "cell-identity-system",
         "cell-ops-system",
@@ -431,6 +453,28 @@
         {
           "namespace": "spire-system",
           "prefix": "spire-server-"
+        }
+      ],
+      "connectHarnessOnly": [
+        {
+          "namespace": "kube-system",
+          "prefix": "etcd-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kms-plugin-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-apiserver-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-controller-manager-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-scheduler-"
         }
       ],
       "harnessOnlyNamespaces": [
@@ -750,6 +794,28 @@
         {
           "namespace": "spire-system",
           "prefix": "spire-server-"
+        }
+      ],
+      "connectHarnessOnly": [
+        {
+          "namespace": "kube-system",
+          "prefix": "etcd-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kms-plugin-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-apiserver-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-controller-manager-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-scheduler-"
         }
       ],
       "harnessOnlyNamespaces": [

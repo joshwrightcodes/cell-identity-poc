@@ -13,8 +13,10 @@ const (
 	podUIDExtra       = "authentication.kubernetes.io/pod-uid"
 	tokenSecretType   = "kubernetes.io/service-account-token"
 	tokenSecretAnnot  = "kubernetes.io/service-account.name"
-	// tokenController fills the data of a token Secret after the harness creates it.
-	tokenController = "system:serviceaccount:kube-system:serviceaccount-token-controller"
+	// controllerManager mints the token of each controller account of kube-system.
+	controllerManager = "system:kube-controller-manager"
+	statefulSetCtl    = "system:serviceaccount:kube-system:statefulset-controller"
+	daemonSetCtl      = "system:serviceaccount:kube-system:daemon-set-controller"
 )
 
 // workloadResources are the resources whose objects carry a pod spec: group, resource and the
@@ -23,7 +25,7 @@ var workloadResources = []struct {
 	group, resource string
 	ops             []string
 }{
-	{"", "pods", []string{"CREATE"}},
+	{"", "pods", []string{"CREATE", "UPDATE"}},
 	{"", "podtemplates", []string{"CREATE", "UPDATE"}},
 	{"", "replicationcontrollers", []string{"CREATE", "UPDATE"}},
 	{"apps", "daemonsets", []string{"CREATE", "UPDATE"}},
@@ -131,6 +133,15 @@ func identityKeys(in Inputs) []string {
 	return sortedUnique(keys)
 }
 
+func guardedNamespaces(in Inputs, priv privilegedSets) []string {
+	var out []string
+	for _, k := range append(identityKeys(in), priv.all...) {
+		ns, _, _ := strings.Cut(k, "/")
+		out = append(out, ns)
+	}
+	return sortedUnique(out)
+}
+
 type privilegedSets struct {
 	all        []string
 	pinned     map[string][]string
@@ -187,15 +198,24 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 	for _, w := range workloadResources {
 		rules = append(rules, resourceRule(w.group, w.resource, w.ops...))
 	}
+	rules = append(rules,
+		resourceRule("apps", "controllerrevisions", "CREATE", "UPDATE"),
+		resourceRule("apps", "statefulsets/status", "UPDATE"),
+		resourceRule("apps", "daemonsets/status", "UPDATE"),
+	)
+	nsList := celList(guardedNamespaces(in, priv))
 	keyExpr := "request.namespace + '/' + a"
 	vars := []any{
 		variable("harness", HarnessExpr(r)),
-		variable("spec", "request.kind.kind == 'Pod' ? object.spec : ("+templateOf("object")+").spec"),
-		variable("changed", "request.operation == 'CREATE' || ("+templateOf("object")+") != ("+templateOf("oldObject")+")"),
+		variable("spec", "request.kind.kind == 'Pod' ? object.spec : request.kind.kind == 'ControllerRevision' ? {} : ("+templateOf("object")+").spec"),
+		variable("changed", "request.operation == 'CREATE' || (request.kind.kind == 'ControllerRevision' ? false : request.kind.kind == 'Pod' ? object.spec != oldObject.spec : ("+templateOf("object")+") != ("+templateOf("oldObject")+"))"),
 		variable("accounts", "[has(variables.spec.serviceAccountName) ? variables.spec.serviceAccountName : '', has(variables.spec.serviceAccount) ? variables.spec.serviceAccount : '']"),
 		variable("identity", "variables.accounts.exists(a, ("+keyExpr+") in "+celList(identityKeys(in))+")"),
 		variable("privileged", "variables.accounts.exists(a, ("+keyExpr+") in "+celList(priv.all)+")"),
 		variable("noWorkload", "variables.accounts.exists(a, ("+keyExpr+") in "+celList(priv.noWorkload)+")"),
+		variable("kubeSystemOther", "variables.accounts.exists(a, a != '' && request.namespace == 'kube-system' && !(("+keyExpr+") in "+celList(priv.all)+"))"),
+		variable("statusWrite", "has(request.subResource) && request.subResource == 'status'"),
+		variable("revisionController", "(request.kind.kind == 'StatefulSet' && request.userInfo.username == "+celStr(statefulSetCtl)+") || (request.kind.kind == 'DaemonSet' && request.userInfo.username == "+celStr(daemonSetCtl)+")"),
 		variable("templateControllers", "{"+strings.Join(ctl, ", ")+"}"),
 		variable("templateController", "request.kind.kind in variables.templateControllers && variables.templateControllers[request.kind.kind] == request.userInfo.username"),
 		variable("templateWriter", "request.operation == 'UPDATE' && (request.userInfo.username + '|' + request.namespace + '|' + request.kind.kind + '|' + request.name) in "+celList(writers)),
@@ -212,14 +232,20 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 		"validations": []any{
 			validation("request.kind.kind == 'Pod' || !variables.changed || !variables.identity || variables.harness || variables.templateController || variables.templateWriter",
 				"identity-pods: only the harness or the workload controller of its kind writes the pod template of an identity account, and a template writer entry lets one user restart it"),
-			validation("request.kind.kind != 'Pod' || !variables.identity || variables.harness || variables.podCreator",
+			validation("request.kind.kind != 'Pod' || request.operation != 'CREATE' || !variables.identity || variables.harness || variables.podCreator",
 				"identity-pods: only the harness or a workload controller creates a pod of an identity account"),
 			validation("request.kind.kind == 'Pod' || !variables.changed || !variables.privileged || variables.pinnedTemplate",
 				"identity-pods: a privileged account runs only in its pinned workloads"),
-			validation("request.kind.kind != 'Pod' || !variables.privileged || variables.podCreator",
+			validation("request.kind.kind != 'Pod' || request.operation != 'CREATE' || !variables.privileged || variables.podCreator",
 				"identity-pods: only a workload controller creates a pod of a privileged account"),
-			validation("!variables.changed || !variables.noWorkload",
+			validation("request.kind.kind != 'Pod' || request.operation != 'UPDATE' || !variables.changed || !(variables.identity || variables.privileged) || variables.harness",
+				"identity-pods: only the harness changes the spec of a pod of an identity or privileged account"),
+			validation("!variables.changed || !(variables.noWorkload || variables.kubeSystemOther)",
 				"identity-pods: this privileged account has no workload"),
+			validation("request.kind.kind != 'ControllerRevision' || !(request.namespace in "+nsList+") || variables.harness || request.userInfo.username in ["+celStr(statefulSetCtl)+", "+celStr(daemonSetCtl)+"]",
+				"identity-pods: only the harness or a workload controller writes a revision in a namespace of a guarded account"),
+			validation("!variables.statusWrite || !(request.namespace in "+nsList+") || variables.harness || variables.revisionController",
+				"identity-pods: only the harness or the workload controller writes the status of a workload in a namespace of a guarded account"),
 		},
 	}
 	return policyAndBinding("identity-pods", spec, in)
@@ -237,12 +263,13 @@ func identityTokens(r Rules, in Inputs) []map[string]any {
 		}},
 		"matchConditions": []any{map[string]any{
 			"name": "guarded-account",
-			"expression": "request.resource.resource == 'serviceaccounts' ? (" + tokenOf + ") in " + celList(guarded) +
+			"expression": "request.resource.resource == 'serviceaccounts' ? (request.namespace == 'kube-system' || (" + tokenOf + ") in " + celList(guarded) + ")" +
 				" : (object.type == " + celStr(tokenSecretType) + " && has(object.metadata.annotations) && " + celStr(tokenSecretAnnot) +
-				" in object.metadata.annotations && (" + secretOf + ") in " + celList(guarded) + ")",
+				" in object.metadata.annotations && (request.namespace == 'kube-system' || (" + secretOf + ") in " + celList(guarded) + "))",
 		}},
 		"variables": []any{
 			variable("harness", HarnessExpr(r)),
+			variable("controllerManager", "request.namespace == 'kube-system' && request.userInfo.username == "+celStr(controllerManager)),
 			variable("nodes", fmt.Sprintf("%s in request.userInfo.groups", celStr(r.Controllers.MirrorGroup))),
 			variable("ownPod", "request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':' + request.name && "+
 				"has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind) && object.spec.boundObjectRef.kind == 'Pod' && "+
@@ -252,9 +279,9 @@ func identityTokens(r Rules, in Inputs) []map[string]any {
 				"request.userInfo.extra["+celStr(podUIDExtra)+"] == [object.spec.boundObjectRef.uid]"),
 		},
 		"validations": []any{
-			validation("request.resource.resource != 'serviceaccounts' || variables.harness || variables.nodes || variables.ownPod",
+			validation("request.resource.resource != 'serviceaccounts' || variables.harness || variables.nodes || variables.ownPod || variables.controllerManager",
 				"identity-tokens: a token for this account comes only from its own pod, the kubelet or the harness"),
-			validation("request.resource.resource != 'secrets' || variables.harness || (request.operation == 'UPDATE' && request.userInfo.username == "+celStr(tokenController)+")",
+			validation("request.resource.resource != 'secrets' || variables.harness",
 				"identity-tokens: only the harness creates a token Secret for this account"),
 		},
 	}
@@ -271,6 +298,12 @@ func identityConnect(r Rules, in Inputs) []map[string]any {
 		prefixes = append(prefixes, s.Namespace+"/"+s.Account+"-")
 	}
 	prefixes = sortedUnique(prefixes)
+	var static []string
+	for _, p := range role.ConnectHarnessOnly {
+		static = append(static, p.Namespace+"/"+p.Prefix)
+	}
+	static = sortedUnique(static)
+	nsList := celList(guardedNamespaces(in, privilegedOf(role)))
 	spec := map[string]any{
 		"matchConstraints": map[string]any{"resourceRules": []any{
 			resourceRule("*", "*/*", "CONNECT"),
@@ -279,13 +312,15 @@ func identityConnect(r Rules, in Inputs) []map[string]any {
 		"variables": []any{
 			variable("harness", HarnessExpr(r)),
 			variable("nodeProxy", "request.resource.resource == 'nodes'"),
-			variable("harnessOnly", "request.operation == 'CONNECT' && request.namespace in "+celList(sortedUnique(role.HarnessOnlyNamespaces))),
+			variable("harnessOnly", "request.namespace in "+celList(sortedUnique(role.HarnessOnlyNamespaces))),
 			variable("guardedPod", "request.resource.resource == 'pods' && "+celList(prefixes)+".exists(p, (request.namespace + '/' + request.name).startsWith(p))"),
+			variable("staticPod", "request.resource.resource == 'pods' && "+celList(static)+".exists(p, (request.namespace + '/' + request.name).startsWith(p))"),
+			variable("serviceProxy", "request.resource.resource == 'services' && request.namespace in "+nsList),
 		},
 	}
 	spec["validations"] = []any{
-		validation("variables.harness || !(variables.nodeProxy || variables.harnessOnly || variables.guardedPod)",
-			"identity-connect: only the harness opens a connection to a node, to a pod of an identity or privileged account, or to a namespace of harness components"),
+		validation("variables.harness || !(variables.nodeProxy || variables.harnessOnly || variables.guardedPod || variables.staticPod || variables.serviceProxy)",
+			"identity-connect: only the harness opens a connection to a node, a static pod, a pod of an identity or privileged account, a service in a namespace of a guarded account, or a namespace of harness components"),
 	}
 	return policyAndBinding("identity-connect", spec, in)
 }

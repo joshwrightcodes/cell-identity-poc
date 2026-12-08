@@ -2,6 +2,9 @@ package admission
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -360,7 +363,7 @@ func TestIdentityPodsNoWorkloadAccount(t *testing.T) {
 		t.Errorf("noWorkload names a pinned account: %s", nw)
 	}
 	e := validationOf(t, p, "identity-pods: this privileged account has no workload")
-	if e != "!variables.changed || !variables.noWorkload" {
+	if e != "!variables.changed || !(variables.noWorkload || variables.kubeSystemOther)" {
 		t.Errorf("validation = %s", e)
 	}
 }
@@ -418,7 +421,7 @@ func TestLegacyTokenSecretRule(t *testing.T) {
 		}
 	}
 	e := validationOf(t, p, "identity-tokens: only the harness creates")
-	if !strings.Contains(e, "variables.harness") || !strings.Contains(e, "serviceaccount-token-controller") || strings.Contains(e, "variables.nodes") {
+	if e != "request.resource.resource != 'secrets' || variables.harness" {
 		t.Errorf("secret validation = %s", e)
 	}
 }
@@ -502,6 +505,174 @@ func TestTokenPathsCovered(t *testing.T) {
 	for _, x := range paths {
 		if !x.p.covers(x.op, x.group, x.resource) {
 			t.Errorf("%s: %s %s is not matched", x.p.Metadata.Name, x.op, x.resource)
+		}
+	}
+}
+
+func TestTokenKubeSystemAccountsGuarded(t *testing.T) {
+	p := policyOf(t, "identity-tokens")
+	mc := p.Spec.MatchConditions[0].Expression
+	if !strings.Contains(mc, "request.resource.resource == 'serviceaccounts' ? (request.namespace == 'kube-system' || ") {
+		t.Errorf("a token for any kube-system account is not guarded: %s", mc)
+	}
+	if !strings.Contains(mc, "(request.namespace == 'kube-system' || (request.namespace + '/' + object.metadata.annotations[") {
+		t.Errorf("a token Secret for any kube-system account is not guarded: %s", mc)
+	}
+	if cm := p.variable(t, "controllerManager"); cm != "request.namespace == 'kube-system' && request.userInfo.username == 'system:kube-controller-manager'" {
+		t.Errorf("controllerManager = %s", cm)
+	}
+	e := validationOf(t, p, "identity-tokens: a token for this account")
+	if e != "request.resource.resource != 'serviceaccounts' || variables.harness || variables.nodes || variables.ownPod || variables.controllerManager" {
+		t.Errorf("token validation = %s", e)
+	}
+}
+
+func TestIdentityPodsKubeSystemAccountsHaveNoWorkload(t *testing.T) {
+	p := policyOf(t, "identity-pods")
+	k := p.variable(t, "kubeSystemOther")
+	for _, term := range []string{"a != ''", "request.namespace == 'kube-system'", "!((request.namespace + '/' + a) in ['argocd/argocd-application-controller'", "'kube-system/coredns'"} {
+		if !strings.Contains(k, term) {
+			t.Errorf("kubeSystemOther lacks %s: %s", term, k)
+		}
+	}
+}
+
+func TestIdentityPodsPodUpdateSpecHarnessOnly(t *testing.T) {
+	p := policyOf(t, "identity-pods")
+	if !p.covers("UPDATE", "", "pods") || !p.covers("CREATE", "", "pods") {
+		t.Error("pods CREATE and UPDATE are not both matched")
+	}
+	ch := p.variable(t, "changed")
+	if !strings.Contains(ch, "request.kind.kind == 'Pod' ? object.spec != oldObject.spec :") {
+		t.Errorf("a Pod counts as changed only when its spec differs: %s", ch)
+	}
+	for _, md := range []string{"metadata", "ownerReferences", "finalizers", "labels", "annotations", "status"} {
+		if strings.Contains(ch, md) {
+			t.Errorf("a metadata-only update counts as a change through %s: %s", md, ch)
+		}
+	}
+	e := validationOf(t, p, "identity-pods: only the harness changes the spec of a pod")
+	want := "request.kind.kind != 'Pod' || request.operation != 'UPDATE' || !variables.changed || !(variables.identity || variables.privileged) || variables.harness"
+	if e != want {
+		t.Errorf("validation = %s", e)
+	}
+	for _, pre := range []string{"identity-pods: only the harness or a workload controller creates", "identity-pods: only a workload controller creates"} {
+		if c := validationOf(t, p, pre); !strings.Contains(c, "request.operation != 'CREATE'") {
+			t.Errorf("%s applies to an UPDATE: %s", pre, c)
+		}
+	}
+}
+
+func TestStaticPodsHarnessOnly(t *testing.T) {
+	r, _ := Load()
+	for _, role := range []string{RoleCell, RoleCP, RoleOpen} {
+		var got []string
+		for _, c := range r.Roles[role].ConnectHarnessOnly {
+			got = append(got, c.Namespace+"/"+c.Prefix)
+		}
+		want := []string{"kube-system/etcd-", "kube-system/kms-plugin-", "kube-system/kube-apiserver-", "kube-system/kube-controller-manager-", "kube-system/kube-scheduler-"}
+		if !slices.Equal(got, want) {
+			t.Errorf("role %s: connectHarnessOnly = %v", role, got)
+		}
+	}
+	p := policyOf(t, "identity-connect")
+	v := p.variable(t, "staticPod")
+	for _, pre := range []string{"'kube-system/etcd-'", "'kube-system/kms-plugin-'", "'kube-system/kube-apiserver-'", "'kube-system/kube-controller-manager-'", "'kube-system/kube-scheduler-'"} {
+		if !strings.Contains(v, pre) {
+			t.Errorf("staticPod lacks %s", pre)
+		}
+	}
+	if !strings.Contains(v, "request.resource.resource == 'pods'") || !strings.Contains(v, "startsWith(p)") {
+		t.Errorf("staticPod = %s", v)
+	}
+}
+
+func TestRevisionAndStatusWritesGuarded(t *testing.T) {
+	p := policyOf(t, "identity-pods")
+	if !p.covers("CREATE", "apps", "controllerrevisions") || !p.covers("UPDATE", "apps", "controllerrevisions") {
+		t.Error("controller revisions are not matched")
+	}
+	if !p.covers("UPDATE", "apps", "statefulsets/status") || !p.covers("UPDATE", "apps", "daemonsets/status") {
+		t.Error("workload status is not matched")
+	}
+	e := validationOf(t, p, "identity-pods: only the harness or a workload controller writes a revision")
+	for _, term := range []string{"request.kind.kind != 'ControllerRevision'", "request.namespace in ['argocd'", "variables.harness", "'system:serviceaccount:kube-system:statefulset-controller'", "'system:serviceaccount:kube-system:daemon-set-controller'"} {
+		if !strings.Contains(e, term) {
+			t.Errorf("revision validation lacks %s: %s", term, e)
+		}
+	}
+	e = validationOf(t, p, "identity-pods: only the harness or the workload controller writes the status")
+	if !strings.HasPrefix(e, "!variables.statusWrite || !(request.namespace in [") || !strings.HasSuffix(e, ") || variables.harness || variables.revisionController") {
+		t.Errorf("status validation = %s", e)
+	}
+	rc := p.variable(t, "revisionController")
+	if !strings.Contains(rc, "request.kind.kind == 'StatefulSet' && request.userInfo.username == 'system:serviceaccount:kube-system:statefulset-controller'") ||
+		!strings.Contains(rc, "request.kind.kind == 'DaemonSet' && request.userInfo.username == 'system:serviceaccount:kube-system:daemon-set-controller'") {
+		t.Errorf("revisionController = %s", rc)
+	}
+}
+
+func TestConnectValidationHasEachTerm(t *testing.T) {
+	p := policyOf(t, "identity-connect")
+	e := p.Spec.Validations[0].Expression
+	if e != "variables.harness || !(variables.nodeProxy || variables.harnessOnly || variables.guardedPod || variables.staticPod || variables.serviceProxy)" {
+		t.Errorf("validation = %s", e)
+	}
+	for _, term := range []string{"variables.harness", "variables.nodeProxy", "variables.harnessOnly", "variables.guardedPod", "variables.staticPod", "variables.serviceProxy"} {
+		t.Run(term, func(t *testing.T) {
+			if !strings.Contains(e, term) {
+				t.Errorf("validation lacks %s", term)
+			}
+		})
+	}
+	if sp := p.variable(t, "serviceProxy"); !strings.HasPrefix(sp, "request.resource.resource == 'services' && request.namespace in ['argocd'") {
+		t.Errorf("serviceProxy = %s", sp)
+	}
+	if ho := p.variable(t, "harnessOnly"); strings.Contains(ho, "CONNECT") {
+		t.Errorf("harnessOnly depends on the operation: %s", ho)
+	}
+}
+
+var (
+	workloadKind = regexp.MustCompile(`(?m)^kind: (Deployment|StatefulSet)$`)
+	metaName     = regexp.MustCompile(`(?m)^metadata:\n(?:  .*\n)*?  name: ([a-z0-9-]+)$`)
+	accountName  = regexp.MustCompile(`(?m)^\s+serviceAccountName: ([a-z0-9-]+)$`)
+)
+
+func TestIdentityWorkloadNamesInComponents(t *testing.T) {
+	names := map[string]string{}
+	err := filepath.Walk("../../components", func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".yaml") {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, doc := range strings.Split(string(raw), "\n---") {
+			if !workloadKind.MatchString(doc) {
+				continue
+			}
+			m := metaName.FindStringSubmatch(doc)
+			if m == nil {
+				continue
+			}
+			names[m[1]] = ""
+			if a := accountName.FindStringSubmatch(doc); a != nil {
+				names[m[1]] = a[1]
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"celld", "argocd-agent", "otel-uplink", "mesh-view", "envd", "cell-controller", "cell-gateway", "argocd-agent-principal", "telemetry-gateway", "mesh-view-hub", "mgmtd"} {
+		acc, ok := names[n]
+		if !ok {
+			t.Errorf("no Deployment or StatefulSet %s in components", n)
+		} else if acc != "" && acc != n {
+			t.Errorf("workload %s runs as account %s, so the prefix %s- misses its pods", n, acc, acc)
 		}
 	}
 }
