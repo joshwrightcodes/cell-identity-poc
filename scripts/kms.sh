@@ -305,7 +305,8 @@ do_rotate_kek() {
 }
 
 do_rotate_tls() {
-  local all=0 resp before after old new old_pin new_pin
+  local all=0 resp before after old new old_pin new_pin k
+  local -a stale=()
   while (($#)); do
     case "$1" in
       --all) all=1; shift ;;
@@ -318,16 +319,26 @@ do_rotate_tls() {
   old="$(jq -r '.tls_key_id // empty' <<<"$before")"
   old_pin="$(jq -r '.tls_pin // empty' <<<"$before")"
   [[ -n "$old" ]] || die "kmsd has no TLS key yet. Run: mise run kms:create-kek -- --all"
+  while IFS= read -r k; do [[ -z "$k" ]] || stale+=("$k"); done < <(jq -r '.tls_stale_key_ids // [] | .[]' <<<"$before")
+  if ((${#stale[@]} > 0)); then
+    log "kmsd holds older TLS keys (${stale[*]}), so this run finishes that rotation and makes no new TLS key"
+    hook_pins "$old_pin" || die "the nodes did not drop the older pins. kmsd serves TLS key $old, and the nodes hold its pin. Run rotate-tls --all again"
+    for k in "${stale[@]}"; do ctl retire-tls --key-id "$k" >/dev/null || die "retire of the TLS key $k failed"; done
+    jq -nc --arg old "${stale[*]}" --arg new "$old" --arg pin "$old_pin" '{old_key_ids: ($old | split(" ")), new_key_id: $new, tls_pin: $pin, resumed: true}'
+    return
+  fi
   resp="$(ctl create-tls)" || die "create-tls failed: $(jq -r '.error // empty' <<<"$resp")"
   new="$(jq -r '.key_id' <<<"$resp")"
   after="$(ctl status)"
   new_pin="$(jq -r '.tls_pin_next // empty' <<<"$after")"
   [[ -n "$new_pin" ]] || { ctl retire-tls --key-id "$new" >/dev/null || true; die "kmsd reports no pin for the new TLS key $new"; }
   if ! hook_pins "$old_pin" "$new_pin"; then
+    hook_pins "$old_pin" || log "could not write the old pin back, so a node may still hold the pin of the TLS key $new"
     ctl retire-tls --key-id "$new" >/dev/null || log "could not retire the new TLS key $new in kmsd"
     die "the nodes did not take both pins, so the new TLS key $new is retired and kmsd stays on $old"
   fi
   if ! ctl activate-tls --key-id "$new" >/dev/null; then
+    hook_pins "$old_pin" || log "could not write the old pin back, so a node may still hold the pin of the TLS key $new"
     ctl retire-tls --key-id "$new" >/dev/null || true
     die "the cache did not take the new TLS key $new, so it is retired and kmsd stays on $old"
   fi
@@ -335,7 +346,7 @@ do_rotate_tls() {
   do_start
   need_up
   [[ "$(ctl status | jq -r '.tls_pin')" == "$new_pin" ]] || die "kmsd did not restart on the new TLS key $new. The nodes hold both pins, so either key serves safely"
-  hook_pins "$new_pin" || die "the nodes did not drop the old pin. They hold both pins, so kmsd serves safely. Run rotate-tls --all again to finish"
+  hook_pins "$new_pin" || die "the nodes did not drop the old pin. They hold both pins, so kmsd serves safely. Run rotate-tls --all again to finish: it drops the older key"
   ctl retire-tls --key-id "$old" >/dev/null || die "retire of the TLS key $old failed"
   jq -nc --arg old "$old" --arg new "$new" --arg pin "$new_pin" '{old_key_id: $old, new_key_id: $new, tls_pin: $pin}'
 }

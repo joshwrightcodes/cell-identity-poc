@@ -93,6 +93,7 @@ type CtlResponse struct {
 	TLSPinNext   string                   `json:"tls_pin_next,omitempty"`
 	TLSKeyID     string                   `json:"tls_key_id,omitempty"`
 	TLSKeyIDNext string                   `json:"tls_key_id_next,omitempty"`
+	TLSStale     []string                 `json:"tls_stale_key_ids,omitempty"`
 	CanWrite     *bool                    `json:"can_write,omitempty"`
 	Clusters     map[string]ClusterStatus `json:"clusters,omitempty"`
 }
@@ -128,6 +129,18 @@ func NewDaemon(cfg Config, ring KeyRing) (*Daemon, error) {
 		}
 		if !held {
 			return nil, fmt.Errorf("the key cache names %s, but kmsd did not receive that key at start", e.Name)
+		}
+	}
+	changed := false
+	for i := range cache {
+		if e := &cache[i]; e.Kind == KindKEK && e.State == StateActive && e.KeyID != ring.Active(e.Cluster) {
+			e.State = StateRetiring
+			changed = true
+		}
+	}
+	if changed && cfg.CachePath != "" {
+		if err := SaveCache(cfg.CachePath, cache); err != nil {
+			return nil, fmt.Errorf("the key cache did not save the retiring keys: %w", err)
 		}
 	}
 	d := &Daemon{cfg: cfg, ring: ring, bindings: b, cache: cache}
@@ -257,10 +270,16 @@ func (d *Daemon) statusLocked(req CtlRequest) CtlResponse {
 		resp.TLSPin, _ = Pin(key.Public())
 		resp.TLSKeyID = id
 	}
-	if ids, active := d.ring.TLSKeys(); len(ids) > 0 && ids[len(ids)-1] != active {
+	ids, active := d.ring.TLSKeys()
+	if len(ids) > 0 && ids[len(ids)-1] != active {
 		if k, ok := d.ring.TLSKey(ids[len(ids)-1]); ok {
 			resp.TLSPinNext, _ = Pin(&k.PublicKey)
 			resp.TLSKeyIDNext = ids[len(ids)-1]
+		}
+	}
+	for _, id := range ids {
+		if id != active && id != resp.TLSKeyIDNext {
+			resp.TLSStale = append(resp.TLSStale, id)
 		}
 	}
 	return resp
@@ -461,7 +480,10 @@ func (d *Daemon) promote(req CtlRequest) CtlResponse {
 	}
 	if old != "" {
 		if _, err := d.setStateLocked(KindKEK, req.Cluster, old, StateRetiring); err != nil {
-			return fail("promote: the key is active in memory, but the cache did not save: %v", err)
+			if rerr := d.ring.Restore(req.Cluster, old); rerr != nil {
+				return fail("promote: the cache did not save (%v) and the old key did not return: %v", err, rerr)
+			}
+			return fail("promote: the cache did not save, so key %s stays active: %v", old, err)
 		}
 	}
 	d.cfg.Log.Info("kmsd promoted a key", "cluster", req.Cluster, "key_id", req.KeyID, "retiring", old)

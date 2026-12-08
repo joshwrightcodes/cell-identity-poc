@@ -562,3 +562,118 @@ func TestCmdSecretsKillTheProcessGroup(t *testing.T) {
 		}
 	}
 }
+
+// ringFromSecrets loads every key line that the fake secret manager holds, as a start does.
+func ringFromSecrets(t *testing.T, f *fakeSecrets) KeyRing {
+	t.Helper()
+	var in bytes.Buffer
+	for _, v := range f.values {
+		in.Write(v)
+		in.WriteByte('\n')
+	}
+	in.WriteString(EndMarker + "\n")
+	ring, err := ReadKeysComplete(&in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ring
+}
+
+// A restart between new-kek and promote leaves the first key retiring, so the next rotation finishes it.
+func TestDaemonRestartBetweenNewKEKAndPromoteLeavesRetiring(t *testing.T) {
+	t.Parallel()
+	td := newDaemon(t, NewKeyRing())
+	ctx := context.Background()
+	first := td.Handle(ctx, CtlRequest{Cmd: "create-kek", Cluster: "a"})
+	*td.now = td.now.Add(time.Hour)
+	next := td.Handle(ctx, CtlRequest{Cmd: "new-kek", Cluster: "a"})
+	if !first.OK || !next.OK {
+		t.Fatalf("%+v %+v", first, next)
+	}
+	_ = td.Daemon.httpSrv.Close()
+	cache := filepath.Join(td.dir, "kms", "keys.env")
+	d, err := NewDaemon(Config{CachePath: cache, Item: "poc-kms", Secrets: td.secrets, Listen: "127.0.0.1:0", Now: func() time.Time { return *td.now }}, ringFromSecrets(t, td.secrets))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(ctx, CtlRequest{Cmd: "status"}).Clusters["a"]
+	if st.KeyID != next.KeyID || len(st.Retiring) != 1 || st.Retiring[0] != first.KeyID {
+		t.Fatalf("after the restart: %+v", st)
+	}
+	saved, _ := LoadCache(cache)
+	states := map[string]string{}
+	for _, e := range saved {
+		if e.Kind == KindKEK {
+			states[e.KeyID] = e.State
+		}
+	}
+	if states[first.KeyID] != StateRetiring || states[next.KeyID] != StateActive {
+		t.Fatalf("saved cache states: %v", states)
+	}
+	if got := d.Handle(ctx, CtlRequest{Cmd: "retire", Cluster: "a", KeyID: first.KeyID}); !got.OK {
+		t.Fatalf("retire of the stranded key: %+v", got)
+	}
+}
+
+// A promote whose cache save fails leaves the old key active in memory and in the cache.
+func TestDaemonPromoteCacheFailureKeepsOldKey(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	td := newDaemon(t, NewKeyRing())
+	ctx := context.Background()
+	first := td.Handle(ctx, CtlRequest{Cmd: "create-kek", Cluster: "a"})
+	*td.now = td.now.Add(time.Hour)
+	next := td.Handle(ctx, CtlRequest{Cmd: "new-kek", Cluster: "a"})
+	if !first.OK || !next.OK {
+		t.Fatalf("%+v %+v", first, next)
+	}
+	dir := filepath.Join(td.dir, "kms")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	got := td.Handle(ctx, CtlRequest{Cmd: "promote", Cluster: "a", KeyID: next.KeyID})
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got.OK || !strings.Contains(got.Error, "stays active") {
+		t.Fatalf("promote with a failed save: %+v", got)
+	}
+	if id, _, _ := td.Ring().Wrap("a", []byte("dek")); id != first.KeyID || td.Ring().Active("a") != first.KeyID {
+		t.Fatalf("the ring did not return to %s", first.KeyID)
+	}
+	if td.cacheState(KindKEK, "a", first.KeyID) != StateActive {
+		t.Fatal("the cache changed the old key")
+	}
+	if again := td.Handle(ctx, CtlRequest{Cmd: "promote", Cluster: "a", KeyID: next.KeyID}); !again.OK {
+		t.Fatalf("promote after the save works again: %+v", again)
+	}
+}
+
+// After a restart that feeds two active TLS keys, status lists the older one as stale.
+func TestDaemonStatusListsStaleTLSKeys(t *testing.T) {
+	t.Parallel()
+	td := newDaemon(t, NewKeyRing())
+	ctx := context.Background()
+	a := td.Handle(ctx, CtlRequest{Cmd: "create-tls"})
+	*td.now = td.now.Add(time.Hour)
+	b := td.Handle(ctx, CtlRequest{Cmd: "create-tls"})
+	if st := td.Handle(ctx, CtlRequest{Cmd: "status"}); len(st.TLSStale) != 0 || st.TLSKeyIDNext != b.KeyID {
+		t.Fatalf("a pending key is not stale: %+v", st)
+	}
+	if got := td.Handle(ctx, CtlRequest{Cmd: "activate-tls", KeyID: b.KeyID}); !got.OK {
+		t.Fatal(got.Error)
+	}
+	d, err := NewDaemon(Config{CachePath: filepath.Join(td.dir, "kms", "keys.env"), Listen: "127.0.0.1:0"}, ringFromSecrets(t, td.secrets))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(ctx, CtlRequest{Cmd: "status"})
+	if st.TLSKeyID != b.KeyID || len(st.TLSStale) != 1 || st.TLSStale[0] != a.KeyID {
+		t.Fatalf("after the restart: %+v", st)
+	}
+	if got := d.Handle(ctx, CtlRequest{Cmd: "retire-tls", KeyID: a.KeyID}); !got.OK {
+		t.Fatalf("retire-tls of the stale key: %+v", got)
+	}
+}
