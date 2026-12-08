@@ -194,6 +194,12 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 	}
 	writers = sortedUnique(writers)
 
+	var selfCreators []string
+	for _, c := range role.Exposure.PodCreators {
+		selfCreators = append(selfCreators, c.User)
+	}
+	selfCreators = sortedUnique(selfCreators)
+
 	var rules []any
 	for _, w := range workloadResources {
 		rules = append(rules, resourceRule(w.group, w.resource, w.ops...))
@@ -221,6 +227,7 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 		variable("templateController", "request.kind.kind in variables.templateControllers && variables.templateControllers[request.kind.kind] == request.userInfo.username"),
 		variable("templateWriter", "request.operation == 'UPDATE' && (request.userInfo.username + '|' + request.namespace + '|' + request.kind.kind + '|' + request.name) in "+celList(writers)),
 		variable("podCreator", fmt.Sprintf("request.userInfo.username in %s || %s in request.userInfo.groups", celList(r.Controllers.Pods), celStr(r.Controllers.MirrorGroup))),
+		variable("selfPodCreator", "request.userInfo.username in "+celList(selfCreators)),
 		variable("pinned", celMap(priv.pinned)),
 		variable("pinnedTemplate", "variables.accounts.filter(a, ("+keyExpr+") in variables.pinned).all(a, "+
 			"(request.kind.kind + '/' + request.name) in variables.pinned["+keyExpr+"] || "+
@@ -237,7 +244,7 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 				"identity-pods: only the harness or a workload controller creates a pod of an identity account"),
 			validation("request.kind.kind == 'Pod' || !variables.changed || !variables.privileged || variables.pinnedTemplate",
 				"identity-pods: a privileged account runs only in its pinned workloads"),
-			validation("request.kind.kind != 'Pod' || request.operation != 'CREATE' || !variables.privileged || variables.podCreator",
+			validation("request.kind.kind != 'Pod' || request.operation != 'CREATE' || !variables.privileged || variables.podCreator || variables.selfPodCreator",
 				"identity-pods: only a workload controller creates a pod of a privileged account"),
 			validation("request.kind.kind != 'Pod' || request.operation != 'UPDATE' || !variables.changed || !(variables.identity || variables.privileged) || variables.harness",
 				"identity-pods: only the harness changes the spec of a pod of an identity or privileged account"),
