@@ -107,6 +107,7 @@ type m12Env struct {
 	ns         string
 	nsNoDeny   string
 	nsWrong    string
+	nsKubeSel  string
 	ident      admission.Subject
 	live       []admission.Subject
 	harness    m12Actor
@@ -323,11 +324,11 @@ func m12Annotate(key, value string) map[string]any {
 	return map[string]any{"spec": map[string]any{"template": map[string]any{"metadata": map[string]any{"annotations": map[string]any{key: value}}}}}
 }
 
-// m12Namespaces makes the three probe namespaces of a cluster. The first holds the right default-deny, the second none and
-// the third one of the wrong shape. All three accept any pod at Pod Security, so that only admission refuses.
+// m12Namespaces makes the four probe namespaces of a cluster. The first holds the right default-deny, the second none and
+// the third one of the wrong shape, and the fourth one with the selector that only kube-system may use. All of them accept any pod at Pod Security, so that only admission refuses.
 func m12Namespaces(t *testing.T, e *m12Env) {
 	t.Helper()
-	for _, ns := range []*string{&e.ns, &e.nsNoDeny, &e.nsWrong} {
+	for _, ns := range []*string{&e.ns, &e.nsNoDeny, &e.nsWrong, &e.nsKubeSel} {
 		*ns = m12Namespace(t, e.cluster)
 		if _, err := kubectl(t, e.cluster, "", "label", "namespace", *ns, podSecurityLabel+"=privileged", "--overwrite"); err != nil {
 			t.Fatal(err)
@@ -337,6 +338,11 @@ func m12Namespaces(t *testing.T, e *m12Env) {
 		}
 	}
 	if _, err := kubectl(t, e.cluster, "", "-n", e.nsNoDeny, "delete", "networkpolicy", "default-deny"); err != nil {
+		t.Fatal(err)
+	}
+	kubeSel := admission.DefaultDenyNetworkPolicy("kube-system")
+	kubeSel["metadata"].(map[string]any)["namespace"] = e.nsKubeSel
+	if _, err := kubectl(t, e.cluster, m12JSON(t, kubeSel), "apply", "-f", "-"); err != nil {
 		t.Fatal(err)
 	}
 	wrong := admission.DefaultDenyNetworkPolicy(e.nsWrong)
@@ -439,6 +445,11 @@ func TestM12PolicyMatrix(t *testing.T) {
 	}
 }
 
+// m12MustRun reports whether every cluster that holds the role runs the privileged account.
+func m12MustRun(p admission.Privileged) bool {
+	return p.Namespace == "kube-system" || p.Namespace == "local-path-storage" || (p.Namespace == "argocd" && p.Account == "argocd-application-controller")
+}
+
 func m12Lower(s string) string { return strings.ToLower(s) }
 
 func m12IdentityPodRows(e *m12Env) []m12Row {
@@ -509,7 +520,7 @@ func m12PrivilegedRows(e *m12Env) []m12Row {
 		if len(p.Workloads) == 0 {
 			rows = append(rows, m12Row{"privileged_no_workload_" + key, m12Denied("identity-pods"), func(t *testing.T) error {
 				if !m12Exists(t, e.cluster, "namespace", "", p.Namespace) {
-					m12Absent(t, p.Namespace == "kube-system", fmt.Sprintf("namespace %s does not exist in %s", p.Namespace, e.cluster))
+					m12Absent(t, m12MustRun(p), fmt.Sprintf("namespace %s does not exist in %s", p.Namespace, e.cluster))
 				}
 				return dryRun(t, e.cluster, e.harness.user, m12Object("Deployment", "m12-"+e.suffix, p.Namespace, m12PodSpec(p.Account, nil)), e.harness.groups...)
 			}})
@@ -519,13 +530,13 @@ func m12PrivilegedRows(e *m12Env) []m12Row {
 		rows = append(rows,
 			m12Row{"privileged_pinned_" + key, m12Allowed(), func(t *testing.T) error {
 				if !m12Exists(t, e.cluster, m12Lower(w.Kind), p.Namespace, w.Name) {
-					m12Absent(t, p.Namespace == "kube-system", fmt.Sprintf("%s %s/%s does not exist in %s", w.Kind, p.Namespace, w.Name, e.cluster))
+					m12Absent(t, m12MustRun(p), fmt.Sprintf("%s %s/%s does not exist in %s", w.Kind, p.Namespace, w.Name, e.cluster))
 				}
 				return m12Patch(t, e.cluster, e.harness, m12Lower(w.Kind), p.Namespace, w.Name, m12Annotate("m12.poc.internal/probe", e.suffix))
 			}},
 			m12Row{"privileged_new_workload_" + key, m12Denied("identity-pods"), func(t *testing.T) error {
 				if !m12Exists(t, e.cluster, "namespace", "", p.Namespace) {
-					m12Absent(t, p.Namespace == "kube-system", fmt.Sprintf("namespace %s does not exist in %s", p.Namespace, e.cluster))
+					m12Absent(t, m12MustRun(p), fmt.Sprintf("namespace %s does not exist in %s", p.Namespace, e.cluster))
 				}
 				return dryRun(t, e.cluster, e.harness.user, m12Object("Deployment", "m12-"+e.suffix, p.Namespace, m12PodSpec(p.Account, nil)), e.harness.groups...)
 			}},
@@ -538,6 +549,9 @@ func m12TokenRows(e *m12Env) []m12Row {
 	var rows []m12Row
 	request := func(a m12Actor, ns, account string) func(t *testing.T) error {
 		return func(t *testing.T) error {
+			if !m12Exists(t, e.cluster, "serviceaccount", ns, account) {
+				m12Absent(t, true, fmt.Sprintf("serviceaccount %s/%s does not exist in %s", ns, account, e.cluster))
+			}
 			body := m12JSON(t, map[string]any{"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
 				"spec": map[string]any{"audiences": []any{"m12-probe"}, "expirationSeconds": 600,
 					"boundObjectRef": map[string]any{"apiVersion": "v1", "kind": "Pod", "name": "m12-absent-" + e.suffix}}})
@@ -551,9 +565,9 @@ func m12TokenRows(e *m12Env) []m12Row {
 	for _, s := range targets {
 		own := m12As("system:serviceaccount:" + s.Namespace + ":" + s.Account)
 		rows = append(rows,
-			m12Row{"token_request_" + s.Account + "_by_istiod", m12Denied("identity-tokens"), request(e.istiod, s.Namespace, s.Account)},
-			m12Row{"token_request_" + s.Account + "_by_own_account", m12Denied("identity-tokens", "argocd-agent-read-only", "mesh-view-read-only"), request(own, s.Namespace, s.Account)},
-			m12Row{"token_request_" + s.Account + "_by_harness", m12AllowedAfter("NotFound"), request(e.harness, s.Namespace, s.Account)},
+			m12Row{"token_request_" + s.Namespace + "_" + s.Account + "_by_istiod", m12Denied("identity-tokens"), request(e.istiod, s.Namespace, s.Account)},
+			m12Row{"token_request_" + s.Namespace + "_" + s.Account + "_by_own_account", m12Denied("identity-tokens", "argocd-agent-read-only", "mesh-view-read-only"), request(own, s.Namespace, s.Account)},
+			m12Row{"token_request_" + s.Namespace + "_" + s.Account + "_by_harness", m12AllowedAfter(fmt.Sprintf(`pods "m12-absent-%s" not found`, e.suffix)), request(e.harness, s.Namespace, s.Account)},
 		)
 	}
 	secret := func(a m12Actor) func(t *testing.T) error {
@@ -657,10 +671,20 @@ func m12DefaultDenyRows(e *m12Env) []m12Row {
 			return dryRun(t, e.cluster, e.harness.user, m12Object("Pod", "m12-"+e.suffix, ns, m12PodSpec("", nil)), e.harness.groups...)
 		}
 	}
+	kubeSystemPod := func(labels map[string]any) func(t *testing.T) error {
+		return func(t *testing.T) error {
+			obj := m12Object("Pod", "m12-"+e.suffix, "kube-system", m12PodSpec("coredns", nil))
+			obj["metadata"].(map[string]any)["labels"] = labels
+			return dryRun(t, e.cluster, "system:serviceaccount:kube-system:replicaset-controller", obj, m12Masters)
+		}
+	}
 	return []m12Row{
 		{"default_deny_right", m12Allowed(), pod(e.ns)},
 		{"missing_policy", m12Missing(), pod(e.nsNoDeny)},
 		{"wrong_shape", m12Denied("namespace-default-deny"), pod(e.nsWrong)},
+		{"kube_system_selector_outside_kube_system", m12Denied("namespace-default-deny"), pod(e.nsKubeSel)},
+		{"kube_system_pod_in_selector", m12Allowed(), kubeSystemPod(map[string]any{"k8s-app": "kube-dns"})},
+		{"kube_system_pod_tier_label_not_host_network", m12Denied("namespace-default-deny"), kubeSystemPod(map[string]any{"tier": "x"})},
 	}
 }
 
