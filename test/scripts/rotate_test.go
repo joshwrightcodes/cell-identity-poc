@@ -116,6 +116,7 @@ case " $* " in
   *" get pods -l app.kubernetes.io/name=cell-gateway -o json "*)
     echo '{"items":[{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
   *" get deployments,statefulsets -l cell.poc.internal/harness=otel-uplink -o name "*) echo deployment.apps/otel-uplink ;;
+  *" get deployments,statefulsets -l cell.poc.internal/harness=admission -o name "*) ;;
   *" get deployment.apps/otel-uplink -o json "*) echo '{"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"otel-uplink"}}}}' ;;
   *" get pods -l app.kubernetes.io/name=otel-uplink -o jsonpath="*) echo old-uid ;;
   *" get pods -l app.kubernetes.io/name=otel-uplink -o json "*)
@@ -197,7 +198,7 @@ func runRotateWith(t *testing.T, setup func(dir string), env ...string) rotateRe
 	if err != nil {
 		t.Fatal(err)
 	}
-	// dev-cp runs the harness components otel-uplink, cell-controller, envd and cell-gateway, and cell:restart restarts their workloads too.
+	// dev-cp runs the harness components otel-uplink, cell-controller, envd, cell-gateway and admission, and cell:restart restarts their workloads too.
 	// A rig with the file no-bundles stands for a worktree that never rendered the harness.
 	noBundles := false
 	if _, err := os.Stat(filepath.Join(dir, "no-bundles")); err == nil {
@@ -216,6 +217,15 @@ func runRotateWith(t *testing.T, setup func(dir string), env ...string) rotateRe
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(bundle, "manifests.yaml"), []byte("apiVersion: apps/v1\nkind: "+kind+"\nmetadata:\n  name: "+name+"\n  namespace: "+ns+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !noBundles {
+		admission := filepath.Join(dir, "build", "dev-cp", "bundles", "admission")
+		if err := os.MkdirAll(admission, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(admission, "manifests.yaml"), []byte("apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: kube-system\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

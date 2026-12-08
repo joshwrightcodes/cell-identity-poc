@@ -342,6 +342,35 @@ func TestReaddressOrder(t *testing.T) {
 	})
 }
 
+// TestReaddressReappliesAdmission: the repair applies the harness component admission in each cluster. The full cell:up of management and dev-cp
+// applies it, and each live cell gets cell:up with HARNESS_ONLY=admission. The rules of N51 and N52 hold node addresses.
+func TestReaddressReappliesAdmission(t *testing.T) {
+	t.Parallel()
+	r := newReaddressRig(t)
+	if _, errOut, code := r.run("readdress.sh", nil); code != 0 {
+		t.Fatalf("exit %d, stderr %s\ncalls %s", code, errOut, r.calls())
+	}
+	calls := r.calls()
+	for _, cell := range []string{"dev-cell-1", "dev-cell-2"} {
+		want := "mise run cell:up CELL=" + cell + " harness=admission"
+		if callAt(calls, want) < 0 {
+			t.Errorf("no %q in\n%s", want, calls)
+		}
+	}
+	for _, cluster := range []string{"management", "dev-cp"} {
+		out, errOut, err := libFunc(t, cluster, `printf '%s\n' "${HARNESS_COMPONENTS[@]}"`)
+		if err != nil || !strings.Contains(out, "admission:kube-system") {
+			t.Errorf("%s: harness components %q (%v %s), want admission:kube-system", cluster, out, err, errOut)
+		}
+		if callAt(calls, "mise run cell:up CELL="+cluster+" harness= ") < 0 {
+			t.Errorf("no full cell:up of %s in\n%s", cluster, calls)
+		}
+	}
+	if callAt(calls, "harness=admission") > callAt(calls, "mise run harness:status") {
+		t.Errorf("admission came after harness:status:\n%s", calls)
+	}
+}
+
 // TestReaddressCheckUnheld: an address on the kind network that no node and no registry mirror holds is stale. The check skips that reason when it
 // cannot read the address of the registry mirror.
 func TestReaddressCheckUnheld(t *testing.T) {

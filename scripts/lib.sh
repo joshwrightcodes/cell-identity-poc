@@ -164,6 +164,13 @@ MESH_VIEW_HARNESS=(
   "mesh-view:mesh-view-system"
 )
 
+# The admission policies and bindings of the bundle role, and the NetworkPolicies of default deny outside our namespaces. The
+# objects are cluster-scoped or sit in the namespaces of the cluster itself, so the component owns no namespace. It comes last,
+# and its render reads only the cluster facts and cells/<cluster>.env.
+ADMISSION_HARNESS=(
+  "admission:kube-system"
+)
+
 # LATE_HARNESS names the harness components whose render reads a live SPIRE server of the cluster
 # itself. On a clean harness:up that server does not exist at the first hydrate, so up.sh renders
 # these components after the waves (HYDRATE_ONLY=late) and the first hydrate skips them
@@ -216,6 +223,7 @@ for set_name in $set_names; do
     cell-controller) HARNESS_COMPONENTS+=("${CELL_CONTROLLER_HARNESS[@]}") ;;
     envd) HARNESS_COMPONENTS+=("${ENVD_HARNESS[@]}") ;;
     cell-gateway) HARNESS_COMPONENTS+=("${CELL_GATEWAY_HARNESS[@]}") ;;
+    admission) HARNESS_COMPONENTS+=("${ADMISSION_HARNESS[@]}") ;;
     mgmt-plane) LINK_COMPONENTS+=("${MGMT_PLANE_LINK[@]}") ;;
     central-view) LINK_COMPONENTS+=("${CENTRAL_VIEW_LINK[@]}") ;;
     telemetry-gateway) LINK_COMPONENTS+=("${TELEMETRY_GATEWAY_LINK[@]}") ;;
