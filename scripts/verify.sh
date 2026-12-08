@@ -1004,6 +1004,7 @@ if has_harness admission; then
   check "No admission binding only warns" check_admission_warn_only
   check "Every namespace holds a default-deny NetworkPolicy of the required shape" check_default_deny_everywhere
   check "No NetworkPolicy selects a hostNetwork pod" check_hostnetwork_not_in_policy
+  check "No node IP is in the set podips-v4 of kindnet" check_node_ip_not_in_podips
   check "Every ServiceAccount with a strong right is listed as privileged or as an identity account" check_privileged_listed
   check "Every NodePort, LoadBalancer, host network, host port and host path object is in the exposure list" check_exposure_listed
   check "The application controller of Argo CD cannot impersonate, escalate or bind" check_controller_role_narrow

@@ -72,7 +72,7 @@ func TestDefaultDenyPolicyShape(t *testing.T) {
 			t.Errorf("validation lacks %s: %s", want, e)
 		}
 	}
-	if len(p.Spec.Validations) != 1 {
+	if len(p.Spec.Validations) != 2 {
 		t.Errorf("validations = %d", len(p.Spec.Validations))
 	}
 }
@@ -202,5 +202,29 @@ func TestDefaultDenyNetworkPolicyKubeSystemSelector(t *testing.T) {
 	other := DefaultDenyNetworkPolicy("kube-public")["spec"].(map[string]any)["podSelector"].(map[string]any)
 	if len(other) != 0 {
 		t.Errorf("kube-public podSelector = %v, want empty", other)
+	}
+}
+
+const wantPodClause = "request.namespace != 'kube-system' || (has(object.spec.hostNetwork) && object.spec.hostNetwork) || !has(object.metadata.labels) || " +
+	"(!('tier' in object.metadata.labels) && (!('k8s-app' in object.metadata.labels) || object.metadata.labels['k8s-app'] != 'kube-proxy'))"
+
+// TestDefaultDenyPodsOutsideSelectorAreHostNetwork: in kube-system a pod that the pinned selector does not select must be a hostNetwork pod.
+func TestDefaultDenyPodsOutsideSelectorAreHostNetwork(t *testing.T) {
+	p := policyOf(t, "namespace-default-deny")
+	if len(p.Spec.Validations) != 2 || p.Spec.Validations[1].Expression != wantPodClause {
+		t.Errorf("validations = %v, want the pod clause second", p.Spec.Validations)
+	}
+	if m := p.Spec.Validations[1].Message; !strings.Contains(m, "hostNetwork") || !strings.Contains(m, "kube-system") {
+		t.Errorf("pod message = %q", m)
+	}
+}
+
+func TestDefaultDenyMessagesNameBothShapes(t *testing.T) {
+	p := policyOf(t, "namespace-default-deny")
+	m := p.Spec.Validations[0].Message
+	for _, want := range []string{"podSelector {}", "kube-system", "tier DoesNotExist", "k8s-app NotIn [kube-proxy]"} {
+		if !strings.Contains(m, want) {
+			t.Errorf("message %q lacks %q", m, want)
+		}
 	}
 }

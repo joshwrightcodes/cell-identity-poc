@@ -19,13 +19,14 @@ serve() { if [[ -f "$STUB_DIR/$1" ]]; then cat "$STUB_DIR/$1"; else echo '{"item
 case "$args" in
   *" get validatingadmissionpolicybindings "*) [[ ! -f "$STUB_DIR/bindings.fail" ]] || { echo "refused" >&2; exit 1; }; serve bindings.json ;;
   *" get namespaces "*) serve namespaces.json ;;
-  *" get networkpolicies -A "*) serve netpol.json ;;
+  *" get nodes "*) [[ ! -f "$STUB_DIR/nodes.fail" ]] || { echo "refused" >&2; exit 1; }; serve nodes.json ;;
+  *" get networkpolicies -A "*) [[ ! -f "$STUB_DIR/netpol.fail" ]] || { echo "refused" >&2; exit 1; }; serve netpol.json ;;
   *" get clusterrolebindings "*) serve crb.json ;;
   *" get rolebindings -A "*) serve rb.json ;;
   *" get clusterroles "*) serve cr.json ;;
   *" get roles -A "*) serve roles.json ;;
   *" get services -A "*) serve svcs.json ;;
-  *" get pods -A "*) serve pods.json ;;
+  *" get pods -A "*) [[ ! -f "$STUB_DIR/pods.fail" ]] || { echo "refused" >&2; exit 1; }; serve pods.json ;;
   *" get replicasets -A "*) serve rs.json ;;
   *" run "*) echo "${STUB_RUN_ERR:-}" >&2; exit 1 ;;
   *" auth can-i "*)
@@ -36,6 +37,17 @@ case "$args" in
     esac
     [[ " ${STUB_CAN_I_YES:-} " == *" $verb:$res "* ]] && echo yes || echo no ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
+esac
+`
+
+// admissionVerifyDocker answers docker exec <node> nft -j list set inet kindnet-network-policies podips-v4 from STUB_DIR/nft.json.
+const admissionVerifyDocker = `#!/usr/bin/env bash
+case "$*" in
+  "exec "*" nft -j list set inet kindnet-network-policies podips-v4")
+    [[ ! -f "$STUB_DIR/docker.fail" ]] || { echo "Error response from daemon: No such container" >&2; exit 1; }
+    echo "$2" >>"$STUB_DIR/docker.calls"
+    if [[ -f "$STUB_DIR/nft.json" ]]; then cat "$STUB_DIR/nft.json"; else echo '{"nftables":[{"metainfo":{}},{"set":{"name":"podips-v4","elem":[]}}]}'; fi ;;
+  *) echo "unexpected docker call: $*" >&2; exit 2 ;;
 esac
 `
 
@@ -74,11 +86,13 @@ func newVerifyRig(t *testing.T) *verifyRig {
 	r := &verifyRig{t: t, dir: dir}
 	r.write("bin/kubectl", admissionVerifyKubectl)
 	r.write("bin/mise", admissionVerifyMise)
+	r.write("bin/docker", admissionVerifyDocker)
 	r.write("build/management/bundles/admission/manifests.yaml", admissionBindingsRender)
 	r.write("stub/bindings.json", bindingsAllDeny)
 	r.write("stub/namespaces.json", `{"items":[{"metadata":{"name":"default"},"status":{"phase":"Active"}}]}`)
 	r.write("stub/netpol.json", verifyDenyList("default"))
 	r.write("stub/pods.json", `{"items":[]}`)
+	r.write("stub/nodes.json", nodesJSON("management-control-plane", "172.18.0.4"))
 	return r
 }
 
@@ -163,7 +177,7 @@ func TestVerifyDefaultDenyEverywhere(t *testing.T) {
 	r.expect("check_default_deny_everywhere")
 
 	r.write("stub/namespaces.json", `{"items":[{"metadata":{"name":"default"},"status":{"phase":"Active"}},{"metadata":{"name":"apps-demo"},"status":{"phase":"Active"}},{"metadata":{"name":"gone"},"status":{"phase":"Terminating"}}]}`)
-	r.expect("check_default_deny_everywhere", "namespace apps-demo has no default-deny")
+	r.expect("check_default_deny_everywhere", "namespace apps-demo has no default-deny", "podSelector {}", "kube-system", "tier DoesNotExist", "k8s-app NotIn [kube-proxy]")
 	if out, _ := r.run("check_default_deny_everywhere"); strings.Contains(out, "namespace gone") {
 		t.Errorf("a namespace in deletion needs no default-deny:\n%s", out)
 	}
@@ -239,12 +253,91 @@ func TestVerifyHostNetworkNotInPolicy(t *testing.T) {
 	policies(selectPolicy("default", "default-deny", "{}"))
 	r.expect("check_hostnetwork_not_in_policy")
 
+	policies(selectPolicy("kube-system", "p", "{}"))
+	pods(hostPod("kube-system", "web-x", `{}`))
+	r.write("stub/pods.fail", "")
+	r.expect("check_hostnetwork_not_in_policy", "could not list the pods")
+	os.Remove(filepath.Join(r.dir, "stub", "pods.fail"))
+	r.write("stub/netpol.fail", "")
+	r.expect("check_hostnetwork_not_in_policy", "could not list the NetworkPolicies")
+	os.Remove(filepath.Join(r.dir, "stub", "netpol.fail"))
+
 	filler := strings.Repeat("x", 600)
 	policies(selectPolicy("kube-system", "p", `{"matchLabels":{"app":"web"}}`))
 	r.write("stub/pods.json", bigItems(2500, func(i int) string {
 		return fmt.Sprintf(`{"metadata":{"name":"p%d","namespace":"apps","annotations":{"a":"%s"}},"spec":{"containers":[{"name":"c"}]}}`, i, filler)
 	}))
 	r.expect("check_hostnetwork_not_in_policy")
+
+	r.write("stub/pods.json", bigItems(2500, func(i int) string {
+		if i == 2499 {
+			return fmt.Sprintf(`{"metadata":{"name":"last","namespace":"kube-system","labels":{"app":"web"},"annotations":{"a":"%s"}},"spec":{"hostNetwork":true}}`, filler)
+		}
+		return fmt.Sprintf(`{"metadata":{"name":"p%d","namespace":"apps","annotations":{"a":"%s"}},"spec":{"containers":[{"name":"c"}]}}`, i, filler)
+	}))
+	r.write("stub/netpol.json", bigItems(2500, func(i int) string {
+		if i == 2499 {
+			return selectPolicy("kube-system", "hit", `{"matchLabels":{"app":"web"}}`)
+		}
+		return fmt.Sprintf(`{"metadata":{"name":"other-%d","namespace":"default","annotations":{"a":"%s"}},"spec":{"podSelector":{}}}`, i, filler)
+	}))
+	if fi, err := os.Stat(filepath.Join(r.dir, "stub", "pods.json")); err != nil || fi.Size() < 1<<20 {
+		t.Fatalf("the payload is too small: %v %v", fi, err)
+	}
+	r.expect("check_hostnetwork_not_in_policy", "NetworkPolicy kube-system/hit selects the hostNetwork pod kube-system/last")
+}
+
+func nodesJSON(nameAndIPs ...string) string {
+	var items []string
+	for i := 0; i+1 < len(nameAndIPs); i += 2 {
+		items = append(items, `{"metadata":{"name":"`+nameAndIPs[i]+`"},"status":{"addresses":[{"type":"Hostname","address":"`+nameAndIPs[i]+`"},{"type":"InternalIP","address":"`+nameAndIPs[i+1]+`"}]}}`)
+	}
+	return `{"items":[` + strings.Join(items, ",") + `]}`
+}
+
+func nftSet(elems ...string) string {
+	quoted := make([]string, len(elems))
+	for i, e := range elems {
+		quoted[i] = `"` + e + `"`
+	}
+	return `{"nftables":[{"metainfo":{"version":"1.0.9"}},{"set":{"family":"inet","name":"podips-v4","table":"kindnet-network-policies","type":"ipv4_addr","elem":[` + strings.Join(quoted, ",") + `]}}]}`
+}
+
+func TestVerifyNodeIPNotInPodips(t *testing.T) {
+	t.Parallel()
+	r := newVerifyRig(t)
+	r.write("stub/nodes.json", nodesJSON("management-control-plane", "172.18.0.4"))
+	r.expect("check_node_ip_not_in_podips")
+
+	r.write("stub/nft.json", nftSet("10.244.0.5", "10.244.0.7"))
+	r.expect("check_node_ip_not_in_podips")
+
+	r.write("stub/nft.json", nftSet("10.244.0.5", "172.18.0.4"))
+	r.expect("check_node_ip_not_in_podips", "172.18.0.4", "management-control-plane", "podips-v4")
+
+	r.write("stub/nft.json", `{"nftables":[{"set":{"name":"podips-v4","elem":[{"prefix":{"addr":"172.18.0.4","len":32}}]}}]}`)
+	r.expect("check_node_ip_not_in_podips", "172.18.0.4")
+
+	r.write("stub/nft.json", `{"nftables":[{"set":{"name":"podips-v4"}}]}`)
+	r.expect("check_node_ip_not_in_podips")
+
+	r.write("stub/nodes.json", nodesJSON("management-control-plane", "172.18.0.4", "management-worker", "172.18.0.5"))
+	r.write("stub/nft.json", nftSet("172.18.0.5"))
+	r.expect("check_node_ip_not_in_podips", "172.18.0.5")
+	if calls, _ := os.ReadFile(filepath.Join(r.dir, "stub", "docker.calls")); !strings.Contains(string(calls), "management-worker") {
+		t.Errorf("docker exec ran on %q, want each node", calls)
+	}
+
+	r.write("stub/docker.fail", "")
+	r.expect("check_node_ip_not_in_podips", "could not read the set podips-v4", "management-control-plane")
+	os.Remove(filepath.Join(r.dir, "stub", "docker.fail"))
+
+	r.write("stub/nodes.fail", "")
+	r.expect("check_node_ip_not_in_podips", "could not list the nodes")
+	os.Remove(filepath.Join(r.dir, "stub", "nodes.fail"))
+
+	r.write("stub/nodes.json", `{"items":[]}`)
+	r.expect("check_node_ip_not_in_podips", "no nodes")
 }
 
 func TestVerifyDefaultDenyKubeSystemSelector(t *testing.T) {
@@ -425,7 +518,7 @@ func TestVerifyShShowsTheAdmissionChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fn := range []string{"check_admission_bound", "check_admission_warn_only", "check_default_deny_everywhere", "check_hostnetwork_not_in_policy", "check_privileged_listed",
+	for _, fn := range []string{"check_admission_bound", "check_admission_warn_only", "check_default_deny_everywhere", "check_hostnetwork_not_in_policy", "check_node_ip_not_in_podips", "check_privileged_listed",
 		"check_exposure_listed", "check_controller_role_narrow", "check_encryption_active", "store_settings_legacy_warning", "check_harness_objects admission"} {
 		if !strings.Contains(string(src), fn) {
 			t.Errorf("scripts/verify.sh does not run %s", fn)

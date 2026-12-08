@@ -1322,7 +1322,7 @@ check_default_deny_everywhere() {
   local gaps
   gaps="$(default_deny_gaps)" || { echo "$gaps"; return 1; }
   [[ -z "$gaps" ]] && return 0
-  printf 'namespace %s has no default-deny that selects every pod, lists Ingress and Egress and holds no rule\n' $gaps
+  printf 'namespace %s has no default-deny that selects every pod (podSelector {}; in kube-system only the exact pair tier DoesNotExist and k8s-app NotIn [kube-proxy]), lists Ingress and Egress and holds no rule\n' $gaps
   echo "Add the policy to each namespace, then run: HARNESS_ONLY=admission $(fix_command admission)"
   return 1
 }
@@ -1360,6 +1360,38 @@ hostnetwork_policy_hits() {
     | $np[0].items[] | . as $p
     | $host[] | select(.metadata.namespace == $p.metadata.namespace and selects($p.spec.podSelector // {}; .metadata.labels // {}))
     | "NetworkPolicy \($p.metadata.namespace)/\($p.metadata.name) selects the hostNetwork pod \(.metadata.namespace)/\(.metadata.name)"'
+}
+
+# check_node_ip_not_in_podips fails when the nft set podips-v4 of kindnet on a node of the cluster holds the InternalIP of any node of the cluster,
+# and names the IP and the node. The set holds the IP of every pod that a NetworkPolicy selects, so a node IP in it queues the traffic of the node
+# in NFQUEUE, where kindnet fails open under a flood. It reads the set with docker exec, read-only.
+check_node_ip_not_in_podips() {
+  local dir out rc=0
+  dir="$(mktemp -d)" || { echo "could not make a scratch directory"; return 1; }
+  out="$(node_ip_in_podips "$dir")" || rc=$?
+  rm -rf "$dir"
+  if ((rc != 0)); then echo "$out"; return 1; fi
+  [[ -z "$out" ]] && return 0
+  echo "$out"
+  echo "Make sure no NetworkPolicy selects a hostNetwork pod (check_hostnetwork_not_in_policy), then run: HARNESS_ONLY=admission $(fix_command admission)"
+  return 1
+}
+
+node_ip_in_podips() {
+  local dir="$1" node
+  k get nodes -o json >"$dir/nodes" || { echo "could not list the nodes of $CELL_NAME"; return 1; }
+  local names
+  names="$(jq -r '.items[].metadata.name' "$dir/nodes")" || { echo "could not read the nodes of $CELL_NAME"; return 1; }
+  [[ -n "$names" ]] || { echo "$CELL_NAME has no nodes"; return 1; }
+  for node in $names; do
+    docker exec "$node" nft -j list set inet kindnet-network-policies podips-v4 >"$dir/set.$node" 2>"$dir/err" \
+      || { echo "could not read the set podips-v4 on $node: $(cat "$dir/err")"; return 1; }
+    jq -r --slurpfile nodes "$dir/nodes" --arg node "$node" '
+      [$nodes[0].items[].status.addresses[]? | select(.type == "InternalIP") | .address] as $ips
+      | [.nftables[]?.set?.elem[]? | .. | strings] as $elems
+      | $ips[] | select(. as $ip | $elems | index($ip) != null)
+      | "the node IP \(.) is in the set podips-v4 of kindnet on \($node)"' "$dir/set.$node" || { echo "could not read the set podips-v4 on $node"; return 1; }
+  done
 }
 
 # identity_accounts prints the accounts that the platform trusts as workload identity for $CELL, as <namespace>/<account>, one on each line:
