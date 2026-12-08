@@ -48,8 +48,8 @@ func TestHarnessClusterObjectsComplete(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(docs) != 12 {
-			t.Errorf("bundlectl admission --role %s renders %d objects, want 6 policies and 6 bindings", role, len(docs))
+		if len(docs) != 14 {
+			t.Errorf("bundlectl admission --role %s renders %d objects, want 7 policies and 7 bindings", role, len(docs))
 		}
 		for _, d := range docs {
 			rendered[role][bundle.ObjectRef{Kind: fmt.Sprint(d["kind"]), Name: fmt.Sprint(lookupOr(d, "metadata", "name"))}] = "admission"
@@ -60,7 +60,7 @@ func TestHarnessClusterObjectsComplete(t *testing.T) {
 		for _, h := range p.Roles[role].HarnessClusterObjects {
 			listed[h] = true
 		}
-		if len(objs) < 16 {
+		if len(objs) < 18 {
 			t.Fatalf("role %s: found %d harness cluster objects", role, len(objs))
 		}
 		for ref, from := range objs {

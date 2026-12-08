@@ -152,7 +152,7 @@ func TestDefaultPolicy(t *testing.T) {
 		}
 		return m
 	}
-	m12 := []string{"exposure-limits", "harness-writers", "identity-connect", "identity-pods", "identity-tokens", "namespace-default-deny"}
+	m12 := []string{"exposure-limits", "harness-writers", "identity-connect", "identity-pods", "identity-tokens", "namespace-default-deny", "platform-cluster-objects"}
 	wantRoles := map[string]bundle.Role{
 		"cell": {
 			Components:        func() map[string]string { m := comps(cellComps, "platform"); m["apps-sample"] = "app"; return m }(),

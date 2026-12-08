@@ -588,7 +588,7 @@ func TestProjectsByRole(t *testing.T) {
 		return []entry{{"rbac.authorization.k8s.io", "ClusterRole", n}, {"rbac.authorization.k8s.io", "ClusterRoleBinding", n}}
 	}
 	var m12 []entry
-	for _, n := range []string{"exposure-limits", "harness-writers", "identity-connect", "identity-pods", "identity-tokens", "namespace-default-deny"} {
+	for _, n := range []string{"exposure-limits", "harness-writers", "identity-connect", "identity-pods", "identity-tokens", "namespace-default-deny", "platform-cluster-objects"} {
 		m12 = append(m12, vap(n)...)
 	}
 	cell := slices.Concat(vap("bundles-spare-harness"), vap("bundles-app-limits"), vap("celld-owner-restart-only"), vap("argocd-agent-read-only"),

@@ -55,18 +55,18 @@ var blacklistNames = map[string][]string{
 		"ValidatingAdmissionPolicy/argocd-agent-read-only", "ValidatingAdmissionPolicy/bundles-app-limits", "ValidatingAdmissionPolicy/bundles-spare-harness",
 		"ValidatingAdmissionPolicy/celld-owner-restart-only", "ValidatingAdmissionPolicy/exposure-limits", "ValidatingAdmissionPolicy/harness-writers",
 		"ValidatingAdmissionPolicy/identity-connect", "ValidatingAdmissionPolicy/identity-pods", "ValidatingAdmissionPolicy/identity-tokens",
-		"ValidatingAdmissionPolicy/mesh-view-read-only", "ValidatingAdmissionPolicy/namespace-default-deny",
+		"ValidatingAdmissionPolicy/mesh-view-read-only", "ValidatingAdmissionPolicy/namespace-default-deny", "ValidatingAdmissionPolicy/platform-cluster-objects",
 		"ValidatingAdmissionPolicyBinding/argocd-agent-read-only", "ValidatingAdmissionPolicyBinding/bundles-app-limits", "ValidatingAdmissionPolicyBinding/bundles-spare-harness",
 		"ValidatingAdmissionPolicyBinding/celld-owner-restart-only", "ValidatingAdmissionPolicyBinding/exposure-limits", "ValidatingAdmissionPolicyBinding/harness-writers",
 		"ValidatingAdmissionPolicyBinding/identity-connect", "ValidatingAdmissionPolicyBinding/identity-pods", "ValidatingAdmissionPolicyBinding/identity-tokens",
-		"ValidatingAdmissionPolicyBinding/mesh-view-read-only", "ValidatingAdmissionPolicyBinding/namespace-default-deny"},
+		"ValidatingAdmissionPolicyBinding/mesh-view-read-only", "ValidatingAdmissionPolicyBinding/namespace-default-deny", "ValidatingAdmissionPolicyBinding/platform-cluster-objects"},
 	"cp": {"ClusterRole/envd-netpol-read", "ClusterRoleBinding/envd-netpol-read",
 		"ValidatingAdmissionPolicy/bundles-spare-harness", "ValidatingAdmissionPolicy/exposure-limits", "ValidatingAdmissionPolicy/harness-writers",
 		"ValidatingAdmissionPolicy/identity-connect", "ValidatingAdmissionPolicy/identity-pods", "ValidatingAdmissionPolicy/identity-tokens",
-		"ValidatingAdmissionPolicy/namespace-default-deny",
+		"ValidatingAdmissionPolicy/namespace-default-deny", "ValidatingAdmissionPolicy/platform-cluster-objects",
 		"ValidatingAdmissionPolicyBinding/bundles-spare-harness", "ValidatingAdmissionPolicyBinding/exposure-limits", "ValidatingAdmissionPolicyBinding/harness-writers",
 		"ValidatingAdmissionPolicyBinding/identity-connect", "ValidatingAdmissionPolicyBinding/identity-pods", "ValidatingAdmissionPolicyBinding/identity-tokens",
-		"ValidatingAdmissionPolicyBinding/namespace-default-deny"},
+		"ValidatingAdmissionPolicyBinding/namespace-default-deny", "ValidatingAdmissionPolicyBinding/platform-cluster-objects"},
 }
 
 // TestAppProjectsRepeatAllowList checks that each project of the roles cell and cp equals the spec that

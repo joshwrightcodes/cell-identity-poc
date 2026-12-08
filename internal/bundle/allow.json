@@ -726,6 +726,10 @@
           "name": "namespace-default-deny"
         },
         {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "platform-cluster-objects"
+        },
+        {
           "kind": "ValidatingAdmissionPolicyBinding",
           "name": "argocd-agent-read-only"
         },
@@ -768,6 +772,10 @@
         {
           "kind": "ValidatingAdmissionPolicyBinding",
           "name": "namespace-default-deny"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "platform-cluster-objects"
         }
       ],
       "meshGuarded": [
@@ -865,6 +873,10 @@
           "name": "namespace-default-deny"
         },
         {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "platform-cluster-objects"
+        },
+        {
           "kind": "ValidatingAdmissionPolicyBinding",
           "name": "bundles-spare-harness"
         },
@@ -891,6 +903,10 @@
         {
           "kind": "ValidatingAdmissionPolicyBinding",
           "name": "namespace-default-deny"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "platform-cluster-objects"
         }
       ],
       "meshGuarded": [
