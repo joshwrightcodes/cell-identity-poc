@@ -186,7 +186,7 @@ while :; do
   if ((SECONDS - started >= 60)); then delay="$2"; else delay="$(awk -v d="$delay" "BEGIN { d *= 2; if (d > 30) d = 30; print d }")"; fi
 done'
   set -m
-  bash -c "$loop" kmsd-otlp-forward "$otlp_port" "${KMSD_FORWARD_RETRY:-2}" "$fwdlogfile" >/dev/null 2>&1 &
+  bash -c "$loop" kmsd-otlp-forward "$otlp_port" "${KMSD_FORWARD_RETRY:-2}" "$fwdlogfile" </dev/null >/dev/null 2>&1 &
   pid=$!
   set +m
   disown "$pid" 2>/dev/null || true

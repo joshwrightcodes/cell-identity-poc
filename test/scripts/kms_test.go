@@ -1312,6 +1312,14 @@ func TestKmsRotationLinesStayAfterAPlainRun(t *testing.T) {
 
 // TestKmsdForwardIgnoresAStalePidFile: a pid file that names a live process that is no forward supervisor (it leads its own process group, as an
 // application does) is removed, so status shows no forward, and serve start and serve stop never signal that process or its group.
+// running reports whether the process exists and is no zombie. A child of the test that a signal ended stays a zombie until Wait, and kill -0
+// still succeeds on a zombie.
+func running(pid int) bool {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	st := strings.TrimSpace(string(out))
+	return err == nil && st != "" && !strings.HasPrefix(st, "Z")
+}
+
 func TestKmsdForwardIgnoresAStalePidFile(t *testing.T) {
 	t.Parallel()
 	r := newKmsRig(t)
@@ -1343,15 +1351,15 @@ func TestKmsdForwardIgnoresAStalePidFile(t *testing.T) {
 	if _, errOut, code := r.run(nil, "serve", "stop"); code != 0 {
 		t.Fatalf("serve stop: %d %s", code, errOut)
 	}
-	if err := syscall.Kill(other.Process.Pid, 0); err != nil {
-		t.Fatalf("serve stop signalled the unrelated process: %v", err)
+	if !running(other.Process.Pid) {
+		t.Fatalf("serve stop signalled the unrelated process")
 	}
 	writeStale()
 	if _, errOut, code := r.run(nil, "serve", "start"); code != 0 {
 		t.Fatalf("serve start: %d %s", code, errOut)
 	}
-	if err := syscall.Kill(other.Process.Pid, 0); err != nil {
-		t.Fatalf("serve start signalled the unrelated process: %v", err)
+	if !running(other.Process.Pid) {
+		t.Fatalf("serve start signalled the unrelated process")
 	}
 	pid := r.forwardPid()
 	if pid == 0 || pid == other.Process.Pid || !alive(pid) {
@@ -1361,8 +1369,8 @@ func TestKmsdForwardIgnoresAStalePidFile(t *testing.T) {
 		t.Fatalf("serve stop: %d %s", code, errOut)
 	}
 	waitFor(t, "the supervisor ends", func() bool { return !alive(pid) })
-	if err := syscall.Kill(other.Process.Pid, 0); err != nil {
-		t.Fatalf("the second stop signalled the unrelated process: %v", err)
+	if !running(other.Process.Pid) {
+		t.Fatalf("the second stop signalled the unrelated process")
 	}
 }
 
