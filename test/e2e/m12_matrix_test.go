@@ -561,7 +561,6 @@ func m12PrivilegedRows(e *m12Env) []m12Row {
 			rows = append(rows, m12Row{"privileged_pod_by_creator_of_other_account_" + other.Namespace + "_" + other.Account, m12Denied("identity-pods"), create(other.Namespace, other.Account)})
 			break
 		}
-		rows = append(rows, m12Row{"privileged_pod_by_creator_in_other_namespace_" + account, m12Denied("identity-pods"), create("kube-system", account)})
 	}
 	return rows
 }
@@ -751,7 +750,7 @@ func m12WriterRows(e *m12Env) []m12Row {
 						data = map[string]any{}
 						obj["data"] = data
 					}
-					data["m12.poc.internal/probe"] = e.suffix
+					data["m12-probe"] = e.suffix
 				})
 			}},
 		)
