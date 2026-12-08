@@ -5,7 +5,7 @@
 # (build/hostsvc/steps/*.log, or the files in HOSTSVC_STEPS_DIR) in full, because a stage prints the output of a harness task. A line that
 # holds a compact JWS (eyJ..., a dot, eyJ..., a dot), the text PRIVATE KEY----- or a seed prefix, OPERATOR-ED25519-SEED:,
 # APPROVER-ED25519-SEED:, RECOVERY-ED25519-SEED:, KMS-KEK: or KMS-TLS:, is a token or a key: the script prints the cluster, the pod, the container and the line number, or the step log and the line number, never
-# the line, and exits 1. It also reads the log of kmsd (build/kms/serve.log), which must never hold a KEK or a TLS key.
+# the line, and exits 1. It also reads the log of kmsd (build/kms/serve.log and serve.log.*), which must never hold a KEK or a TLS key.
 # It also reads each container named store-proxy or store-token, whatever its image, because they carry the bundle store tokens of M8, and each file
 # build/gate/m8-* that a gate:m8 run leaves. The standard
 # base64 of any JSON object starts with eyJ, so a bare eyJ is no token. The logs of a pod that a test deleted are gone, and so is the log of a middle
@@ -54,15 +54,22 @@ for file in "$steps"/*.log; do
   done
 done
 
-# The log of kmsd lies on this Mac.
-kmsd_log="$BUILD_ROOT/kms/serve.log"
-if [[ -f "$kmsd_log" ]]; then
-  lines="$(grep -nE "$shape" "$kmsd_log" | cut -d: -f1 || true)"
+# The log of kmsd and each rotated log (kms.sh moves serve.log to serve.log.1 at each start) lie on this Mac.
+for file in "$BUILD_ROOT"/kms/serve.log "$BUILD_ROOT"/kms/serve.log.*; do
+  [[ -e "$file" ]] || continue
+  rc=0
+  found="$(grep -nE "$shape" "$file" 2>/dev/null)" || rc=$?
+  if ((rc > 1)); then
+    echo "cannot read build/kms/${file##*/}, so the scan cannot tell whether it holds a key"
+    status=1
+    continue
+  fi
+  lines="$(cut -d: -f1 <<<"$found")"
   for n in $lines; do
-    echo "a key is in the log of kmsd: build/kms/serve.log line $n"
+    echo "a key is in the log of kmsd: build/kms/${file##*/} line $n"
     status=1
   done
-fi
+done
 
 # A file of a gate:m8 run lies in build/gate on this Mac.
 for file in "$BUILD_ROOT"/gate/m8-*; do

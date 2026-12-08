@@ -4,26 +4,29 @@
 #   1. starts kmsd (mise run kms:serve -- start) when build/gate/m12-kmsd exists (a line "stopped <UTC>"), and removes the file;
 #   2. judges each cluster in build/gate/m12-rotation (<cluster> <phase> <old key_id> <new key_id>) by the state of kmsd, not by the phase in the line, because
 #      the phase lines outlive a test. A cluster with retiring KEKs gets mise run kms:rotate-kek -- --cluster <cluster>, which finishes the retiring keys and makes
-#      no new KEK. A cluster with none has a finished rotation, and no new one starts. Then it removes the file;
+#      no new KEK. A cluster that holds a KEK that no promote made active (held keys above the active key and the retiring keys) has a rotation that stopped before
+#      the promote: the script promotes the new key_id of the last line (mise run kmsd -- ctl promote, the command that kmsd names) and then runs rotate-kek. A cluster
+#      with neither has a finished rotation, and no new one starts. Then it removes the file;
 #   3. when build/images.env holds a line "# overlay" or build/gate/m12-roll exists, runs a full mise run images with no POC_IMAGES_OVERLAY, then rolls each live
 #      cell, dev-cp and the management link, as gate-m11-repair.sh does. The roll marker keeps a stopped roll;
-#   4. deletes each Role and binding of build/gate/m12-roles (<cluster> <namespace> <kind> <name>), and removes the file;
-#   5. applies admission with Deny again in each cluster of build/gate/m12-warn (<cluster>), with ADMISSION_WARN_ONLY unset
+#   4. deletes each Role and binding of build/gate/m12-roles (<cluster> <namespace> <kind> <name>, the kind in any case), and removes the file;
+#   5. deletes the namespaces m12-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left. This comes before step 6,
+#      because stage 2 of the admission apply stops while a namespace has no default-deny;
+#   6. applies admission with Deny again in each cluster of build/gate/m12-warn (<cluster>), with ADMISSION_WARN_ONLY unset
 #      (the script unsets it at its start): HARNESS_ONLY=admission CELL=<cluster> mise run cell:up, which renders the bindings without --warn-only. Then it removes the file;
-#   6. publishes the hydrated set of each cluster of build/gate/m12-sets (<cluster> <last good root digest>), as POC_APPROVER. The version then rises above
+#   7. closes the expired bundle.apply operations, waits until none is open (GATE_M12_OPEN_WAIT, default 2100 s), then publishes the hydrated set of each cluster of build/gate/m12-sets (<cluster> <last good root digest>), as POC_APPROVER. The version then rises above
 #      a probe set, and the content is the last good content. It removes the file;
-#   7. deletes the namespaces m12-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   8. runs mise run harness:status until it passes.
 # Line formats: m12-kmsd "stopped <UTC>"; m12-rotation "<cluster> <phase> <old key_id> <new key_id>"; m12-roles "<cluster> <namespace> <kind> <name>", where kind is Role, RoleBinding,
-# ClusterRole or ClusterRoleBinding and a cluster-scoped kind ignores the namespace field; m12-warn "<cluster>"; m12-sets "<cluster> <last good root digest>", with or without the prefix sha256:.
+# ClusterRole or ClusterRoleBinding in any case, and a cluster-scoped kind ignores the namespace field; m12-warn "<cluster>"; m12-sets "<cluster> <last good root digest>", with or without the prefix sha256:.
 # After each publish, the rootDigest that bundle -- publish prints must equal that digest, or the script stops.
 # A line that does not fit its format stops the script. It is safe to run again.
 #
 # Usage: gate-m12-repair.sh [--check]
-#   --check lists each trace with the repair command, and exits 1 when it finds one. A file m12-kmsd, m12-roles, m12-warn or m12-sets, a cluster with retiring KEKs,
+#   --check lists each trace with the repair command, and exits 1 when it finds one. A file m12-kmsd, m12-roles, m12-warn or m12-sets, a cluster with retiring or pending KEKs,
 #   a line "# overlay" and a namespace m12-<name> are traces. It changes nothing.
 # GATE_M12_OVERLAY=1 makes --check ignore the line # overlay. GATE_M12_WAIT bounds the wait for the namespaces in seconds (default 180), and GATE_M12_POLL
-# the seconds between two reads (default 5). Step 6 needs POC_APPROVER (from the environment or .envrc.local, with no default). The script then stops with status 3.
+# the seconds between two reads (default 5). Step 7 needs POC_APPROVER (from the environment or .envrc.local, with no default). The script then stops with status 3.
 export CELL=management
 unset ADMISSION_WARN_ONLY
 source "$(dirname "$0")/lib.sh"
@@ -46,6 +49,7 @@ roll_marker="$BUILD_ROOT/gate/m12-roll"
 images_env="$BUILD_ROOT/images.env"
 wait_seconds="${GATE_M12_WAIT:-180}"
 poll="${GATE_M12_POLL:-5}"
+open_wait="${GATE_M12_OPEN_WAIT:-2100}"
 name_re='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
 
 existing="$(existing_clusters)" || die "could not list the clusters. Run: mise run harness:status"
@@ -87,6 +91,17 @@ kmsd_status() {
 # retiring_of <status> <cluster> prints the retiring key IDs of the cluster in the status of kmsd.
 retiring_of() { jq -r --arg c "$2" '.kmsd.clusters[$c].retiring // [] | .[]' <<<"$1"; }
 
+# pending_count <status> <cluster> prints the number of KEKs that kmsd holds but no promote made active: the held keys, less the active key and the retiring keys.
+pending_count() { jq -r --arg c "$2" '(.kmsd.clusters[$c] // {}) as $k | if ($k.key_id // "") == "" then 0 else ([($k.held // 0) - 1 - (($k.retiring // []) | length), 0] | max) end' <<<"$1"; }
+
+# pending_id <cluster> prints the new key_id of the last line of m12-rotation for the cluster, which is the key that a rotation made and did not promote.
+pending_id() {
+  local id
+  id="$(lines "$rotation_file" 4 | awk -v c="$1" '$1 == c { id = $4 } END { print id }')" || exit 1
+  [[ "$id" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "kmsd holds a KEK of $1 that no promote made active, and build/gate/m12-rotation names no valid new key_id for it. Promote it by hand: mise run kmsd -- ctl promote --cluster $1 --key-id <the newest key_id>"
+  printf '%s\n' "$id"
+}
+
 # m12_namespaces <cluster> prints the namespaces m12-<name> with the test label in the cluster.
 m12_namespaces() {
   local out
@@ -113,6 +128,9 @@ traces() {
         for k in $(retiring_of "$status" "$c"); do
           echo "$c holds the retiring KEK $k, so a rotation did not finish"
         done
+        if (($(pending_count "$status" "$c") > 0)); then
+          echo "$c holds a KEK that no promote made active, so a rotation stopped before the promote"
+        fi
       done
     else
       echo "kmsd does not run or does not answer, so the rotations of build/gate/m12-rotation cannot be judged"
@@ -167,16 +185,22 @@ if [[ -e "$kmsd_file" ]]; then
   rm -f "$kmsd_file"
 fi
 
-# Step 2: the KEK rotations. The state of kmsd decides, not the phase of the line.
+# Step 2: the KEK rotations. The state of kmsd decides, not the phase of the line. A KEK that no promote made active is a rotation in flight: the script
+# promotes it, and kms.sh rotate-kek then finishes the retiring key. It never makes a new KEK.
 clusters="$(clusters_of "$rotation_file" 4)" || exit 1
 if [[ -n "$clusters" ]]; then
   status="$(kmsd_status)" || exit 1
   for c in $clusters; do
-    if [[ -n "$(retiring_of "$status" "$c")" ]]; then
+    if (($(pending_count "$status" "$c") > 0)); then
+      id="$(pending_id "$c")" || exit 1
+      log "$c holds a KEK that no promote made active, so $id is promoted"
+      (cd "$ROOT" && mise run kmsd -- ctl promote --cluster "$c" --key-id "$id") || die "promote of $id in $c failed"
+      mise run kms:rotate-kek -- --cluster "$c" || die "mise run kms:rotate-kek -- --cluster $c failed"
+    elif [[ -n "$(retiring_of "$status" "$c")" ]]; then
       log "$c has retiring KEKs, so its rotation finishes"
       mise run kms:rotate-kek -- --cluster "$c" || die "mise run kms:rotate-kek -- --cluster $c failed"
     else
-      log "$c has no retiring KEK, so its rotation is finished and no new one starts"
+      log "$c has no retiring or pending KEK, so its rotation is finished and no new one starts"
     fi
   done
   rm -f "$rotation_file"
@@ -209,12 +233,14 @@ out="$(lines "$roles_file" 4)" || exit 1
 if [[ -n "$out" ]]; then
   while read -r c ns k n; do
     [[ -n "$c" ]] || continue
-    [[ "$c" =~ $name_re && "$ns" =~ $name_re && "$n" =~ ^[a-z0-9]([-a-z0-9.:]*[a-z0-9])?$ ]] || die "build/gate/m12-roles holds '$c $ns $k $n', which has no valid name"
+    k="$(tr '[:upper:]' '[:lower:]' <<<"$k")"
+    [[ "$c" =~ $name_re && "$n" =~ ^[a-z0-9]([-a-z0-9.:]*[a-z0-9])?$ ]] || die "build/gate/m12-roles holds '$c $ns $k $n', which has no valid name"
+    case "$k" in role | rolebinding) [[ "$ns" =~ $name_re ]] || die "build/gate/m12-roles holds '$c $ns $k $n', which has no valid namespace" ;; esac
     case "$k" in
-      Role | RoleBinding)
+      role | rolebinding)
         log "deleting the $k $n in $ns of $c"
         kubectl --context "kind-$c" -n "$ns" delete "$k" "$n" --ignore-not-found >/dev/null || die "could not delete the $k $n in $ns of $c" ;;
-      ClusterRole | ClusterRoleBinding)
+      clusterrole | clusterrolebinding)
         log "deleting the $k $n of $c"
         kubectl --context "kind-$c" delete "$k" "$n" --ignore-not-found >/dev/null || die "could not delete the $k $n of $c" ;;
       *) die "build/gate/m12-roles holds the kind '$k', which is no Role, RoleBinding, ClusterRole or ClusterRoleBinding" ;;
@@ -223,40 +249,7 @@ if [[ -n "$out" ]]; then
   rm -f "$roles_file"
 fi
 
-# Step 5: admission with Deny.
-clusters="$(clusters_of "$warn_file" 1)" || exit 1
-if [[ -n "$clusters" ]]; then
-  for c in $clusters; do
-    log "applying admission with Deny in $c"
-    env -u ADMISSION_WARN_ONLY HARNESS_ONLY=admission CELL="$c" mise run cell:up || die "HARNESS_ONLY=admission CELL=$c mise run cell:up failed"
-  done
-  rm -f "$warn_file"
-fi
-
-# Step 6: the hydrated set of each cluster with a probe set.
-out="$(lines "$sets_file" 2)" || exit 1
-if [[ -n "$out" ]]; then
-  require_approver
-  while read -r c digest; do
-    [[ -n "$c" ]] || continue
-    [[ "$c" =~ $name_re ]] || die "build/gate/m12-sets holds '$c', which is no cluster name"
-    [[ "$digest" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || die "build/gate/m12-sets holds '$digest' for $c, which is no root digest"
-    log "publishing the hydrated set of $c again, over a probe set (last good root $digest)"
-    errf="$(mktemp)"
-    if ! published="$(mise run bundle -- publish --target "$c" --wait 2>"$errf")"; then
-      err="$(tail -n 1 "$errf")"
-      rm -f "$errf"
-      die "could not publish the hydrated set of $c: $err. Run: CELL=$c mise run cell:hydrate, then mise run bundle -- publish --target $c --wait"
-    fi
-    rm -f "$errf"
-    got="$(jq -rs '[.[] | select(type == "object" and .rootDigest != null) | .rootDigest] | last // ""' <<<"$published")" || die "the publish of $c printed no JSON"
-    [[ -n "$got" ]] || die "the publish of $c printed no rootDigest, so the set cannot be compared with the last good root $digest"
-    [[ "${got#sha256:}" == "${digest#sha256:}" ]] || die "the root of the new set of $c is $got, and the last good root is $digest. The set of $c may differ from the last good set, so check it by hand: mise run bundle -- get --target $c"
-  done <<<"$out"
-  rm -f "$sets_file"
-fi
-
-# Step 7: the test namespaces.
+# Step 5: the test namespaces, before admission, because stage 2 of the admission apply stops while a namespace has no default-deny.
 for c in $existing; do
   namespaces="$(m12_namespaces "$c")" || die "could not list the namespaces of $c"
   for ns in $namespaces; do
@@ -271,6 +264,60 @@ no_namespaces() {
   done
 }
 wait_until "$wait_seconds" "no test namespace m12-* is left" no_namespaces || die "a test namespace m12-* is still there after ${wait_seconds}s"
+
+# Step 6: admission with Deny.
+clusters="$(clusters_of "$warn_file" 1)" || exit 1
+if [[ -n "$clusters" ]]; then
+  for c in $clusters; do
+    log "applying admission with Deny in $c"
+    env -u ADMISSION_WARN_ONLY HARNESS_ONLY=admission CELL="$c" mise run cell:up || die "HARNESS_ONLY=admission CELL=$c mise run cell:up failed"
+  done
+  rm -f "$warn_file"
+fi
+
+# op_ids <jq filter> prints the IDs of the bundle.apply operations of mgmtd that match the filter.
+op_ids() {
+  local ops
+  ops="$(mise run mgmt -- op list 2>/dev/null)" || die "could not list the operations of mgmtd. Run: mise run mgmt -- op list"
+  jq -r ".ops[]? | select(.kind == \"bundle.apply\" and ($1)) | .id" <<<"$ops" || die "mise run mgmt -- op list printed no operation list"
+}
+no_open() { local out; out="$(op_ids '.state == "open"' 2>/dev/null)" && [[ -z "$out" ]]; }
+close_expired() {
+  local id
+  for id in $(op_ids '.state == "expired"'); do
+    log "closing the expired operation $id"
+    mise run mgmt -- op close "$id" >/dev/null || die "could not close the operation $id. Run: mise run mgmt -- op close $id"
+  done
+}
+
+# Step 7: the hydrated set of each cluster with a probe set. mgmtd refuses a new set while a served one is open.
+out="$(lines "$sets_file" 2)" || exit 1
+if [[ -n "$out" ]]; then
+  require_approver
+  wait_until "$open_wait" "no bundle.apply operation is open" no_open \
+    || die "a bundle.apply operation is still open after ${open_wait}s, and mgmtd refuses a new set until it ends. Read it with: mise run mgmt -- op list"
+  close_expired
+  while read -r c digest; do
+    [[ -n "$c" ]] || continue
+    [[ "$c" =~ $name_re ]] || die "build/gate/m12-sets holds '$c', which is no cluster name"
+    [[ "$digest" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || die "build/gate/m12-sets holds '$digest' for $c, which is no root digest"
+    log "publishing the hydrated set of $c again, over a probe set (last good root $digest)"
+    errf="$(mktemp)"
+    if ! published="$(mise run bundle -- publish --target "$c" --wait 2>"$errf")"; then
+      err="$(tail -n 1 "$errf")"
+      rm -f "$errf"
+      if [[ "$err" == *bundle_open* ]]; then
+        die "mgmtd refused the set of $c because a set is still open (bundle_open): $err. Wait for it to end"
+      fi
+      die "could not publish the hydrated set of $c: $err. Run: CELL=$c mise run cell:hydrate, then mise run bundle -- publish --target $c --wait"
+    fi
+    rm -f "$errf"
+    got="$(jq -rs '[.[] | select(type == "object" and .rootDigest != null) | .rootDigest] | last // ""' <<<"$published")" || die "the publish of $c printed no JSON"
+    [[ -n "$got" ]] || die "the publish of $c printed no rootDigest, so the set cannot be compared with the last good root $digest"
+    [[ "${got#sha256:}" == "${digest#sha256:}" ]] || die "the root of the new set of $c is $got, and the last good root is $digest. The set of $c is published and live, and it may differ from the last good set, so check it by hand: mise run bundle -- get --target $c. After the check, remove the line of $c from build/gate/m12-sets"
+  done <<<"$out"
+  rm -f "$sets_file"
+fi
 
 # Step 8: harness:status.
 harness_status_settled || die "harness:status reports a bad value after the repair. Read its problems"

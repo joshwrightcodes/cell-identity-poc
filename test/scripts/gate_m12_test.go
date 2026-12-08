@@ -263,6 +263,52 @@ case " $* " in *" get pods -A -o json "*) echo '{"items":[]}' ;; *) echo "unexpe
 			}
 		})
 	}
+	t.Run("a rotated kmsd log", func(t *testing.T) {
+		t.Parallel()
+		r := newGateM12Rig(t)
+		r.write("scripts/gate-token-scan.sh", readRepoFile(t, "scripts/gate-token-scan.sh"))
+		r.write("build/kms/serve.log", "started\n")
+		r.write("build/kms/serve.log.1", "read KMS-KEK:fixture-not-a-key\n")
+		r.write("bin/kubectl", `#!/usr/bin/env bash
+case " $* " in *" get pods -A -o json "*) echo '{"items":[]}' ;; *) echo "unexpected kubectl call: $*" >&2; exit 2 ;; esac
+`)
+		out, errOut, code := r.run("gate-token-scan.sh", []string{"HOSTSVC_STEPS_DIR=" + r.root + "/steps"}, "2026-11-15T01:02:03Z")
+		if code != 1 || !strings.Contains(out, "build/kms/serve.log.1 line 1") || strings.Contains(out+errOut, "fixture-not-a-key") {
+			t.Errorf("exit %d, stdout %q, stderr %q; want a failure at serve.log.1 line 1 and no line printed", code, out, errOut)
+		}
+	})
+	t.Run("a kmsd log that cannot be read", func(t *testing.T) {
+		t.Parallel()
+		r := newGateM12Rig(t)
+		r.write("scripts/gate-token-scan.sh", readRepoFile(t, "scripts/gate-token-scan.sh"))
+		r.write("build/kms/serve.log.1", "clean\n")
+		if err := os.Chmod(r.root+"/build/kms/serve.log.1", 0o000); err != nil {
+			t.Fatal(err)
+		}
+		r.write("bin/kubectl", `#!/usr/bin/env bash
+case " $* " in *" get pods -A -o json "*) echo '{"items":[]}' ;; *) echo "unexpected kubectl call: $*" >&2; exit 2 ;; esac
+`)
+		out, errOut, code := r.run("gate-token-scan.sh", []string{"HOSTSVC_STEPS_DIR=" + r.root + "/steps"}, "2026-11-15T01:02:03Z")
+		if code != 1 || !strings.Contains(out, "cannot read build/kms/serve.log.1") {
+			t.Errorf("exit %d, stdout %q, stderr %q; want a failure that names the file", code, out, errOut)
+		}
+	})
+	t.Run("a key in a kms-plugin container log", func(t *testing.T) {
+		t.Parallel()
+		r := newGateM12Rig(t)
+		r.write("scripts/gate-token-scan.sh", readRepoFile(t, "scripts/gate-token-scan.sh"))
+		r.write("bin/kubectl", `#!/usr/bin/env bash
+case " $* " in
+  *" get pods -A -o json "*) echo '{"items":[{"metadata":{"namespace":"kube-system","name":"kms-plugin-n1"},"spec":{"containers":[{"name":"plugin","image":"localhost:5001/kms-plugin@sha256:aa"}]},"status":{"containerStatuses":[{"name":"plugin","restartCount":0}]}}]}' ;;
+  *" logs kms-plugin-n1 "*) printf 'ok\nwrapped KMS-KEK:fixture-not-a-key\n' ;;
+  *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
+esac
+`)
+		out, errOut, code := r.run("gate-token-scan.sh", []string{"HOSTSVC_STEPS_DIR=" + r.root + "/steps"}, "2026-11-15T01:02:03Z")
+		if code != 1 || !strings.Contains(out, "kube-system/kms-plugin-n1 plugin line 2") || strings.Contains(out+errOut, "fixture-not-a-key") {
+			t.Errorf("exit %d, stdout %q, stderr %q; want a failure at line 2 of the plugin log and no line printed", code, out, errOut)
+		}
+	})
 	t.Run("a clean kmsd log", func(t *testing.T) {
 		t.Parallel()
 		r := newGateM12Rig(t)
@@ -311,14 +357,22 @@ func TestPocGateFastRunsM12(t *testing.T) {
 // m12Mise stands in for mise in the repair tests of M12. It is m11Mise with two more entries, and it logs ADMISSION_WARN_ONLY too. stub/retiring holds one
 // line "<cluster> <key_id>..." for each cluster with retiring KEKs, and mise run kms:serve -- status shows them. stub/kmsd-down makes the status report a
 // stopped kmsd, and kms:serve -- start ends it. kms:rotate-kek -- --cluster <c> ends the retiring KEKs of the cluster, and fails when stub/rotate-kek-fail exists.
-var m12Mise = strings.Replace(strings.Replace(m11Mise, `only=${HARNESS_ONLY:-}"`, `only=${HARNESS_ONLY:-} warn=${ADMISSION_WARN_ONLY-unset}"`, 1),
+var m12Mise = strings.Replace(strings.Replace(strings.Replace(m11Mise, `      "keys held")`, `      "op list") cat "$d/ops.json" 2>/dev/null || echo '{"ops":[]}' ;;
+      "op close"*) [[ ! -e "$d/op-close-fail" ]] || exit 1; ;;
+      "keys held")`, 1), `only=${HARNESS_ONLY:-}"`, `only=${HARNESS_ONLY:-} warn=${ADMISSION_WARN_ONLY-unset}"`, 1),
 	`case "$1 $2 $3" in
 `, `case "$1 $2 $3" in
   "run kms:serve --")
     case "$4" in
       status)
         if [[ -e "$d/kmsd-down" ]]; then echo '{"running":false,"kmsd":null}'; exit 0; fi
-        jq -Rnc '{running: true, kmsd: {clusters: ([inputs | select(length > 0) | split(" ") | {key: .[0], value: {state: "active", retiring: .[1:]}}] | from_entries)}}' "$d/retiring" 2>/dev/null \
+        jq -nc --rawfile r "$d/retiring" --rawfile p "$d/pending" --rawfile a "$d/active" '
+          def rows(x): [x | split("\n")[] | select(length > 0) | split(" ")];
+          rows($r) as $R | rows($p) as $P | rows($a) as $A
+          | ([$R[] | .[0]] + [$P[] | .[0]] + [$A[] | .[0]] | unique) as $names
+          | {running: true, kmsd: {clusters: (reduce $names[] as $c ({}; ([$R[] | select(.[0] == $c) | .[1:][]]) as $ret | .[$c] = {state: "active",
+              key_id: (([$A[] | select(.[0] == $c) | .[1]] | first) // "20260101T000000Z"), retiring: $ret,
+              held: (1 + ($ret | length) + ([$P[] | select(.[0] == $c)] | length))}))}}' 2>/dev/null \
           || echo '{"running":true,"kmsd":{"clusters":{}}}' ;;
       start) [[ ! -e "$d/kmsd-start-fail" ]] || exit 1; rm -f "$d/kmsd-down" ;;
       *) echo "unexpected kms:serve call: $*" >&2; exit 2 ;;
@@ -328,14 +382,30 @@ var m12Mise = strings.Replace(strings.Replace(m11Mise, `only=${HARNESS_ONLY:-}"`
     [[ ! -e "$d/publish-fail-$6" ]] || { echo '{"error":"the set did not apply"}'; exit 1; }
     [[ ! -e "$d/publish-nodigest" ]] || exit 0
     echo "{\"target\":\"$6\",\"rootDigest\":\"$(cat "$d/new-digest" 2>/dev/null || echo `+m12Digest+`)\"}" ;;
+  "run kmsd --")
+    [[ "$4 $5 $6 $8" == "ctl promote --cluster --key-id" && ! -e "$d/promote-fail" ]] || exit 1
+    old="$(awk -v c="$7" '$1 == c { print $2 }' "$d/active")"
+    grep -v "^$7\( \|\$\)" "$d/pending" >"$d/pending.new"; mv "$d/pending.new" "$d/pending"
+    grep -v "^$7\( \|\$\)" "$d/active" >"$d/active.new"; mv "$d/active.new" "$d/active"
+    echo "$7 $9" >>"$d/active"; echo "$7 ${old:-20260101T000000Z}" >>"$d/retiring" ;;
   "run kms:rotate-kek --")
     [[ "$4" == --cluster && ! -e "$d/rotate-kek-fail" ]] || exit 1
     grep -v "^$5\( \|\$\)" "$d/retiring" >"$d/retiring.new"; mv "$d/retiring.new" "$d/retiring" ;;
 `, 1)
 
 // m12Kubectl is m11Kubectl for the namespaces m12-, and it accepts the delete of a Role or a binding.
-var m12Kubectl = strings.Replace(strings.Replace(m11Kubectl, `m11-*`, `m12-*`, 1), `  *) echo "unexpected kubectl call`, `  *" delete Role "*|*" delete RoleBinding "*|*" delete ClusterRole "*|*" delete ClusterRoleBinding "*)
-    [[ ! -e "$d/role-delete-fail" ]] || exit 1 ;;
+var m12Kubectl = strings.Replace(strings.Replace(m11Kubectl, `m11-*`, `m12-*`, 1), `  *) echo "unexpected kubectl call`, `  *" delete role "*|*" delete rolebinding "*|*" delete clusterrole "*|*" delete clusterrolebinding "*)
+    [[ ! -e "$d/role-delete-fail" ]] || exit 1
+    kind="" name="" args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[i]}" != delete ]] || { kind="${args[i+1]}"; name="${args[i+2]}"; }; done
+    [[ ! -e "$d/fail-$kind" ]] || { echo "error: $kind refused" >&2; exit 1; }
+    if [[ -f "$d/present" ]]; then
+      if grep -qx "$kind $name" "$d/present"; then
+        grep -vx "$kind $name" "$d/present" >"$d/present.new"; mv "$d/present.new" "$d/present"
+      elif [[ " $* " != *" --ignore-not-found "* ]]; then
+        echo "Error from server (NotFound): $kind $name not found" >&2; exit 1
+      fi
+    fi ;;
   *) echo "unexpected kubectl call`, 1)
 
 // newRepairM12Rig is an m9Rig with the stubs that gate-m12-repair.sh calls: mise, kubectl and docker. The rig has no trace, and kmsd runs with no retiring KEK.
@@ -345,6 +415,8 @@ func newRepairM12Rig(t *testing.T) *m9Rig {
 	r.write("bin/mise", m12Mise)
 	r.write("bin/kubectl", m12Kubectl)
 	r.state("retiring", "")
+	r.state("pending", "")
+	r.state("active", "")
 	return r
 }
 
@@ -359,7 +431,7 @@ func (r *m9Rig) m12Traces() {
 	r.write("build/gate/m12-rotation", "dev-cell-1 promoted 20261208T010101Z 20261208T020202Z\ndev-cell-1 canary 20261208T010101Z 20261208T020202Z\ndev-cell-2 retired 20261207T010101Z 20261207T020202Z\n")
 	r.state("retiring", "dev-cell-1 20261208T010101Z\n")
 	r.write("build/images.env", "# commit abc\n# overlay "+strings.Repeat("a", 64)+"\nIMAGE_CELLD=localhost:5001/celld@sha256:"+strings.Repeat("a", 64)+"\n")
-	r.write("build/gate/m12-roles", "dev-cell-2 m12-ab12cd Role probe-reader\ndev-cell-2 m12-ab12cd RoleBinding probe-reader\n")
+	r.write("build/gate/m12-roles", "dev-cell-2 m12-ab12cd role m12-temp-probe\ndev-cell-2 m12-ab12cd rolebinding m12-temp-probe\n")
 	r.write("build/gate/m12-warn", "dev-cell-1\n")
 	r.write("build/gate/m12-sets", "dev-cell-2 "+m12Digest+"\n")
 	r.state("ns-dev-cell-1", "namespace/m12-ab12cd\nnamespace/m11-keep\n")
@@ -386,16 +458,16 @@ func TestGateM12RepairOrder(t *testing.T) {
 		callAt(calls, "mise run images", "overlay=unset"),
 		callAt(calls, "mise run cell:up", "cell=dev-cell-1", "only= "),
 		callAt(calls, "mise run cell:link", "cell=management", "link=mgmt-api"),
-		callAt(calls, "kind-dev-cell-2 -n m12-ab12cd delete Role probe-reader"),
-		callAt(calls, "kind-dev-cell-2 -n m12-ab12cd delete RoleBinding probe-reader"),
+		callAt(calls, "kind-dev-cell-2 -n m12-ab12cd delete role m12-temp-probe"),
+		callAt(calls, "kind-dev-cell-2 -n m12-ab12cd delete rolebinding m12-temp-probe"),
+		callAt(calls, "kind-dev-cell-1", "delete namespace m12-ab12cd"),
 		callAt(calls, "mise run cell:up", "cell=dev-cell-1", "only=admission", "warn=unset"),
 		callAt(calls, "mise run bundle -- publish --target dev-cell-2 --wait", "approver=approver-a"),
-		callAt(calls, "kind-dev-cell-1", "delete namespace m12-ab12cd"),
 		callAt(calls, "mise run harness:status"),
 	}
 	for i := range order {
 		if order[i] < 0 || (i > 0 && order[i] < order[i-1]) {
-			t.Fatalf("want kmsd, rotation, images, roll, Roles, admission, publish, delete, harness:status in this order (%v):\n%s", order, calls)
+			t.Fatalf("want kmsd, rotation, images, roll, Roles, delete of the namespaces, admission, publish, harness:status in this order (%v):\n%s", order, calls)
 		}
 	}
 	if strings.Contains(calls, "rotate-kek -- --cluster dev-cell-2") || strings.Contains(calls, "m11-keep") || strings.Contains(calls, "publish --target dev-cell-1") {
@@ -425,7 +497,7 @@ func TestGateM12RepairSteps(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit %d, stderr %s", code, errOut)
 		}
-		for _, bad := range []string{"kms:serve -- start", "rotate-kek", "mise run images", "cell:up", "delete role", "delete Role", "publish", "delete namespace"} {
+		for _, bad := range []string{"kms:serve -- start", "rotate-kek", "mise run images", "cell:up", "delete role", "delete rolebinding", "publish", "delete namespace"} {
 			if strings.Contains(r.calls(), bad) {
 				t.Errorf("the repair ran %q with no trace:\n%s", bad, r.calls())
 			}
@@ -536,17 +608,124 @@ func TestGateM12RepairSteps(t *testing.T) {
 				r.state(tc.state, tc.body)
 			}
 			_, errOut, code := r.run("gate-m12-repair.sh", []string{m10Approver})
+			if tc.state == "new-digest" && (!strings.Contains(errOut, "published and live") || !strings.Contains(errOut, "check it by hand")) {
+				t.Errorf("the mismatch message is %q; want it to say that the set is published and must be checked by hand", errOut)
+			}
 			if (code == 0) != tc.pass || r.exists("build/gate/m12-sets") != !tc.pass {
 				t.Errorf("%s: exit %d, stderr %q, file kept %v; want pass %v", tc.state, code, errOut, r.exists("build/gate/m12-sets"), tc.pass)
 			}
 		}
 	})
+	t.Run("a rotation that stopped before the promote", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM12Rig(t)
+		r.write("build/gate/m12-rotation", "dev-cell-2 created 20261207T010101Z 20261207T020202Z\n")
+		r.state("active", "dev-cell-2 20261207T010101Z\n")
+		r.state("pending", "dev-cell-2 20261207T020202Z\n")
+		_, errOut, code := r.run("gate-m12-repair.sh", m12Env)
+		calls := r.calls()
+		p, k := callAt(calls, "mise run kmsd -- ctl promote --cluster dev-cell-2 --key-id 20261207T020202Z"), callAt(calls, "mise run kms:rotate-kek -- --cluster dev-cell-2")
+		if code != 0 || p < 0 || k < p || r.exists("build/gate/m12-rotation") || strings.Contains(calls, "create-kek") || strings.Contains(calls, "new-kek") {
+			t.Fatalf("exit %d, stderr %s; want the promote of the pending key, then rotate-kek, and no new KEK:\n%s", code, errOut, calls)
+		}
+		if got := r.read("stub/retiring"); strings.TrimSpace(got) != "" {
+			t.Errorf("a retiring KEK is left: %q", got)
+		}
+		r = newRepairM12Rig(t)
+		r.write("build/gate/m12-rotation", "dev-cell-2 created 20261207T010101Z 20261207T020202Z\n")
+		r.state("pending", "dev-cell-2 20261207T020202Z\n")
+		r.state("promote-fail", "")
+		_, errOut, code = r.run("gate-m12-repair.sh", m12Env)
+		if code == 0 || strings.Contains(r.calls(), "rotate-kek") || !r.exists("build/gate/m12-rotation") || !strings.Contains(errOut, "mise run gate:m12:repair again") {
+			t.Errorf("a failed promote: exit %d, stderr %q; want a stop that keeps the file", code, errOut)
+		}
+		r = newRepairM12Rig(t)
+		r.write("build/gate/m12-rotation", "dev-cell-2 created 20261207T010101Z notakey\n")
+		r.state("pending", "dev-cell-2 20261207T020202Z\n")
+		_, errOut, code = r.run("gate-m12-repair.sh", m12Env)
+		if code == 0 || strings.Contains(r.calls(), "ctl promote") || !strings.Contains(errOut, "no valid new key_id") {
+			t.Errorf("no key_id in the line: exit %d, stderr %q; want a stop with no promote", code, errOut)
+		}
+	})
+	t.Run("the kind of a Roles line in any case", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM12Rig(t)
+		r.write("build/gate/m12-roles", "dev-cell-2 m12-ab12cd role m12-temp-sa\ndev-cell-2 m12-ab12cd rolebinding m12-temp-sa\ndev-cp m12-x RoleBinding m12-temp-b\ndev-cp - clusterrole m12-c\n")
+		_, errOut, code := r.run("gate-m12-repair.sh", m12Env)
+		calls := r.calls()
+		for _, want := range []string{"kind-dev-cell-2 -n m12-ab12cd delete role m12-temp-sa", "kind-dev-cell-2 -n m12-ab12cd delete rolebinding m12-temp-sa",
+			"kind-dev-cp -n m12-x delete rolebinding m12-temp-b", "kind-dev-cp delete clusterrole m12-c"} {
+			if !strings.Contains(calls, want) {
+				t.Errorf("calls lack %q", want)
+			}
+		}
+		if code != 0 || r.exists("build/gate/m12-roles") {
+			t.Errorf("exit %d, stderr %s, file kept %v", code, errOut, r.exists("build/gate/m12-roles"))
+		}
+	})
+	t.Run("a rerun after a partial repair", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM12Rig(t)
+		r.write("build/gate/m12-roles", "dev-cell-2 m12-ab12cd role m12-temp-sa\ndev-cell-2 m12-ab12cd rolebinding m12-temp-sa\n")
+		r.state("present", "role m12-temp-sa\nrolebinding m12-temp-sa\n")
+		r.state("fail-rolebinding", "")
+		if _, errOut, code := r.run("gate-m12-repair.sh", m12Env); code == 0 || !r.exists("build/gate/m12-roles") || !strings.Contains(errOut, "mise run gate:m12:repair again") {
+			t.Fatalf("the first run: exit %d, stderr %q; want a failure that keeps the file", code, errOut)
+		}
+		if got := r.read("stub/present"); strings.Contains(got, "role m12-temp-sa\n") && !strings.Contains(got, "rolebinding") {
+			t.Fatalf("the first run did not delete the Role: %q", got)
+		}
+		if err := os.Remove(r.root + "/stub/fail-rolebinding"); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, code := r.run("gate-m12-repair.sh", m12Env); code != 0 || r.exists("build/gate/m12-roles") {
+			t.Errorf("the second run: exit %d, stderr %q, file kept %v; want a pass over the Role that is gone already", code, errOut, r.exists("build/gate/m12-roles"))
+		}
+	})
+	t.Run("the namespaces go before admission", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM12Rig(t)
+		r.write("build/gate/m12-warn", "dev-cell-1\n")
+		r.state("ns-dev-cell-1", "namespace/m12-ab12cd\n")
+		if _, errOut, code := r.run("gate-m12-repair.sh", m12Env); code != 0 {
+			t.Fatalf("exit %d, stderr %s", code, errOut)
+		}
+		if d, a := callAt(r.calls(), "delete namespace m12-ab12cd"), callAt(r.calls(), "only=admission"); d < 0 || a < d {
+			t.Errorf("the delete (%d) is not before the admission apply (%d):\n%s", d, a, r.calls())
+		}
+	})
+	t.Run("open and expired operations", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM12Rig(t)
+		r.write("build/gate/m12-sets", "dev-cell-1 "+m12Digest+"\n")
+		r.state("ops.json", `{"ops":[{"id":"op-1","kind":"bundle.apply","state":"expired"},{"id":"op-2","kind":"other","state":"expired"}]}`)
+		_, errOut, code := r.run("gate-m12-repair.sh", []string{m10Approver})
+		c, p := callAt(r.calls(), "mgmt -- op close op-1"), callAt(r.calls(), "bundle -- publish")
+		if code != 0 || c < 0 || p < c || strings.Contains(r.calls(), "op close op-2") {
+			t.Errorf("exit %d, stderr %s; want the close of op-1 before the publish and no close of op-2:\n%s", code, errOut, r.calls())
+		}
+		r = newRepairM12Rig(t)
+		r.write("build/gate/m12-sets", "dev-cell-1 "+m12Digest+"\n")
+		r.state("ops.json", `{"ops":[{"id":"op-3","kind":"bundle.apply","state":"open"}]}`)
+		_, errOut, code = r.run("gate-m12-repair.sh", []string{m10Approver, "GATE_M12_OPEN_WAIT=0"})
+		if code == 0 || strings.Contains(r.calls(), "bundle -- publish") || !strings.Contains(errOut, "still open") || !r.exists("build/gate/m12-sets") {
+			t.Errorf("an open operation: exit %d, stderr %q; want a stop before the publish", code, errOut)
+		}
+		r = newRepairM12Rig(t)
+		r.write("build/gate/m12-sets", "dev-cell-1 "+m12Digest+"\n")
+		r.write("bin/mise", strings.Replace(m12Mise, `echo '{"error":"the set did not apply"}'; exit 1; }`, `echo "bundle_open: a set is open" >&2; exit 1; }`, 1))
+		r.state("publish-fail-dev-cell-1", "")
+		_, errOut, code = r.run("gate-m12-repair.sh", []string{m10Approver})
+		if code == 0 || !strings.Contains(errOut, "bundle_open") || strings.Contains(errOut, "cell:hydrate") {
+			t.Errorf("a refused publish: exit %d, stderr %q; want bundle_open and no hydrate hint", code, errOut)
+		}
+	})
 	t.Run("bad lines", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct{ file, body string }{
-			{"m12-roles", "dev-cell-2 m12-ab Role\n"},
-			{"m12-roles", "dev-cell-2 m12-ab Pod probe\n"},
-			{"m12-roles", "dev-cell-2 m12-ab Role -n\n"},
+			{"m12-roles", "dev-cell-2 m12-ab role\n"},
+			{"m12-roles", "dev-cell-2 m12-ab pod probe\n"},
+			{"m12-roles", "dev-cell-2 m12-ab role -n\n"},
 			{"m12-warn", "dev cell\n"},
 			{"m12-warn", "Dev-Cell\n"},
 			{"m12-sets", "dev-cell-2\n"},
@@ -674,13 +853,17 @@ func TestGateM12RepairCheck(t *testing.T) {
 			r.write("build/gate/m12-rotation", "dev-cell-2 promoted a b\n")
 			r.state("retiring", "dev-cell-2 20261207T010101Z\n")
 		}, "dev-cell-2 holds the retiring KEK 20261207T010101Z"},
+		{"pending KEK", func(r *m9Rig) {
+			r.write("build/gate/m12-rotation", "dev-cell-2 created 20261207T010101Z 20261207T020202Z\n")
+			r.state("pending", "dev-cell-2 20261207T020202Z\n")
+		}, "dev-cell-2 holds a KEK that no promote made active"},
 		{"retiring KEK with no line", func(r *m9Rig) { r.state("retiring", "dev-cell-2 20261207T010101Z\n") }, ""},
 		{"rotation with kmsd down", func(r *m9Rig) {
 			r.write("build/gate/m12-rotation", "dev-cell-2 promoted a b\n")
 			r.state("kmsd-down", "")
 		}, "kmsd does not run"},
 		{"kmsd file", func(r *m9Rig) { r.write("build/gate/m12-kmsd", "stopped 2026-12-08T01:02:03Z\n") }, "build/gate/m12-kmsd exists"},
-		{"roles", func(r *m9Rig) { r.write("build/gate/m12-roles", "dev-cell-2 m12-ab Role probe\n") }, "build/gate/m12-roles names the Role dev-cell-2/m12-ab"},
+		{"roles", func(r *m9Rig) { r.write("build/gate/m12-roles", "dev-cell-2 m12-ab role m12-temp-probe\n") }, "build/gate/m12-roles names the role dev-cell-2/m12-ab"},
 		{"warn", func(r *m9Rig) { r.write("build/gate/m12-warn", "dev-cell-1\n") }, "build/gate/m12-warn names dev-cell-1"},
 		{"sets", func(r *m9Rig) { r.write("build/gate/m12-sets", "dev-cell-2 "+m12Digest+"\n") }, "build/gate/m12-sets names dev-cell-2"},
 		{"roll marker", func(r *m9Rig) { r.write("build/gate/m12-roll", "roll\n") }, "build/gate/m12-roll exists"},
