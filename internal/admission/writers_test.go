@@ -89,7 +89,7 @@ func (w renderedWriters) admits(op, user, ns, kind, name string) bool {
 		slices.Contains(w.system[kind+"/"+name], user)
 }
 
-const writersValidationExpr = "variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter"
+const writersValidationExpr = "variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter || variables.metadataOnly"
 
 const deleteNameExpr = "(request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)"
 
@@ -453,6 +453,25 @@ func TestWritersDeleteNamesFromOldObject(t *testing.T) {
 		}
 		if w.admits("DELETE", argocdCtl, c.ns, c.kind, c.name) || w.admits("DELETE", stranger, c.ns, c.kind, c.name) {
 			t.Errorf("%s/%s/%s: a DELETE by a user outside the entry is admitted", c.ns, c.kind, c.name)
+		}
+	}
+}
+
+func TestWritersGarbageCollectorMetadataOnly(t *testing.T) {
+	p := policyOf(t, "harness-writers")
+	e := p.variable(t, "metadataOnly")
+	if !strings.HasPrefix(e, "request.operation == 'UPDATE' && request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' && ") {
+		t.Errorf("metadataOnly = %s", e)
+	}
+	for _, f := range []string{"data", "binaryData", "stringData", "type"} {
+		term := "(has(object." + f + ") == has(oldObject." + f + ") && (!has(object." + f + ") || object." + f + " == oldObject." + f + "))"
+		if strings.Count(e, term) != 1 {
+			t.Errorf("metadataOnly lacks the unchanged term of %s: %s", f, e)
+		}
+	}
+	for _, op := range []string{"CREATE", "DELETE"} {
+		if strings.Contains(e, "'"+op+"'") {
+			t.Errorf("metadataOnly names %s: %s", op, e)
 		}
 	}
 }

@@ -17,10 +17,11 @@ var writersVariables = []struct{ name, expr string }{
 	{"systemUsers", `{'ConfigMap/istio-ca-crl': ['system:serviceaccount:istio-system:istiod'], 'ConfigMap/istio-ca-root-cert': ['system:serviceaccount:istio-system:istiod'], 'ConfigMap/kube-root-ca.crt': ['system:serviceaccount:kube-system:root-ca-cert-publisher']}`},
 	{"systemKey", `request.kind.kind + '/' + (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)`},
 	{"systemWriter", `variables.systemKey in variables.systemUsers && request.userInfo.username in variables.systemUsers[variables.systemKey]`},
+	{"metadataOnly", `request.operation == 'UPDATE' && request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' && (has(object.data) == has(oldObject.data) && (!has(object.data) || object.data == oldObject.data)) && (has(object.binaryData) == has(oldObject.binaryData) && (!has(object.binaryData) || object.binaryData == oldObject.binaryData)) && (has(object.stringData) == has(oldObject.stringData) && (!has(object.stringData) || object.stringData == oldObject.stringData)) && (has(object.type) == has(oldObject.type) && (!has(object.type) || object.type == oldObject.type))`},
 }
 
 var writersValidations = []struct{ message, expr string }{
-	{"harness-writers: only the harness, the listed writer of this object or namespace, or a cluster controller writes this ConfigMap or Secret", `variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter`},
+	{"harness-writers: only the harness, the listed writer of this object or namespace, or a cluster controller writes this ConfigMap or Secret", `variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter || variables.metadataOnly`},
 }
 
 func TestWritersMatchConditionExactText(t *testing.T) {
