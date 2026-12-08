@@ -336,6 +336,27 @@ func TestKubeSystemDefaultDenyFlows(t *testing.T) {
 	})
 }
 
+// TestAdmissionRenderNamesMissingDnsPort: a facts.env with no DNS port stops the render with the key and the command that writes it.
+func TestAdmissionRenderNamesMissingDnsPort(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"NODE_DNS_UDP_PORT", "NODE_DNS_TCP_PORT"} {
+		r := renderScript(t, "admission", "/ko-app/stub", append([]string{"STUB_CELL=dev-cell-1"}, withoutFact(key)...)...)
+		if r.err == nil || !strings.Contains(r.stderr, key+" is not set") || !strings.Contains(r.stderr, "mise run cell:up") {
+			t.Errorf("%s: err %v, stderr %q, want the key and the command", key, r.err, r.stderr)
+		}
+	}
+}
+
+func withoutFact(key string) []string {
+	var out []string
+	for _, f := range bundleFacts {
+		if !strings.HasPrefix(f, key+"=") {
+			out = append(out, f)
+		}
+	}
+	return append(out, key+"=")
+}
+
 // TestAdmissionRenderDnsPorts: the node DNS ports must be port numbers.
 func TestAdmissionRenderDnsPorts(t *testing.T) {
 	t.Parallel()

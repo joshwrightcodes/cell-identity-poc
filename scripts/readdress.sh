@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Repair the harness after the kind node containers get new addresses on the Docker network, for example after a restart of the VM.
 # NetworkPolicies hold node addresses as ipBlock /32 rules, so a move leaves rules that name the old addresses. The rule of N50 for the node DNS forward
-# holds two ports that change at each start of the node container (NODE_DNS_UDP_PORT and NODE_DNS_TCP_PORT of facts.env), and --check reports a change.
+# holds two ports that change at each start of the node container, and --check reports a live policy that holds other ports.
 #
 # Usage: readdress.sh [--check [--advise]]
 #   --check    reads the node address of each cluster (docker inspect of <cluster>-control-plane), compares it with build/<cluster>/facts.env, and lists
 #              every live NetworkPolicy ipBlock /32 that names an address that is not a current node address (scripts/readdress-lib.sh). It prints one
-#              JSON line {moved, stale, foreign}, exits 1 when a cluster moved or a policy is stale, and changes nothing.
+#              JSON line {moved, dns, stale, foreign}, exits 1 when a cluster moved, the live NetworkPolicy kube-system/coredns holds other DNS ports than
+#              the node (dns, after a restart of a node container), or a policy is stale, and changes nothing.
 #              With --advise it also prints the repair command on standard error, and always exits 0. When it cannot read the policies, it still
 #              advises when a node moved.
 #   (no flag)  repairs, in this order. Each step is safe to run again. It first records the old address of each moved cluster in
@@ -51,7 +52,11 @@ if ((check)); then
   printf '%s\n' "$scan"
   if jq -e '(.moved | length) > 0 or (.dns | length) > 0 or (.stale | length) > 0' >/dev/null <<<"$scan"; then
     if ((advise)); then
-      log "the node addresses moved, and the NetworkPolicies name old ones. Run: $repair"
+      if jq -e '(.moved | length) == 0 and (.stale | length) == 0' >/dev/null <<<"$scan"; then
+        log "the DNS ports of the node of $(jq -r '[.dns[].cluster] | join(" and ")' <<<"$scan") changed, and the NetworkPolicy coredns names old ones. Run: $repair"
+      else
+        log "the node addresses or DNS ports moved, and the NetworkPolicies name old ones. Run: $repair"
+      fi
       exit 0
     fi
     exit 1

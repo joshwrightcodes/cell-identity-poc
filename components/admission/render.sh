@@ -13,7 +13,7 @@
 # the node container. So harness:readdress renders this component again after either changes.
 # Inputs: CELL_NAME, and the cluster facts NODE_IPS, API_SERVER_IPS, API_SERVER_PORT, NODE_DNS_UDP_PORT and NODE_DNS_TCP_PORT.
 set -euo pipefail
-: "${CELL_NAME:?}" "${NODE_IPS:?}" "${API_SERVER_IPS:?}" "${API_SERVER_PORT:?}" "${NODE_DNS_UDP_PORT:?}" "${NODE_DNS_TCP_PORT:?}"
+: "${CELL_NAME:?}" "${NODE_IPS:?}" "${API_SERVER_IPS:?}" "${API_SERVER_PORT:?}"
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -26,6 +26,9 @@ die() { printf 'error: admission render: %s\n' "$*" >&2; exit 1; }
 source "$root/components/lib/addresses.sh"
 source "$root/components/lib/bundle-role.sh"
 
+for port in NODE_DNS_UDP_PORT NODE_DNS_TCP_PORT; do
+  [[ -n "${!port:-}" ]] || die "$port is not set in build/$CELL_NAME/facts.env. Run: CELL=$CELL_NAME mise run cell:up, which writes it"
+done
 for port in API_SERVER_PORT NODE_DNS_UDP_PORT NODE_DNS_TCP_PORT; do
   [[ "${!port}" =~ ^[0-9]+$ ]] && ((${!port} >= 1 && ${!port} <= 65535)) || die "$port '${!port}' is not a port number"
 done

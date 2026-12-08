@@ -2700,6 +2700,9 @@ When the workloads also did not recover, rebuild with `harness:down` and `harnes
 A run of `CELL=dev-cp mise run cell:up` alone does not repair the policies of `management`.
 
 `mise run harness:readdress --check` lists each cluster whose node address moved and each NetworkPolicy rule that names an old address.
+It also lists each cluster whose `coredns` NetworkPolicy holds other DNS ports than the node (`dns`).
+The node gets new DNS ports at each restart of its container, even when its address stays the same.
+Then CoreDNS cannot resolve outside names until you run `mise run harness:readdress`.
 It changes nothing and exits with status 1 when something moved.
 `mise run vm:up` runs this check when it starts the VM, and it prints the repair command when a node address moved.
 `mise run harness:status` reports each stale rule.
