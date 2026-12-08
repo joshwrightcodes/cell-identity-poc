@@ -37,11 +37,6 @@ case "$1 $2" in
       exit 1
     fi ;;
   *)
-    if [[ "$*" == *" exec etcd-"* ]]; then
-      [[ ! -e "$FAKE/etcdfail" ]] || { echo "etcd pod is not running" >&2; exit 1; }
-      cat "$FAKE/etcd.json"
-      exit 0
-    fi
     echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac
 `
@@ -49,8 +44,13 @@ esac
 const fakeCrictl = `#!/bin/bash
 echo "crictl $*" >>"$FAKE/argv"
 case "$1" in
-  ps) echo abc123 ;;
+  ps) if [[ "$*" == *'^etcd$'* ]]; then echo etcd1; else echo abc123; fi ;;
   exec)
+    if [[ "$2" == etcd1 ]]; then
+      [[ ! -e "$FAKE/etcdfail" ]] || { echo "etcd container is not running" >&2; exit 1; }
+      cat "$FAKE/etcd.json"
+      exit 0
+    fi
     if [[ "$2" == -i ]]; then
       in="$(cat)"
       [[ "$in" != *"` + scriptMarker + `"* ]] || echo "scan stdin had a value" >>"$FAKE/calls"
@@ -193,6 +193,10 @@ func TestScanScriptsUnderDash(t *testing.T) {
 			t.Fatal("the value did not reach the scan through stdin")
 		}
 		assertNoValueOutside(t, dir)
+		argv, _ := os.ReadFile(filepath.Join(dir, "argv"))
+		if strings.Contains(string(argv), "kubectl") || !strings.Contains(string(argv), "crictl exec etcd1 etcdctl --endpoints=https://127.0.0.1:2379") {
+			t.Fatalf("the scan needs the API server, or etcdctl does not run in the etcd container:\n%s", argv)
+		}
 	})
 	t.Run("a failed etcdctl fails the scan", func(t *testing.T) {
 		s, dir := dashService(t)

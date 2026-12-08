@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -295,6 +296,12 @@ func serve(ctx context.Context, b *backend, socket string) error {
 	}
 }
 
+// scanMemoryLimit is the Go memory limit of scan. The scan runs in the cgroup of the serving plugin (32Mi), and the serving
+// process keeps GOMEMLIMIT of 24MiB, so the scan stays far below the rest.
+const scanMemoryLimit = 6 << 20
+
+func limitScanMemory() { debug.SetMemoryLimit(scanMemoryLimit) }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := execute(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
@@ -327,6 +334,7 @@ func execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 			if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
 				return errors.New("usage: kms-plugin scan")
 			}
+			limitScanMemory()
 			res, err := scan(stdin)
 			if err != nil {
 				return err

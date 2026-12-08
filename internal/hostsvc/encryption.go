@@ -387,16 +387,19 @@ const (
 	pluginID    = `id=$(crictl ps --name '^kms-plugin$' --state running -q | head -n1); [ -n "$id" ] || { echo 'no running kms-plugin container'; exit 4; }; `
 )
 
-func etcdctl(node, args string) string {
-	return kubectlNode + " -n kube-system exec etcd-" + node + " -- etcdctl --endpoints=https://127.0.0.1:2379" +
+// etcdID finds the running etcd container of the static pod, so the scan needs no API server.
+const etcdID = `eid=$(crictl ps --name '^etcd$' --state running -q | head -n1); [ -n "$eid" ] || { echo 'no running etcd container'; exit 4; }; `
+
+func etcdctl(args string) string {
+	return `crictl exec "$eid" etcdctl --endpoints=https://127.0.0.1:2379` +
 		" --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt" +
 		" --key=/etc/kubernetes/pki/etcd/healthcheck-client.key " + args
 }
 
 // scanScript counts the values under an etcd key or prefix inside the node. The values pass through a pipe in the node and
 // never reach the host service.
-func scanScript(node, getArgs string) string {
-	return "set -u; set -o pipefail; " + pluginID + etcdctl(node, "get "+getArgs+" -w json") + " | crictl exec -i \"$id\" " + pluginBinary + " scan"
+func scanScript(getArgs string) string {
+	return "set -u; set -o pipefail; " + pluginID + etcdID + etcdctl("get "+getArgs+" -w json") + " | crictl exec -i \"$id\" " + pluginBinary + " scan"
 }
 
 type scanOut struct {
@@ -411,7 +414,7 @@ func lastLine(out []byte) []byte {
 }
 
 func (s *Service) scan(ctx context.Context, node, getArgs string) (scanOut, error) {
-	out, err := s.nodeShFor(ctx, node, scanScript(node, getArgs), nodeBulkTimeout)
+	out, err := s.nodeShFor(ctx, node, scanScript(getArgs), nodeBulkTimeout)
 	if err != nil {
 		return scanOut{}, fmt.Errorf("scan etcd of %s: %w", node, err)
 	}
