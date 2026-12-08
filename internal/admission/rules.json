@@ -16,11 +16,11 @@
     ],
     "templates": [
       {
-        "kind": "CronJob",
+        "kind": "Job",
         "user": "system:serviceaccount:kube-system:cronjob-controller"
       },
       {
-        "kind": "Deployment",
+        "kind": "ReplicaSet",
         "user": "system:serviceaccount:kube-system:deployment-controller"
       }
     ]
@@ -191,15 +191,11 @@
       },
       "writers": {
         "namespaces": {
-          "cell-identity-system": [
-            "system:serviceaccount:cell-identity-system:celld"
-          ],
+          "cell-identity-system": [],
           "cell-ops-system": [
             "system:serviceaccount:cell-identity-system:celld"
           ],
-          "mesh-view-system": [
-            "system:serviceaccount:cell-identity-system:celld"
-          ]
+          "mesh-view-system": []
         },
         "objects": [
           {
@@ -231,10 +227,26 @@
             ]
           },
           {
+            "namespace": "cell-identity-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle",
+            "users": [
+              "system:serviceaccount:cell-identity-system:celld"
+            ]
+          },
+          {
             "namespace": "kube-system",
             "kind": "ConfigMap",
             "name": "poc-provisioned",
             "users": []
+          },
+          {
+            "namespace": "mesh-view-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle-mesh-view",
+            "users": [
+              "system:serviceaccount:cell-identity-system:celld"
+            ]
           },
           {
             "namespace": "observability-system",
@@ -515,13 +527,9 @@
       },
       "writers": {
         "namespaces": {
-          "cell-controller-system": [
-            "system:serviceaccount:cell-controller-system:cell-controller",
-            "system:serviceaccount:envd-system:envd"
-          ],
-          "envd-system": [
-            "system:serviceaccount:envd-system:envd"
-          ]
+          "cell-controller-system": [],
+          "envd-system": [],
+          "gateway-system": []
         },
         "objects": [
           {
@@ -530,6 +538,30 @@
             "name": "argocd-redis",
             "users": [
               "system:serviceaccount:argocd:argocd-redis"
+            ]
+          },
+          {
+            "namespace": "cell-controller-system",
+            "kind": "ConfigMap",
+            "name": "cell-steps",
+            "users": [
+              "system:serviceaccount:envd-system:envd"
+            ]
+          },
+          {
+            "namespace": "cell-controller-system",
+            "kind": "ConfigMap",
+            "name": "step-status",
+            "users": [
+              "system:serviceaccount:cell-controller-system:cell-controller"
+            ]
+          },
+          {
+            "namespace": "envd-system",
+            "kind": "ConfigMap",
+            "name": "bundle-state",
+            "users": [
+              "system:serviceaccount:envd-system:envd"
             ]
           },
           {
@@ -806,17 +838,9 @@
       },
       "writers": {
         "namespaces": {
-          "central-view-system": [
-            "system:serviceaccount:central-view-system:argocd-redis",
-            "system:serviceaccount:central-view-system:viewkeys",
-            "system:serviceaccount:mgmt-system:mgmtd"
-          ],
-          "mesh-view-system": [
-            "system:serviceaccount:mgmt-system:mgmtd"
-          ],
-          "mgmt-system": [
-            "system:serviceaccount:mgmt-system:mgmtd"
-          ]
+          "central-view-system": [],
+          "mesh-view-system": [],
+          "mgmt-system": []
         },
         "objects": [
           {
@@ -825,6 +849,102 @@
             "name": "argocd-redis",
             "users": [
               "system:serviceaccount:argocd:argocd-redis"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "ConfigMap",
+            "name": "cell-registry",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-agent-ca",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-agent-jwt",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-agent-resource-proxy-tls",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-redis",
+            "users": [
+              "system:serviceaccount:central-view-system:argocd-redis"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-secret",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "cluster-dev-dev-cell-1",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "cluster-dev-dev-cell-2",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "mesh-view-system",
+            "kind": "ConfigMap",
+            "name": "cell-registry",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "mgmt-system",
+            "kind": "ConfigMap",
+            "name": "approvers",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "mgmt-system",
+            "kind": "ConfigMap",
+            "name": "keysets",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "mgmt-system",
+            "kind": "ConfigMap",
+            "name": "mgmt-signing-pub",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
             ]
           },
           {
