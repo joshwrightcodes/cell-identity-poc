@@ -277,6 +277,12 @@ func TestIdentityPodsPodCreators(t *testing.T) {
 	if e := validationOf(t, p, "identity-pods: only a workload controller"); !strings.Contains(e, "variables.podCreator") || strings.Contains(e, "variables.harness") {
 		t.Errorf("privileged pod validation = %s", e)
 	}
+	if e := validationOf(t, p, "identity-pods: only a workload controller"); !strings.Contains(e, "variables.selfPodCreator") {
+		t.Errorf("privileged pod validation lacks selfPodCreator: %s", e)
+	}
+	if sc := p.variable(t, "selfPodCreator"); sc != "request.userInfo.username in ['system:serviceaccount:local-path-storage:local-path-provisioner-service-account']" {
+		t.Errorf("selfPodCreator = %s", sc)
+	}
 	if e := validationOf(t, p, "identity-pods: only the harness or a workload controller"); !strings.Contains(e, "variables.harness") || !strings.Contains(e, "variables.podCreator") {
 		t.Errorf("identity pod validation = %s", e)
 	}
