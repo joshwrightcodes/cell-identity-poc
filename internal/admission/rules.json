@@ -177,7 +177,7 @@
               "/var/run/istio-cni",
               "/var/run/netns"
             ],
-            "sysAdminContainers": ["install-cni"]
+            "capabilityContainers": [{"container": "install-cni", "add": ["NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE"]}]
           },
           {
             "namespace": "kube-system",
@@ -190,7 +190,8 @@
               "/lib/modules",
               "/run/xtables.lock",
               "/var/run/nri"
-            ]
+            ],
+            "capabilityContainers": [{"container": "kindnet-cni", "add": ["NET_ADMIN", "NET_RAW"]}]
           },
           {
             "namespace": "kube-system",
@@ -537,7 +538,7 @@
               "/var/run/istio-cni",
               "/var/run/netns"
             ],
-            "sysAdminContainers": ["install-cni"]
+            "capabilityContainers": [{"container": "install-cni", "add": ["NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE"]}]
           },
           {
             "namespace": "kube-system",
@@ -550,7 +551,8 @@
               "/lib/modules",
               "/run/xtables.lock",
               "/var/run/nri"
-            ]
+            ],
+            "capabilityContainers": [{"container": "kindnet-cni", "add": ["NET_ADMIN", "NET_RAW"]}]
           },
           {
             "namespace": "kube-system",
@@ -872,7 +874,7 @@
               "/var/run/istio-cni",
               "/var/run/netns"
             ],
-            "sysAdminContainers": ["install-cni"]
+            "capabilityContainers": [{"container": "install-cni", "add": ["NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE"]}]
           },
           {
             "namespace": "kube-system",
@@ -885,7 +887,8 @@
               "/lib/modules",
               "/run/xtables.lock",
               "/var/run/nri"
-            ]
+            ],
+            "capabilityContainers": [{"container": "kindnet-cni", "add": ["NET_ADMIN", "NET_RAW"]}]
           },
           {
             "namespace": "kube-system",
