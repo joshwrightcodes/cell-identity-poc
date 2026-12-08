@@ -218,6 +218,17 @@ func checkClusterObjects(c Class) error {
 			return fmt.Errorf("%s %q: only a webhook configuration has services", o.Kind, o.Name)
 		}
 	}
+	var prev string
+	for i, r := range c.RoleBindingClusterRoles {
+		if r.Namespace == "" || r.ClusterRole == "" || strings.ContainsAny(r.Namespace+r.Name+r.ClusterRole, `*?[\`) || r.Name == "" {
+			return fmt.Errorf("roleBindingClusterRoles entry %d is incomplete or holds a glob character", i)
+		}
+		key := r.Namespace + "/" + r.Name + "/" + r.ClusterRole
+		if i > 0 && key <= prev {
+			return fmt.Errorf("roleBindingClusterRoles entry %d is a duplicate or out of order", i)
+		}
+		prev = key
+	}
 	for _, e := range c.ClusterRoleVerbExceptions {
 		if !seen[ObjectRef{Kind: "ClusterRole", Name: e.Name}] {
 			return fmt.Errorf("verb exception names the unlisted ClusterRole %q", e.Name)

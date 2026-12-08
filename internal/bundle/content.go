@@ -32,6 +32,7 @@ func ContentDigest(obj map[string]any) (string, error) {
 			list = append(list, map[string]any{
 				"name": w["name"], "rules": w["rules"], "namespaceSelector": w["namespaceSelector"], "objectSelector": w["objectSelector"],
 				"failurePolicy": w["failurePolicy"], "matchPolicy": w["matchPolicy"], "sideEffects": w["sideEffects"], "service": target,
+				"reinvocationPolicy": w["reinvocationPolicy"], "timeoutSeconds": w["timeoutSeconds"], "matchConditions": w["matchConditions"],
 			})
 		}
 		v = list

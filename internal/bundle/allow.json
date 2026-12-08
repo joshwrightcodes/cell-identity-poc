@@ -226,7 +226,7 @@
               "name": "istiod"
             }
           ],
-          "contentSHA256": "a6089b2b17f660928ea75a8ad60db13778e5dae60d6a960a851a65a3e3063dda"
+          "contentSHA256": "23f1dde39f7e55d3544b13c71f768c8185d0f90691ed0147afcb48973eb78536"
         },
         {
           "kind": "ValidatingAdmissionPolicy",
@@ -253,7 +253,7 @@
               "name": "istiod"
             }
           ],
-          "contentSHA256": "7a0d7f941c757b3a1e819ab081d1f710f300d3b381161a59fa598f7872d00312"
+          "contentSHA256": "5f5c5ecf33f5a80ce2ac9c38b21ee5e04d9a1a24645d9328f00b5d3dec3da768"
         },
         {
           "kind": "ValidatingWebhookConfiguration",
@@ -264,7 +264,7 @@
               "name": "istiod"
             }
           ],
-          "contentSHA256": "6831dd4a3cfadba6356742881634ce8877b36f7f9c8e1c55bc51520084cbb65d"
+          "contentSHA256": "9f6d9b336a215a3b6a880294769bfbac841382a79e1951f945a7acd22d63ed79"
         }
       ],
       "clusterRoleVerbsRefused": [
@@ -536,7 +536,7 @@
               "name": "istiod"
             }
           ],
-          "contentSHA256": "a6089b2b17f660928ea75a8ad60db13778e5dae60d6a960a851a65a3e3063dda"
+          "contentSHA256": "23f1dde39f7e55d3544b13c71f768c8185d0f90691ed0147afcb48973eb78536"
         },
         {
           "kind": "ValidatingAdmissionPolicy",
@@ -563,7 +563,7 @@
               "name": "istiod"
             }
           ],
-          "contentSHA256": "7a0d7f941c757b3a1e819ab081d1f710f300d3b381161a59fa598f7872d00312"
+          "contentSHA256": "5f5c5ecf33f5a80ce2ac9c38b21ee5e04d9a1a24645d9328f00b5d3dec3da768"
         },
         {
           "kind": "ValidatingWebhookConfiguration",
@@ -574,7 +574,7 @@
               "name": "istiod"
             }
           ],
-          "contentSHA256": "6831dd4a3cfadba6356742881634ce8877b36f7f9c8e1c55bc51520084cbb65d"
+          "contentSHA256": "9f6d9b336a215a3b6a880294769bfbac841382a79e1951f945a7acd22d63ed79"
         }
       ],
       "clusterRoleVerbsRefused": [

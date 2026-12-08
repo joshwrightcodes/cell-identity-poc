@@ -359,6 +359,12 @@ func TestClusterRoleAggregationRefused(t *testing.T) {
 			})
 		}
 	}
+	t.Run("role aggregation rule", func(t *testing.T) {
+		for _, v := range []string{"{}", "null", "{clusterRoleSelectors: []}"} {
+			doc := "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata: {name: r, namespace: argocd}\naggregationRule: " + v + "\nrules: []\n"
+			expect(t, checkOne(t, "cell", "argocd", decodeOne(t, doc)), not("cluster_role_aggregation"), "")
+		}
+	})
 	t.Run("role label", func(t *testing.T) {
 		doc := "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata: {name: r, namespace: argocd, labels: {rbac.authorization.k8s.io/aggregate-to-view: \"true\"}}\nrules: []\n"
 		expect(t, checkOne(t, "cell", "argocd", decodeOne(t, doc)), not("cluster_role_aggregation"), "")
@@ -471,6 +477,9 @@ func TestClusterContentPinned(t *testing.T) {
 		{"webhook path", hookObj, strings.Replace(hook(""), "path: /inject", "path: /other", 1), not("cluster_content")},
 		{"webhook port", hookObj, strings.Replace(hook(""), "port: 443", "port: 8443", 1), not("cluster_content")},
 		{"webhook extra", hookObj, strings.Replace(hook(""), "}]}]", "}]}, {name: b.istio.io, clientConfig: {service: {name: istiod, namespace: istio-system}}}]", 1), not("cluster_content")},
+		{"webhook reinvocation", hookObj, hook(", reinvocationPolicy: IfNeeded"), not("cluster_content")},
+		{"webhook timeout", hookObj, hook(", timeoutSeconds: 30"), not("cluster_content")},
+		{"webhook match conditions", hookObj, hook(", matchConditions: [{name: a, expression: \"true\"}]"), not("cluster_content")},
 		{"webhook ca bundle ignored", hookObj, strings.Replace(hook(""), "port: 443}", "port: 443}, caBundle: Zm9v", 1), pass()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
