@@ -222,7 +222,7 @@ func TestExposurePrivilegedExemptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "{'istio-system/DaemonSet/istio-cni-node': ['install-cni'], 'kube-system/DaemonSet/kube-proxy': ['kube-proxy']}"
+	want := "{'kube-system/DaemonSet/kube-proxy': ['kube-proxy']}"
 	for _, role := range []string{RoleCell, RoleCP, RoleOpen} {
 		if got := exposureVariable(t, role, "exemptPrivileged"); got != want {
 			t.Errorf("%s exemptPrivileged = %s", role, got)
@@ -231,7 +231,7 @@ func TestExposurePrivilegedExemptions(t *testing.T) {
 		for _, w := range r.Roles[role].Exposure.Workloads {
 			n += len(w.PrivilegedContainers)
 		}
-		if n != 2 {
+		if n != 1 {
 			t.Errorf("%s: privileged container entries = %d", role, n)
 		}
 	}
@@ -257,6 +257,48 @@ func TestRulesRefuseUnsortedPrivilegedContainers(t *testing.T) {
 		}
 	}))
 	if err == nil || !strings.Contains(err.Error(), "privilegedContainers") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestExposureSysAdminExemption(t *testing.T) {
+	r, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{RoleCell, RoleCP, RoleOpen} {
+		if got := exposureVariable(t, role, "exemptSysAdmin"); got != "{'istio-system/DaemonSet/istio-cni-node': ['install-cni']}" {
+			t.Errorf("%s exemptSysAdmin = %s", role, got)
+		}
+		n := 0
+		for _, w := range r.Roles[role].Exposure.Workloads {
+			n += len(w.SysAdminContainers)
+		}
+		if n != 1 {
+			t.Errorf("%s: sysAdmin container entries = %d", role, n)
+		}
+	}
+	p := policyOf(t, "exposure-limits")
+	e := validationOf(t, p, "exposure-limits: the capability SYS_ADMIN")
+	for _, list := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		if !strings.Contains(e, "variables.spec."+list+".all(c, !has(c.securityContext) || !has(c.securityContext.capabilities)") {
+			t.Errorf("SYS_ADMIN validation does not check %s", list)
+		}
+	}
+	for _, want := range []string{"x.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN']", "c.name in variables.exemptSysAdmin[k]"} {
+		if !strings.Contains(e, want) {
+			t.Errorf("SYS_ADMIN validation lacks %s", want)
+		}
+	}
+}
+
+func TestRulesRefuseUnsortedSysAdminContainers(t *testing.T) {
+	_, err := parse(mutate(t, func(m map[string]any) {
+		for _, w := range m["roles"].(map[string]any)["cp"].(map[string]any)["exposure"].(map[string]any)["workloads"].([]any) {
+			w.(map[string]any)["sysAdminContainers"] = []any{"b", "a"}
+		}
+	}))
+	if err == nil || !strings.Contains(err.Error(), "sysAdminContainers") {
 		t.Errorf("err = %v", err)
 	}
 }
