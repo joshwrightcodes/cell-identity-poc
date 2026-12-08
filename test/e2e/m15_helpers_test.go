@@ -18,7 +18,7 @@ import (
 const (
 	m15DashboardGlob = "../../components/observability-store/grafana/dashboards/*.json"
 	m15RulesFile     = "../../components/observability-store/grafana/alerting/rules.json"
-	m15RuleCount     = 17
+	m15RuleCount     = 19
 )
 
 // m15Dashboard is one committed dashboard file. Panels keeps the decoded panels for the comparison with the Grafana copy.
