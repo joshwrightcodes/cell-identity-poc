@@ -1000,7 +1000,7 @@
       "id": 14,
       "type": "bargauge",
       "title": "KMS requests by outcome",
-      "description": "Requests that kmsd answered in the time range (kmsd_requests_total), by outcome. kmsd runs on the Mac and exports through the collector of the management cluster. The panel stays empty while kmsd exports nothing. Reads kmsd_requests_total.",
+      "description": "Requests that kmsd answered in the time range (kmsd_requests_total), by outcome. kmsd runs on the Mac and exports through the collector of the management cluster. The panel shows 0 while kmsd exports nothing, the same as when it answers nothing. The rule poc-kms-unhealthy covers a stopped kmsd. Reads kmsd_requests_total.",
       "gridPos": {
         "h": 8,
         "w": 12,

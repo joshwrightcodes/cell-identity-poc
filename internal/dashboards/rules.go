@@ -19,6 +19,10 @@ func islandRuleExpr() string {
 	return IslandAge(IslandScope{Cell: `platform_cell!=""`})
 }
 
+func kmsStatus(window string) string {
+	return `max by (cluster) (last_over_time(kmsd_requests_total{k8s_cluster_name="management", op="status", cluster!="unknown"}[` + window + `]))`
+}
+
 func ruleSpecs() []ruleSpec {
 	return []ruleSpec{
 		{"poc-svid-low", "SVID under a quarter of its lifetime",
@@ -73,12 +77,13 @@ func ruleSpecs() []ruleSpec {
 			`sum by (cell) (` + Born(`cellgw_record_frames_refused_total{k8s_cluster_name="dev-cp", cell!=""}`, "5m") + `)`,
 			"gt", "The gateway refused a record frame of cell {{ $labels.cell }}.", "warning", "0s", 0},
 		{"poc-admission-warn-only", "Admission policy only warns",
-			`sum by (k8s_cluster_name, policy) (` + Born(`apiserver_validating_admission_policy_check_total{enforcement_action="warn", k8s_cluster_name!=""}`, "10m") + `)`,
+			`sum by (k8s_cluster_name, policy) (` + Born(`apiserver_validating_admission_policy_check_total{enforcement_action="warn", policy!~"m12-probe-.+", k8s_cluster_name!=""}`, "10m") + `)`,
 			"gt", "Policy {{ $labels.policy }} in {{ $labels.k8s_cluster_name }} warned in the last 10 minutes. After the rollout every binding denies.", "warning", "0s", 0},
 		{"poc-kms-unhealthy", "KMS unhealthy",
 			`sum by (cluster) (` + Born(`kmsd_requests_total{k8s_cluster_name="management", outcome=~"error|no_kek|denied"}`, "5m") + `) > 0 or ` +
-				`(1 - clamp_max(max by (cluster) (` + fresh(`kmsd_keys{k8s_cluster_name="management", state="active"}`, freshFast) + `), 1)) > 0`,
-			"gt", "The KMS service failed requests of cluster {{ $labels.cluster }} in 5 minutes, or the cluster has no active key.", "critical", "0s", 0},
+				`(1 - clamp_max(max by (cluster) (` + fresh(`kmsd_keys{k8s_cluster_name="management", state="active"}`, freshSlow) + `), 1)) > 0 or ` +
+				`(` + kmsStatus("6h") + ` unless ` + kmsStatus("3m") + `) > 0`,
+			"gt", "The KMS service failed requests of cluster {{ $labels.cluster }} in 5 minutes, the cluster has no active key, or the status calls of the cluster stopped. It also fires when kmsd telemetry stops.", "critical", "0s", 0},
 	}
 }
 
