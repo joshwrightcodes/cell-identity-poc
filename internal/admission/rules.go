@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 )
 
@@ -116,8 +117,15 @@ type ExposedWorkload struct {
 	HostPorts      []int    `json:"hostPorts,omitempty"`
 	// PrivilegedContainers names the containers that may run privileged.
 	PrivilegedContainers []string `json:"privilegedContainers,omitempty"`
-	// SysAdminContainers names the containers that may add the capability SYS_ADMIN.
-	SysAdminContainers []string `json:"sysAdminContainers,omitempty"`
+	// CapabilityContainers lists the capabilities that a container may add beyond the baseline set.
+	CapabilityContainers []CapabilityContainer `json:"capabilityContainers,omitempty"`
+}
+
+// CapabilityContainer names a container and the extra capabilities it may add, written in upper case
+// without the CAP_ prefix. ALL is never allowed.
+type CapabilityContainer struct {
+	Container string   `json:"container"`
+	Add       []string `json:"add"`
 }
 
 // PodCreator is a user that creates pods with host paths below a prefix.
@@ -288,8 +296,19 @@ func (x Role) validate(p string) error {
 		}
 	}
 	for i, v := range x.Exposure.Workloads {
-		if err := strictlySorted(fmt.Sprintf("%s.exposure.workloads[%d].sysAdminContainers", p, i), v.SysAdminContainers, identity); err != nil {
+		what := fmt.Sprintf("%s.exposure.workloads[%d].capabilityContainers", p, i)
+		if err := strictlySorted(what, v.CapabilityContainers, func(c CapabilityContainer) string { return c.Container }); err != nil {
 			return err
+		}
+		for _, c := range v.CapabilityContainers {
+			if err := strictlySorted(what+"."+c.Container, c.Add, identity); err != nil {
+				return err
+			}
+			for _, a := range c.Add {
+				if !capabilityName.MatchString(a) || a == "ALL" || strings.HasPrefix(a, "CAP_") {
+					return fmt.Errorf("%s.%s: %q is not an allowed capability name", what, c.Container, a)
+				}
+			}
 		}
 	}
 	for i, v := range x.Writers.Objects {
@@ -309,6 +328,8 @@ func (x Role) validate(p string) error {
 	}
 	return nil
 }
+
+var capabilityName = regexp.MustCompile(`^[A-Z][A-Z_]*$`)
 
 func identity(s string) string { return s }
 

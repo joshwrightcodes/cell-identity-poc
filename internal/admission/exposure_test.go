@@ -261,44 +261,64 @@ func TestRulesRefuseUnsortedPrivilegedContainers(t *testing.T) {
 	}
 }
 
-func TestExposureSysAdminExemption(t *testing.T) {
+func TestExposureCapabilityAllowList(t *testing.T) {
 	r, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := "{'istio-system/DaemonSet/istio-cni-node|install-cni': ['NET_ADMIN', 'NET_RAW', 'SYS_ADMIN', 'SYS_PTRACE'], 'kube-system/DaemonSet/kindnet|kindnet-cni': ['NET_ADMIN', 'NET_RAW']}"
 	for _, role := range []string{RoleCell, RoleCP, RoleOpen} {
-		if got := exposureVariable(t, role, "exemptSysAdmin"); got != "{'istio-system/DaemonSet/istio-cni-node': ['install-cni']}" {
-			t.Errorf("%s exemptSysAdmin = %s", role, got)
+		if got := exposureVariable(t, role, "exemptCaps"); got != want {
+			t.Errorf("%s exemptCaps = %s", role, got)
+		}
+		if got := exposureVariable(t, role, "capBaseline"); got !=
+			"['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT']" {
+			t.Errorf("%s capBaseline = %s", role, got)
 		}
 		n := 0
 		for _, w := range r.Roles[role].Exposure.Workloads {
-			n += len(w.SysAdminContainers)
+			n += len(w.CapabilityContainers)
 		}
-		if n != 1 {
-			t.Errorf("%s: sysAdmin container entries = %d", role, n)
+		if n != 2 {
+			t.Errorf("%s: capability container entries = %d", role, n)
 		}
 	}
 	p := policyOf(t, "exposure-limits")
-	e := validationOf(t, p, "exposure-limits: the capability SYS_ADMIN")
+	e := validationOf(t, p, "exposure-limits: a capability outside the baseline set")
 	for _, list := range []string{"containers", "initContainers", "ephemeralContainers"} {
 		if !strings.Contains(e, "variables.spec."+list+".all(c, !has(c.securityContext) || !has(c.securityContext.capabilities)") {
-			t.Errorf("SYS_ADMIN validation does not check %s", list)
+			t.Errorf("capability validation does not check %s", list)
 		}
 	}
-	for _, want := range []string{"x.upperAscii() in ['SYS_ADMIN', 'CAP_SYS_ADMIN']", "c.name in variables.exemptSysAdmin[k]"} {
+	for _, want := range []string{
+		"(x.upperAscii().startsWith('CAP_') ? x.upperAscii().substring(4) : x.upperAscii()) != 'ALL'",
+		"in variables.capBaseline",
+		"(k + '|' + c.name) in variables.exemptCaps",
+	} {
 		if !strings.Contains(e, want) {
-			t.Errorf("SYS_ADMIN validation lacks %s", want)
+			t.Errorf("capability validation lacks %s", want)
 		}
+	}
+	if strings.Contains(e, "variables.skip ||") {
+		t.Errorf("capability validation uses skip: %s", e)
 	}
 }
 
-func TestRulesRefuseUnsortedSysAdminContainers(t *testing.T) {
-	_, err := parse(mutate(t, func(m map[string]any) {
-		for _, w := range m["roles"].(map[string]any)["cp"].(map[string]any)["exposure"].(map[string]any)["workloads"].([]any) {
-			w.(map[string]any)["sysAdminContainers"] = []any{"b", "a"}
+func TestRulesRefuseBadCapabilityContainers(t *testing.T) {
+	cases := map[string][]any{
+		"unsorted":    {"B", "A"},
+		"ALL":         {"ALL"},
+		"CAP_ prefix": {"CAP_SYS_ADMIN"},
+		"lower case":  {"sys_admin"},
+	}
+	for name, add := range cases {
+		_, err := parse(mutate(t, func(m map[string]any) {
+			for _, w := range m["roles"].(map[string]any)["cp"].(map[string]any)["exposure"].(map[string]any)["workloads"].([]any) {
+				w.(map[string]any)["capabilityContainers"] = []any{map[string]any{"container": "c", "add": add}}
+			}
+		}))
+		if err == nil || !strings.Contains(err.Error(), "capabilityContainers") {
+			t.Errorf("%s: err = %v", name, err)
 		}
-	}))
-	if err == nil || !strings.Contains(err.Error(), "sysAdminContainers") {
-		t.Errorf("err = %v", err)
 	}
 }
