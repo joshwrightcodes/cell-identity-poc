@@ -80,6 +80,18 @@ type tcase struct {
 	with      []string // fixtures of the same directory that precede the object in the component
 	cluster   []string // extra cluster scoped kinds, as group/Kind
 	namespace []string // extra namespaced kinds, as group/Kind
+	noDeny    bool     // do not add the default-deny of the namespaces among the objects
+}
+
+// namespaceNames returns the names of the Namespace objects among objs.
+func namespaceNames(objs []Object) []string {
+	var out []string
+	for _, o := range objs {
+		if o.Kind == "Namespace" {
+			out = append(out, o.Name)
+		}
+	}
+	return out
 }
 
 func runCases(t *testing.T, role, dir, defComponent string, h HarnessRefs, cases []tcase) {
@@ -97,6 +109,9 @@ func runCases(t *testing.T, role, dir, defComponent string, h HarnessRefs, cases
 				objs = append(objs, loadObject(t, dir, w))
 			}
 			objs = append(objs, loadObject(t, dir, tc.name))
+			if !tc.noDeny {
+				c.AddDefaultDenies(namespaceNames(objs))
+			}
 			expect(t, c.Check(context.Background(), comp, objs), tc.want, "")
 		})
 	}
@@ -153,7 +168,7 @@ func TestPolicyApp(t *testing.T) {
 func TestPolicyPlatform(t *testing.T) {
 	runCases(t, "cell", "platform", "namespaces", HarnessRefs{}, []tcase{
 		{name: "crd"},
-		{name: "clusterrole"},
+		{name: "clusterrole", want: not("cluster_object")},
 		{name: "deployment_istio_system"},
 		{name: "namespace_apps_demo"},
 		{name: "namespace_apps_sample"},
@@ -281,7 +296,7 @@ func TestPolicyHarnessObjects(t *testing.T) {
 		vap.Raw["metadata"].(map[string]any)["name"] = "bundles-app-limits"
 		vap.Name = "bundles-app-limits"
 		expect(t, newTestChecker(t, "cell", cell).Check(context.Background(), "namespaces", []Object{vap}), not("harness_object"), "")
-		expect(t, newTestChecker(t, "cp", cp).Check(context.Background(), "namespaces", []Object{vap}), pass(), "")
+		expect(t, newTestChecker(t, "cp", cp).Check(context.Background(), "namespaces", []Object{vap}), not("cluster_object"), "")
 	})
 }
 

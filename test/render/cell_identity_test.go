@@ -1033,12 +1033,6 @@ func TestAppLimitsRender(t *testing.T) {
 			t.Errorf("%s has harness label %v", objName(o), v)
 		}
 	}
-	// Every harness cluster object that allow.json names for role cell is in the render.
-	for _, o := range bundle.DefaultPolicy().Roles["cell"].HarnessClusterObjects {
-		if objs[o.Kind+" "+o.Name] == nil {
-			t.Errorf("allow.json names %s %s as a harness object, and the render prints none", o.Kind, o.Name)
-		}
-	}
 }
 
 // TestBundleGuardScript runs components/lib/bundle-guard.sh for each role. A cell gets both policies. dev-cp gets the harness

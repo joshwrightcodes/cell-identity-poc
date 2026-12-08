@@ -181,6 +181,8 @@ type Checker struct {
 	// extra holds the scope of custom kinds that the caller learned from other components of the set
 	// or from live discovery, as group/Kind.
 	extraCluster, extraNamespaced []string
+	// extraDefaultDeny holds the namespaces whose default-deny policy the caller found in the set.
+	extraDefaultDeny []string
 }
 
 // AddScopes records the scope of kinds that no object of the checked component declares, for
@@ -191,6 +193,74 @@ func (c *Checker) AddScopes(cluster, namespaced []string) {
 	defer c.mu.Unlock()
 	c.extraCluster = append(c.extraCluster, cluster...)
 	c.extraNamespaced = append(c.extraNamespaced, namespaced...)
+}
+
+// AddDefaultDenies records namespaces that hold a default-deny NetworkPolicy of the required shape in
+// some component of the set, as DefaultDenyNamespaces reports them. A Namespace of the checked
+// component passes the default deny rule only when a component of the set or the harness covers it.
+func (c *Checker) AddDefaultDenies(namespaces []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.extraDefaultDeny = append(c.extraDefaultDeny, namespaces...)
+}
+
+// DefaultDenyNamespaces returns the namespaces in which objs hold a NetworkPolicy default-deny that
+// selects every pod, lists the policy types Ingress and Egress and has no ingress and no egress rule.
+func DefaultDenyNamespaces(objs []Object) []string {
+	var out []string
+	for _, o := range objs {
+		if o.Kind != "NetworkPolicy" || o.APIVersion != "networking.k8s.io/v1" || o.Name != "default-deny" || o.Namespace == "" {
+			continue
+		}
+		spec, _ := o.Raw["spec"].(map[string]any)
+		if len(spec) == 0 || !emptySelector(spec["podSelector"]) || !hasTypes(spec["policyTypes"], "Ingress", "Egress") ||
+			!noRules(spec["ingress"]) || !noRules(spec["egress"]) {
+			continue
+		}
+		out = append(out, o.Namespace)
+	}
+	return out
+}
+
+func emptySelector(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v == nil
+	}
+	for _, k := range []string{"matchLabels", "matchExpressions"} {
+		if e := m[k]; e != nil && !isEmpty(e) {
+			return false
+		}
+	}
+	return true
+}
+
+func isEmpty(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		return len(x) == 0
+	case []any:
+		return len(x) == 0
+	}
+	return false
+}
+
+func noRules(v any) bool { return v == nil || isEmpty(v) }
+
+func hasTypes(v any, want ...string) bool {
+	list, _ := v.([]any)
+	for _, w := range want {
+		found := false
+		for _, e := range list {
+			if e == w {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 // NewChecker prepares the embedded policy once, with the limited builtins and strict builtin errors.
@@ -212,6 +282,7 @@ func newChecker(role string, p bundle.Policy, h HarnessRefs, module string) (*Ch
 		"context":         map[string]any{"role": role, "component": ""},
 		"harness":         map[string]any{"networkPolicies": nps},
 		"scope":           map[string]any{"cluster": []any{}, "namespaced": []any{}},
+		"set":             map[string]any{"defaultDeny": []any{}},
 		"serviceAccounts": []any{},
 	})
 	q, err := rego.New(
@@ -248,7 +319,8 @@ var detailRank = map[string]int{
 	"harness_label": 4, "mesh_injection": 5, "kind": 6, "kind_unknown_scope": 7,
 	"cluster_kind_namespaced": 8, "namespace_missing": 9, "namespace": 10, "layout": 11,
 	"service_type": 12, "mesh_opt_out": 13, "appproject_spec": 14, "service_account_token": 15,
-	"foreign_service_account": 16, "reserved_object": 17,
+	"foreign_service_account": 16, "reserved_object": 17, "cluster_object": 18, "cluster_binding": 19,
+	"webhook_target": 20, "cluster_role_verb": 21, "namespace_default_deny": 22,
 }
 
 const lastRank = 1 << 20
@@ -331,6 +403,10 @@ func (c *Checker) Check(ctx context.Context, component string, objs []Object) er
 		return err
 	}
 	if err := c.store.Write(ctx, txn, storage.AddOp, storage.MustParsePath("/serviceAccounts"), serviceAccounts(objs)); err != nil {
+		return err
+	}
+	if err := c.store.Write(ctx, txn, storage.AddOp, storage.MustParsePath("/set"),
+		map[string]any{"defaultDeny": toAny(append(DefaultDenyNamespaces(objs), c.extraDefaultDeny...))}); err != nil {
 		return err
 	}
 	if len(objs) == 0 {

@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -19,23 +20,69 @@ type ObjectRef struct {
 	Name string `json:"name"`
 }
 
+// ServiceRef names one Service.
+type ServiceRef struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+// RoleRef is the pinned role reference of a ClusterRoleBinding. The API group is always
+// rbac.authorization.k8s.io.
+type RoleRef struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+}
+
+// BindingSubject is one pinned subject of a ClusterRoleBinding.
+type BindingSubject struct {
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// ClusterObject is one cluster object that a platform component may carry. A ClusterRoleBinding
+// pins its RoleRef and Subjects exactly, and a webhook configuration may target only its Services.
+type ClusterObject struct {
+	Kind     string           `json:"kind"`
+	Name     string           `json:"name"`
+	RoleRef  *RoleRef         `json:"roleRef,omitempty"`
+	Subjects []BindingSubject `json:"subjects,omitempty"`
+	Services []ServiceRef     `json:"services,omitempty"`
+}
+
+// VerbException allows one rule of one ClusterRole that holds a refused verb. The rule must match
+// the entry exactly: one API group, one resource and the same verbs.
+type VerbException struct {
+	Name     string   `json:"name"`
+	APIGroup string   `json:"apiGroup"`
+	Resource string   `json:"resource"`
+	Verbs    []string `json:"verbs"`
+	Reason   string   `json:"reason"`
+}
+
 // Class is what a component of that class may contain and where it may sync. A namespaced kind of
 // "*" stands for every namespaced kind, and a kind with a group is written group/Kind.
 // OwnServiceAccountsOnly lets a pod of the class run only as default or as a ServiceAccount that the
 // same component declares in the namespace of the pod. NoReservedObjects refuses the objects that
 // cluster controllers create in every namespace, which no Application tracks. NamespaceKinds limits a
 // namespace of ObjectNamespaces to the kinds that it lists for that namespace, as group/Kind.
+// ClusterObjects lists, by kind and name, the only ClusterRoles, ClusterRoleBindings, webhook
+// configurations and admission policies of the class. ClusterRoleVerbsRefused names the verbs that no
+// rule of a ClusterRole may hold, except for an exact entry of ClusterRoleVerbExceptions.
 type Class struct {
-	Project                string              `json:"project"`
-	ObjectNamespaces       []string            `json:"objectNamespaces"`
-	DestinationNamespaces  []string            `json:"destinationNamespaces"`
-	ClusterKinds           []string            `json:"clusterKinds"`
-	NamespacedKinds        []string            `json:"namespacedKinds"`
-	NamespaceKinds         map[string][]string `json:"namespaceKinds,omitempty"`
-	ServiceClusterIPOnly   bool                `json:"serviceClusterIPOnly,omitempty"`
-	NoSidecarOptOut        bool                `json:"noSidecarOptOut,omitempty"`
-	OwnServiceAccountsOnly bool                `json:"ownServiceAccountsOnly,omitempty"`
-	NoReservedObjects      bool                `json:"noReservedObjects,omitempty"`
+	Project                   string              `json:"project"`
+	ObjectNamespaces          []string            `json:"objectNamespaces"`
+	DestinationNamespaces     []string            `json:"destinationNamespaces"`
+	ClusterKinds              []string            `json:"clusterKinds"`
+	NamespacedKinds           []string            `json:"namespacedKinds"`
+	NamespaceKinds            map[string][]string `json:"namespaceKinds,omitempty"`
+	ServiceClusterIPOnly      bool                `json:"serviceClusterIPOnly,omitempty"`
+	NoSidecarOptOut           bool                `json:"noSidecarOptOut,omitempty"`
+	OwnServiceAccountsOnly    bool                `json:"ownServiceAccountsOnly,omitempty"`
+	NoReservedObjects         bool                `json:"noReservedObjects,omitempty"`
+	ClusterObjects            []ClusterObject     `json:"clusterObjects,omitempty"`
+	ClusterRoleVerbsRefused   []string            `json:"clusterRoleVerbsRefused,omitempty"`
+	ClusterRoleVerbExceptions []VerbException     `json:"clusterRoleVerbExceptions,omitempty"`
 }
 
 // PolicyRef names one namespaced object.
@@ -99,8 +146,67 @@ func ParsePolicy(data []byte) (Policy, error) {
 				return Policy{}, fmt.Errorf("%w allow: component %q of role %q names the unknown class %q", record.ErrDecode, comp, role, class)
 			}
 		}
+		for _, h := range r.HarnessClusterObjects {
+			if err := checkRef(h.Kind, h.Name); err != nil {
+				return Policy{}, fmt.Errorf("%w allow: role %q harnessClusterObjects: %w", record.ErrDecode, role, err)
+			}
+			for comp, class := range r.Components {
+				for _, o := range p.Classes[class].ClusterObjects {
+					if o.Kind == h.Kind && o.Name == h.Name {
+						return Policy{}, fmt.Errorf("%w allow: %s %q of component %q is also a harness cluster object of role %q", record.ErrDecode, h.Kind, h.Name, comp, role)
+					}
+				}
+			}
+		}
+	}
+	for name, c := range p.Classes {
+		if err := checkClusterObjects(c); err != nil {
+			return Policy{}, fmt.Errorf("%w allow: class %q: %w", record.ErrDecode, name, err)
+		}
 	}
 	return p, nil
+}
+
+// checkRef refuses a kind that has no known API group and a name that Argo CD would read as a glob.
+func checkRef(kind, name string) error {
+	if _, ok := clusterGroups[kind]; !ok {
+		return fmt.Errorf("kind %q is not a cluster object kind", kind)
+	}
+	if name == "" || strings.ContainsAny(name, "*?[") {
+		return fmt.Errorf("%s name %q is empty or holds a glob character", kind, name)
+	}
+	return nil
+}
+
+func checkClusterObjects(c Class) error {
+	seen := map[ObjectRef]bool{}
+	for _, o := range c.ClusterObjects {
+		if err := checkRef(o.Kind, o.Name); err != nil {
+			return err
+		}
+		ref := ObjectRef{Kind: o.Kind, Name: o.Name}
+		if seen[ref] {
+			return fmt.Errorf("%s %q is listed twice", o.Kind, o.Name)
+		}
+		seen[ref] = true
+		binding := o.Kind == "ClusterRoleBinding"
+		webhook := strings.HasSuffix(o.Kind, "WebhookConfiguration")
+		if binding != (o.RoleRef != nil) || (!binding && len(o.Subjects) > 0) || (binding && len(o.Subjects) == 0) {
+			return fmt.Errorf("%s %q: only a ClusterRoleBinding has, and always has, roleRef and subjects", o.Kind, o.Name)
+		}
+		if !webhook && len(o.Services) > 0 {
+			return fmt.Errorf("%s %q: only a webhook configuration has services", o.Kind, o.Name)
+		}
+	}
+	for _, e := range c.ClusterRoleVerbExceptions {
+		if !seen[ObjectRef{Kind: "ClusterRole", Name: e.Name}] {
+			return fmt.Errorf("verb exception names the unlisted ClusterRole %q", e.Name)
+		}
+		if e.APIGroup == "" && e.Resource == "" || len(e.Verbs) == 0 || e.Reason == "" {
+			return fmt.Errorf("verb exception for %q needs a resource, verbs and a reason", e.Name)
+		}
+	}
+	return nil
 }
 
 // AllowSHA256 returns the lowercase hex SHA-256 of the embedded allow.json.

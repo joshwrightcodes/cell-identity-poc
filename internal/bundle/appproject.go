@@ -9,8 +9,12 @@ import (
 
 const kubernetesServer = "https://kubernetes.default.svc"
 
-// harnessGroups gives the API group of each kind in the harness cluster objects of allow.json.
-var harnessGroups = map[string]string{
+// clusterGroups gives the API group of each kind in the cluster objects of allow.json.
+var clusterGroups = map[string]string{
+	"ClusterRole":                      "rbac.authorization.k8s.io",
+	"ClusterRoleBinding":               "rbac.authorization.k8s.io",
+	"ValidatingWebhookConfiguration":   "admissionregistration.k8s.io",
+	"MutatingWebhookConfiguration":     "admissionregistration.k8s.io",
 	"ValidatingAdmissionPolicy":        "admissionregistration.k8s.io",
 	"ValidatingAdmissionPolicyBinding": "admissionregistration.k8s.io",
 }
@@ -50,11 +54,11 @@ func ExpectedAppProjectSpec(role, name string, p Policy) (map[string]any, error)
 		}
 	}
 	set("destinations", dests)
-	set("clusterResourceWhitelist", kindEntries(class.ClusterKinds))
+	set("clusterResourceWhitelist", clusterWhitelist(class))
 	set("namespaceResourceWhitelist", kindEntries(class.NamespacedKinds))
 	var black []any
 	for _, h := range r.HarnessClusterObjects {
-		g, ok := harnessGroups[h.Kind]
+		g, ok := clusterGroups[h.Kind]
 		if !ok {
 			return nil, fmt.Errorf("harness cluster kind %q has no known API group", h.Kind)
 		}
@@ -76,6 +80,29 @@ func kindEntries(kinds []string) []any {
 			group, kind = k[:i], k[i+1:]
 		}
 		out = append(out, map[string]any{"group": group, "kind": kind})
+	}
+	return out
+}
+
+// clusterWhitelist lists the cluster kinds of the class. A kind with named objects gets one entry for
+// each name, and the other kinds get one entry for the kind. A kind of clusterGroups that the class
+// lists with no object gets none, because the engine refuses every object of it.
+func clusterWhitelist(class Class) []any {
+	var out []any
+	for _, k := range class.ClusterKinds {
+		group, kind := "", k
+		if i := strings.LastIndex(k, "/"); i >= 0 {
+			group, kind = k[:i], k[i+1:]
+		}
+		if _, named := clusterGroups[kind]; !named || clusterGroups[kind] != group {
+			out = append(out, kindEntries([]string{k})...)
+			continue
+		}
+		for _, o := range class.ClusterObjects {
+			if o.Kind == kind {
+				out = append(out, map[string]any{"group": group, "kind": kind, "name": o.Name})
+			}
+		}
 	}
 	return out
 }
