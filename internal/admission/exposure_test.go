@@ -47,7 +47,7 @@ func TestExposureServiceRules(t *testing.T) {
 	if !p.covers("UPDATE", "", "services/status") {
 		t.Error("services/status UPDATE is not matched")
 	}
-	typ := validationOf(t, p, "exposure-limits: a Service of type")
+	typ := validationOf(t, p, "exposure-limits: only a listed NodePort Service")
 	for _, want := range []string{"['NodePort', 'LoadBalancer']", "variables.svcExempt", "variables.harnessE2E"} {
 		if !strings.Contains(typ, want) {
 			t.Errorf("type validation lacks %s: %s", want, typ)
@@ -167,7 +167,7 @@ func TestExposureExemptsSystemWorkloads(t *testing.T) {
 	if got := p.variable(t, "mirror"); got != "request.kind.kind == 'Pod' && 'system:nodes' in request.userInfo.groups" {
 		t.Errorf("mirror = %s", got)
 	}
-	if got := p.variable(t, "skip"); !strings.Contains(got, "variables.mirror") || !strings.Contains(got, "!variables.changed") {
+	if got := p.variable(t, "skipPrivileged"); !strings.Contains(got, "variables.mirror") || !strings.Contains(got, "!variables.changed") {
 		t.Errorf("skip = %s", got)
 	}
 	for _, prefix := range []string{"exposure-limits: hostNetwork", "exposure-limits: hostPort", "exposure-limits: hostPath"} {
@@ -191,7 +191,7 @@ func TestExposureHarnessOnlyInE2ENamespace(t *testing.T) {
 	if got := p.variable(t, "harnessE2E"); got != "variables.harness && variables.e2e" {
 		t.Errorf("harnessE2E = %s", got)
 	}
-	if got := p.variable(t, "skip"); !strings.Contains(got, "variables.harnessE2E") || strings.Contains(strings.ReplaceAll(got, "variables.harnessE2E", ""), "variables.harness") {
+	if got := p.variable(t, "skipPrivileged"); !strings.Contains(got, "variables.harnessE2E") || strings.Contains(strings.ReplaceAll(got, "variables.harnessE2E", ""), "variables.harness") {
 		t.Errorf("skip = %s", got)
 	}
 	for _, v := range p.Spec.Validations {
@@ -199,9 +199,64 @@ func TestExposureHarnessOnlyInE2ENamespace(t *testing.T) {
 			t.Errorf("validation lets the harness through in any namespace: %s", v.Expression)
 		}
 	}
-	for _, prefix := range []string{"exposure-limits: a Service of type", "exposure-limits: a Service may not", "exposure-limits: only a listed"} {
+	for _, prefix := range []string{"exposure-limits: only a listed NodePort Service", "exposure-limits: a Service may not", "exposure-limits: only a listed"} {
 		if e := validationOf(t, p, prefix); !strings.Contains(e, "variables.harnessE2E") {
 			t.Errorf("%s has no e2e exemption: %s", prefix, e)
 		}
+	}
+}
+
+func TestExposureHostPIDAndIPCHaveNoExemption(t *testing.T) {
+	p := policyOf(t, "exposure-limits")
+	for _, field := range []string{"hostPID", "hostIPC"} {
+		e := validationOf(t, p, "exposure-limits: "+field+" is not allowed")
+		want := "request.kind.kind == 'Service' || variables.skip || !has(variables.spec." + field + ") || !variables.spec." + field
+		if e != want {
+			t.Errorf("%s validation = %s", field, e)
+		}
+	}
+}
+
+func TestExposurePrivilegedExemptions(t *testing.T) {
+	r, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{'istio-system/DaemonSet/istio-cni-node': ['install-cni'], 'kube-system/DaemonSet/kube-proxy': ['kube-proxy']}"
+	for _, role := range []string{RoleCell, RoleCP, RoleOpen} {
+		if got := exposureVariable(t, role, "exemptPrivileged"); got != want {
+			t.Errorf("%s exemptPrivileged = %s", role, got)
+		}
+		n := 0
+		for _, w := range r.Roles[role].Exposure.Workloads {
+			n += len(w.PrivilegedContainers)
+		}
+		if n != 2 {
+			t.Errorf("%s: privileged container entries = %d", role, n)
+		}
+	}
+	p := policyOf(t, "exposure-limits")
+	e := validationOf(t, p, "exposure-limits: a privileged container")
+	for _, list := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		if !strings.Contains(e, "variables.spec."+list+".all(c, !has(c.securityContext)") {
+			t.Errorf("privileged validation does not check %s", list)
+		}
+	}
+	if !strings.Contains(e, "c.name in variables.exemptPrivileged[k]") || strings.Contains(e, "variables.skip ||") {
+		t.Errorf("privileged validation = %s", e)
+	}
+	if !p.covers("UPDATE", "", "pods/ephemeralcontainers") {
+		t.Error("pods/ephemeralcontainers UPDATE is not matched")
+	}
+}
+
+func TestRulesRefuseUnsortedPrivilegedContainers(t *testing.T) {
+	_, err := parse(mutate(t, func(m map[string]any) {
+		for _, w := range m["roles"].(map[string]any)["cp"].(map[string]any)["exposure"].(map[string]any)["workloads"].([]any) {
+			w.(map[string]any)["privilegedContainers"] = []any{"b", "a"}
+		}
+	}))
+	if err == nil || !strings.Contains(err.Error(), "privilegedContainers") {
+		t.Errorf("err = %v", err)
 	}
 }

@@ -176,7 +176,8 @@
               "/proc",
               "/var/run/istio-cni",
               "/var/run/netns"
-            ]
+            ],
+            "privilegedContainers": ["install-cni"]
           },
           {
             "namespace": "kube-system",
@@ -200,7 +201,8 @@
             "hostPaths": [
               "/lib/modules",
               "/run/xtables.lock"
-            ]
+            ],
+            "privilegedContainers": ["kube-proxy"]
           }
         ],
         "podCreators": [
@@ -534,7 +536,8 @@
               "/proc",
               "/var/run/istio-cni",
               "/var/run/netns"
-            ]
+            ],
+            "privilegedContainers": ["install-cni"]
           },
           {
             "namespace": "kube-system",
@@ -558,7 +561,8 @@
             "hostPaths": [
               "/lib/modules",
               "/run/xtables.lock"
-            ]
+            ],
+            "privilegedContainers": ["kube-proxy"]
           }
         ],
         "podCreators": [
@@ -867,7 +871,8 @@
               "/proc",
               "/var/run/istio-cni",
               "/var/run/netns"
-            ]
+            ],
+            "privilegedContainers": ["install-cni"]
           },
           {
             "namespace": "kube-system",
@@ -891,7 +896,8 @@
             "hostPaths": [
               "/lib/modules",
               "/run/xtables.lock"
-            ]
+            ],
+            "privilegedContainers": ["kube-proxy"]
           }
         ],
         "podCreators": [
