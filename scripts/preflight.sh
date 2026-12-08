@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the tool versions and the Colima profile against harness/versions.env.
+# Check the tool versions and the Colima profile against harness/versions.env, and that kmsd runs and holds a KEK for each cluster with admission.
 source "$(dirname "$0")/lib.sh"
 
 source "$ROOT/harness/versions.env"

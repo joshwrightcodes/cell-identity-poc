@@ -854,13 +854,6 @@
           },
           {
             "namespace": "observability-system",
-            "name": "otel-collector-kmsd",
-            "nodePorts": [
-              31447
-            ]
-          },
-          {
-            "namespace": "observability-system",
             "name": "telemetry-listener",
             "nodePorts": [
               31444

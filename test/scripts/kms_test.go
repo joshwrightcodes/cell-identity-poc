@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/kms"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool"
@@ -116,6 +117,7 @@ type kmsRig struct {
 	root, stub, bin string
 	build           string
 	port            int
+	otlpPort        int
 }
 
 func newKmsRig(t *testing.T) *kmsRig {
@@ -148,21 +150,34 @@ func newKmsRig(t *testing.T) *kmsRig {
 	}
 	r.port = ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.otlpPort = ln2.Addr().(*net.TCPAddr).Port
+	_ = ln2.Close()
 	common := filepath.Join(root, "cells", "common.env")
 	b, _ := os.ReadFile(common)
 	b = regexp.MustCompile(`(?m)^KMSD_PORT=.*$`).ReplaceAll(b, []byte("KMSD_PORT="+strconv.Itoa(r.port)))
+	b = regexp.MustCompile(`(?m)^KMSD_OTLP_PORT=.*$`).ReplaceAll(b, []byte("KMSD_OTLP_PORT="+strconv.Itoa(r.otlpPort)))
 	if err := os.WriteFile(common, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(kmsdBinary(t), filepath.Join(r.stub, "kmsd")); err != nil {
 		t.Fatal(err)
 	}
-	for name, body := range map[string]string{"go": kmsGo, "secret-read": kmsSecretRead, "secret-write": kmsSecretWrite, "mise": kmsMise, "caffeinate": kmsCaffeinate} {
+	for name, body := range map[string]string{"go": kmsGo, "secret-read": kmsSecretRead, "secret-write": kmsSecretWrite, "mise": kmsMise, "caffeinate": kmsCaffeinate, "kubectl": kmsKubectl} {
 		if err := os.WriteFile(filepath.Join(r.bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() {
+		if b, err := os.ReadFile(filepath.Join(r.build, "kms", "otlp-forward.pid")); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
 		if b, err := os.ReadFile(filepath.Join(r.build, "kms", "serve.pid")); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
@@ -669,9 +684,8 @@ func TestKmsRotateOrder(t *testing.T) {
 	if !strings.Contains(r.cacheText(), "kek dev-cp "+old+" retired ") {
 		t.Fatalf("the cache does not mark the old key retired:\n%s", r.cacheText())
 	}
-	if _, err := os.Stat(gate); err == nil {
-		b, _ := os.ReadFile(gate)
-		t.Fatalf("a finished rotation leaves its breadcrumb:\n%s", b)
+	if b, err := os.ReadFile(gate); err != nil || !strings.Contains(string(b), "dev-cp rewritten "+old) {
+		t.Fatalf("kms.sh must keep the lines of a finished rotation, and the gate removes them: %v\n%s", err, b)
 	}
 
 	// With nothing retiring, a run makes a new KEK, and every hook runs with both keys held and the new key active.
@@ -703,9 +717,7 @@ func TestKmsRotateOrder(t *testing.T) {
 			t.Errorf("count names the wrong key_id: %s", l)
 		}
 	}
-	if _, err := os.Stat(gate); err == nil {
-		t.Fatal("a rotation with a finished gate flag leaves a breadcrumb")
-	}
+	gateAfter, _ := os.ReadFile(gate)
 
 	// A failed canary rewrites nothing and retires nothing. A failed rewrite counts nothing. The next run finishes the key.
 	for _, sub := range []string{"canary", "rewrite"} {
@@ -732,8 +744,8 @@ func TestKmsRotateOrder(t *testing.T) {
 			t.Fatalf("the resume after %s left %v", sub, got)
 		}
 	}
-	if _, err := os.Stat(gate); err == nil {
-		t.Fatal("a rotation with no gate flag wrote a breadcrumb")
+	if now, _ := os.ReadFile(gate); string(now) != string(gateAfter) {
+		t.Fatalf("a rotation with no gate flag changed the breadcrumb:\n%s\nwas:\n%s", now, gateAfter)
 	}
 	for _, args := range [][]string{{"rotate-kek"}, {"rotate-kek", "--cluster", "Bad_Name"}, {"rotate-kek", "dev-cp"}} {
 		if _, _, code := r.run([]string{"CELL=dev-cp"}, args...); code == 0 {
@@ -1086,56 +1098,186 @@ case "$1" in
 esac
 `
 
-// TestKmsdOtlpEndpointFromFacts: serve start gives kmsd OTEL_EXPORTER_OTLP_ENDPOINT from the first node address of build/management/facts.env and
-// KMSD_OTLP_NODE_PORT (flow N54). An endpoint that the caller sets wins, and with no facts file kmsd gets none.
-func TestKmsdOtlpEndpointFromFacts(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name, facts string
-		env         []string
-		want        []string
-	}{
-		{name: "from the facts", facts: "NODE_IPS='172.18.0.3 172.18.0.4'\nPOD_CIDR='10.10.0.0/16'\n", want: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://172.18.0.3:31447"}},
-		{name: "the caller wins", facts: "NODE_IPS='172.18.0.3'\n", env: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://caller:4317"}, want: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://caller:4317"}},
-		{name: "other variables pass", facts: "NODE_IPS='172.18.0.9'\n", env: []string{"OTEL_SERVICE_NAME=kmsd-test"},
-			want: []string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://172.18.0.9:31447", "OTEL_SERVICE_NAME=kmsd-test"}},
-		{name: "no facts file", want: nil},
-		{name: "facts with no node address", facts: "NODE_IPS=''\n", want: nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			r := newKmsRig(t)
-			if err := os.Remove(filepath.Join(r.stub, "kmsd")); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(r.stub, "kmsd"), []byte(kmsdOtlpStub), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if tc.facts != "" {
-				if err := os.MkdirAll(filepath.Join(r.build, "management"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(r.build, "management", "facts.env"), []byte(tc.facts), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if out, errOut, code := r.run(tc.env, "serve", "start"); code != 0 {
-				t.Fatalf("serve start: %d\n%s\n%s", code, out, errOut)
-			}
-			b, err := os.ReadFile(filepath.Join(r.stub, "otel-env"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := strings.Fields(string(b)); fmt.Sprint(got) != fmt.Sprint(tc.want) && !(len(got) == 0 && len(tc.want) == 0) {
-				t.Errorf("kmsd got %v, want %v", got, tc.want)
-			}
-		})
+// kmsKubectl stands in for kubectl in the kms rig. The service lookup succeeds only while the file mgmt exists in STUB_DIR. A port-forward appends
+// its arguments to pf-calls, exits at once for each call up to the number in pf-fail-calls, and otherwise runs until a signal ends it.
+const kmsKubectl = `#!/usr/bin/env bash
+STUB_DIR="$(cd "$(dirname "$0")/../stub" && pwd)"
+case " $* " in
+  *" get service otel-collector "*) [[ -e "$STUB_DIR/mgmt" ]] || { echo "Error from server (NotFound)" >&2; exit 1; }; echo service/otel-collector ;;
+  *" port-forward "*)
+    echo "$*" >>"$STUB_DIR/pf-calls"
+    n="$(wc -l <"$STUB_DIR/pf-calls" | tr -d ' ')"
+    [[ ! -f "$STUB_DIR/pf-fail-calls" ]] || ((n > $(cat "$STUB_DIR/pf-fail-calls"))) || exit 1
+    exec sleep 600 ;;
+  *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
+esac
+`
+
+func (r *kmsRig) otelEnv() []string {
+	b, err := os.ReadFile(filepath.Join(r.stub, "otel-env"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return strings.Fields(string(b))
+}
+
+func (r *kmsRig) pfCalls() []string {
+	b, _ := os.ReadFile(filepath.Join(r.stub, "pf-calls"))
+	if len(b) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func (r *kmsRig) otlpKmsd() {
+	r.t.Helper()
+	if err := os.Remove(filepath.Join(r.stub, "kmsd")); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.stub, "kmsd"), []byte(kmsdOtlpStub), 0o755); err != nil {
+		r.t.Fatal(err)
 	}
 }
 
-// TestKmsRotationBreadcrumbEndsWithAPlainRun: a gate run that stops in the middle of a rotation leaves its lines in build/gate/m12-rotation, and a
-// plain resume with no GATE_M12_ROTATE removes them, and only the lines of its own cluster.
-func TestKmsRotationBreadcrumbEndsWithAPlainRun(t *testing.T) {
+func (r *kmsRig) management() {
+	r.t.Helper()
+	if err := os.WriteFile(filepath.Join(r.stub, "mgmt"), nil, 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *kmsRig) forwardPid() int {
+	b, err := os.ReadFile(filepath.Join(r.build, "kms", "otlp-forward.pid"))
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return pid
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	end := time.Now().Add(15 * time.Second)
+	for !ok() {
+		if time.Now().After(end) {
+			t.Fatalf("after 15s: %s", what)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestKmsdOtlpThroughAForward: with the collector of management in place, serve start gives kmsd the loopback endpoint of KMSD_OTLP_PORT over
+// gRPC and runs the port-forward of svc/otel-collector. An endpoint that the caller sets wins and starts no forward. With no management, kmsd
+// starts with no endpoint and no forward, and the log names the restart command.
+func TestKmsdOtlpThroughAForward(t *testing.T) {
+	t.Parallel()
+	t.Run("management exists", func(t *testing.T) {
+		t.Parallel()
+		r := newKmsRig(t)
+		r.otlpKmsd()
+		r.management()
+		_, errOut, code := r.run([]string{"OTEL_SERVICE_NAME=kmsd-test"}, "serve", "start")
+		if code != 0 {
+			t.Fatalf("serve start: %d %s", code, errOut)
+		}
+		want := fmt.Sprintf("OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:%d", r.otlpPort)
+		if got := r.otelEnv(); fmt.Sprint(got) != fmt.Sprint([]string{want, "OTEL_EXPORTER_OTLP_PROTOCOL=grpc", "OTEL_SERVICE_NAME=kmsd-test"}) {
+			t.Errorf("kmsd got %v", got)
+		}
+		waitFor(t, "the port-forward starts", func() bool { return len(r.pfCalls()) > 0 })
+		wantCall := fmt.Sprintf("--context kind-management -n observability-system port-forward --address 127.0.0.1 svc/otel-collector %d:4317", r.otlpPort)
+		if got := r.pfCalls()[0]; got != wantCall {
+			t.Errorf("port-forward call %q, want %q", got, wantCall)
+		}
+		if !alive(r.forwardPid()) {
+			t.Error("the supervisor of the forward does not run")
+		}
+		out, _, _ := r.run(nil, "serve", "status")
+		if !strings.Contains(out, `"forward":{"running":true`) {
+			t.Errorf("serve status shows no running forward: %s", out)
+		}
+	})
+	t.Run("the caller sets an endpoint", func(t *testing.T) {
+		t.Parallel()
+		r := newKmsRig(t)
+		r.otlpKmsd()
+		r.management()
+		if _, errOut, code := r.run([]string{"OTEL_EXPORTER_OTLP_ENDPOINT=http://caller:4317"}, "serve", "start"); code != 0 {
+			t.Fatalf("serve start: %d %s", code, errOut)
+		}
+		if got := r.otelEnv(); fmt.Sprint(got) != "[OTEL_EXPORTER_OTLP_ENDPOINT=http://caller:4317]" {
+			t.Errorf("kmsd got %v", got)
+		}
+		if r.forwardPid() != 0 {
+			t.Error("a forward started for a caller endpoint")
+		}
+	})
+	t.Run("no management", func(t *testing.T) {
+		t.Parallel()
+		r := newKmsRig(t)
+		r.otlpKmsd()
+		_, errOut, code := r.run(nil, "serve", "start")
+		if code != 0 {
+			t.Fatalf("serve start: %d %s", code, errOut)
+		}
+		if got := r.otelEnv(); len(got) != 0 {
+			t.Errorf("kmsd got %v, want no OTEL variable", got)
+		}
+		if !strings.Contains(errOut, "mise run kms:serve -- restart") {
+			t.Errorf("no restart hint in the log:\n%s", errOut)
+		}
+		if r.forwardPid() != 0 || len(r.pfCalls()) != 0 {
+			t.Error("a forward started with no management")
+		}
+		out, _, _ := r.run(nil, "serve", "status")
+		if !strings.Contains(out, `"forward":{"running":false`) {
+			t.Errorf("serve status: %s", out)
+		}
+	})
+}
+
+// TestKmsdForwardRestartsAndStops: a forward that exits runs again, and serve stop ends the supervisor and the kubectl process.
+func TestKmsdForwardRestartsAndStops(t *testing.T) {
+	t.Parallel()
+	r := newKmsRig(t)
+	r.management()
+	t.Cleanup(func() {
+		if t.Failed() {
+			b, _ := os.ReadFile(filepath.Join(r.stub, "pf-calls"))
+			l, _ := os.ReadFile(filepath.Join(r.build, "kms", "otlp-forward.log"))
+			t.Logf("pf-calls:\n%s\nforward log:\n%s", b, l)
+		}
+	})
+	if err := os.WriteFile(filepath.Join(r.stub, "pf-fail-calls"), []byte("2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, code := r.run([]string{"KMSD_FORWARD_RETRY=0.1"}, "serve", "start"); code != 0 {
+		t.Fatalf("serve start: %d %s", code, errOut)
+	}
+	waitFor(t, "the forward ran 3 times after 2 exits", func() bool {
+		b, _ := os.ReadFile(filepath.Join(r.stub, "pf-calls"))
+		return strings.Count(string(b), "\n") >= 3
+	})
+	pid := r.forwardPid()
+	if !alive(pid) {
+		t.Fatal("the supervisor does not run after the restarts")
+	}
+	if _, errOut, code := r.run(nil, "serve", "stop"); code != 0 {
+		t.Fatalf("serve stop: %d %s", code, errOut)
+	}
+	waitFor(t, "the supervisor ends", func() bool { return !alive(pid) })
+	if r.forwardPid() != 0 {
+		t.Error("the forward pid file remains after stop")
+	}
+	out, err := exec.Command("pgrep", "-g", strconv.Itoa(pid)).Output()
+	if err == nil && strings.TrimSpace(string(out)) != "" {
+		t.Errorf("processes of the forward group remain: %s", out)
+	}
+}
+
+// TestKmsRotationLinesStayAfterAPlainRun: kms.sh never removes a line of build/gate/m12-rotation. A plain resume that finishes the rotation leaves
+// the lines of its own cluster and of another cluster, and the gate test removes its own lines.
+func TestKmsRotationLinesStayAfterAPlainRun(t *testing.T) {
 	t.Parallel()
 	r := newKmsRig(t)
 	r.mustRun("serve", "start")
@@ -1147,16 +1289,23 @@ func TestKmsRotationBreadcrumbEndsWithAPlainRun(t *testing.T) {
 	if _, _, code := r.run([]string{"GATE_M12_ROTATE=1"}, "rotate-kek", "--cluster", "dev-cp"); code == 0 {
 		t.Fatal("rotate with Secrets left succeeded")
 	}
-	b, _ := os.ReadFile(gate)
-	if err := os.WriteFile(gate, append(b, []byte("dev-cell-1 canary 20261201T000000Z 20261201T000001Z\n")...), 0o644); err != nil {
+	before, _ := os.ReadFile(gate)
+	if err := os.WriteFile(gate, append(before, []byte("dev-cell-1 canary 20261201T000000Z 20261201T000001Z\n")...), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	want, _ := os.ReadFile(gate)
 	_ = os.Remove(filepath.Join(r.stub, "count"))
-	if out, errOut, code := r.run(nil, "rotate-kek", "--cluster", "dev-cp"); code != 0 {
-		t.Fatalf("resume: %d\n%s\n%s", code, out, errOut)
+	for _, env := range [][]string{nil, {"GATE_M12_ROTATE=1"}} {
+		if out, errOut, code := r.run(env, "rotate-kek", "--cluster", "dev-cp"); code != 0 {
+			t.Fatalf("resume: %d\n%s\n%s", code, out, errOut)
+		}
+		if env == nil {
+			if got, _ := os.ReadFile(gate); strings.Count(string(got), "dev-cp ") < strings.Count(string(want), "dev-cp ") || !strings.Contains(string(got), "dev-cell-1 canary") {
+				t.Fatalf("a plain resume changed the lines:\n%s\nwas:\n%s", got, want)
+			}
+		}
 	}
-	left, err := os.ReadFile(gate)
-	if err != nil || strings.TrimSpace(string(left)) != "dev-cell-1 canary 20261201T000000Z 20261201T000001Z" {
-		t.Fatalf("breadcrumb after a plain resume: %v %q, want only the line of dev-cell-1", err, left)
+	if got, _ := os.ReadFile(gate); !strings.HasPrefix(string(got), string(want)) {
+		t.Errorf("a resume with GATE_M12_ROTATE=1 removed lines:\n%s\nwas:\n%s", got, want)
 	}
 }

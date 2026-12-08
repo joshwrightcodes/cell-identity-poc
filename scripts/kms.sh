@@ -8,9 +8,13 @@
 #                  output of `bash -c "$POC_SECRET_READ_CMD" _ "<name>"`, and then the line KMS-END. No shell variable, argument, file or log
 #                  holds a key. A failed read ends the stream with no KMS-END, and kmsd then refuses to start. With an empty cache, kmsd
 #                  starts with no key and serves only its control socket build/kms/ctl.sock (mode 0600).
-#                  OTEL_EXPORTER_OTLP_ENDPOINT, when the caller sets none, is http://<first node address of build/management/facts.env>:
-#                  KMSD_OTLP_NODE_PORT (flow N54), so a start after the node address moves needs a restart.
-#   serve stop     Stop kmsd. It zeroes its keys at exit. serve restart does stop and start. serve status prints one JSON line.
+#                  When Service otel-collector of observability-system in management exists, start also runs a supervised port-forward
+#                  kubectl --context kind-management -n observability-system port-forward --address 127.0.0.1 svc/otel-collector
+#                  KMSD_OTLP_PORT:4317, which restarts when it exits, and kmsd gets OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:KMSD_OTLP_PORT
+#                  (gRPC) when the caller sets none. The forward enters the pod through the kubelet, so no NetworkPolicy flow is involved. With no
+#                  management, kmsd starts without the forward and start prints the hint to run serve restart once management exists.
+#   serve stop     Stop kmsd and the forward. It zeroes its keys at exit. serve restart does stop and start. serve status prints one JSON line,
+#                  with the field forward: {running, pid, endpoint}.
 #   create-kek     Needs a running kmsd. It asks kmsd for a new random KEK of each named cluster, or of each cluster of harness/topology.yaml
 #                  that has the component admission. kmsd writes it through POC_SECRET_WRITE_CMD to <POC_KMS_ITEM>/<cluster>-kek/<UTC>,
 #                  reads it back, and adds the public name to build/kms/keys.env. The first create-kek also makes the TLS key, and kmsd then
@@ -19,7 +23,7 @@
 #                  finishes it and stops: canary, rewrite, a count of Secrets under each retiring key_id that must be 0, then retire.
 #                  Otherwise it makes a new KEK, promotes it, and does the same for the old one. The canary, the rewrite and the count belong to
 #                  kms:encrypt (hook_canary, hook_rewrite, hook_count below). With GATE_M12_ROTATE=1 it records each phase in
-#                  build/gate/m12-rotation as "<cluster> <phase> <old key_id> <new key_id>", and removes the lines when the rotation ends.
+#                  build/gate/m12-rotation as "<cluster> <phase> <old key_id> <new key_id>". kms.sh never removes a line; the gate that wrote it does.
 #   rotate-tls     --all. A new TLS key is pending. Both pins go to the nodes (hook_pins), and only then the key becomes active in the cache.
 #                  kmsd restarts on it, the old pin goes, and the old key retires. A failure before the activation retires the new key, so
 #                  kmsd and the cache stay on the old key.
@@ -46,6 +50,10 @@ addr="127.0.0.1:$port"
 wait_seconds="${KMSD_SERVE_WAIT:-15}"
 stop_seconds="${KMSD_STOP_WAIT:-20}"
 rotation_file="$BUILD_ROOT/gate/m12-rotation"
+: "${KMSD_OTLP_PORT:?}"
+otlp_port="$KMSD_OTLP_PORT"
+fwdpidfile="$dir/otlp-forward.pid"
+fwdlogfile="$dir/otlp-forward.log"
 
 cmd_of() { ps -ww -p "$1" -o command= 2>/dev/null || true; }
 
@@ -92,14 +100,17 @@ cache_names() {
 last_log_line() { tail -n 1 "$logfile" 2>/dev/null || true; }
 
 do_status() {
-  local pid running=false st=null
+  local pid running=false st=null fpid
   pid="$(running_pid)"
   if [[ -n "$pid" ]]; then
     running=true
     st="$(ctl status 2>/dev/null)" || st=null
   fi
+  fpid="$(forward_pid)"
   jq -nc --argjson running "$running" --arg pid "$pid" --argjson kmsd "$st" --arg err "$([[ "$running" == true ]] || last_log_line)" \
-    '{running: $running, pid: (if $pid == "" then null else ($pid | tonumber) end), kmsd: $kmsd, last_log: $err}'
+    --arg fpid "$fpid" --arg endpoint "http://127.0.0.1:$otlp_port" \
+    '{running: $running, pid: (if $pid == "" then null else ($pid | tonumber) end), kmsd: $kmsd, last_log: $err,
+      forward: {running: ($fpid != ""), pid: (if $fpid == "" then null else ($fpid | tonumber) end), endpoint: $endpoint}}'
 }
 
 # need_up fails with the start command when kmsd does not run or does not answer.
@@ -110,6 +121,7 @@ need_up() {
 
 do_stop() {
   local pid cmd waited
+  stop_forward
   [[ -f "$pidfile" ]] || { log "kmsd has no pid file, so nothing stops"; return 0; }
   pid="$(tr -d '[:space:]' <"$pidfile")"
   [[ "$pid" =~ ^[0-9]+$ ]] || die "$pidfile holds '$pid', not a pid. Remove the file if it is stale"
@@ -137,20 +149,51 @@ do_stop() {
   log "stopped kmsd, process $pid"
 }
 
-# otlp_endpoint prints the OTLP endpoint of flow N54: the first node address in build/management/facts.env and KMSD_OTLP_NODE_PORT of
-# cells/common.env. It prints nothing when the file is absent, and then kmsd exports no telemetry.
-otlp_endpoint() {
-  local facts="$BUILD_ROOT/management/facts.env" ip
-  [[ -f "$facts" ]] || return 0
-  ip="$(set -a; source "$facts"; set +a; printf '%s' "${NODE_IPS:-}")"
-  ip="${ip%% *}"
-  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { log "$facts holds no node address, so kmsd exports no telemetry"; return 0; }
-  : "${KMSD_OTLP_NODE_PORT:?}"
-  printf 'http://%s:%s' "$ip" "$KMSD_OTLP_NODE_PORT"
+# forward_pid prints the pid of the supervisor of the OTLP port-forward, and nothing when it does not run.
+forward_pid() {
+  local pid
+  [[ -f "$fwdpidfile" ]] || return 0
+  pid="$(tr -d '[:space:]' <"$fwdpidfile")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  echo "$pid"
+}
+
+# management_collector_exists succeeds when Service otel-collector of observability-system exists in the cluster management.
+management_collector_exists() {
+  kubectl --context kind-management -n observability-system get service otel-collector -o name >/dev/null 2>&1
+}
+
+# start_forward starts the supervisor: a loop that runs the port-forward to the collector of management and runs it again, after
+# KMSD_FORWARD_RETRY seconds (default 2), each time that it exits. The supervisor has its own process group, so stop_forward ends it and kubectl.
+start_forward() {
+  local pid
+  set -m
+  (
+    while :; do
+      kubectl --context kind-management -n observability-system port-forward --address 127.0.0.1 svc/otel-collector "$otlp_port:4317" >>"$fwdlogfile" 2>&1 || true
+      sleep "${KMSD_FORWARD_RETRY:-2}"
+    done
+  ) >/dev/null 2>&1 &
+  pid=$!
+  set +m
+  disown "$pid" 2>/dev/null || true
+  echo "$pid" >"$fwdpidfile"
+  log "the OTLP port-forward of kmsd runs on 127.0.0.1:$otlp_port, supervisor process $pid"
+}
+
+stop_forward() {
+  local pid
+  pid="$(forward_pid)"
+  if [[ -n "$pid" ]]; then
+    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    log "stopped the OTLP port-forward, supervisor process $pid"
+  fi
+  rm -f "$fwdpidfile"
 }
 
 do_start() {
-  local pid holders names=() name envs end n listed otlp
+  local pid holders names=() name envs end n listed forward=0
   pid="$(running_pid)"
   holders="$(port_holders)"
   if [[ -n "$holders" && "$holders" != "$pid" ]]; then
@@ -179,8 +222,14 @@ do_start() {
   done
   for n in $(compgen -e | grep '^OTEL_' || true); do envs+=("$n=${!n}"); done
   if [[ -z "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]]; then
-    otlp="$(otlp_endpoint)" || exit 1
-    [[ -z "$otlp" ]] || envs+=("OTEL_EXPORTER_OTLP_ENDPOINT=$otlp")
+    if [[ -n "$(forward_pid)" || -z "$(lsof -nP -iTCP:"$otlp_port" -sTCP:LISTEN -t 2>/dev/null || true)" ]] && management_collector_exists; then
+      forward=1
+      envs+=("OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:$otlp_port" "OTEL_EXPORTER_OTLP_PROTOCOL=grpc")
+    elif ! management_collector_exists; then
+      log "management has no collector yet, so kmsd starts with no telemetry export. Once management exists, run: mise run kms:serve -- restart"
+    else
+      log "port $otlp_port is held by another process, so kmsd starts with no telemetry export"
+    fi
   fi
   cd "$ROOT" || exit 1
   set -m
@@ -204,6 +253,11 @@ do_start() {
     fi
     if ctl status >/dev/null 2>&1; then
       log "kmsd runs on $addr, process $pid, with ${#names[@]} keys"
+      if ((forward)); then
+        stop_forward
+        : >"$fwdlogfile"
+        start_forward
+      fi
       return 0
     fi
     if ((SECONDS >= end)); then
@@ -270,14 +324,6 @@ gate_mark() {
   printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >>"$rotation_file"
 }
 
-# gate_unmark <cluster> removes the lines of the cluster from build/gate/m12-rotation, whether or not this run has GATE_M12_ROTATE=1, so a
-# plain run that finishes a rotation of a gate run leaves no stale line.
-gate_unmark() {
-  [[ -f "$rotation_file" ]] || return 0
-  { grep -v "^$1 " "$rotation_file" || true; } >"$rotation_file.tmp"
-  if [[ -s "$rotation_file.tmp" ]]; then mv -f "$rotation_file.tmp" "$rotation_file"; else rm -f "$rotation_file.tmp" "$rotation_file"; fi
-}
-
 # finish_rotation <cluster> <new key_id> <old key_id>... runs the canary under the new key, the rewrite, the count of each old key and the
 # retire of each old key. It stops at the first failure and retires nothing before every count is 0.
 finish_rotation() {
@@ -295,7 +341,6 @@ finish_rotation() {
   for old in "$@"; do
     ctl retire --cluster "$cluster" --key-id "$old" >/dev/null || die "retire of $old failed"
   done
-  gate_unmark "$cluster"
 }
 
 do_rotate_kek() {
