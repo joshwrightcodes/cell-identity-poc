@@ -205,6 +205,14 @@ run = "scripts/kms.sh rotate-kek"
 description = "Rotate the TLS key of kmsd (--all, required): a pending key, both pins to the nodes, activate and restart on the new key, and the old pin goes. A failure keeps the old key"
 run = "scripts/kms.sh rotate-tls"
 
+[tasks."kms:encrypt"]
+description = "Encryption at rest of the Secrets of the cluster CELL, inside its node, with the mode after --: init (bind the cluster in kmsd, start the KMS plugin, turn the API server on, rewrite every Secret, expect no plain value) or status (the plugin, the active key_id and the count of Secrets under each key_id). The modes canary --key-id <id>, rewrite, count --key-id <id> and pins <pin>... (no CELL) belong to kms:rotate-kek and kms:rotate-tls"
+run = "scripts/kms.sh encrypt"
+
+[tasks."kms:node-restart"]
+description = "Restart the node container of the cluster CELL, wait for a Ready node, then run harness:readdress -- --check --advise, because a container restart can move the node address"
+run = "scripts/kms.sh node-restart"
+
 [tasks.mgmt]
 description = "Run mgmtd ctl in the pod mgmtd-0 of management, with the arguments after --: status, records, pubkey, keys, keycheck, revoke, unrevoke, restore or rotate-key, reset-state to start with a new state and a new signing key, or rotate-signing-key to rotate the signing key and render it"
 env = { CELL = "management" }

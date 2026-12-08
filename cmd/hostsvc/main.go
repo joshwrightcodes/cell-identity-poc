@@ -107,13 +107,19 @@ var (
 // run runs one command. It writes data to out, and the logs of serve go to logOut.
 func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: hostsvc up|down [--only <name>] | create --cluster <cell> | facts --cluster <name>|--registry | bootstrap-digest [--root <dir>] | ctl steps|log|cancel|reset-journal|reset-spec | serve --listen <addr> --client-bundle <file> [--client-id <id>] [--journal-dir <dir>] | pin --addr <addr> [--expect-sha256 <hex>]  [--topology <file>]")
+		return fmt.Errorf("usage: hostsvc up|down [--only <name>] | create --cluster <cell> | facts --cluster <name>|--registry | bootstrap-digest [--root <dir>] | encryption init|status|rewrite|canary|count|pins | ctl steps|log|cancel|reset-journal|reset-spec | serve --listen <addr> --client-bundle <file> [--client-id <id>] [--journal-dir <dir>] | pin --addr <addr> [--expect-sha256 <hex>]  [--topology <file>]")
 	}
 	cmd := args[0]
 	var sub string
 	if cmd == "ctl" {
 		if len(args) < 2 {
 			return errors.New("usage: hostsvc ctl steps | log --step <id> [--follow] | cancel --cell <c>|--step <id> | reset-journal | reset-spec")
+		}
+		sub, args = args[1], args[1:]
+	}
+	if cmd == "encryption" {
+		if len(args) < 2 {
+			return errors.New(encryptionUsage)
 		}
 		sub, args = args[1], args[1:]
 	}
@@ -144,6 +150,8 @@ func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 	stepID := fs.String("step", "", "step ID (ctl log, cancel)")
 	follow := fs.Bool("follow", false, "follow the log (ctl log)")
 	cellName := fs.String("cell", "", "cell name (ctl cancel)")
+	keyID := fs.String("key-id", "", "key_id to count (encryption count) or to wait for (encryption canary)")
+	kmsSocket := fs.String("kms-socket", "", "control socket of kmsd (create, up, encryption); default POC_KMS_SOCKET, then build/kms/ctl.sock")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -182,6 +190,7 @@ func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 		return err
 	}
 	svc := newService(topo)
+	configureEncryption(svc, *kmsSocket, sf.repoRoot)
 
 	names := func() []string {
 		if *only != "" {
@@ -228,6 +237,8 @@ func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(f)
+	case "encryption":
+		return encryption(ctx, svc, sub, *name, *keyID, fs.Args(), out)
 	case "serve":
 		sf.listen, sf.bundle, sf.clientID = *listen, *bundlePath, *clientID
 		return serve(ctx, svc, topo, sf, logOut)
