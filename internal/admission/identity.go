@@ -196,7 +196,7 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 
 	var selfCreators []string
 	for _, c := range role.Exposure.PodCreators {
-		selfCreators = append(selfCreators, c.User)
+		selfCreators = append(selfCreators, c.Namespace+"|"+c.User)
 	}
 	selfCreators = sortedUnique(selfCreators)
 
@@ -227,7 +227,8 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 		variable("templateController", "request.kind.kind in variables.templateControllers && variables.templateControllers[request.kind.kind] == request.userInfo.username"),
 		variable("templateWriter", "request.operation == 'UPDATE' && (request.userInfo.username + '|' + request.namespace + '|' + request.kind.kind + '|' + request.name) in "+celList(writers)),
 		variable("podCreator", fmt.Sprintf("request.userInfo.username in %s || %s in request.userInfo.groups", celList(r.Controllers.Pods), celStr(r.Controllers.MirrorGroup))),
-		variable("selfPodCreator", "request.userInfo.username in "+celList(selfCreators)),
+		variable("selfPodCreator", "(request.namespace + '|' + request.userInfo.username) in "+celList(selfCreators)+
+			" && variables.accounts.all(a, a == '' || request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':' + a)"),
 		variable("pinned", celMap(priv.pinned)),
 		variable("pinnedTemplate", "variables.accounts.filter(a, ("+keyExpr+") in variables.pinned).all(a, "+
 			"(request.kind.kind + '/' + request.name) in variables.pinned["+keyExpr+"] || "+

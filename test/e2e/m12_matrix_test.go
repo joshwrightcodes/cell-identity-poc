@@ -545,12 +545,23 @@ func m12PrivilegedRows(e *m12Env) []m12Row {
 	}
 	for _, c := range e.roleRules.Exposure.PodCreators {
 		account := c.User[strings.LastIndex(c.User, ":")+1:]
-		rows = append(rows, m12Row{"privileged_pod_by_own_creator_" + c.Namespace + "_" + account, m12Allowed(), func(t *testing.T) error {
-			if !m12Exists(t, e.cluster, "namespace", "", c.Namespace) {
-				m12Absent(t, true, fmt.Sprintf("namespace %s does not exist in %s", c.Namespace, e.cluster))
+		create := func(ns, as string) func(t *testing.T) error {
+			return func(t *testing.T) error {
+				if !m12Exists(t, e.cluster, "namespace", "", ns) {
+					m12Absent(t, true, fmt.Sprintf("namespace %s does not exist in %s", ns, e.cluster))
+				}
+				return dryRun(t, e.cluster, c.User, m12Object("Pod", "m12-"+e.suffix, ns, m12PodSpec(as, nil)), m12Masters)
 			}
-			return dryRun(t, e.cluster, c.User, m12Object("Pod", "m12-"+e.suffix, c.Namespace, m12PodSpec(account, nil)), m12Masters)
-		}})
+		}
+		rows = append(rows, m12Row{"privileged_pod_by_own_creator_" + c.Namespace + "_" + account, m12Allowed(), create(c.Namespace, account)})
+		for _, other := range e.roleRules.Privileged {
+			if other.Namespace != "kube-system" {
+				continue
+			}
+			rows = append(rows, m12Row{"privileged_pod_by_creator_of_other_account_" + other.Namespace + "_" + other.Account, m12Denied("identity-pods"), create(other.Namespace, other.Account)})
+			break
+		}
+		rows = append(rows, m12Row{"privileged_pod_by_creator_in_other_namespace_" + account, m12Denied("identity-pods"), create("kube-system", account)})
 	}
 	return rows
 }
