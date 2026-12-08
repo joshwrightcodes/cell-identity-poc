@@ -1032,6 +1032,30 @@
           },
           {
             "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "peer-root",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "registry-signer",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-agent-telemetry-gateway",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle-telemetry-gateway",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
             "kind": "Secret",
             "name": "grafana-admin",
             "users": [
