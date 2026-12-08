@@ -993,6 +993,21 @@ if has_harness cell-gateway; then
       expect_dial_blocked rogue default "${gateway_ip:-unknown}:$port"
   done
 fi
+if has_harness admission; then
+  for ns in $(admission_namespaces); do
+    check "$ns has exactly the admission objects of the bundle, with no other field manager" check_harness_objects admission "$ns"
+  done
+  check "Each admission binding of the bundle exists and denies" check_admission_bound
+  check "No admission binding only warns" check_admission_warn_only
+  check "Every namespace holds a default-deny NetworkPolicy of the required shape" check_default_deny_everywhere
+  check "Every ServiceAccount with a strong right is listed as privileged or as an identity account" check_privileged_listed
+  check "Every NodePort, LoadBalancer, host network, host port and host path object is in the exposure list" check_exposure_listed
+  check "The application controller of Argo CD cannot impersonate, escalate or bind" check_controller_role_narrow
+  check "Encryption at rest is active, and etcd holds no plain Secret" check_encryption_active
+  if warning="$(store_settings_legacy_warning)" && [[ -n "$warning" ]]; then
+    printf 'WARN  %s\n' "$warning"
+  fi
+fi
 if [[ -n "${SPIRE_AGENT_CELLS:-}" ]]; then
   check "The SPIRE server holds the current node address and keys of each live cell of $SPIRE_AGENT_CELLS" check_agent_cells_current
   check "The SPIRE server holds the node alias and the role entry of each subject of $SPIRE_AGENT_CELLS" check_agent_entries

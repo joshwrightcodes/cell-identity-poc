@@ -301,6 +301,7 @@ func newServeEnv(t *testing.T) *serveEnv {
 	write("bin/mise", fakeServeMise, 0o755)
 	write("bin/go", fakeServeGo, 0o755)
 	write("bin/lsof", fakeLsof, 0o755)
+	write("bin/kms-serve", kmsServeStub, 0o755)
 	write("bin/kind", fakeKind, 0o755)
 	bin, err := os.ReadFile(fakeHostsvcBinary(t))
 	if err != nil {
@@ -338,7 +339,7 @@ func (e *serveEnv) script(name string, args []string, env ...string) (stdout, st
 	cmd := exec.Command(filepath.Join(e.root, "scripts", name), args...)
 	cmd.Env = append([]string{"PATH=" + filepath.Join(e.root, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + os.Getenv("HOME"), "CELL=management", "STUB_STATE=" + e.state, "POC_BUILD_ROOT=" + e.build,
-		"HOSTSVC_SERVE_WAIT=10"}, env...)
+		"HOSTSVC_SERVE_WAIT=10", "KMS_SERVE=" + filepath.Join(e.root, "bin", "kms-serve")}, env...)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err = cmd.Run()
@@ -1320,5 +1321,24 @@ esac
 	calls, _ := os.ReadFile(filepath.Join(root, "calls"))
 	if err != nil || strings.TrimSpace(out) != `{"spec.pub":"x"}` || !strings.Contains(string(calls), "-n mgmt-system exec mgmtd-0 -c mgmtd -- /ko-app/mgmtd ctl pubkey") {
 		t.Fatalf("err %v, output %q, calls:\n%s; want mgmtd ctl pubkey in mgmtd-0", err, out, calls)
+	}
+}
+
+// TestHostsvcStartNeedsKmsd: start and restart fail with the kmsd start command while kmsd does not run, and start no process.
+func TestHostsvcStartNeedsKmsd(t *testing.T) {
+	t.Parallel()
+	e := newServeEnv(t)
+	for _, verb := range []string{"start", "restart"} {
+		out, errOut, err := e.serve(t, verb, `STUB_KMS_STATUS={"running":false,"pid":null,"kmsd":null,"last_log":""}`)
+		if err == nil || !strings.Contains(out+errOut, "mise run kms:serve -- start") || !strings.Contains(out+errOut, "encryption init") {
+			t.Errorf("%s with no kmsd: err %v, output %q, want a failure with the start command", verb, err, out+errOut)
+		}
+	}
+	if e.status(t).Running {
+		t.Error("the service runs though kmsd did not")
+	}
+	e.mustServe(t, "start")
+	if !e.status(t).Running {
+		t.Error("start with a running kmsd did not start the service")
 	}
 }

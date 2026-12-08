@@ -1082,8 +1082,9 @@ harness_rollout_wait() {
   done
 }
 
+# apply_bundle <component> [file] applies the rendered bundle of a component, or the file when one is given.
 apply_bundle() {
-  local file="$BUNDLES/$1/manifests.yaml"
+  local file="${2:-$BUNDLES/$1/manifests.yaml}"
   if ! k apply --server-side --force-conflicts -f "$file" >/dev/null 2>&1; then
     # A bundle can hold a CRD and an object of that kind. The first apply fails for that object.
     # Wait for the CRD, then apply again. The second apply shows any real error.
@@ -1227,6 +1228,73 @@ harness_prune() {
   done
 }
 
+# admission_clusters prints the clusters of harness/topology.yaml that have the component admission, one on each line.
+admission_clusters() { yq -r '.clusters[] | select((.components // []) | contains(["admission"])) | .name' "$ROOT/harness/topology.yaml"; }
+
+# kmsd_check [--keys] prints nothing and returns 0 when kmsd runs and answers on its control socket. With --keys it also needs an active KEK for
+# each cluster with the component admission. It prints the reason and the command, and returns 1, otherwise. KMS_SERVE names another kms.sh.
+kmsd_check() {
+  local serve="${KMS_SERVE:-$ROOT/scripts/kms.sh}" st c missing=()
+  st="$("$serve" serve status 2>/dev/null)" || st=""
+  jq -e '.running == true and ((.kmsd // null) | type) == "object"' >/dev/null 2>&1 <<<"$st" \
+    || { echo "kmsd does not run, or its control socket does not answer. Run: mise run kms:serve -- start"; return 1; }
+  [[ "${1:-}" == --keys ]] || return 0
+  for c in $(admission_clusters); do
+    [[ "$(jq -r --arg c "$c" '.kmsd.clusters[$c].state // "no_kek"' <<<"$st")" == active ]] || missing+=("$c")
+  done
+  ((${#missing[@]} == 0)) || { echo "kmsd holds no KEK for ${missing[*]}. Run: mise run kms:create-kek -- --all"; return 1; }
+}
+
+ADMISSION_STAGE_LABEL=cell.poc.internal/admission-stage
+
+# admission_rules prints the path of the rules file of the admission component.
+admission_rules() { printf '%s\n' "${ADMISSION_RULES_JSON:-$ROOT/internal/admission/rules.json}"; }
+
+# default_deny_gaps prints each live namespace that has no NetworkPolicy default-deny of the required shape (every pod, Ingress and Egress, no rule),
+# one on each line. A namespace in deletion needs none. It returns 1 when it cannot read the cluster.
+default_deny_gaps() {
+  local nss pols
+  nss="$(k get namespaces -o json)" || { echo "could not list the namespaces of $CELL_NAME"; return 1; }
+  pols="$(k get networkpolicies -A -o json)" || { echo "could not list the NetworkPolicies of $CELL_NAME"; return 1; }
+  jq -rn --argjson ns "$nss" --argjson np "$pols" '
+    [$np.items[] | select(.metadata.name == "default-deny"
+      and ((.spec.podSelector.matchLabels // {}) | length) == 0 and ((.spec.podSelector.matchExpressions // []) | length) == 0
+      and ((.spec.policyTypes // []) | (index("Ingress") != null and index("Egress") != null))
+      and ((.spec.ingress // []) | length) == 0 and ((.spec.egress // []) | length) == 0) | .metadata.namespace] as $ok
+    | $ns.items[] | select(.status.phase != "Terminating") | .metadata.name | select(. as $n | $ok | index($n) | not)' || return 1
+}
+
+# admission_apply applies the component admission in two stages. Stage 1 applies every object except the ones with the label
+# cell.poc.internal/admission-stage=after-check, and prunes against the whole render, so it never removes the staged binding. Stage 2 applies
+# the staged binding only when default_deny_gaps finds no namespace without default-deny. A gap stops it, names each namespace, and leaves the binding
+# unapplied.
+admission_apply() {
+  local file="$BUNDLES/admission/manifests.yaml" first staged gaps
+  first="$(mktemp)" staged="$(mktemp)"
+  AL="$ADMISSION_STAGE_LABEL" yq 'select(.kind != null and (.metadata.labels[strenv(AL)] // "") != "after-check")' "$file" >"$first" \
+    && AL="$ADMISSION_STAGE_LABEL" yq 'select(.kind != null and (.metadata.labels[strenv(AL)] // "") == "after-check")' "$file" >"$staged" \
+    || { rm -f "$first" "$staged"; die "could not split the render of admission into its two stages"; }
+  apply_bundle admission "$first"
+  release_from_argocd "$file"
+  harness_prune admission "$file"
+  rm -f "$first"
+  if [[ ! -s "$staged" ]]; then
+    rm -f "$staged"
+    return 0
+  fi
+  if ! gaps="$(default_deny_gaps)"; then
+    rm -f "$staged"
+    die "admission stage 2 did not run, because the namespaces could not be read: $gaps"
+  fi
+  if [[ -n "$gaps" ]]; then
+    rm -f "$staged"
+    die "admission stage 2 did not run: these namespaces of $CELL_NAME hold no default-deny of the required shape, so the binding namespace-default-deny stays off:"$'\n'"$gaps"$'\n'"Add the NetworkPolicy default-deny to each one, then run: HARNESS_ONLY=admission CELL=$CELL_NAME mise run cell:up"
+  fi
+  apply_bundle admission "$staged"
+  rm -f "$staged"
+  log "admission stage 2: the binding namespace-default-deny is applied"
+}
+
 # harness_apply <component> applies the bundle of a harness component, then prunes what the bundle no longer
 # holds. It stops before the apply when another owner holds one of its objects, because a server-side apply with
 # force would take that object, and its owner would then take it back on each sync.
@@ -1234,6 +1302,10 @@ harness_apply() {
   local conflicts
   conflicts="$(harness_conflicts "$1")" || die "$conflicts"
   [[ -z "$conflicts" ]] || die "the harness component $1 renders objects that another owner holds:"$'\n'"$conflicts"$'\n'"Rename the object in the harness render or remove it from the other owner, so that one owner holds it. Then run: $(fix_command "$1")"
+  if [[ "$1" == admission ]]; then
+    admission_apply
+    return
+  fi
   apply_bundle "$1"
   release_from_argocd "$BUNDLES/$1/manifests.yaml"
   # mgmtd publishes ConfigMap cell-registry of a view namespace, and the Role of the bundle lets it write.

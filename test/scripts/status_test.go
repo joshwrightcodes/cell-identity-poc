@@ -40,6 +40,9 @@ func runScript(t *testing.T, script string, stubs map[string]string, env []strin
 	testtool.Need(t, "yq", "jq", "bash")
 	bin := t.TempDir()
 	for name, body := range stubs {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(bin, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -221,6 +224,10 @@ case "$args" in
     extra=""
     [[ "$ctx" == "kind-${STUB_APP_EXTRA:-none}" ]] && extra=',{"metadata":{"name":"apps-sample"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}}'
     echo '{"items":[{"metadata":{"name":"root"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}},{"metadata":{"name":"istiod"},"status":{"sync":{"status":"'$s'"},"health":{"status":"'$h'"}}}'"$extra"']}' ;;
+  *" get validatingadmissionpolicybindings "*)
+    [[ " ${STUB_BINDINGS_FAIL:-} " != *" ${ctx#kind-} "* ]] || { echo "error: the connection to the server was refused" >&2; exit 1; }
+    var="STUB_BINDINGS_${ctx#kind-}"; var="${var//-/_}"
+    if [[ -n "${!var+x}" ]]; then printf '%s' "${!var}"; else echo '{"items":[{"metadata":{"name":"alpha"},"spec":{"validationActions":["Deny"]}},{"metadata":{"name":"beta"},"spec":{"validationActions":["Deny","Audit"]}}]}'; fi ;;
   *" get networkpolicy -A -o json "*)
     [[ -z "${STUB_NETPOL_FAIL:-}" ]] || { echo "connection refused" >&2; exit 1; }
     var="STUB_NETPOL_${ctx#kind-}"; var="${var//-/_}"
@@ -289,6 +296,11 @@ case "$*" in
     keys="${6:-}"; grep -qx KEYA "$keys" || exit 1
     jq -ce 'select(.signatures[0].sig == "good") | (.payload | @base64d | fromjson) + {keySHA256: "x"}' || exit 1 ;;
   "run pki -- trust-bundle "*) cat ;;
+  "run kms:encrypt -- status --cluster "*)
+    var="STUB_ENCRYPTION_${6//-/_}"
+    default='{"key_id":"K1","plain":0,"by_key_id":{"K1":5},"plugin":true}'
+    printf 'init trace\n%s\n' "${!var-$default}"
+    exit "${STUB_ENCRYPTION_RC:-0}" ;;
   "run mesh:status")
     printf 'hub    dev-cell-1: tunnel up\n'
     exit "${STUB_MESH_RC:-0}" ;;
@@ -333,6 +345,38 @@ func derSHA(t *testing.T, pemText string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// statusKmsServe stands in for kms.sh. serve status prints STUB_KMS_STATUS.
+const statusKmsServe = `#!/usr/bin/env bash
+[[ "$1 $2" == "serve status" ]] || exit 2
+[[ -z "${STUB_KMS_FAIL:-}" ]] || exit 1
+printf '%s\n' "$STUB_KMS_STATUS"
+`
+
+// admissionRenderStub is the render of admission that harness:status reads for the names of the bindings: alpha and beta.
+const admissionRenderStub = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: alpha
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: beta
+`
+
+// kmsStatus is what kms.sh serve status prints for a kmsd that runs, holds an active KEK for each cluster and trusts the CA with this fingerprint.
+func kmsStatus(caSHA string, mutate func(clusters map[string]any)) string {
+	clusters := map[string]any{}
+	for _, c := range []string{"management", "dev-cp", "dev-cell-1", "dev-cell-2"} {
+		clusters[c] = map[string]any{"state": "active", "key_id": "K1", "held": 1, "retired": 0, "bound": true, "ca_sha256": caSHA}
+	}
+	if mutate != nil {
+		mutate(clusters)
+	}
+	out, _ := json.Marshal(map[string]any{"running": true, "kmsd": map[string]any{"ok": true, "clusters": clusters}})
+	return string(out)
+}
+
 // nodeClockDocker stands in for docker. It answers `exec dev-cp-control-plane date` with the time of a node, which is STUB_CLOCK_SKEW
 // seconds behind the clock of the Mac (default 0), in epoch seconds or in the form of date -u.
 const nodeClockDocker = `#!/usr/bin/env bash
@@ -341,6 +385,11 @@ if [[ "$1" == inspect ]]; then
   if [[ " ${STUB_NO_NODE_IP:-} " == *" $cell "* ]]; then echo; exit 0; fi
   if [[ "$cell" == rogue && -n "${STUB_ROGUE_IP:-}" ]]; then echo "$STUB_ROGUE_IP"; exit 0; fi
   case "$cell" in dev-cell-1) echo 172.18.0.5 ;; dev-cell-2) echo 172.18.0.6 ;; *) echo 172.18.0.9 ;; esac
+  exit 0
+fi
+if [[ "$1" == exec && "$3 $4" == "cat /etc/kubernetes/pki/ca.crt" ]]; then
+  var="STUB_NODE_CA_${2%-control-plane}"; var="${var//-/_}"
+  printf '%s' "${!var:-${STUB_NODE_CA_PEM:-}}"
   exit 0
 fi
 [[ "$1 $2" == "exec dev-cp-control-plane" && "$3" == date ]] || { echo "unexpected docker call: $*" >&2; exit 2; }
@@ -424,8 +473,17 @@ func runStatus(t *testing.T, extra ...string) (map[string]map[string]any, []map[
 		"STUB_MGMT_STATUS=" + healthyPlane(nil), "STUB_GW_STATUS=" + healthyGateway(nil), "HOSTSVC_SERVE=" + serve, "STUB_PIN_PEM=" + pin, "STUB_ROOT_PEM=" + root, "STUB_POD_PIN=" + derSHA(t, pin),
 		"STUB_SERVE_STATUS=" + fakeServeStatus(derSHA(t, pin), derSHA(t, root), nil)}, extra...)
 	steps := t.TempDir()
-	env = append([]string{"HOSTSVC_STEPS_DIR=" + steps}, env...)
-	out, stderr, code := runScript(t, "status.sh", map[string]string{"kubectl": statusKubectlStub, "mise": statusMiseStub, "docker": nodeClockDocker, "kind": stubKind}, env)
+	nodeCA := caPEM(t, 20)
+	kms := filepath.Join(t.TempDir(), "kms")
+	if err := os.WriteFile(kms, []byte(statusKmsServe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env = append([]string{"HOSTSVC_STEPS_DIR=" + steps, "KMS_SERVE=" + kms, "STUB_NODE_CA_PEM=" + nodeCA, "STUB_KMS_STATUS=" + kmsStatus(derSHA(t, nodeCA), nil)}, env...)
+	stubs := map[string]string{"kubectl": statusKubectlStub, "mise": statusMiseStub, "docker": nodeClockDocker, "kind": stubKind}
+	for _, c := range []string{"management", "dev-cp", "dev-cell-1", "dev-cell-2"} {
+		stubs["build/"+c+"/bundles/admission/manifests.yaml"] = admissionRenderStub
+	}
+	out, stderr, code := runScript(t, "status.sh", stubs, env)
 	lines := jsonLines(t, out)
 	byName := map[string]map[string]any{}
 	for _, m := range lines {
@@ -464,11 +522,11 @@ func TestStatusHealthyShape(t *testing.T) {
 			t.Errorf("object %d is %v, want an ok object of %s", i, lines[i], c)
 		}
 	}
-	common := []string{"applications", "cluster", "ok", "problems", "telemetry", "verify"}
+	common := []string{"admission", "applications", "cluster", "encryption", "ok", "problems", "telemetry", "verify"}
 	if got := keys(byName["dev-cell-1"]); !slices.Equal(got, common) {
 		t.Errorf("fields of a cell object %v, want %v", got, common)
 	}
-	if got := keys(byName["management"]); !slices.Equal(got, []string{"agents", "applications", "cluster", "kiali", "management", "mesh", "ok", "problems", "samples", "stale_samples", "telemetry", "verify"}) {
+	if got := keys(byName["management"]); !slices.Equal(got, []string{"admission", "agents", "applications", "cluster", "encryption", "kiali", "kmsd", "management", "mesh", "ok", "problems", "samples", "stale_samples", "telemetry", "verify"}) {
 		t.Errorf("fields of the management object %v", got)
 	}
 	if ttl, ok := byName["dev-cp"]["svidTTL"].(map[string]any); !ok || ttl["file"] != "1m" {

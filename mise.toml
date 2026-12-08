@@ -169,7 +169,7 @@ env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
 run = "scripts/pki-rotate-root.sh"
 
 [tasks.hostsvc]
-description = "Run the host service: up, down or facts (facts --cluster <name>, or facts --registry for the address of the registry mirror), with the arguments after --"
+description = "Run the host service: up, down, registry (start only the registry mirror) or facts (facts --cluster <name>, or facts --registry for the address of the registry mirror), with the arguments after --"
 run = "go run ./cmd/hostsvc"
 
 [tasks.bundlectl]
@@ -219,7 +219,7 @@ env = { CELL = "management" }
 run = "scripts/mgmt.sh"
 
 [tasks."harness:up"]
-description = "Check the tool versions, create management, dev-cp and rogue through the host service, build the images, then run cell:up on each of them that has components. The two cells have no cell:up: the task asks for them with portal -- request, and waits with portal -- wait until both are valid. cell:up of dev-cp connects the secret store, or asks for secrets:connect in a second shell. The last step runs bundle -- publish --wait for dev-cp and both cells, so each of them applies a signed bundle set"
+description = "Check the tool versions and kmsd, start the registry, build the images, create management, dev-cp and rogue through the host service, then run cell:up on each of them that has components. The two cells have no cell:up: the task asks for them with portal -- request, and waits with portal -- wait until both are valid. cell:up of dev-cp connects the secret store, or asks for secrets:connect in a second shell. The last step runs bundle -- publish --wait for dev-cp and both cells, so each of them applies a signed bundle set"
 depends = ["harness:preflight"]
 run = "scripts/harness.sh up"
 
@@ -414,7 +414,7 @@ description = "Repair dev-cp and dev-cell-1 after any gate:m2 run that stopped b
 run = "scripts/gate-m2-repair.sh"
 
 [tasks."harness:preflight"]
-description = "Check the tool versions and the Colima profile against harness/versions.env"
+description = "Check the tool versions and the Colima profile against harness/versions.env, and that kmsd runs with a KEK for each cluster with admission"
 depends = ["vm:up"]
 run = "scripts/preflight.sh"
 

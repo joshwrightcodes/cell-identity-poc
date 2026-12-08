@@ -107,7 +107,7 @@ var (
 // run runs one command. It writes data to out, and the logs of serve go to logOut.
 func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: hostsvc up|down [--only <name>] | create --cluster <cell> | facts --cluster <name>|--registry | bootstrap-digest [--root <dir>] | encryption init|status|rewrite|canary|count|pins | ctl steps|log|cancel|reset-journal|reset-spec | serve --listen <addr> --client-bundle <file> [--client-id <id>] [--journal-dir <dir>] | pin --addr <addr> [--expect-sha256 <hex>]  [--topology <file>]")
+		return fmt.Errorf("usage: hostsvc up|down [--only <name>] | registry | create --cluster <cell> | facts --cluster <name>|--registry | bootstrap-digest [--root <dir>] | encryption init|status|rewrite|canary|count|pins | ctl steps|log|cancel|reset-journal|reset-spec | serve --listen <addr> --client-bundle <file> [--client-id <id>] [--journal-dir <dir>] | pin --addr <addr> [--expect-sha256 <hex>]  [--topology <file>]")
 	}
 	cmd := args[0]
 	var sub string
@@ -210,6 +210,8 @@ func run(ctx context.Context, args []string, out, logOut io.Writer) error {
 		}
 		_, err := svc.Up(ctx, *only)
 		return err
+	case "registry":
+		return svc.EnsureRegistry(ctx)
 	case "create":
 		if *name == "" {
 			return fmt.Errorf("create needs --cluster")

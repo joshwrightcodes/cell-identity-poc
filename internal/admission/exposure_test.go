@@ -80,7 +80,7 @@ func TestExposureServiceExemptPinsNodePorts(t *testing.T) {
 		t.Errorf("cell exposedServices = %s", got)
 	}
 	got := exposureVariable(t, RoleOpen, "exposedServices")
-	for _, want := range []string{"'mgmt-system/mgmt-api': [31446]", "'central-view-system/view-listener': [31443]"} {
+	for _, want := range []string{"'mgmt-system/mgmt-api': [31446]", "'central-view-system/view-listener': [31443]", "'observability-system/otel-collector-kmsd': [31447]"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("open exposedServices lacks %s: %s", want, got)
 		}
