@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -318,6 +319,8 @@ type nodeFake struct {
 	// probeFail is the number of probe calls that fail after the plugin manifest exists. probeKey replaces the key_id of the plugin.
 	probeFail int
 	probeKey  string
+	// traced tells that the first action of init ran on the node.
+	traced bool
 }
 
 var writeRE = regexp.MustCompile(`printf '%s' '([A-Za-z0-9+/=]*)' \| base64 -d > (\S+); chmod (\d+) \S+; mv (\S+) (\S+)$`)
@@ -335,6 +338,9 @@ func (n *nodeFake) event(e string) { *n.order = append(*n.order, e) }
 func (n *nodeFake) run(ctx context.Context, args ...string) ([]byte, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if len(args) >= 8 && args[0] == "exec" && args[2] == "timeout" && args[3] == "-k" {
+		args = append([]string{args[0], args[1]}, args[6:]...)
+	}
 	if len(args) >= 4 && args[0] == "exec" && args[2] == "cat" {
 		b, ok := n.files[args[3]]
 		if !ok {
@@ -359,6 +365,15 @@ func (n *nodeFake) run(ctx context.Context, args ...string) ([]byte, error) {
 
 func (n *nodeFake) script(_, s string) ([]byte, error, bool) {
 	switch {
+	case s == "mkdir -p "+pluginDir:
+		n.traced = true
+		n.event("trace")
+		return nil, nil, true
+	case strings.HasPrefix(s, "[ -d "+pluginDir+" ]"):
+		if n.traced {
+			return []byte("started\n"), nil, true
+		}
+		return []byte("not_started\n"), nil, true
 	case strings.Contains(s, "base64 -d"):
 		m := writeRE.FindStringSubmatch(s)
 		if m == nil {
@@ -633,8 +648,9 @@ func TestCreateRunsInit(t *testing.T) {
 		img := s.PluginImage
 		s.PluginImage = func() (string, error) { return "", errors.New("late failure") }
 		rt.clusters["dev-cell-1"] = true
-		if _, err := s.Up(context.Background(), "dev-cell-1"); err == nil {
-			t.Fatal("Up reports success over plain Secrets")
+		n.traced = true
+		if _, err := s.Up(context.Background(), "dev-cell-1"); err == nil || !strings.Contains(err.Error(), "kms:encrypt -- init --cluster dev-cell-1") {
+			t.Fatalf("Up reports success over plain Secrets, or names no finish command: %v", err)
 		}
 		s.PluginImage = img
 		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
@@ -642,6 +658,47 @@ func TestCreateRunsInit(t *testing.T) {
 		}
 		if k.bound["dev-cell-1"] == "" || n.rewrites != 1 || n.plain != 0 {
 			t.Fatalf("the rerun did not finish: bound %v, rewrites %d, plain %d", k.bound, n.rewrites, n.plain)
+		}
+	})
+	t.Run("a cluster made before M12 is left alone, with kmsd down", func(t *testing.T) {
+		s, n, k, rt, order := newEncService(t)
+		k.err = errors.New("kmsd does not answer")
+		rt.clusters["dev-cell-1"] = true
+		var buf bytes.Buffer
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(old) })
+		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(buf.String(), `"msg":"encryption_not_started"`) || !strings.Contains(buf.String(), `"cluster":"dev-cell-1"`) {
+			t.Fatalf("log: %s", buf.String())
+		}
+		if slices.Contains(*order, "kmsd-state") || n.traced {
+			t.Fatalf("kmsd was asked or the node changed: %v", *order)
+		}
+	})
+	t.Run("a cluster made before M12 is not encrypted when kmsd holds a KEK", func(t *testing.T) {
+		s, n, k, rt, _ := newEncService(t)
+		rt.clusters["dev-cell-1"] = true
+		for range 2 {
+			if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(k.bound) != 0 || n.rewrites != 0 || n.traced {
+			t.Fatalf("Up encrypted a cluster where init never began: bound %v, rewrites %d", k.bound, n.rewrites)
+		}
+	})
+	t.Run("a started init that is incomplete is finished", func(t *testing.T) {
+		s, n, k, rt, _ := newEncService(t)
+		n.traced = true
+		rt.clusters["dev-cell-1"] = true
+		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
+			t.Fatal(err)
+		}
+		if k.bound["dev-cell-1"] == "" || n.rewrites != 1 {
+			t.Fatalf("bound %v, rewrites %d", k.bound, n.rewrites)
 		}
 	})
 	t.Run("a finished cluster is not touched", func(t *testing.T) {
@@ -808,5 +865,31 @@ func TestInitKeepsTwoPinsOfRotation(t *testing.T) {
 	_ = json.Unmarshal(n.files[pluginConfigPath], &got)
 	if !slices.Equal(got.Pins, []string{encPin, other}) {
 		t.Fatalf("pins: %v", got.Pins)
+	}
+}
+
+func TestNodeScriptsRunUnderTimeoutInTheNode(t *testing.T) {
+	t.Parallel()
+	s, n, _, _, _ := newEncService(t)
+	var seen [][]string
+	inner := n.run
+	s.Docker = func(ctx context.Context, args ...string) ([]byte, error) {
+		if len(args) > 2 && args[2] == "timeout" {
+			seen = append(seen, args[2:7])
+		}
+		return inner(ctx, args...)
+	}
+	s.NodeTimeout = 60 * time.Second
+	if _, err := s.CountKeyID(context.Background(), "dev-cell-1", "20260101T000000Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rewrite(context.Background(), "dev-cell-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || !slices.Equal(seen[0], []string{"timeout", "-k", "5", "50", "sh"}) || !slices.Equal(seen[1], seen[0]) {
+		t.Fatalf("calls: %v, want each script under timeout inside the node, 10 s before the client limit", seen)
+	}
+	if nodeLimit(4*time.Second) != "2" || nodeLimit(2*time.Minute) != "110" {
+		t.Fatalf("limits %s, %s", nodeLimit(4*time.Second), nodeLimit(2*time.Minute))
 	}
 }
