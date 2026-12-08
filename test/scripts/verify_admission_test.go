@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,8 +27,13 @@ case "$args" in
   *" get services -A "*) serve svcs.json ;;
   *" get pods -A "*) serve pods.json ;;
   *" get replicasets -A "*) serve rs.json ;;
+  *" run "*) echo "${STUB_RUN_ERR:-}" >&2; exit 1 ;;
   *" auth can-i "*)
     verb="${5:-}"; res="${6:-}"
+    case "$res" in
+      uids.authentication.k8s.io) echo "Warning: the server doesn't have a resource type 'uids'" >&2 ;;
+      clusterroles) echo "Warning: resource 'clusterroles' is not namespace scoped in group 'rbac.authorization.k8s.io'" >&2 ;;
+    esac
     [[ " ${STUB_CAN_I_YES:-} " == *" $verb:$res "* ]] && echo yes || echo no ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac
@@ -178,7 +184,7 @@ func TestVerifyPrivilegedListed(t *testing.T) {
 	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"power-bind"},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"ServiceAccount","namespace":"apps","name":"builder"}]}]}`)
 	r.expect("check_privileged_listed", "apps/builder holds a strong right through ClusterRoleBinding/power-bind")
 
-	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"system:power"},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"ServiceAccount","namespace":"apps","name":"builder"}]}]}`)
+	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"system:power","labels":{"kubernetes.io/bootstrapping":"rbac-defaults"}},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"ServiceAccount","namespace":"apps","name":"builder"}]}]}`)
 	r.expect("check_privileged_listed")
 
 	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"power-bind"},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"ServiceAccount","namespace":"argocd","name":"argocd-application-controller"}]}]}`)
@@ -205,11 +211,11 @@ func TestVerifyExposureListed(t *testing.T) {
 	r.write("stub/namespaces.json", `{"items":[{"metadata":{"name":"apps"}},{"metadata":{"name":"e2e-1","labels":{"cell.poc.internal/e2e":"true"}}}]}`)
 	r.expect("check_exposure_listed")
 
-	r.write("stub/svcs.json", `{"items":[{"metadata":{"name":"otel-collector-kmsd","namespace":"observability-system"},"spec":{"type":"NodePort","ports":[{"nodePort":31447}]}}]}`)
+	r.write("stub/svcs.json", `{"items":[{"metadata":{"name":"mgmt-api","namespace":"mgmt-system"},"spec":{"type":"NodePort","ports":[{"nodePort":31446}]}}]}`)
 	r.expect("check_exposure_listed")
 
-	r.write("stub/svcs.json", `{"items":[{"metadata":{"name":"otel-collector-kmsd","namespace":"observability-system"},"spec":{"type":"NodePort","ports":[{"nodePort":31999}]}}]}`)
-	r.expect("check_exposure_listed", "Service observability-system/otel-collector-kmsd uses a node port that its entry does not list")
+	r.write("stub/svcs.json", `{"items":[{"metadata":{"name":"mgmt-api","namespace":"mgmt-system"},"spec":{"type":"NodePort","ports":[{"nodePort":31999}]}}]}`)
+	r.expect("check_exposure_listed", "Service mgmt-system/mgmt-api uses a node port that its entry does not list")
 
 	r.write("stub/svcs.json", `{"items":[{"metadata":{"name":"extra","namespace":"apps"},"spec":{"type":"NodePort","ports":[{"nodePort":31001}]}}]}`)
 	r.expect("check_exposure_listed", "Service apps/extra is a NodePort and the exposure list has no entry for it")
@@ -243,19 +249,21 @@ func TestVerifyExposureListed(t *testing.T) {
 func TestVerifyControllerRoleNarrow(t *testing.T) {
 	t.Parallel()
 	r := newVerifyRig(t)
-	r.expect("check_controller_role_narrow")
-
-	out, err := r.run("check_controller_role_narrow", "STUB_CAN_I_YES=escalate:clusterroles")
-	if err == nil || !strings.Contains(out, "may escalate clusterroles") {
-		t.Errorf("a controller that may escalate passed:\n%s", out)
+	if out, err := r.run("check_controller_role_narrow"); err != nil {
+		t.Errorf("a narrow controller failed, with the warnings of kubectl on standard error: %v\n%s", err, out)
 	}
-	out, err = r.run("check_controller_role_narrow", "STUB_CAN_I_YES=impersonate:serviceaccounts")
-	if err == nil || !strings.Contains(out, "may impersonate serviceaccounts") {
-		t.Errorf("a controller that may impersonate passed:\n%s", out)
+	for _, c := range []struct{ verb, res string }{
+		{"impersonate", "users"}, {"impersonate", "groups"}, {"impersonate", "serviceaccounts"}, {"impersonate", "uids.authentication.k8s.io"},
+		{"escalate", "clusterroles"}, {"escalate", "roles"}, {"bind", "clusterroles"}, {"bind", "roles"},
+	} {
+		out, err := r.run("check_controller_role_narrow", "STUB_CAN_I_YES="+c.verb+":"+c.res)
+		if err == nil || !strings.Contains(out, "may "+c.verb+" "+c.res) {
+			t.Errorf("a controller that may %s %s: err %v, output:\n%s", c.verb, c.res, err, out)
+		}
 	}
-	out, err = r.run("check_controller_role_narrow", "STUB_CAN_I_YES=bind:roles")
-	if err == nil || !strings.Contains(out, "may bind roles") {
-		t.Errorf("a controller that may bind passed:\n%s", out)
+	out, err := r.run("check_controller_role_narrow", "STUB_CAN_I_YES=impersonate:uids")
+	if err != nil {
+		t.Errorf("the core resource uids is not asked, yet the check failed: %v\n%s", err, out)
 	}
 }
 
@@ -268,7 +276,7 @@ func TestVerifyEncryptionActive(t *testing.T) {
 	}{
 		{"active", `{"key_id":"K1","plain":0,"by_key_id":{"K1":5},"plugin":true}`, "", nil},
 		{"plain secrets", `{"key_id":"K1","plain":2,"by_key_id":{"K1":3},"plugin":true}`, "", []string{"plain Secrets 2"}},
-		{"no plugin", `{"key_id":"","plain":0,"by_key_id":{},"plugin":false}`, "", []string{"plugin false"}},
+		{"no plugin", `{"key_id":"","plain":0,"by_key_id":{},"plugin":false}`, "", []string{"not connected", "unknown"}},
 		{"no JSON", `not json`, "", []string{"printed no JSON object"}},
 		{"command fails", ``, "1", []string{"kms:encrypt -- status failed for management"}},
 	} {
@@ -365,4 +373,91 @@ metadata:
 	if got, want := strings.Fields(out), []string{"default", "kube-system", "local-path-storage"}; strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("namespaces %v, want %v", got, want)
 	}
+}
+
+// TestProbePodRefusalNamesNamespaceDefaultDeny: when the create of a probe pod fails with the client error text "no params found for policy binding",
+// expect_dial_blocked prints that namespace-default-deny refused the pod and the repair. Any other error prints the error text only.
+func TestProbePodRefusalNamesNamespaceDefaultDeny(t *testing.T) {
+	t.Parallel()
+	r := newVerifyRig(t)
+	r.write("build/images.env", "IMAGE_NETPROBE=localhost:5001/netprobe:test\n")
+	verify, _ := filepath.Abs("../../scripts/verify.sh")
+	call := `eval "$(sed -n '/^expect_dial_blocked()/,/^}/p' ` + verify + `)"; probe_records=/dev/null; max_first_block=1; expect_dial_blocked management apps 10.0.0.1:80`
+	out, err := r.run(call, "STUB_RUN_ERR=Error from server (Invalid): admission webhook: ValidatingAdmissionPolicy 'namespace-default-deny' denied request: no params found for policy binding 'namespace-default-deny'")
+	if err == nil {
+		t.Fatalf("a refused probe pod passed:\n%s", out)
+	}
+	for _, want := range []string{"could not start a probe pod in management/apps", "no params found for policy binding", "namespace-default-deny refused the pod in management/apps", "HARNESS_ONLY=admission CELL=management mise run cell:up"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	out, err = r.run(call, "STUB_RUN_ERR=Error from server (Forbidden): quota exceeded")
+	if err == nil || !strings.Contains(out, "quota exceeded") || strings.Contains(out, "namespace-default-deny refused") {
+		t.Errorf("another error: err %v, output:\n%s", err, out)
+	}
+}
+
+// bigItems returns a JSON list of n items that each carry a filler annotation, so that the list passes the limit of arguments of one command.
+func bigItems(n int, item func(i int) string) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = item(i)
+	}
+	return `{"items":[` + strings.Join(parts, ",") + `]}`
+}
+
+// TestVerifyChecksReadLargeListsThroughFiles: lists above 1 MiB must not pass through the argument list of jq (argument list too long), so each
+// check that reads a live list still gives its answer.
+func TestVerifyChecksReadLargeListsThroughFiles(t *testing.T) {
+	t.Parallel()
+	filler := strings.Repeat("x", 600)
+	r := newVerifyRig(t)
+	r.write("stub/namespaces.json", `{"items":[{"metadata":{"name":"default"},"status":{"phase":"Active"}},{"metadata":{"name":"apps"},"status":{"phase":"Active"}}]}`)
+	r.write("stub/netpol.json", bigItems(2500, func(i int) string {
+		return fmt.Sprintf(`{"metadata":{"name":"other-%d","namespace":"default","annotations":{"a":"%s"}},"spec":{"podSelector":{}}}`, i, filler)
+	}))
+	if fi, err := os.Stat(filepath.Join(r.dir, "stub", "netpol.json")); err != nil || fi.Size() < 1<<20 {
+		t.Fatalf("the payload is too small: %v %v", fi, err)
+	}
+	r.expect("check_default_deny_everywhere", "namespace default has no default-deny", "namespace apps has no default-deny")
+
+	r.write("stub/pods.json", bigItems(2500, func(i int) string {
+		return fmt.Sprintf(`{"metadata":{"name":"p%d","namespace":"apps","annotations":{"a":"%s"}},"spec":{"containers":[{"name":"c"}]}}`, i, filler)
+	}))
+	r.write("stub/rs.json", bigItems(2500, func(i int) string {
+		return fmt.Sprintf(`{"metadata":{"name":"rs%d","namespace":"apps","annotations":{"a":"%s"}}}`, i, filler)
+	}))
+	r.write("stub/svcs.json", `{"items":[{"metadata":{"name":"extra","namespace":"apps"},"spec":{"type":"NodePort","ports":[{"nodePort":31001}]}}]}`)
+	r.expect("check_exposure_listed", "Service apps/extra is a NodePort")
+	r.write("stub/svcs.json", `{"items":[]}`)
+	r.expect("check_exposure_listed")
+
+	r.write("stub/cr.json", bigItems(2500, func(i int) string {
+		return fmt.Sprintf(`{"metadata":{"name":"role%d","annotations":{"a":"%s"}},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get"]}]}`, i, filler)
+	}))
+	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"b"},"roleRef":{"kind":"ClusterRole","name":"role7"},"subjects":[{"kind":"ServiceAccount","namespace":"apps","name":"viewer"}]}]}`)
+	r.expect("check_privileged_listed")
+	r.write("stub/cr.json", bigItems(2500, func(i int) string {
+		verbs := `["get"]`
+		if i == 7 {
+			verbs = `["*"]`
+		}
+		return fmt.Sprintf(`{"metadata":{"name":"role%d","annotations":{"a":"%s"}},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":%s}]}`, i, filler, verbs)
+	}))
+	r.expect("check_privileged_listed", "apps/viewer holds a strong right through ClusterRoleBinding/b")
+}
+
+// TestVerifyPrivilegedListedBootstrapAndGroups: a binding that the bootstrap policy labels rbac-defaults is skipped, a binding with another label or
+// none is not, whatever its name, and a Group subject of service accounts is a finding.
+func TestVerifyPrivilegedListedBootstrapAndGroups(t *testing.T) {
+	t.Parallel()
+	r := newVerifyRig(t)
+	r.write("stub/cr.json", `{"items":[{"metadata":{"name":"power"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["create"]}]}]}`)
+	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"cluster-admin-ish","labels":{"kubernetes.io/bootstrapping":"rbac-defaults"}},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"ServiceAccount","namespace":"apps","name":"builder"}]}]}`)
+	r.expect("check_privileged_listed")
+	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"system:sneaky"},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"ServiceAccount","namespace":"apps","name":"builder"}]}]}`)
+	r.expect("check_privileged_listed", "apps/builder holds a strong right through ClusterRoleBinding/system:sneaky")
+	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"grp"},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"Group","name":"system:serviceaccounts:apps"}]}]}`)
+	r.expect("check_privileged_listed", "group system:serviceaccounts:apps holds a strong right through ClusterRoleBinding/grp")
 }

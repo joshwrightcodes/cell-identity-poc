@@ -643,7 +643,7 @@ bundle_problems() {
 kmsd_plane() {
   local serve="${KMS_SERVE:-$ROOT/scripts/kms.sh}" st c state bound want have match clusters='{}' problems='[]' up=false
   st="$("$serve" serve status 2>/dev/null)" || st=""
-  if jq -e '.running == true and ((.kmsd // null) | type) == "object"' >/dev/null 2>&1 <<<"$st"; then
+  if kmsd_status_up "$st"; then
     up=true
   else
     problems="$(jq -c '. + ["kmsd does not run, or its control socket does not answer. Run: mise run kms:serve -- start"]' <<<"$problems")"
@@ -694,7 +694,7 @@ least_privilege_plane() {
       | {state: (if (.plugin // false) | not then "not_started"
                  elif $p > 0 then "plain>0"
                  elif any($by | to_entries[]; .key != $k and .value > 0) then "incomplete"
-                 else "encrypted" end), keyId: $k, plain: $p}' <<<"$st")" || enc='{"state":"unknown","keyId":null,"plain":null}'
+                 else "encrypted" end), keyId: $k, plain: (if (.plugin // false) then $p else null end)}' <<<"$st")" || enc='{"state":"unknown","keyId":null,"plain":null}'
   fi
   problems="$(jq -c --arg c "$c" --argjson e "$enc" '. + (if $e.state == "encrypted" then []
     elif $e.state == "unknown" then ["encryption of \($c) cannot be read. Run: mise run kms:encrypt -- status --cluster \($c)"]

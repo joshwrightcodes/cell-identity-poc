@@ -9,7 +9,6 @@ import (
 
 	"sigs.k8s.io/yaml"
 
-	"github.com/joshwrightcodes/cell-identity-poc/internal/admission"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/cellproxy"
 )
 
@@ -702,82 +701,5 @@ func TestArgoCDMetricsPortsAdmitOnlyTheCollector(t *testing.T) {
 				t.Errorf("the argocd component has no rule for 8082 or 8084: %v", seen)
 			}
 		})
-	}
-}
-
-// TestCollectorOtlpNodePortListed pins flow N54: the collector of management has the NodePort Service otel-collector-kmsd on the node port of
-// KMSD_OTLP_NODE_PORT, which rules.json lists for the role open, its policy admits a node address on 4317, and no other cluster has the
-// Service. The node port is the one of cells/common.env, and no other NodePort Service of any render or of rules.json uses it.
-func TestCollectorOtlpNodePortListed(t *testing.T) {
-	t.Parallel()
-	port := commonEnv(t, "KMSD_OTLP_NODE_PORT")
-	if port != "31447" {
-		t.Fatalf("KMSD_OTLP_NODE_PORT is %q, want 31447", port)
-	}
-	for _, cl := range collectorClusters {
-		objs := clusterComponent(t, cl.name, "observability-system")
-		svc, ok := objs["Service observability-system/otel-collector-kmsd"]
-		if cl.name != "management" {
-			if ok {
-				t.Errorf("%s renders the Service otel-collector-kmsd, and only management does", cl.name)
-			}
-			continue
-		}
-		if !ok {
-			t.Fatal("management renders no Service otel-collector-kmsd")
-		}
-		p := get[[]any](t, svc, "spec", "ports")
-		if get[string](t, svc, "spec", "type") != "NodePort" || len(p) != 1 || fmt.Sprint(lookupOr(p[0], "nodePort")) != port ||
-			fmt.Sprint(lookupOr(p[0], "port")) != "4317" || fmt.Sprint(lookupOr(p[0], "targetPort")) != "otlp-grpc" {
-			t.Errorf("Service spec is %v, want one NodePort %s to 4317 (otlp-grpc)", svc["spec"], port)
-		}
-		if fmt.Sprint(lookupOr(svc, "spec", "selector")) != "map[app.kubernetes.io/name:otel-collector]" {
-			t.Errorf("the Service selects %v, want the collector", lookupOr(svc, "spec", "selector"))
-		}
-		var node *policyRule
-		in := peerRules(t, objs["NetworkPolicy observability-system/collector"], "ingress")
-		for i := range in {
-			if strings.Contains(in[i].peers, "ipBlock") && slices.Equal(in[i].ports, []string{"4317"}) {
-				node = &in[i]
-			}
-		}
-		if node == nil {
-			t.Errorf("the collector policy has no node address rule on 4317: %v", in)
-		}
-	}
-	rules, err := admission.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	listed := 0
-	for role, r := range rules.Roles {
-		for _, s := range r.Exposure.Services {
-			for _, n := range s.NodePorts {
-				if fmt.Sprint(n) != port {
-					continue
-				}
-				listed++
-				if role != admission.RoleOpen || s.Namespace != "observability-system" || s.Name != "otel-collector-kmsd" {
-					t.Errorf("node port %s is listed for %s %s/%s, want role open observability-system/otel-collector-kmsd", port, role, s.Namespace, s.Name)
-				}
-			}
-		}
-	}
-	if listed != 1 {
-		t.Errorf("rules.json lists node port %s %d times, want once", port, listed)
-	}
-	for _, cr := range renderAll(t) {
-		for _, c := range cr.components {
-			for _, o := range c.objs {
-				if o["kind"] != "Service" || fmt.Sprint(lookupOr(o, "spec", "type")) != "NodePort" || objName(o) == "Service observability-system/otel-collector-kmsd" {
-					continue
-				}
-				for _, sp := range get[[]any](t, o, "spec", "ports") {
-					if fmt.Sprint(lookupOr(sp, "nodePort")) == port {
-						t.Errorf("%s of %s also uses node port %s", objName(o), cr.name, port)
-					}
-				}
-			}
-		}
 	}
 }

@@ -246,7 +246,7 @@ max_first_block=10
 # out. The time to the first block goes to build/<cluster>/verify-probes.log. A fourth argument "refused" makes a refused dial count
 # as blocked too, for an address where nothing listens.
 expect_dial_blocked() {
-  local cluster="$1" ns="$2" addr="$3" also="${4:-}" image name overrides out="" dialed="" result=1 ready_at dial_start first="" i
+  local cluster="$1" ns="$2" addr="$3" also="${4:-}" image name overrides out="" dialed="" result=1 ready_at dial_start first="" i create_err
   local kc=(kubectl --context "kind-$cluster" -n "$ns")
   image="$(sed -n 's/^IMAGE_NETPROBE=//p' "$BUILD_ROOT/images.env" 2>/dev/null)"
   [[ -n "$image" ]] || { echo "build/images.env has no IMAGE_NETPROBE. Run mise run images."; return 1; }
@@ -257,8 +257,11 @@ expect_dial_blocked() {
     securityContext: {runAsNonRoot: true, runAsUser: 1002, runAsGroup: 1002, seccompProfile: {type: "RuntimeDefault"}},
     containers: [{name: $name, image: $image, args: ["serve", "--addr", ":8080"],
       securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}}]}}')"
-  "${kc[@]}" run "$name" --image="$image" --restart=Never --overrides="$overrides" >/dev/null 2>&1 \
-    || { echo "could not start a probe pod in $cluster/$ns"; return 1; }
+  if ! create_err="$("${kc[@]}" run "$name" --image="$image" --restart=Never --overrides="$overrides" 2>&1 >/dev/null)"; then
+    echo "could not start a probe pod in $cluster/$ns: ${create_err//$'\n'/ }"
+    admission_refusal_hint "$cluster" "$ns" "$create_err" || true
+    return 1
+  fi
   # dial sets out to the netprobe output and dialed to its result.
   dial() {
     out="$("${kc[@]}" exec "$name" -- /ko-app/netprobe dial --addr "$addr" --timeout 2s 2>&1)"

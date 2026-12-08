@@ -1324,12 +1324,15 @@ esac
 	}
 }
 
-// TestHostsvcStartNeedsKmsd: start and restart fail with the kmsd start command while kmsd does not run, and start no process.
+// TestHostsvcStartNeedsKmsd: a start that would start a process, and each restart, fail with the kmsd start command while kmsd does not run.
+// A start that finds the service current only syncs, so it passes with no kmsd. A restart with no kmsd checks before it stops the service, so the
+// service keeps running.
 func TestHostsvcStartNeedsKmsd(t *testing.T) {
 	t.Parallel()
 	e := newServeEnv(t)
+	down := `STUB_KMS_STATUS={"running":false,"pid":null,"kmsd":null,"last_log":""}`
 	for _, verb := range []string{"start", "restart"} {
-		out, errOut, err := e.serve(t, verb, `STUB_KMS_STATUS={"running":false,"pid":null,"kmsd":null,"last_log":""}`)
+		out, errOut, err := e.serve(t, verb, down)
 		if err == nil || !strings.Contains(out+errOut, "mise run kms:serve -- start") || !strings.Contains(out+errOut, "encryption init") {
 			t.Errorf("%s with no kmsd: err %v, output %q, want a failure with the start command", verb, err, out+errOut)
 		}
@@ -1338,7 +1341,17 @@ func TestHostsvcStartNeedsKmsd(t *testing.T) {
 		t.Error("the service runs though kmsd did not")
 	}
 	e.mustServe(t, "start")
-	if !e.status(t).Running {
-		t.Error("start with a running kmsd did not start the service")
+	st := e.status(t)
+	if !st.Running {
+		t.Fatal("start with a running kmsd did not start the service")
+	}
+	if out, errOut, err := e.serve(t, "start", down); err != nil || !strings.Contains(out+errOut, "serves already") {
+		t.Errorf("start of a current service with no kmsd: err %v, output %q, want a pass that serves already", err, out+errOut)
+	}
+	if out, errOut, err := e.serve(t, "restart", down); err == nil || !strings.Contains(out+errOut, "mise run kms:serve -- start") {
+		t.Errorf("restart with no kmsd: err %v, output %q, want a refusal", err, out+errOut)
+	}
+	if after := e.status(t); !after.Running || after.PID == nil || st.PID == nil || *after.PID != *st.PID {
+		t.Errorf("the restart with no kmsd stopped the service: before %+v, after %+v", st, after)
 	}
 }

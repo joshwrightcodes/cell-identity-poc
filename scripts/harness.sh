@@ -27,6 +27,9 @@ case "${1:-}" in
     mise run hostsvc -- registry
     mise run images
     mise run hostsvc -- up
+    if [[ "$(${KMS_SERVE:-$ROOT/scripts/kms.sh} serve status 2>/dev/null | jq -r '.forward.running // false' 2>/dev/null)" != true ]]; then
+      log "kmsd runs without its telemetry forward to management. Now that management exists, run: mise run kms:serve -- restart"
+    fi
     names="$(yq -r '.clusters[] | select(.components | length > 0) | .name' "$topology")"
     [[ -n "$names" ]] || die "no cluster in $topology has components"
     read -r -a order <<<"$(echo $names)"

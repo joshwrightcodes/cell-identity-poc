@@ -24,9 +24,7 @@
 # The policies of the namespace are the default deny, DNS for every pod except lgtm (the store has
 # no egress), the node addresses for probes (every pod except lgtm, the gateway, the collector and
 # the uplink, which each have their own probe rule), flow N11 in (COLLECTOR_SENDERS, the gateway or
-# the uplink, and the bundle store on 4318), and flows N10, N15, N16 and N19 out. In management, Service
-# otel-collector-kmsd (node port KMSD_OTLP_NODE_PORT of cells/common.env) carries flow N54 from kmsd on the Mac, and the node rule on 4317
-# admits it.
+# the uplink, and the bundle store on 4318), and flows N10, N15, N16 and N19 out.
 # Inputs: DNS_SERVICE_IP, NODE_IPS, API_SERVER_IPS, API_SERVER_PORT and API_SERVICE_IP from
 # build/<cluster>/facts.env; CELL_NAME, COLLECTOR_PLANE, COLLECTOR_SENDERS, COLLECTOR_JOBS,
 # COLLECTOR_STORE and COLLECTOR_CLUSTER from cells/<cluster>.env; POC_ENV from cells/common.env.
@@ -389,35 +387,6 @@ collector="$(CONFIG="$config" IMAGE="$K8S_COLLECTOR_IMAGE" SUM="$(printf '%s' "$
   | (select(.kind == "StatefulSet") | .spec.template.metadata.annotations["poc.internal/collector-config-sha256"]) = strenv(SUM)' "$here/collector.yaml")"
 echo "$collector"
 
-# kmsd_service prints the Service of flow N54: kmsd on this Mac sends OTLP to this node port of the collector of management. kube-proxy
-# masquerades a node port packet with the default traffic policy, so the collector sees a node address, which its policy admits on 4317.
-kmsd_service() {
-  [[ -n "$store" ]] || return 0
-  [[ "${KMSD_OTLP_NODE_PORT:-}" =~ ^[1-9][0-9]{0,4}$ ]] && ((KMSD_OTLP_NODE_PORT >= 30000 && KMSD_OTLP_NODE_PORT <= 32767)) \
-    || die "KMSD_OTLP_NODE_PORT '${KMSD_OTLP_NODE_PORT:-}' is not a node port in 30000-32767. Set it in cells/common.env"
-  cat <<EOF
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: otel-collector-kmsd
-  namespace: $namespace
-  labels:
-    app.kubernetes.io/name: otel-collector
-spec:
-  type: NodePort
-  selector:
-    app.kubernetes.io/name: otel-collector
-  ports:
-    - name: otlp-kmsd
-      port: 4317
-      targetPort: otlp-grpc
-      nodePort: $KMSD_OTLP_NODE_PORT
-      appProtocol: grpc
-EOF
-}
-kmsd_service
-
 # uplink_ingress prints the rule that admits the uplink of a cell or of dev-cp. In management, the collector
 # admits only COLLECTOR_SENDERS.
 uplink_ingress() {
@@ -543,7 +512,6 @@ $(uplink_ingress)
           port: 4317
         - protocol: TCP
           port: 4318
-    # N23 probe, and N54 in management: kmsd arrives through the node port from a node address.
     - from:
 $(node_peers)
       ports:

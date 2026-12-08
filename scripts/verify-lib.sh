@@ -1345,15 +1345,26 @@ identity_accounts() {
 # Secrets in all namespaces (a ClusterRoleBinding), serviceaccounts/token create, a verb *, a write of RBAC objects, impersonate, escalate
 # and bind, a write of admission policies and webhook configurations, and nodes/proxy.
 check_privileged_listed() {
-  local role rules identity crb rb cr rl found
+  local tmp rc=0
+  tmp="$(mktemp -d)" || { echo "could not make a scratch directory"; return 1; }
+  privileged_listed_in "$tmp" || rc=$?
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+# privileged_listed_in <dir> holds the work of check_privileged_listed. The live lists go through files of <dir> and --slurpfile, because
+# their size passes the limit of arguments.
+privileged_listed_in() {
+  local dir="$1" role rules identity found
   role="$(bundle_role)"
   rules="$(jq -c --arg r "$role" '.roles[$r].privileged // empty | map(.namespace + "/" + .account)' "$(admission_rules)")" \
     || { echo "could not read the privileged list of $(admission_rules)"; return 1; }
   [[ -n "$rules" ]] || { echo "$(admission_rules) has no role $role"; return 1; }
   identity="$(identity_accounts)" || { echo "$identity"; return 1; }
-  crb="$(k get clusterrolebindings -o json)" && rb="$(k get rolebindings -A -o json)" && cr="$(k get clusterroles -o json)" && rl="$(k get roles -A -o json)" \
+  k get clusterrolebindings -o json >"$dir/crb" && k get rolebindings -A -o json >"$dir/rb" && k get clusterroles -o json >"$dir/cr" \
+    && k get roles -A -o json >"$dir/rl" \
     || { echo "could not read the RBAC objects of $CELL_NAME"; return 1; }
-  found="$(jq -rn --argjson crb "$crb" --argjson rb "$rb" --argjson cr "$cr" --argjson rl "$rl" --argjson listed "$rules" \
+  found="$(jq -rn --slurpfile crb "$dir/crb" --slurpfile rb "$dir/rb" --slurpfile cr "$dir/cr" --slurpfile rl "$dir/rl" --argjson listed "$rules" \
     --arg identity "$identity" '
     def has($a; $x): ($a // []) | index($x) != null;
     def hasAny($a; $xs): any($xs[]; . as $x | has($a; $x));
@@ -1370,15 +1381,17 @@ check_privileged_listed() {
         or (on($r; ["users", "groups", "serviceaccounts", "uids"]; [""]) and verb($r; ["impersonate"]))
         or (on($r; ["validatingadmissionpolicies", "validatingadmissionpolicybindings", "validatingwebhookconfigurations", "mutatingwebhookconfigurations"]; ["admissionregistration.k8s.io"]) and verb($r; ["create", "update", "patch", "delete"]))
         or (on($r; ["nodes/proxy"]; [""]) and verb($r; ["get", "create", "update", "patch", "delete"])));
-    ([$cr.items[] | {key: .metadata.name, value: .rules}] | from_entries) as $croles
-    | ([$rl.items[] | {key: (.metadata.namespace + "/" + .metadata.name), value: .rules}] | from_entries) as $roles
+    ([$cr[0].items[] | {key: .metadata.name, value: .rules}] | from_entries) as $croles
+    | ([$rl[0].items[] | {key: (.metadata.namespace + "/" + .metadata.name), value: .rules}] | from_entries) as $roles
     | ($identity | split("\n") | map(select(. != ""))) as $ids
-    | ([$crb.items[] | . as $b | select(($b.metadata.name | startswith("system:")) | not)
+    | ([$crb[0].items[] | . as $b | select(($b.metadata.labels["kubernetes.io/bootstrapping"] // "") != "rbac-defaults")
         | select([($croles[$b.roleRef.name] // [])[] | strong(.; true)] | any)
-        | ($b.subjects // [])[] | select(.kind == "ServiceAccount") | {account: (.namespace + "/" + .name), via: "ClusterRoleBinding/\($b.metadata.name)"}]
-      + [$rb.items[] | . as $b | select(($b.metadata.name | startswith("system:")) | not)
+        | ($b.subjects // [])[] | select(.kind == "ServiceAccount" or (.kind == "Group" and (.name | startswith("system:serviceaccounts"))))
+        | {account: (if .kind == "Group" then "group " + .name else .namespace + "/" + .name end), via: "ClusterRoleBinding/\($b.metadata.name)"}]
+      + [$rb[0].items[] | . as $b | select(($b.metadata.labels["kubernetes.io/bootstrapping"] // "") != "rbac-defaults")
         | select([(if $b.roleRef.kind == "ClusterRole" then ($croles[$b.roleRef.name] // []) else ($roles[$b.metadata.namespace + "/" + $b.roleRef.name] // []) end)[] | strong(.; false)] | any)
-        | ($b.subjects // [])[] | select(.kind == "ServiceAccount") | {account: ((.namespace // $b.metadata.namespace) + "/" + .name), via: "RoleBinding/\($b.metadata.namespace)/\($b.metadata.name)"}])
+        | ($b.subjects // [])[] | select(.kind == "ServiceAccount" or (.kind == "Group" and (.name | startswith("system:serviceaccounts"))))
+        | {account: (if .kind == "Group" then "group " + .name else (.namespace // $b.metadata.namespace) + "/" + .name end), via: "RoleBinding/\($b.metadata.namespace)/\($b.metadata.name)"}])
     | map(select(. as $o | (($listed | index($o.account)) == null) and (($ids | index($o.account)) == null)))
     | unique_by(.account + .via) | .[] | "\(.account) holds a strong right through \(.via), and the rules file lists it neither as privileged nor as an identity account"')" \
     || { echo "could not evaluate the RBAC objects of $CELL_NAME"; return 1; }
@@ -1393,18 +1406,29 @@ check_privileged_listed() {
 # through its ReplicaSet. A mirror pod (owner Node) and a pod of a namespace with the label cell.poc.internal/e2e=true are skipped, as the policy does,
 # and so is a pod in the namespace of a pod creator with host paths below its prefix.
 check_exposure_listed() {
-  local role exposure svcs pods rss nss found
+  local tmp rc=0
+  tmp="$(mktemp -d)" || { echo "could not make a scratch directory"; return 1; }
+  exposure_listed_in "$tmp" || rc=$?
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+# exposure_listed_in <dir> holds the work of check_exposure_listed. The live lists go through files of <dir> and --slurpfile, because their size
+# passes the limit of arguments.
+exposure_listed_in() {
+  local dir="$1" role exposure found
   role="$(bundle_role)"
   exposure="$(jq -c --arg r "$role" '.roles[$r].exposure // empty' "$(admission_rules)")" \
     || { echo "could not read the exposure list of $(admission_rules)"; return 1; }
   [[ -n "$exposure" ]] || { echo "$(admission_rules) has no exposure list for role $role"; return 1; }
-  svcs="$(k get services -A -o json)" && pods="$(k get pods -A -o json)" && rss="$(k get replicasets -A -o json)" && nss="$(k get namespaces -o json)" \
+  k get services -A -o json >"$dir/svcs" && k get pods -A -o json >"$dir/pods" && k get replicasets -A -o json >"$dir/rss" \
+    && k get namespaces -o json >"$dir/nss" \
     || { echo "could not read the Services and pods of $CELL_NAME"; return 1; }
-  found="$(jq -rn --argjson e "$exposure" --argjson svcs "$svcs" --argjson pods "$pods" --argjson rss "$rss" --argjson nss "$nss" '
-    ([$nss.items[] | select(.metadata.labels["cell.poc.internal/e2e"] == "true") | .metadata.name]) as $e2e
-    | ([$rss.items[] | {key: (.metadata.namespace + "/" + .metadata.name), value: ([(.metadata.ownerReferences // [])[] | select(.kind == "Deployment")][0].name // "")}] | from_entries) as $rsowner
+  found="$(jq -rn --argjson e "$exposure" --slurpfile svcs "$dir/svcs" --slurpfile pods "$dir/pods" --slurpfile rss "$dir/rss" --slurpfile nss "$dir/nss" '
+    ([$nss[0].items[] | select(.metadata.labels["cell.poc.internal/e2e"] == "true") | .metadata.name]) as $e2e
+    | ([$rss[0].items[] | {key: (.metadata.namespace + "/" + .metadata.name), value: ([(.metadata.ownerReferences // [])[] | select(.kind == "Deployment")][0].name // "")}] | from_entries) as $rsowner
     | ([$e.workloads[] | {key: (.namespace + "/" + .kind + "/" + .name), value: .}] | from_entries) as $wl
-    | ([$svcs.items[] | select((.metadata.namespace as $n | $e2e | index($n)) == null)
+    | ([$svcs[0].items[] | select((.metadata.namespace as $n | $e2e | index($n)) == null)
         | . as $s | ($s.spec.type // "ClusterIP") as $t
         | ($s.metadata.namespace + "/" + $s.metadata.name) as $key
         | (([$e.services[] | select(.namespace + "/" + .name == $key)][0]) // null) as $entry
@@ -1415,7 +1439,7 @@ check_exposure_listed() {
             elif any(($s.spec.ports // [])[]; (.nodePort // 0) as $p | ($entry.nodePorts | index($p)) == null) then "Service \($key) uses a node port that its entry does not list (\([($s.spec.ports // [])[].nodePort] | join(",")))"
             else empty end
           else empty end])
-    + ([$pods.items[] | select((.metadata.namespace as $n | $e2e | index($n)) == null)
+    + ([$pods[0].items[] | select((.metadata.namespace as $n | $e2e | index($n)) == null)
         | select(([(.metadata.ownerReferences // [])[] | select(.kind == "Node")] | length) == 0)
         | . as $p | ($p.metadata.namespace) as $ns | ($p.spec) as $s
         | ([($s.volumes // [])[] | select(.hostPath != null) | .hostPath.path]) as $paths
@@ -1446,23 +1470,28 @@ check_exposure_listed() {
   return 1
 }
 
-# check_controller_role_narrow fails when the application controller of Argo CD may impersonate, escalate or bind.
+# check_controller_role_narrow fails when the application controller of Argo CD may impersonate users, groups, serviceaccounts or uids
+# (uids.authentication.k8s.io), or escalate or bind clusterroles or roles. It passes only when each answer is exactly "no" on standard output.
+# kubectl prints warnings on standard error, which stay apart from the answer.
 check_controller_role_narrow() {
-  local who="system:serviceaccount:argocd:argocd-application-controller" verb res out bad=()
+  local who="system:serviceaccount:argocd:argocd-application-controller" verb res out err rc=0 bad=() err_file
+  err_file="$(mktemp)" || { echo "could not make a scratch file"; return 1; }
   for verb in impersonate escalate bind; do
     case "$verb" in
-      impersonate) set -- users groups serviceaccounts uids ;;
+      impersonate) set -- users groups serviceaccounts uids.authentication.k8s.io ;;
       *) set -- clusterroles roles ;;
     esac
     for res in "$@"; do
-      out="$(k auth can-i "$verb" "$res" --as="$who" 2>&1)" || true
+      out="$(k auth can-i "$verb" "$res" --as="$who" 2>"$err_file")" || true
       case "$out" in
         no) ;;
         yes) bad+=("$verb $res") ;;
-        *) echo "could not ask whether $who may $verb $res: $out"; return 1 ;;
+        *) echo "could not ask whether $who may $verb $res: ${out:-no answer} $(tr '\n' ' ' <"$err_file")"; rc=1 ;;
       esac
     done
   done
+  rm -f "$err_file"
+  ((rc == 0)) || return 1
   ((${#bad[@]} == 0)) && return 0
   echo "the controller of Argo CD in $CELL_NAME may ${bad[*]}, and its ClusterRole must not grant impersonate, escalate or bind. Run: $(fix_command argocd)"
   return 1
@@ -1475,7 +1504,11 @@ check_encryption_active() {
   st="$(tail -n 1 <<<"$out")"
   jq -e 'type == "object" and .plugin == true and (.plain == 0)' >/dev/null 2>&1 <<<"$st" && return 0
   jq -e 'type == "object"' >/dev/null 2>&1 <<<"$st" || { echo "kms:encrypt -- status printed no JSON object for $CELL_NAME"; return 1; }
-  echo "encryption at rest in $CELL_NAME is not active: plugin $(jq -r '.plugin' <<<"$st"), plain Secrets $(jq -r '.plain' <<<"$st"). Run: mise run kms:encrypt -- init --cluster $CELL_NAME"
+  if [[ "$(jq -r '.plugin // false' <<<"$st")" != true ]]; then
+    echo "encryption at rest in $CELL_NAME is not active: the KMS plugin is not connected, so the count of plain Secrets is unknown. Run: mise run kms:encrypt -- init --cluster $CELL_NAME"
+    return 1
+  fi
+  echo "encryption at rest in $CELL_NAME is not active: plugin true, plain Secrets $(jq -r '.plain' <<<"$st"). Run: mise run kms:encrypt -- init --cluster $CELL_NAME"
   return 1
 }
 

@@ -1233,10 +1233,13 @@ admission_clusters() { yq -r '.clusters[] | select((.components // []) | contain
 
 # kmsd_check [--keys] prints nothing and returns 0 when kmsd runs and answers on its control socket. With --keys it also needs an active KEK for
 # each cluster with the component admission. It prints the reason and the command, and returns 1, otherwise. KMS_SERVE names another kms.sh.
+# kmsd_status_up <kms.sh serve status output> succeeds when the status says that kmsd runs and answers on its control socket.
+kmsd_status_up() { jq -e '.running == true and ((.kmsd // null) | type) == "object"' >/dev/null 2>&1 <<<"$1"; }
+
 kmsd_check() {
   local serve="${KMS_SERVE:-$ROOT/scripts/kms.sh}" st c missing=()
   st="$("$serve" serve status 2>/dev/null)" || st=""
-  jq -e '.running == true and ((.kmsd // null) | type) == "object"' >/dev/null 2>&1 <<<"$st" \
+  kmsd_status_up "$st" \
     || { echo "kmsd does not run, or its control socket does not answer. Run: mise run kms:serve -- start"; return 1; }
   [[ "${1:-}" == --keys ]] || return 0
   for c in $(admission_clusters); do
@@ -1250,18 +1253,37 @@ ADMISSION_STAGE_LABEL=cell.poc.internal/admission-stage
 # admission_rules prints the path of the rules file of the admission component.
 admission_rules() { printf '%s\n' "${ADMISSION_RULES_JSON:-$ROOT/internal/admission/rules.json}"; }
 
+# admission_refusal_hint <cluster> <namespace> <client error text> prints the cause and the repair when the text carries the refusal signal of
+# the binding namespace-default-deny, and returns 0. It prints nothing and returns 1 for any other text. The API server words the refusal of a
+# namespace with no default-deny as "no params found for policy binding", because the parameter lookup of the policy finds no NetworkPolicy.
+ADMISSION_REFUSAL_SIGNAL="no params found for policy binding"
+admission_refusal_hint() {
+  [[ "$3" == *"$ADMISSION_REFUSAL_SIGNAL"* ]] || return 1
+  echo "namespace-default-deny refused the pod in $1/$2, because $2 holds no default-deny NetworkPolicy of the required shape. Add it, then run: HARNESS_ONLY=admission CELL=$1 mise run cell:up"
+}
+
 # default_deny_gaps prints each live namespace that has no NetworkPolicy default-deny of the required shape (every pod, Ingress and Egress, no rule),
 # one on each line. A namespace in deletion needs none. It returns 1 when it cannot read the cluster.
 default_deny_gaps() {
-  local nss pols
-  nss="$(k get namespaces -o json)" || { echo "could not list the namespaces of $CELL_NAME"; return 1; }
-  pols="$(k get networkpolicies -A -o json)" || { echo "could not list the NetworkPolicies of $CELL_NAME"; return 1; }
-  jq -rn --argjson ns "$nss" --argjson np "$pols" '
-    [$np.items[] | select(.metadata.name == "default-deny"
+  local dir rc=0
+  dir="$(mktemp -d)" || { echo "could not make a scratch directory"; return 1; }
+  default_deny_gaps_in "$dir" || rc=$?
+  rm -rf "$dir"
+  return "$rc"
+}
+
+# default_deny_gaps_in <dir> holds the work of default_deny_gaps. The lists go through files of <dir> and --slurpfile, because their size passes
+# the limit of arguments.
+default_deny_gaps_in() {
+  local dir="$1"
+  k get namespaces -o json >"$dir/ns" || { echo "could not list the namespaces of $CELL_NAME"; return 1; }
+  k get networkpolicies -A -o json >"$dir/np" || { echo "could not list the NetworkPolicies of $CELL_NAME"; return 1; }
+  jq -rn --slurpfile ns "$dir/ns" --slurpfile np "$dir/np" '
+    [$np[0].items[] | select(.metadata.name == "default-deny"
       and ((.spec.podSelector.matchLabels // {}) | length) == 0 and ((.spec.podSelector.matchExpressions // []) | length) == 0
       and ((.spec.policyTypes // []) | (index("Ingress") != null and index("Egress") != null))
       and ((.spec.ingress // []) | length) == 0 and ((.spec.egress // []) | length) == 0) | .metadata.namespace] as $ok
-    | $ns.items[] | select(.status.phase != "Terminating") | .metadata.name | select(. as $n | $ok | index($n) | not)' || return 1
+    | $ns[0].items[] | select(.status.phase != "Terminating") | .metadata.name | select(. as $n | $ok | index($n) | not)' || return 1
 }
 
 # admission_apply applies the component admission in two stages. Stage 1 applies every object except the ones with the label
