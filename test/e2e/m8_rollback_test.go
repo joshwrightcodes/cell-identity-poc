@@ -188,11 +188,12 @@ spec:
 }
 
 // TestM8HarnessObjectSpared, in dev-cell-2: a bundle cannot take over an object of the harness. mgmt_root: a mesh-policy bundle that holds
-// ConfigMap argocd/mgmt-root, which the harness owns with its label, is denied by the policy bundles-spare-harness when Argo CD applies it.
+// ConfigMap argocd/mgmt-root, which the harness owns with its label, is denied by the policy bundles-spare-harness or harness-writers when Argo CD applies it.
 // The set ends rolled_back, and the ConfigMap keeps its resource version. guard_overwrite: an argocd bundle that holds the policy
 // bundles-spare-harness is refused with harness_object. guard_through_project: an Application of the project cell that syncs that policy
-// from the store is refused by the AppProject, and an Application that syncs another policy of the same kind is not (verify row 5). The
-// test catches a guard that Argo CD can pass, an engine that lets a harness name through, and a blacklist that works by kind alone.
+// from the store is refused by the AppProject (verify row 5), and so is an Application that syncs a policy of a name that the project
+// does not list. No policy of the second name exists afterwards. The test catches a guard that Argo CD can pass, an engine that lets a
+// harness name through, and a project that lists a policy name outside the class.
 func TestM8HarnessObjectSpared(t *testing.T) {
 	const cell = "dev-cell-2"
 	m8RestoreTarget(t, cell)
@@ -232,19 +233,20 @@ func TestM8HarnessObjectSpared(t *testing.T) {
 			}
 		})
 		signed := m8Sign(t, cell, comps, true)
-		seen := false
+		answered := ""
 		tb := m8WaitEach(t, cell, signed.OpID, m8SetWait, func() {
-			if !seen && strings.Contains(m8ApplicationText(t, cell, "mesh-policy"), "bundles-spare-harness") {
-				seen = true
+			if answered == "" {
+				answered = refusedBy(errors.New(m8ApplicationText(t, cell, "mesh-policy")), "bundles-spare-harness", "Argo CD may not ", "harness-writers")
 			}
 		})
 		m8WantResult(t, tb.Result, op.OutcomeRolledBack, op.ReasonUnhealthy, "*")
 		if tb.Result != nil && !strings.HasPrefix(tb.Result.Detail, "timeout:mesh-policy:") {
 			t.Errorf("the detail of the rollback is %q, want one that starts with timeout:mesh-policy: (a failed sync does not turn the Application Degraded)", tb.Result.Detail)
 		}
-		if !seen {
-			t.Errorf("Argo CD never reported a sync error that names bundles-spare-harness for mesh-policy")
+		if answered == "" {
+			t.Errorf("Argo CD never reported a sync error of bundles-spare-harness or harness-writers for mesh-policy")
 		}
+		t.Logf("the policy %q refused the write of Argo CD to argocd/mgmt-root", answered)
 		if got := m8ResourceVersion(t, cell, "argocd", "configmap", "mgmt-root"); got != rv {
 			t.Errorf("ConfigMap argocd/mgmt-root has the resource version %s, want %s. Apply the harness again: CELL=%s mise run cell:up", got, rv, cell)
 		}
@@ -280,8 +282,8 @@ func TestM8HarnessObjectSpared(t *testing.T) {
 		_, store := m8ForwardStore(t, cell)
 		run := randomHex(t, 8)
 		guarded := m8PushTo(t, store, "bundles/m8-guard-probe", []byte(m8GuardVAP("bundles-spare-harness", run)))
-		control := m8PushTo(t, store, "bundles/m8-guard-control", []byte(m8GuardVAP("m8-guard-control", run)))
-		// The Applications have no finalizer, so the deletes remove no object. This policy is the only one that the probe makes.
+		fresh := m8PushTo(t, store, "bundles/m8-guard-control", []byte(m8GuardVAP("m8-guard-control", run)))
+		// The Applications have no finalizer, so the deletes remove no object. This policy is the only one that a probe could make.
 		t.Cleanup(func() {
 			if _, err := kubectl(t, cell, "", "delete", "validatingadmissionpolicy", "m8-guard-control", "--ignore-not-found"); err != nil {
 				t.Errorf("delete the control policy of %s: %v", cell, err)
@@ -290,18 +292,15 @@ func TestM8HarnessObjectSpared(t *testing.T) {
 				t.Errorf("the policy bundles-spare-harness of %s has the resource version %s, want %s. Apply the harness again: CELL=%s mise run cell:up", cell, got, rv, cell)
 			}
 		})
-		m8CreateApplication(t, cell, "m8-guard-control", "cell", "m8-guard-control", control, "default")
+		m8CreateApplication(t, cell, "m8-guard-control", "cell", "m8-guard-control", fresh, "default")
 		m8CreateApplication(t, cell, "m8-guard-probe", "cell", "m8-guard-probe", guarded, "default")
 		m8WaitApplicationText(t, cell, "m8-guard-probe", "not permitted in project", 3*time.Minute)
+		m8WaitApplicationText(t, cell, "m8-guard-control", "not permitted in project", 3*time.Minute)
 		var conditions any
 		_ = json.Unmarshal([]byte(strings.TrimSpace(m8jsonpath(t, cell, "m8-guard-probe", "{.status.conditions}"))), &conditions)
 		t.Logf("verify row 5: Argo CD reports %v for the guard policy", conditions)
-		waitFor(t, "the Application m8-guard-control of "+cell+" to be Synced", 3*time.Minute, func() (bool, string) {
-			app := m8Application(t, cell, "m8-guard-control")
-			return m8Field(app, "status", "sync", "status") == "Synced", m8ApplicationText(t, cell, "m8-guard-control")
-		})
-		if text := m8ApplicationText(t, cell, "m8-guard-control"); strings.Contains(text, "not permitted in project") {
-			t.Errorf("the control Application of another policy name is refused by the project: %s", text)
+		if out, err := kubectl(t, cell, "", "get", "validatingadmissionpolicy", "m8-guard-control", "--ignore-not-found", "-o", "name"); err != nil || strings.TrimSpace(out) != "" {
+			t.Errorf("%s holds the policy m8-guard-control (%v): %q", cell, err, out)
 		}
 		if got := m8ClusterResourceVersion(t, cell, guard, "bundles-spare-harness"); got != rv {
 			t.Errorf("the policy bundles-spare-harness has the resource version %s, want %s", got, rv)
