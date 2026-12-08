@@ -207,7 +207,7 @@ func TestGateM11Limits(t *testing.T) {
 			t.Errorf("harness/versions.env lacks the line %q", want)
 		}
 	}
-	if strings.Contains(text, "provisional until the live part") {
+	if strings.Contains(strings.SplitN(text, "# gate:m12 budget", 2)[0], "provisional until the live part") {
 		t.Errorf("harness/versions.env still marks the limits of M11 as provisional")
 	}
 }

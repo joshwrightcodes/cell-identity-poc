@@ -192,6 +192,7 @@ esac
 //     old SVIDs.
 //   - run cell:hydrate (CELL=<c>) fails when stub/hydrate-fail exists. run bundle -- publish fails when stub/publish-fail exists, and prints
 //     the content of that file and a mise trailer to stderr when the file is not empty.
+//   - run kms:serve -- status answers a running kmsd, and a stopped one when stub/kmsd-down exists.
 //   - run harness:status fails when stub/status-fail exists, and for as many runs as stub/status-fails holds. run revoke -- clean empties stub/inputs. run gate:<n> fails for a gate in
 //     STUB_FAIL_GATES and adds STUB_GATE_SECONDS to stub/now.
 const m9Mise = `#!/usr/bin/env bash
@@ -243,6 +244,8 @@ case "$1 $2" in
     if [[ -s "$d/publish-fail" ]]; then cat "$d/publish-fail" >&2; echo "[bundle] ERROR task failed" >&2; exit 1; fi
     [[ ! -e "$d/publish-fail" ]] || { echo '{"error":"publish failed"}'; exit 1; }
     echo '{"outcome":"applied"}' ;;
+  "run kms:serve")
+    if [[ -e "$d/kmsd-down" ]]; then echo '{"running":false,"kmsd":null}'; else echo '{"running":true,"kmsd":{"clusters":{}}}'; fi ;;
   "run pki:rotate-intermediate") [[ "${CELL:-}" == dev-cp && ! -e "$d/rotate-fail" ]] || exit 1 ;;
   "run revoke") [[ "$4" == clean ]] || exit 2; : >"$d/inputs" ;;
   "run gate:"*)

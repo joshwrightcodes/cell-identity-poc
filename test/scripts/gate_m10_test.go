@@ -694,13 +694,13 @@ func TestPocGateFastIncludesM10(t *testing.T) {
 		t.Fatalf("exit %d, stderr %s", code, errOut)
 	}
 	got := gates(r.calls())
-	i8, i10, i15 := indexOf(got, "gate:m8"), indexOf(got, "gate:m10"), indexOf(got, "gate:m15")
-	if i8 < 0 || i10 != i8+1 || i15 != i10+1 {
-		t.Errorf("gates %v, want gate:m10 right after gate:m8 and before gate:m15", got)
+	i8, i10, i12, i15 := indexOf(got, "gate:m8"), indexOf(got, "gate:m10"), indexOf(got, "gate:m12"), indexOf(got, "gate:m15")
+	if i8 < 0 || i10 != i8+1 || i12 != i10+1 || i15 != i12+1 {
+		t.Errorf("gates %v, want gate:m10 right after gate:m8 and before gate:m12 and gate:m15", got)
 	}
 	r = newM9Rig(t)
 	_, errOut, code := r.run("poc-gate.sh", []string{"STUB_FAIL_GATES=gate:m10"}, "fast")
-	if got := gates(r.calls()); code == 0 || indexOf(got, "gate:m15") >= 0 || !strings.Contains(errOut, "gate:m10") {
+	if got := gates(r.calls()); code == 0 || indexOf(got, "gate:m12") >= 0 || indexOf(got, "gate:m15") >= 0 || !strings.Contains(errOut, "gate:m10") {
 		t.Errorf("exit %d, gates %v, stderr %q; want a stop at gate:m10", code, got, errOut)
 	}
 	r = newM9Rig(t)
