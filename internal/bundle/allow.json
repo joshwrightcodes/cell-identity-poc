@@ -45,7 +45,7 @@
         {
           "kind": "ClusterRole",
           "name": "argocd-application-controller",
-          "contentSHA256": "b46ee2a58b14c36d81a2a7e3809c3f8421dfaa63de0b871838fee2aa1de7741c"
+          "contentSHA256": "2335f0ef0f24aad07fa51623b999695aa310c8b91bc93554f7dbc573668907a1"
         },
         {
           "kind": "ClusterRole",
@@ -275,6 +275,15 @@
       ],
       "clusterRoleVerbExceptions": [
         {
+          "name": "argocd-application-controller",
+          "apiGroup": "networking.k8s.io",
+          "resource": "ingresses/status",
+          "verbs": [
+            "*"
+          ],
+          "reason": "the controller holds what the istiod role grants"
+        },
+        {
           "name": "istiod-clusterrole-istio-system",
           "apiGroup": "networking.k8s.io",
           "resource": "ingresses/status",
@@ -335,7 +344,7 @@
         {
           "kind": "ClusterRole",
           "name": "argocd-application-controller",
-          "contentSHA256": "b46ee2a58b14c36d81a2a7e3809c3f8421dfaa63de0b871838fee2aa1de7741c"
+          "contentSHA256": "359e7bfa2ee4eb6a9667809cfd3855f0732a39153597f6cb83fcf279eb7ff720"
         },
         {
           "kind": "ClusterRole",
@@ -584,6 +593,15 @@
         "impersonate"
       ],
       "clusterRoleVerbExceptions": [
+        {
+          "name": "argocd-application-controller",
+          "apiGroup": "networking.k8s.io",
+          "resource": "ingresses/status",
+          "verbs": [
+            "*"
+          ],
+          "reason": "the controller holds what the istiod role grants"
+        },
         {
           "name": "istiod-clusterrole-istio-system",
           "apiGroup": "networking.k8s.io",
