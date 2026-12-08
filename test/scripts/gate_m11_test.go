@@ -30,8 +30,8 @@ func TestGateM11Pattern(t *testing.T) {
 		if code != 0 || len(runs) != 1 {
 			t.Fatalf("exit %d, %d runs, stderr %s\ncalls %s", code, len(runs), errOut, r.calls())
 		}
-		if !strings.Contains(runs[0], " -run ^TestM11") || !strings.Contains(runs[0], " -timeout 240m ") || !strings.Contains(runs[0], "-tags e2e") {
-			t.Errorf("run %q, want -run ^TestM11 and -timeout 240m", runs[0])
+		if !strings.Contains(runs[0], " -run ^TestM11") || !strings.Contains(runs[0], " -timeout 60m ") || !strings.Contains(runs[0], "-tags e2e") {
+			t.Errorf("run %q, want -run ^TestM11 and -timeout 60m", runs[0])
 		}
 		if !strings.Contains(r.calls(), "scan ") {
 			t.Errorf("no token scan:\n%s", r.calls())
@@ -115,8 +115,8 @@ func TestGateM11Pattern(t *testing.T) {
 		for _, tc := range []struct {
 			env  []string
 			want string
-		}{{nil, " -timeout 240m "}, {[]string{"GATE_M11_ROOT=1"}, " -timeout 490m "}, {[]string{"GATE_M11_MGMTKEY=1"}, " -timeout 450m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1"}, " -timeout 700m "},
-			{[]string{"GATE_M11_RESTORE=1"}, " -timeout 540m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1", "GATE_M11_RESTORE=1"}, " -timeout 1000m "}} {
+		}{{nil, " -timeout 60m "}, {[]string{"GATE_M11_ROOT=1"}, " -timeout 310m "}, {[]string{"GATE_M11_MGMTKEY=1"}, " -timeout 270m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1"}, " -timeout 520m "},
+			{[]string{"GATE_M11_RESTORE=1"}, " -timeout 360m "}, {[]string{"GATE_M11_ROOT=1", "GATE_M11_MGMTKEY=1", "GATE_M11_RESTORE=1"}, " -timeout 820m "}} {
 			r := newGateM11Rig(t)
 			_, errOut, code := r.run("gate.sh", append([]string{m10Approver}, tc.env...), "m11")
 			runs := goRuns(r.calls())
@@ -193,27 +193,22 @@ func TestGateM11Pattern(t *testing.T) {
 	})
 }
 
-// TestGateM11Limits: harness/versions.env holds the limits of M11 with a comment that names each as provisional.
+// TestGateM11Limits: harness/versions.env holds the limits of M11 that the live runs set, 30 minutes and a timeout of 60 minutes. No line keeps the
+// provisional mark.
 func TestGateM11Limits(t *testing.T) {
 	t.Parallel()
 	b, err := os.ReadFile("../../harness/versions.env")
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(string(b), "\n")
-	for _, want := range []string{"GATE_M11_BUDGET_MINUTES=120", "GATE_M11_TEST_TIMEOUT_MINUTES=240"} {
-		found := false
-		for i, l := range lines {
-			if l == want {
-				found = true
-				if i == 0 || !strings.HasPrefix(lines[i-1], "#") || !strings.Contains(lines[i-1], "provisional until the live part") {
-					t.Errorf("the line %q has no comment above it that names it provisional until the live part", want)
-				}
-			}
-		}
-		if !found {
+	text := string(b)
+	for _, want := range []string{"GATE_M11_BUDGET_MINUTES=30", "GATE_M11_TEST_TIMEOUT_MINUTES=60"} {
+		if !strings.Contains(text, "\n"+want+"\n") {
 			t.Errorf("harness/versions.env lacks the line %q", want)
 		}
+	}
+	if strings.Contains(text, "provisional until the live part") {
+		t.Errorf("harness/versions.env still marks the limits of M11 as provisional")
 	}
 }
 

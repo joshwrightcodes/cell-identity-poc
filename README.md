@@ -1037,7 +1037,7 @@ A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
 `mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10` and `gate:m15`, and stops at the first failure.
 `GATE_FAST_BUDGET_MINUTES` is 525. This is 1.5 times one clean run, 20932 s on 2026-12-01, rounded up to 5 minutes.
-`mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11` with `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` set to 1. The slow tier skips the root rotation test, because each run leaves one more retired root in `dev-cp`. `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. The estimate for a run of both tiers is `<measured in the live part>`. The budget of `gate:m11` is `GATE_M11_BUDGET_MINUTES`, 120 minutes as of 2026-12-05. For each flag that is set, `gate.sh` adds the minutes of that test to its budget and its timeout.
+`mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11` with `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` set to 1. The slow tier skips the root rotation test, because each run leaves one more retired root in `dev-cp`. `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. A run of both tiers takes about 11 hours, as of 2026-12-08. The fast tier took 5 h 49 min on 2026-12-01. The slow tier took 5 h 7 min: `gate:m9` took 4 h 18 min and `gate:m11` took 49 min, in two runs. The budget of `gate:m11` is `GATE_M11_BUDGET_MINUTES`, 30 minutes as of 2026-12-08. For each flag that is set, `gate.sh` adds the minutes of that test to its budget and its timeout.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
 
 The slow tier needs these conditions for its whole run:
@@ -1473,7 +1473,7 @@ Three groups of tests run only with a flag, because each rotates a live key or r
 
 `gate.sh` fails when `-run` names a flagged test and the flag is unset.
 `TestM11QueueRestore` and `TestM11ManyNewKeysNeedApprover` always run. `TestM11RepairEnvRoots` is a repair helper that runs only with `GATE_M11_REPAIR_ENVROOTS=1`.
-`GATE_M11_BUDGET_MINUTES` is 120, and `GATE_M11_TEST_TIMEOUT_MINUTES` is 240. Both values are provisional until the live part: `<measured in the live part>`.
+`GATE_M11_BUDGET_MINUTES` is 30, and `GATE_M11_TEST_TIMEOUT_MINUTES` is 60, as of 2026-12-08. The budget is 1.5 times the slower of two clean test runs with no flag, rounded up to 5 minutes.
 A Go timeout skips every cleanup, so run `gate:m11:repair` after a timeout.
 
 The gate makes these checks:
@@ -1500,7 +1500,7 @@ The repair removes a marker for a rotation that is not in flight, and logs it.
 A hold of `dev-cell-1` that no marker records is dropped, because the repair restores the API server.
 The gate needs `POC_APPROVER`, and for the root rotation and the key rotation it also needs `POC_RECOVERY_SIGNERS` and `POC_ROTATE_APPROVERS`.
 `mise run poc:gate -- slow` runs `gate:m9` and `gate:m11`.
-The gate times of M11 are `<measured in the live part>`.
+As of 2026-12-08, `gate:m11` with no flag took 1016 s and 1067 s. With `GATE_M11_MGMTKEY=1` and `GATE_M11_RESTORE=1` it took 2962 s. `harness:status` can fail for up to 5 minutes after the gate, while the collectors send the telemetry of the queue restore test. Run it again.
 
 ## Refused keys, signing key rotation and lost state
 
