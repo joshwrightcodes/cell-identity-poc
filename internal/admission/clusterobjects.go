@@ -21,7 +21,10 @@ type clusterPins struct {
 }
 
 func pinsOf(role string) (clusterPins, bool, error) {
-	p := bundle.DefaultPolicy()
+	return pinsOfPolicy(bundle.DefaultPolicy(), role)
+}
+
+func pinsOfPolicy(p bundle.Policy, role string) (clusterPins, bool, error) {
 	r, ok := p.Roles[role]
 	if !ok {
 		return clusterPins{}, false, nil
