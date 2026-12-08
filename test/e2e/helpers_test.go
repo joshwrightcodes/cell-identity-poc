@@ -143,14 +143,23 @@ const (
 // namespace of the same name that an earlier run left behind, and it waits until the default
 // service account exists, because a pod cannot start before then. It never deletes a namespace
 // without the test label, so a test name cannot remove a harness namespace. Pod Security enforces
-// the restricted profile in each test namespace.
+// the restricted profile in each test namespace, and ensureDefaultDeny adds the NetworkPolicy
+// that the admission policy namespace-default-deny requires.
 func createNamespace(t *testing.T, cluster, ns string) {
 	t.Helper()
 	createNamespaceAt(t, cluster, ns, "restricted")
 }
 
-// createNamespaceAt is createNamespace with the named Pod Security level.
+// createNamespaceAt is createNamespace with the named Pod Security level. The namespace gets
+// the open policy of ensureDefaultDeny, so its pods keep the network access that they had
+// before the admission policy namespace-default-deny.
 func createNamespaceAt(t *testing.T, cluster, ns, level string) {
+	t.Helper()
+	createNamespaceWith(t, cluster, ns, level, true)
+}
+
+// createNamespaceWith is createNamespaceAt with the choice of openEgress for ensureDefaultDeny.
+func createNamespaceWith(t *testing.T, cluster, ns, level string, openEgress bool) {
 	t.Helper()
 	deleteNamespace := func() error {
 		_, err := kubectl(t, cluster, "", "delete", "namespace", ns, "--ignore-not-found", "--wait=true", "--timeout=180s")
@@ -180,6 +189,7 @@ func createNamespaceAt(t *testing.T, cluster, ns, level string) {
 			t.Logf("cleanup of namespace %s in %s failed: %v", ns, cluster, err)
 		}
 	})
+	ensureDefaultDeny(t, cluster, ns, openEgress)
 	deadline := time.Now().Add(time.Minute)
 	for {
 		_, err := kubectl(t, cluster, "", "-n", ns, "get", "serviceaccount", "default")

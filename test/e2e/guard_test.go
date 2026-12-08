@@ -659,6 +659,16 @@ metadata:
   name: view-guard-test
   labels: {poc.internal/test: view-guard}
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: view-guard-test
+  labels: {poc.internal/test: view-guard}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
