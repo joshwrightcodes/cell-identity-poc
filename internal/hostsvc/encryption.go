@@ -562,6 +562,22 @@ func (s *Service) encryptionComplete(ctx context.Context, cluster string) bool {
 	return err == nil && st.Plugin && st.Plain == 0
 }
 
+// markEncryptionStarted writes the trace of init on the node: the directory of the plugin config. A create writes it right after the
+// cluster exists, so a failure before init runs leaves a cluster that a rerun finishes.
+func (s *Service) markEncryptionStarted(ctx context.Context, cluster string) error {
+	if _, err := s.nodeSh(ctx, nodeOf(cluster), "mkdir -p "+pluginDir); err != nil {
+		return fmt.Errorf("write the trace of init on %s: %w", nodeOf(cluster), err)
+	}
+	return nil
+}
+
+func (s *Service) logger() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
+
 // finishEncryption runs init again on a cluster that exists, when init began (the trace is the directory of the plugin config)
 // and its encryption is not complete. A cluster where init never began stays as it is, and the log names it.
 func (s *Service) finishEncryption(ctx context.Context, cluster string) error {
@@ -570,7 +586,7 @@ func (s *Service) finishEncryption(ctx context.Context, cluster string) error {
 		return fmt.Errorf("read the trace of init on %s: %w", cluster, err)
 	}
 	if strings.TrimSpace(string(out)) != "started" {
-		slog.Warn("encryption_not_started", "cluster", cluster)
+		s.logger().Warn("encryption_not_started", "cluster", cluster)
 		return nil
 	}
 	if s.encryptionComplete(ctx, cluster) {
@@ -591,8 +607,8 @@ func (s *Service) initEncryption(ctx context.Context, cluster string) (Encryptio
 	if err != nil {
 		return EncryptionStatus{}, err
 	}
-	if _, err := s.nodeSh(ctx, node, "mkdir -p "+pluginDir); err != nil {
-		return EncryptionStatus{}, fmt.Errorf("write the trace of init on %s: %w", node, err)
+	if err := s.markEncryptionStarted(ctx, cluster); err != nil {
+		return EncryptionStatus{}, err
 	}
 	ca, err := s.readNodeFile(ctx, node, nodeCAPath)
 	if err != nil {

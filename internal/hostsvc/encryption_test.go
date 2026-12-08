@@ -665,9 +665,7 @@ func TestCreateRunsInit(t *testing.T) {
 		k.err = errors.New("kmsd does not answer")
 		rt.clusters["dev-cell-1"] = true
 		var buf bytes.Buffer
-		old := slog.Default()
-		slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
-		t.Cleanup(func() { slog.SetDefault(old) })
+		s.Log = slog.New(slog.NewJSONHandler(&buf, nil))
 		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
 			t.Fatal(err)
 		}
@@ -676,6 +674,32 @@ func TestCreateRunsInit(t *testing.T) {
 		}
 		if slices.Contains(*order, "kmsd-state") || n.traced {
 			t.Fatalf("kmsd was asked or the node changed: %v", *order)
+		}
+	})
+	t.Run("a configureNode failure after the create is finished by the rerun", func(t *testing.T) {
+		s, n, k, _, order := newEncService(t)
+		d := n.run
+		fail := true
+		s.Docker = func(ctx context.Context, args ...string) ([]byte, error) {
+			if fail && len(args) > 3 && args[0] == "exec" && strings.Contains(strings.Join(args, " "), "containerd config dump") {
+				fail = false
+				return []byte("boom"), errors.New("exit 1")
+			}
+			return d(ctx, args...)
+		}
+		if _, err := s.Create(context.Background(), "dev-cell-1", false); err == nil {
+			t.Fatal("the create passed with a failed node setting")
+		}
+		if !n.traced || indexOf(*order, "trace") < 0 {
+			t.Fatalf("no trace after the create: %v", *order)
+		}
+		var buf bytes.Buffer
+		s.Log = slog.New(slog.NewJSONHandler(&buf, nil))
+		if _, err := s.Up(context.Background(), "dev-cell-1"); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(buf.String(), "encryption_not_started") || k.bound["dev-cell-1"] == "" || n.rewrites != 1 {
+			t.Fatalf("the rerun did not finish init: log %s, bound %v, rewrites %d", buf.String(), k.bound, n.rewrites)
 		}
 	})
 	t.Run("a cluster made before M12 is not encrypted when kmsd holds a KEK", func(t *testing.T) {
