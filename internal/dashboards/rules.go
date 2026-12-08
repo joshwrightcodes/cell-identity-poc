@@ -72,6 +72,13 @@ func ruleSpecs() []ruleSpec {
 		{"poc-record-frame-refused", "Record frame refused",
 			`sum by (cell) (` + Born(`cellgw_record_frames_refused_total{k8s_cluster_name="dev-cp", cell!=""}`, "5m") + `)`,
 			"gt", "The gateway refused a record frame of cell {{ $labels.cell }}.", "warning", "0s", 0},
+		{"poc-admission-warn-only", "Admission policy only warns",
+			`sum by (k8s_cluster_name, policy) (` + Born(`apiserver_validating_admission_policy_check_total{enforcement_action="warn", k8s_cluster_name!=""}`, "10m") + `)`,
+			"gt", "Policy {{ $labels.policy }} in {{ $labels.k8s_cluster_name }} warned in the last 10 minutes. After the rollout every binding denies.", "warning", "0s", 0},
+		{"poc-kms-unhealthy", "KMS unhealthy",
+			`sum by (cluster) (` + Born(`kmsd_requests_total{k8s_cluster_name="management", outcome=~"error|no_kek|denied"}`, "5m") + `) > 0 or ` +
+				`(1 - clamp_max(max by (cluster) (` + fresh(`kmsd_keys{k8s_cluster_name="management", state="active"}`, freshFast) + `), 1)) > 0`,
+			"gt", "The KMS service failed requests of cluster {{ $labels.cluster }} in 5 minutes, or the cluster has no active key.", "critical", "0s", 0},
 	}
 }
 
@@ -82,6 +89,7 @@ var ruleGroupLabel = map[string]string{
 	"poc-approval-refused": "k8s_cluster_name", "poc-root-tag-restored": "k8s_cluster_name", "poc-approvers-lag": "platform_cell",
 	"poc-keyset-refused": "k8s_cluster_name", "poc-keyset-unacked": "class", "poc-state-behind": "k8s_cluster_name",
 	"poc-keys-held": "k8s_cluster_name", "poc-gateway-restoring": "k8s_cluster_name", "poc-record-frame-refused": "cell",
+	"poc-admission-warn-only": "k8s_cluster_name", "poc-kms-unhealthy": "cluster",
 }
 
 // marked adds the label synthetic="true" to each series whose group label holds a value of the gate (m15-<hex>).

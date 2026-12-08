@@ -237,6 +237,21 @@ EOF
     address_rule 'spire-server;spire-server' 9988
     pod_labels
   fi
+  cat <<'EOF'
+        - job_name: apiserver
+          scrape_interval: 30s
+          scheme: https
+          authorization:
+            credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+          tls_config:
+            ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          static_configs:
+            - targets: [kubernetes.default.svc:443]
+          metric_relabel_configs:
+            - source_labels: [__name__]
+              regex: apiserver_validating_admission_policy_check_total
+              action: keep
+EOF
 }
 
 # resource_pairs prints the attributes of this cluster, one "<key> <value>" line each, in the order of the

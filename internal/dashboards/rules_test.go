@@ -59,6 +59,8 @@ func TestRulesListed(t *testing.T) {
 		{"poc-keys-held", "Held keys", "0s", "warning", "gt", 0},
 		{"poc-gateway-restoring", "Gateway restoring", "5m", "warning", "gt", 0},
 		{"poc-record-frame-refused", "Record frame refused", "0s", "warning", "gt", 0},
+		{"poc-admission-warn-only", "Admission policy only warns", "0s", "warning", "gt", 0},
+		{"poc-kms-unhealthy", "KMS unhealthy", "0s", "critical", "gt", 0},
 	}
 	if len(g.Rules) != len(want) {
 		t.Fatalf("%d rules, want %d", len(g.Rules), len(want))
@@ -127,6 +129,7 @@ var ruleGroupLabels = map[string]string{
 	"poc-approval-refused": "k8s_cluster_name", "poc-root-tag-restored": "k8s_cluster_name", "poc-approvers-lag": "platform_cell",
 	"poc-keyset-refused": "k8s_cluster_name", "poc-keyset-unacked": "class", "poc-state-behind": "k8s_cluster_name",
 	"poc-keys-held": "k8s_cluster_name", "poc-gateway-restoring": "k8s_cluster_name", "poc-record-frame-refused": "cell",
+	"poc-admission-warn-only": "k8s_cluster_name", "poc-kms-unhealthy": "cluster",
 }
 
 func TestRuleSelectorsNameEmitterOrGroupLabel(t *testing.T) {
@@ -161,7 +164,7 @@ func TestRuleFileParses(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 17 {
+	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 19 {
 		t.Errorf("round trip lost rules: %+v", back)
 	}
 	seen := map[string]bool{}

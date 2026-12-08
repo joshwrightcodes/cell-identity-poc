@@ -63,6 +63,7 @@ const (
 	originSPIRE  = "SPIRE v1.15.5"
 	originOTel   = "OpenTelemetry Collector k8s 0.164.0"
 	originProm   = "Prometheus 3.15.0 (scrape)"
+	originAPI    = "Kubernetes v1.37.0 API server (scrape job apiserver)"
 )
 
 var (
@@ -145,6 +146,9 @@ var Catalogue = []Metric{
 	host("hostsvc.key.requests", KindCounter, ""),
 	host("hostsvc.steps", KindCounter, ""),
 
+	own("kmsd.keys", KindGauge, "", ClusterManagement),
+	own("kmsd.requests", KindCounter, "", ClusterManagement),
+
 	own("mgmtd.approvers.version", KindGauge, "", ClusterManagement),
 	own("mgmtd.bind.results", KindCounter, "", ClusterManagement),
 	own("mgmtd.cell.state", KindGauge, "{cell}", ClusterManagement),
@@ -172,6 +176,7 @@ var Catalogue = []Metric{
 	thirdParty("istio_agent_cert_expiry_seconds", KindGauge, originIstio+", scrape job on port 15020", allClusters...),
 	thirdParty("citadel_server_root_cert_expiry_timestamp", KindGauge, originIstio, allClusters...),
 	thirdParty("spire_server_server_ca_sign_x509_svid_total", KindCounter, originSPIRE, ClusterManagement, ClusterControlPlane),
+	thirdParty("apiserver_validating_admission_policy_check_total", KindCounter, originAPI, allClusters...),
 	thirdParty("otelcol_exporter_queue_size", KindGauge, originOTel, allClusters...),
 	thirdParty("otelcol_exporter_queue_capacity", KindGauge, originOTel, allClusters...),
 }

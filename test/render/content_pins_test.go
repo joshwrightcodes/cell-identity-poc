@@ -47,8 +47,7 @@ func TestClusterContentPinsMatchRenders(t *testing.T) {
 			}
 		}
 		for key := range pinned {
-			// The ClusterRole of the API server metrics has no render yet.
-			if !seen[key] && key != "ClusterRole/otel-collector-apiserver-metrics" {
+			if !seen[key] {
 				t.Errorf("%s: allow.json pins %s, which no bundle renders", cr.name, key)
 			}
 		}
