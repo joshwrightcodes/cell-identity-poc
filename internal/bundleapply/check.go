@@ -157,6 +157,7 @@ var allowedBuiltins = map[string]bool{
 	"internal.member_2": true, "internal.member_3": true,
 	"count": true, "concat": true, "split": true, "lower": true,
 	"object.get": true, "is_object": true, "is_array": true, "is_string": true,
+	"startswith": true, "json.marshal": true, "crypto.sha256": true,
 }
 
 func capabilities() *ast.Capabilities {
@@ -320,7 +321,8 @@ var detailRank = map[string]int{
 	"cluster_kind_namespaced": 8, "namespace_missing": 9, "namespace": 10, "layout": 11,
 	"service_type": 12, "mesh_opt_out": 13, "appproject_spec": 14, "service_account_token": 15,
 	"foreign_service_account": 16, "reserved_object": 17, "cluster_object": 18, "cluster_binding": 19,
-	"webhook_target": 20, "cluster_role_verb": 21, "namespace_default_deny": 22,
+	"webhook_target": 20, "cluster_role_verb": 21, "namespace_default_deny": 22, "cluster_content": 23,
+	"cluster_role_aggregation": 24, "role_binding": 25, "role_verb": 26,
 }
 
 const lastRank = 1 << 20

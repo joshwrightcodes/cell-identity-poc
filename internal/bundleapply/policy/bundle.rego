@@ -566,13 +566,6 @@ is_webhook_config if {
 	input.kind in {"ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"}
 }
 
-pinned_service(s) if {
-	some e in class.clusterObjects
-	some p in e.services
-	p.namespace == object.get(s, "namespace", "")
-	p.name == object.get(s, "name", "")
-}
-
 pinned_service_of(e, s) if {
 	some p in e.services
 	p.namespace == object.get(s, "namespace", "")
@@ -664,13 +657,6 @@ deny contains entry("component_not_allowed", "webhook_target") if {
 	not webhook_ok(w, e)
 }
 
-crd_webhook_ok(w) if {
-	cc := child(w, "clientConfig")
-	object.get(cc, "url", null) == null
-	svc := child(cc, "service")
-	pinned_service(svc)
-}
-
 crd_webhook_conversion if {
 	input.kind == "CustomResourceDefinition"
 	group == "apiextensions.k8s.io"
@@ -678,21 +664,9 @@ crd_webhook_conversion if {
 	object.get(conv, "strategy", "") == "Webhook"
 }
 
-crd_conversion_target := w if {
-	conv := child(child(input, "spec"), "conversion")
-	w := child(conv, "webhook")
-}
-
 deny contains entry("component_not_allowed", "webhook_target") if {
 	class_name
 	crd_webhook_conversion
-	not crd_conversion_target
-}
-
-deny contains entry("component_not_allowed", "webhook_target") if {
-	class_name
-	crd_webhook_conversion
-	not crd_webhook_ok(crd_conversion_target)
 }
 
 refused_verb(v) if {
@@ -740,4 +714,77 @@ deny contains entry("component_not_allowed", "namespace_default_deny") if {
 	input.kind == "Namespace"
 	group == ""
 	not default_deny_present
+}
+
+svc_proj(w) := p if {
+	s := child(child(w, "clientConfig"), "service")
+	p := {
+		"namespace": object.get(s, "namespace", null), "name": object.get(s, "name", null),
+		"path": object.get(s, "path", null), "port": object.get(s, "port", null),
+	}
+} else := null
+
+webhook_proj(w) := {
+	"name": object.get(w, "name", null), "rules": object.get(w, "rules", null),
+	"namespaceSelector": object.get(w, "namespaceSelector", null), "objectSelector": object.get(w, "objectSelector", null),
+	"failurePolicy": object.get(w, "failurePolicy", null), "matchPolicy": object.get(w, "matchPolicy", null),
+	"sideEffects": object.get(w, "sideEffects", null), "service": svc_proj(w),
+}
+
+deny contains entry("component_not_allowed", "cluster_content") if {
+	class_name
+	input.kind == "ClusterRole"
+	group == "rbac.authorization.k8s.io"
+	e := cluster_entry
+	crypto.sha256(json.marshal(object.get(input, "rules", null))) != e.contentSHA256
+}
+
+deny contains entry("component_not_allowed", "cluster_content") if {
+	class_name
+	is_webhook_config
+	e := cluster_entry
+	ws := object.get(input, "webhooks", [])
+	is_array(ws)
+	crypto.sha256(json.marshal([webhook_proj(w) | some w in ws])) != e.contentSHA256
+}
+
+aggregate_prefix := "rbac.authorization.k8s.io/aggregate-to-"
+
+deny contains entry("component_not_allowed", "cluster_role_aggregation") if {
+	class_name
+	input.kind == "ClusterRole"
+	group == "rbac.authorization.k8s.io"
+	object.get(input, "aggregationRule", "__absent") != "__absent"
+}
+
+deny contains entry("component_not_allowed", "cluster_role_aggregation") if {
+	class_name
+	input.kind in {"ClusterRole", "Role"}
+	group == "rbac.authorization.k8s.io"
+	some k, _ in labels_of(input)
+	startswith(k, aggregate_prefix)
+}
+
+role_binding_listed(r) if {
+	some e in object.get(class, "roleBindingClusterRoles", [])
+	e.namespace == ns
+	e.name == name
+	e.clusterRole == r.name
+}
+
+deny contains entry("component_not_allowed", "role_binding") if {
+	class_name
+	input.kind == "RoleBinding"
+	group == "rbac.authorization.k8s.io"
+	r := child(input, "roleRef")
+	r.kind == "ClusterRole"
+	not role_binding_listed(r)
+}
+
+deny contains entry("component_not_allowed", "role_verb") if {
+	class_name
+	input.kind == "Role"
+	group == "rbac.authorization.k8s.io"
+	some r in object.get(input, "rules", [])
+	rule_refused(r)
 }

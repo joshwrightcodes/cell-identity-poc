@@ -628,15 +628,6 @@ func (a *Applier) prepare(ctx context.Context, r *run) (Outcome, error) {
 	}
 	fctx, end := a.tel.step(ctx, spanFetch)
 	out, err := a.fetch(fctx, r, checked)
-	if err == nil && out == (Outcome{}) && len(checked) > 0 && a.setScopesDiffer(r) {
-		// A custom resource definition of the set gives a kind another scope than the live API, so
-		// the components that an earlier set checked are checked again under the scopes of this set.
-		done := map[string]bool{}
-		for _, f := range r.fetched {
-			done[checkedKey(f.comp.Name, f.comp.Digest)] = true
-		}
-		out, err = a.fetch(fctx, r, done)
-	}
 	end(err)
 	if err != nil || out != (Outcome{}) {
 		return out, err
@@ -721,10 +712,10 @@ type checkIn struct {
 }
 
 // checkInputs returns the fingerprint of the check inputs: the check revision, the role, the allow
-// data, the Rego module, the live harness policies, the scopes that the live API serves and the OPA
-// version and the components of the set, because the default deny rule reads the whole set. A component in State.Checked skips the check only while the state holds the same
-// fingerprint. The custom resource definitions of the set are not known before the fetch, so prepare
-// checks every component again when one of them gives a kind another scope than the live API.
+// data, the Rego module, the live harness policies, the scopes that the live API serves, the OPA
+// version and the components of the set, because the default deny rule and the scopes of the custom
+// resource definitions read the whole set. A component in State.Checked skips the check only while the
+// state holds the same fingerprint.
 func checkInputs(in checkIn) (string, error) {
 	sorted := func(v []string) []string { return slices.Sorted(slices.Values(v)) }
 	body, err := json.Marshal(struct {
@@ -795,23 +786,6 @@ func (r *run) fetchedObjects() []Object {
 		all = append(all, f.objs...)
 	}
 	return all
-}
-
-// setScopesDiffer reports whether a custom resource definition that the fetch read gives a kind a
-// scope that the live API does not serve it with.
-func (a *Applier) setScopesDiffer(r *run) bool {
-	crdCluster, crdNamespaced := crdKinds(r.fetchedObjects())
-	for _, k := range crdCluster {
-		if !slices.Contains(r.liveCluster, k) {
-			return true
-		}
-	}
-	for _, k := range crdNamespaced {
-		if !slices.Contains(r.liveNamespaced, k) {
-			return true
-		}
-	}
-	return false
 }
 
 // liveScopes lists the group/Kind of every resource that the API server serves, by scope. An error
