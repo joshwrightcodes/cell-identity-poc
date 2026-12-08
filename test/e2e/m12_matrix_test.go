@@ -743,6 +743,17 @@ func m12WriterRows(e *m12Env) []m12Row {
 		rows = append(rows,
 			m12Row{"writer_" + key + "_istiod", denied, replace(e.istiod)},
 			m12Row{"writer_" + key + "_harness", m12Allowed(), replace(e.harness)},
+			m12Row{"writer_" + key + "_gc_metadata_only", m12Allowed(), replace(m12As(m12GCUser))},
+			m12Row{"writer_" + key + "_gc_changes_data", denied, func(t *testing.T) error {
+				return m12Replace(t, e.cluster, m12As(m12GCUser), "configmap", o.Namespace, o.Name, true, func(obj map[string]any) {
+					data, _ := obj["data"].(map[string]any)
+					if data == nil {
+						data = map[string]any{}
+						obj["data"] = data
+					}
+					data["m12.poc.internal/probe"] = e.suffix
+				})
+			}},
 		)
 		for _, u := range o.Users {
 			rows = append(rows, m12Row{"writer_" + key + "_owner_" + u[strings.LastIndex(u, ":")+1:], m12Allowed(), replace(m12As(u))})

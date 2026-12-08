@@ -70,11 +70,17 @@ func harnessWriters(r Rules, in Inputs) []map[string]any {
 			variable("systemUsers", celMap(system)),
 			variable("systemKey", "request.kind.kind + '/' + "+nameOf),
 			variable("systemWriter", "variables.systemKey in variables.systemUsers && "+user+" in variables.systemUsers[variables.systemKey]"),
+		variable("metadataOnly", "request.operation == 'UPDATE' && "+user+" == "+celStr(garbageCollector)+" && "+unchanged("data")+" && "+unchanged("binaryData")+" && "+unchanged("stringData")+" && "+unchanged("type")),
 		},
 		"validations": []any{
-			validation("variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter",
+			validation("variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter || variables.metadataOnly",
 				"harness-writers: only the harness, the listed writer of this object or namespace, or a cluster controller writes this ConfigMap or Secret"),
 		},
 	}
 	return policyAndBinding("harness-writers", spec, in)
+}
+
+// unchanged is the CEL term that a top-level field of the object has the same presence and value as in oldObject.
+func unchanged(field string) string {
+	return "(has(object." + field + ") == has(oldObject." + field + ") && (!has(object." + field + ") || object." + field + " == oldObject." + field + "))"
 }
