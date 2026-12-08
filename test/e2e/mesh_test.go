@@ -1151,15 +1151,18 @@ func meshBoxes(addr string, cells []string) (bool, string) {
 
 const meshGuardPolicy = "mesh-view-read-only"
 
-func requireMeshDenied(t *testing.T, what, message string, err error) {
+// requireMeshDenied fails unless err is a denial that names the policy mesh-view-read-only and the message of one
+// of its validations. The API server returns one refusal when several policies refuse, so a call names in also the
+// other policies that may answer in place of the guard.
+func requireMeshDenied(t *testing.T, what, message string, err error, also ...string) {
 	t.Helper()
-	switch {
+	switch by := refusedBy(err, meshGuardPolicy, message, also...); {
 	case err == nil:
 		t.Errorf("%s succeeded, want a denial by %s", what, meshGuardPolicy)
-	case !strings.Contains(err.Error(), meshGuardPolicy) || !strings.Contains(err.Error(), message):
-		t.Errorf("%s failed, but not with the denial %q of %s: %v", what, message, meshGuardPolicy, err)
+	case by == "":
+		t.Errorf("%s failed, but not with the denial %q of %s or of %v: %v", what, message, meshGuardPolicy, also, err)
 	default:
-		t.Logf("%s: denied by %s: %s", what, meshGuardPolicy, message)
+		t.Logf("%s: denied by %s", what, by)
 	}
 }
 
@@ -1228,16 +1231,16 @@ func TestM3MeshGuardDeniesWithoutRBAC(t *testing.T) {
 			}
 			podName, podUID := strings.Fields(podOut)[0], strings.Fields(podOut)[1]
 			t.Run("update", func(t *testing.T) {
-				requireMeshDenied(t, "patch a ConfigMap", "cannot update an object", as("patch", "configmap", "mgmt-root", "--type", "merge", "-p", `{"data":{"guard-test":"1"}}`, "--dry-run=server"))
+				requireMeshDenied(t, "patch a ConfigMap", "cannot update an object", as("patch", "configmap", "mgmt-root", "--type", "merge", "-p", `{"data":{"guard-test":"1"}}`, "--dry-run=server"), "harness-writers")
 			})
 			t.Run("create", func(t *testing.T) {
-				requireMeshDenied(t, "create a ConfigMap", "creates only a bound token of its own pod", as("create", "configmap", "guard-test", "--dry-run=server"))
+				requireMeshDenied(t, "create a ConfigMap", "creates only a bound token of its own pod", as("create", "configmap", "guard-test", "--dry-run=server"), "harness-writers")
 			})
 			t.Run("delete", func(t *testing.T) {
-				requireMeshDenied(t, "delete a ConfigMap", "cannot delete an object or connect", as("delete", "configmap", "mgmt-root", "--dry-run=server"))
+				requireMeshDenied(t, "delete a ConfigMap", "cannot delete an object or connect", as("delete", "configmap", "mgmt-root", "--dry-run=server"), "harness-writers")
 			})
 			t.Run("connect", func(t *testing.T) {
-				requireMeshDenied(t, "exec in the tunnel pod", "cannot delete an object or connect", as("exec", podName, "-c", "cell-proxy", "--", "true"))
+				requireMeshDenied(t, "exec in the tunnel pod", "cannot delete an object or connect", as("exec", podName, "-c", "cell-proxy", "--", "true"), "identity-connect")
 			})
 			token := func(extra bool, args ...string) error {
 				full := []string{"create", "token", "mesh-view"}
@@ -1254,9 +1257,9 @@ func TestM3MeshGuardDeniesWithoutRBAC(t *testing.T) {
 				}
 				const msg = "creates only a bound token of its own pod"
 				requireMeshDenied(t, "a token for the API server audience", msg, token(true, audience("https://kubernetes.default.svc")...))
-				requireMeshDenied(t, "a token with no bound object", msg, token(true, "--audience=spire-"+pocEnv+"/abc", "--duration=10m"))
-				requireMeshDenied(t, "a token with no pod extras", msg, token(false, audience("spire-"+pocEnv+"/abc")...))
-				requireMeshDenied(t, "a token bound to a Secret", msg, token(true, "--audience=spire-"+pocEnv+"/abc", "--bound-object-kind=Secret", "--bound-object-name=mgmt-root", "--duration=10m"))
+				requireMeshDenied(t, "a token with no bound object", msg, token(true, "--audience=spire-"+pocEnv+"/abc", "--duration=10m"), "identity-tokens")
+				requireMeshDenied(t, "a token with no pod extras", msg, token(false, audience("spire-"+pocEnv+"/abc")...), "identity-tokens")
+				requireMeshDenied(t, "a token bound to a Secret", msg, token(true, "--audience=spire-"+pocEnv+"/abc", "--bound-object-kind=Secret", "--bound-object-name=mgmt-root", "--duration=10m"), "identity-tokens")
 				requireMeshDenied(t, "a token for another account", msg, as(append([]string{"create", "token", "default",
 					"--as-user-extra=authentication.kubernetes.io/pod-name=" + podName, "--as-user-extra=authentication.kubernetes.io/pod-uid=" + podUID}, audience("spire-"+pocEnv+"/abc")...)...))
 			})

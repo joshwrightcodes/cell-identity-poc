@@ -741,16 +741,18 @@ const (
 )
 
 // requireDeniedBy fails unless err is a denial that names the policy and the message of one of its
-// validations, so an error in an expression does not pass for a denial.
-func requireDeniedBy(t *testing.T, what, message string, err error) {
+// validations, so an error in an expression does not pass for a denial. The API server returns one
+// refusal when several policies refuse, so a call names in also the other policies that may answer
+// in place of the guard, and each one counts only with its own text "<policy>: ".
+func requireDeniedBy(t *testing.T, what, message string, err error, also ...string) {
 	t.Helper()
-	switch {
+	switch by := refusedBy(err, guardPolicy, message, also...); {
 	case err == nil:
 		t.Errorf("%s succeeded, want a denial by %s", what, guardPolicy)
-	case !strings.Contains(err.Error(), guardPolicy) || !strings.Contains(err.Error(), message):
-		t.Errorf("%s failed, but not with the denial %q of %s: %v", what, message, guardPolicy, err)
+	case by == "":
+		t.Errorf("%s failed, but not with the denial %q of %s or of %v: %v", what, message, guardPolicy, also, err)
 	default:
-		t.Logf("%s: denied by %s: %s", what, guardPolicy, message)
+		t.Logf("%s: denied by %s", what, by)
 	}
 }
 
@@ -803,7 +805,7 @@ func TestM3GuardDeniesWithoutRBAC(t *testing.T) {
 				requireDeniedBy(t, "delete an Application", denyDeleteConnect, as("delete", "application", demoApp, "--dry-run=server"))
 			})
 			t.Run("connect", func(t *testing.T) {
-				requireDeniedBy(t, "exec in the agent Pod", denyDeleteConnect, as("exec", agentPodName, "-c", "cell-proxy", "--", "true"))
+				requireDeniedBy(t, "exec in the agent Pod", denyDeleteConnect, as("exec", agentPodName, "-c", "cell-proxy", "--", "true"), "identity-connect")
 			})
 
 			// token creates a token of an account in argocd as the agent ServiceAccount, with the pod
@@ -828,17 +830,17 @@ func TestM3GuardDeniesWithoutRBAC(t *testing.T) {
 				requireDeniedBy(t, "a token with a nonce of 129 bytes", denyCreate, token("argocd-agent", true, audience("spire-"+pocEnv+"/"+strings.Repeat("a", 129))...))
 				requireDeniedBy(t, "a token with a nonce outside base64url", denyCreate, token("argocd-agent", true, audience("spire-"+pocEnv+"/a.b")...))
 				requireDeniedBy(t, "a token with two audiences", denyCreate, token("argocd-agent", true, append(audience("spire-"+pocEnv+"/abc"), "--audience=https://kubernetes.default.svc")...))
-				requireDeniedBy(t, "a token with no bound object", denyCreate, token("argocd-agent", true, "--audience=spire-"+pocEnv+"/abc", "--duration=10m"))
-				requireDeniedBy(t, "a token bound to a Secret", denyCreate, token("argocd-agent", true, "--audience=spire-"+pocEnv+"/abc", "--bound-object-kind=Secret", "--bound-object-name=argocd-redis", "--duration=10m"))
+				requireDeniedBy(t, "a token with no bound object", denyCreate, token("argocd-agent", true, "--audience=spire-"+pocEnv+"/abc", "--duration=10m"), "identity-tokens")
+				requireDeniedBy(t, "a token bound to a Secret", denyCreate, token("argocd-agent", true, "--audience=spire-"+pocEnv+"/abc", "--bound-object-kind=Secret", "--bound-object-name=argocd-redis", "--duration=10m"), "identity-tokens")
 				requireDeniedBy(t, "a token bound to a Secret with the name and UID of the agent Pod", denyCreate, token("argocd-agent", true,
-					"--audience=spire-"+pocEnv+"/abc", "--bound-object-kind=Secret", "--bound-object-name="+agentPodName, "--bound-object-uid="+agentPodUID, "--duration=10m"))
-				requireDeniedBy(t, "a token with no pod extras", denyCreate, token("argocd-agent", false, audience("spire-"+pocEnv+"/abc")...))
+					"--audience=spire-"+pocEnv+"/abc", "--bound-object-kind=Secret", "--bound-object-name="+agentPodName, "--bound-object-uid="+agentPodUID, "--duration=10m"), "identity-tokens")
+				requireDeniedBy(t, "a token with no pod extras", denyCreate, token("argocd-agent", false, audience("spire-"+pocEnv+"/abc")...), "identity-tokens")
 				requireDeniedBy(t, "a token bound to another Pod", denyCreate, token("argocd-agent", true, "--audience=spire-"+pocEnv+"/abc",
-					"--bound-object-kind=Pod", "--bound-object-name="+otherPodName, "--bound-object-uid="+otherPodUID, "--duration=10m"))
+					"--bound-object-kind=Pod", "--bound-object-name="+otherPodName, "--bound-object-uid="+otherPodUID, "--duration=10m"), "identity-tokens")
 				requireDeniedBy(t, "a token bound to another Pod name", denyCreate, token("argocd-agent", true, "--audience=spire-"+pocEnv+"/abc",
-					"--bound-object-kind=Pod", "--bound-object-name="+otherPodName, "--bound-object-uid="+agentPodUID, "--duration=10m"))
+					"--bound-object-kind=Pod", "--bound-object-name="+otherPodName, "--bound-object-uid="+agentPodUID, "--duration=10m"), "identity-tokens")
 				requireDeniedBy(t, "a token bound to another Pod UID", denyCreate, token("argocd-agent", true, "--audience=spire-"+pocEnv+"/abc",
-					"--bound-object-kind=Pod", "--bound-object-name="+agentPodName, "--bound-object-uid="+otherPodUID, "--duration=10m"))
+					"--bound-object-kind=Pod", "--bound-object-name="+agentPodName, "--bound-object-uid="+otherPodUID, "--duration=10m"), "identity-tokens")
 				requireDeniedBy(t, "a token for the account of the same name in another namespace", denyCreate, as(append([]string{"-n", "view-guard-test", "create", "token", "argocd-agent",
 					"--as-user-extra=authentication.kubernetes.io/pod-name=" + agentPodName, "--as-user-extra=authentication.kubernetes.io/pod-uid=" + agentPodUID}, audience("spire-"+pocEnv+"/abc")...)...))
 				requireDeniedBy(t, "a token for another account", denyCreate, token("default", true, audience("spire-"+pocEnv+"/abc")...))
