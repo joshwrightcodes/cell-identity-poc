@@ -9,22 +9,24 @@
 #      with neither has a finished rotation, and no new one starts. Then it removes the file;
 #   3. when build/images.env holds a line "# overlay" or build/gate/m12-roll exists, runs a full mise run images with no POC_IMAGES_OVERLAY, then rolls each live
 #      cell, dev-cp and the management link, as gate-m11-repair.sh does. The roll marker keeps a stopped roll;
-#   4. deletes each Role and binding of build/gate/m12-roles (<cluster> <namespace> <kind> <name>, the kind in any case), and removes the file;
+#   4. deletes each Role and binding of build/gate/m12-roles (<cluster> <namespace> <kind> <name>, the kind in any case), and removes the file. A name must start
+#      with m12-, and any other name stops the script before it deletes anything;
 #   5. deletes the namespaces m12-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left. This comes before step 6,
 #      because stage 2 of the admission apply stops while a namespace has no default-deny;
 #   6. applies admission with Deny again in each cluster of build/gate/m12-warn (<cluster>), with ADMISSION_WARN_ONLY unset
 #      (the script unsets it at its start): HARNESS_ONLY=admission CELL=<cluster> mise run cell:up, which renders the bindings without --warn-only. Then it removes the file;
-#   7. closes the expired bundle.apply operations, waits until none is open (GATE_M12_OPEN_WAIT, default 2100 s), then publishes the hydrated set of each cluster of build/gate/m12-sets (<cluster> <last good root digest>), as POC_APPROVER. The version then rises above
+#   7. closes the expired bundle.apply operations, waits until none is open (GATE_M12_OPEN_WAIT, default 2100 s), then publishes the hydrated set of each cluster of build/gate/m12-sets (<cluster> <last good root digest>), as POC_APPROVER. Before
+#      each publish, mise run bundle -- digest computes the root digest of the hydrated render, and a root that differs from the last good one stops the script before the publish. The version then rises above
 #      a probe set, and the content is the last good content. It removes the file;
 #   8. runs mise run harness:status until it passes.
 # Line formats: m12-kmsd "stopped <UTC>"; m12-rotation "<cluster> <phase> <old key_id> <new key_id>"; m12-roles "<cluster> <namespace> <kind> <name>", where kind is Role, RoleBinding,
 # ClusterRole, ClusterRoleBinding, Application, ExternalSecret or Secret in any case, and a cluster-scoped kind ignores the namespace field; m12-warn "<cluster>"; m12-sets "<cluster> <last good root digest>", with or without the prefix sha256:.
-# After each publish, the rootDigest that bundle -- publish prints must equal that digest, or the script stops.
+# Before and after each publish, the root digest must equal that digest, or the script stops.
 # A line that does not fit its format stops the script. It is safe to run again.
 #
 # Usage: gate-m12-repair.sh [--check]
 #   --check lists each trace with the repair command, and exits 1 when it finds one. A file m12-kmsd, m12-roles, m12-warn or m12-sets, a cluster with retiring or pending KEKs,
-#   a line "# overlay" and a namespace m12-<name> are traces. It changes nothing.
+#   a line "# overlay", a namespace m12-<name>, and a live admission binding that is missing, has no Deny or has the action Warn are traces. It changes nothing.
 # GATE_M12_OVERLAY=1 makes --check ignore the line # overlay. GATE_M12_WAIT bounds the wait for the namespaces in seconds (default 180), and GATE_M12_POLL
 # the seconds between two reads (default 5). Step 7 needs POC_APPROVER (from the environment or .envrc.local, with no default). The script then stops with status 3.
 export CELL=management
@@ -68,6 +70,16 @@ lines() {
   done <"$1"
 }
 
+# roles_lines prints the lines of m12-roles. A name that does not start with m12- stops the script, because a test never makes such an object.
+roles_lines() {
+  local out c ns k n
+  out="$(lines "$roles_file" 4)" || exit 1
+  while read -r c ns k n; do
+    [[ -z "$c" ]] || [[ "$n" == m12-* ]] || die "${roles_file#"$ROOT"/} holds '$c $ns $k $n', whose name does not start with m12-, so the script does not delete it. Fix the file, then run: $repair"
+  done <<<"$out"
+  printf '%s' "$out"
+}
+
 # clusters_of <file> <fields> prints the distinct names in the first field. A first field that is no name stops the script.
 clusters_of() {
   local out c names=()
@@ -109,6 +121,17 @@ m12_namespaces() {
   grep '^namespace/m12-' <<<"$out" | sed 's|^namespace/||' || true
 }
 
+# admission_traces prints one line for each cluster with a live admission binding that is missing, has no Deny or only warns. It runs the checks of cell:verify.
+admission_traces() {
+  local c out rc
+  for c in $(admission_clusters); do
+    grep -qx -- "$c" <<<"$existing" || continue
+    rc=0
+    out="$(CELL="$c" bash -c 'source "$1/scripts/lib.sh" && source "$1/scripts/verify-lib.sh" && rc=0 && { check_admission_bound || rc=1; check_admission_warn_only || rc=1; } && exit "$rc"' _ "$ROOT" 2>&1)" || rc=$?
+    ((rc == 0)) || echo "$c holds an admission binding that is missing, has no Deny or only warns: $(tr '\n' ' ' <<<"$out")"
+  done
+}
+
 # traces prints one line for each trace of a stopped run. Each read that fails stops the script, because a failed read in a loop list would hide a trace.
 traces() {
   local out c ns status k
@@ -136,7 +159,7 @@ traces() {
       echo "kmsd does not run or does not answer, so the rotations of build/gate/m12-rotation cannot be judged"
     fi
   fi
-  out="$(lines "$roles_file" 4)" || exit 1
+  out="$(roles_lines)" || exit 1
   while read -r c ns k _; do
     [[ -z "$c" ]] || echo "build/gate/m12-roles names the $k $c/$ns, which a test made"
   done <<<"$out"
@@ -148,6 +171,7 @@ traces() {
   for c in $out; do
     echo "build/gate/m12-sets names $c, so a test applied a probe set to it"
   done
+  admission_traces
   for c in $existing; do
     out="$(m12_namespaces "$c")" || die "could not list the namespaces of $c"
     for ns in $out; do
@@ -232,7 +256,7 @@ if [[ -e "$roll_marker" ]]; then
 fi
 
 # Step 4: the Roles and bindings.
-out="$(lines "$roles_file" 4)" || exit 1
+out="$(roles_lines)" || exit 1
 if [[ -n "$out" ]]; then
   while read -r c ns k n; do
     [[ -n "$c" ]] || continue
@@ -310,6 +334,8 @@ if [[ -n "$out" ]]; then
     [[ "$c" =~ $name_re ]] || die "build/gate/m12-sets holds '$c', which is no cluster name"
     [[ "$digest" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || die "build/gate/m12-sets holds '$digest' for $c, which is no root digest"
     log "publishing the hydrated set of $c again, over a probe set (last good root $digest)"
+    rendered="$(mise run bundle -- digest --target "$c")" || die "could not compute the root digest of the hydrated set of $c, and nothing is published. Run: CELL=$c mise run cell:hydrate, then mise run bundle -- digest --target $c"
+    [[ "${rendered#sha256:}" == "${digest#sha256:}" ]] || die "the root of the hydrated set of $c is $rendered, and the last good root is $digest. Nothing is published, and the line of $c stays in build/gate/m12-sets. Render the last good content again: CELL=$c mise run cell:hydrate"
     errf="$(mktemp)"
     if ! published="$(mise run bundle -- publish --target "$c" --wait 2>"$errf")"; then
       err="$(tail -n 1 "$errf")"

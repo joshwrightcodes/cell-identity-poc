@@ -378,6 +378,11 @@ var m12Mise = strings.Replace(strings.Replace(strings.Replace(m11Mise, `      "k
       *) echo "unexpected kms:serve call: $*" >&2; exit 2 ;;
     esac ;;
   "run bundle --")
+    if [[ "$4" == digest ]]; then
+      [[ ! -e "$d/digest-fail" ]] || exit 1
+      cat "$d/render-digest" 2>/dev/null || echo `+m12Digest+`
+      exit 0
+    fi
     [[ "$4" == publish ]] || exit 2
     [[ ! -e "$d/publish-fail-$6" ]] || { echo '{"error":"the set did not apply"}'; exit 1; }
     [[ ! -e "$d/publish-nodigest" ]] || exit 0
@@ -406,6 +411,9 @@ var m12Kubectl = strings.Replace(strings.Replace(m11Kubectl, `m11-*`, `m12-*`, 1
         echo "Error from server (NotFound): $kind $name not found" >&2; exit 1
       fi
     fi ;;
+  *" get validatingadmissionpolicybindings "*)
+    [[ ! -e "$d/bindings-fail" ]] || { echo "refused" >&2; exit 1; }
+    cat "$d/bindings-$ctx.json" 2>/dev/null || echo '{"items":[{"metadata":{"name":"alpha"},"spec":{"validationActions":["Deny"]}},{"metadata":{"name":"beta"},"spec":{"validationActions":["Deny","Audit"]}}]}' ;;
   *) echo "unexpected kubectl call`, 1)
 
 // newRepairM12Rig is an m9Rig with the stubs that gate-m12-repair.sh calls: mise, kubectl and docker. The rig has no trace, and kmsd runs with no retiring KEK.
@@ -417,6 +425,10 @@ func newRepairM12Rig(t *testing.T) *m9Rig {
 	r.state("retiring", "")
 	r.state("pending", "")
 	r.state("active", "")
+	for _, c := range []string{"management", "dev-cp", "dev-cell-1", "dev-cell-2"} {
+		r.write("build/"+c+"/bundles/admission/manifests.yaml", "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: alpha\n---\n"+
+			"apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingAdmissionPolicyBinding\nmetadata:\n  name: beta\n")
+	}
 	return r
 }
 
@@ -916,4 +928,69 @@ func TestGateM12RepairCheck(t *testing.T) {
 			t.Errorf("exit %d, stderr %q; want a usage message", code, errOut)
 		}
 	})
+}
+
+// TestGateM12RepairCheckReadsLiveBindings: --check reads the live admission bindings of each existing cluster with an admission component, and reports a missing
+// binding, a binding with no Deny, a binding that warns and a read that fails.
+func TestGateM12RepairCheckReadsLiveBindings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, file, body, want string }{
+		{"a missing binding", "bindings-dev-cell-1.json", `{"items":[{"metadata":{"name":"alpha"},"spec":{"validationActions":["Deny"]}}]}`, "binding beta is missing"},
+		{"a binding with no Deny", "bindings-dev-cell-1.json", `{"items":[{"metadata":{"name":"alpha"},"spec":{"validationActions":["Audit"]}},{"metadata":{"name":"beta"},"spec":{"validationActions":["Deny"]}}]}`, "binding alpha has the actions Audit"},
+		{"a binding that warns", "bindings-dev-cell-1.json", `{"items":[{"metadata":{"name":"alpha"},"spec":{"validationActions":["Deny","Warn"]}},{"metadata":{"name":"beta"},"spec":{"validationActions":["Deny"]}}]}`, "alpha warn"},
+		{"a read that fails", "bindings-fail", ``, "could not list the admission bindings of dev-cell-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRepairM12Rig(t)
+			r.state(tc.file, tc.body)
+			_, errOut, code := r.run("gate-m12-repair.sh", nil, "--check")
+			if code == 0 || !strings.Contains(errOut, "dev-cell-1 holds an admission binding") || !strings.Contains(errOut, tc.want) {
+				t.Errorf("exit %d, stderr %q; want a trace for dev-cell-1 that holds %q", code, errOut, tc.want)
+			}
+			if r.calls() != "" && strings.Contains(r.calls(), "delete") {
+				t.Errorf("--check changed something:\n%s", r.calls())
+			}
+		})
+	}
+}
+
+// TestGateM12RepairRolesNeedThePrefix: a line of m12-roles whose name does not start with m12- stops the repair and --check before a delete.
+func TestGateM12RepairRolesNeedThePrefix(t *testing.T) {
+	t.Parallel()
+	for _, line := range []string{"dev-cp spire-system secret spire-upstream", "dev-cell-1 x clusterrole cluster-admin", "dev-cell-1 x role m12temp"} {
+		for _, args := range [][]string{nil, {"--check"}} {
+			r := newRepairM12Rig(t)
+			r.write("build/gate/m12-roles", line+"\ndev-cell-2 m12-ab12cd role m12-temp-probe\n")
+			_, errOut, code := r.run("gate-m12-repair.sh", []string{m10Approver}, args...)
+			if code == 0 || !strings.Contains(errOut, "does not start with m12-") || strings.Contains(r.calls(), "delete") || !r.exists("build/gate/m12-roles") {
+				t.Errorf("%q %v: exit %d, stderr %q, calls:\n%s\nwant a stop that deletes nothing and keeps the file", line, args, code, errOut, r.calls())
+			}
+		}
+	}
+}
+
+// TestGateM12RepairComparesTheRootBeforeThePublish: the root digest of the hydrated render must equal the last good root before the first publish.
+func TestGateM12RepairComparesTheRootBeforeThePublish(t *testing.T) {
+	t.Parallel()
+	r := newRepairM12Rig(t)
+	r.write("build/gate/m12-sets", "dev-cell-1 "+m12Digest+"\n")
+	r.state("render-digest", "sha256:"+strings.Repeat("cd", 32)+"\n")
+	_, errOut, code := r.run("gate-m12-repair.sh", []string{m10Approver})
+	if code == 0 || strings.Contains(r.calls(), "bundle -- publish") || callAt(r.calls(), "bundle -- digest --target dev-cell-1") < 0 ||
+		!strings.Contains(errOut, "Nothing is published") || !r.exists("build/gate/m12-sets") {
+		t.Errorf("a changed render: exit %d, stderr %q, calls:\n%s\nwant a stop before the publish that keeps the file", code, errOut, r.calls())
+	}
+	r = newRepairM12Rig(t)
+	r.write("build/gate/m12-sets", "dev-cell-1 "+m12Digest+"\n")
+	r.state("digest-fail", "")
+	_, errOut, code = r.run("gate-m12-repair.sh", []string{m10Approver})
+	if code == 0 || strings.Contains(r.calls(), "bundle -- publish") || !strings.Contains(errOut, "nothing is published") || !r.exists("build/gate/m12-sets") {
+		t.Errorf("a failed digest: exit %d, stderr %q; want a stop before the publish", code, errOut)
+	}
+	r = newRepairM12Rig(t)
+	r.write("build/gate/m12-sets", "dev-cell-1 "+m12Digest+"\n")
+	if _, errOut, code = r.run("gate-m12-repair.sh", []string{m10Approver}); code != 0 || callAt(r.calls(), "bundle -- digest --target dev-cell-1") > callAt(r.calls(), "bundle -- publish --target dev-cell-1") {
+		t.Errorf("a matching render: exit %d, stderr %q, calls:\n%s\nwant the digest before the publish", code, errOut, r.calls())
+	}
 }
