@@ -151,7 +151,7 @@ func TestM12SecretsEncrypted(t *testing.T) {
 		for _, p := range m12CheckEtcdValue(canary, []byte(plain)) {
 			t.Errorf("the etcd value of the canary Secret: %s", p)
 		}
-		t.Logf("the etcd values of spire-upstream and of the canary Secret are checked against the prefix %s", m12EncPrefix)
+		t.Logf("verify row 7: etcdctl in the etcd pod of %s read the values of spire-upstream and of the canary Secret, and both are checked against the prefix %s", cluster, m12EncPrefix)
 	})
 
 	t.Run("all_encrypted", func(t *testing.T) {
@@ -214,6 +214,10 @@ type m12Outage struct {
 func TestM12KmsdOutage(t *testing.T) {
 	const cluster = "dev-cell-2"
 	node := cluster + "-control-plane"
+	item := os.Getenv("POC_KMS_ITEM")
+	if item == "" {
+		t.Log("POC_KMS_ITEM is not in the environment of the test, so the output of kms:serve is not scrubbed")
+	}
 	if _, err := os.Stat(m10GateFile("m12-kmsd")); err == nil {
 		t.Fatal("build/gate/m12-kmsd exists, so an earlier run left kmsd stopped. Run: mise run gate:m12:repair")
 	}
@@ -234,7 +238,7 @@ func TestM12KmsdOutage(t *testing.T) {
 	t.Cleanup(func() {
 		if !m12KmsdAnswers(t) {
 			if o, err := m8Command(t, m12KmsdBound, "", "run", "kms:serve", "--", "start"); err != nil {
-				t.Errorf("start kmsd: %v\n%s", err, o)
+				t.Errorf("start kmsd: %v\n%s", m12Scrub(err.Error(), item), m12Scrub(o, item))
 			}
 		}
 		end := time.Now().Add(2 * time.Minute)
@@ -255,17 +259,24 @@ func TestM12KmsdOutage(t *testing.T) {
 
 	m10Mark(t, "m12-kmsd", m12KmsdLine(time.Now()))
 	if o, err := m8Command(t, m12KmsdBound, "", "run", "kms:serve", "--", "stop"); err != nil {
-		t.Fatalf("stop kmsd: %v\n%s", err, o)
+		t.Fatalf("stop kmsd: %v\n%s", m12Scrub(err.Error(), item), m12Scrub(o, item))
 	}
 	out.stopped = time.Now()
 	if m12KmsdAnswers(t) {
 		t.Fatal("kmsd still answers after kms:serve -- stop")
 	}
 
-	write := func() {
+	write := func(t *testing.T) {
 		out.writes++
-		if err := m12PutSecret(t, cluster, ns, fmt.Sprintf("m12-w-%d", out.writes), randomHex(t, 8), false); err != nil && out.refusedErr == "" {
-			out.refusedAfter, out.refusedErr = time.Since(out.stopped), m12Short(err)
+		err := m12PutSecret(t, cluster, ns, fmt.Sprintf("m12-w-%d", out.writes), randomHex(t, 8), false)
+		switch {
+		case err == nil:
+		case m12KmsWriteErr(err.Error()):
+			if out.refusedErr == "" {
+				out.refusedAfter, out.refusedErr = time.Since(out.stopped), m12Short(err)
+			}
+		default:
+			t.Errorf("a Secret write of %s failed %s after the stop with an error that is not a KMS error: %s", cluster, time.Since(out.stopped).Round(time.Second), m12Short(err))
 		}
 	}
 
@@ -277,7 +288,7 @@ func TestM12KmsdOutage(t *testing.T) {
 				return
 			}
 			if out.refusedErr == "" {
-				write()
+				write(t)
 			}
 			time.Sleep(10 * time.Second)
 		}
@@ -285,8 +296,8 @@ func TestM12KmsdOutage(t *testing.T) {
 
 	t.Run("writes_after_coast", func(t *testing.T) {
 		end := out.stopped.Add(10 * time.Minute)
-		for out.refusedErr == "" && time.Now().Before(end) {
-			write()
+		for out.refusedErr == "" && time.Now().Before(end) && !t.Failed() {
+			write(t)
 			if out.refusedErr == "" {
 				time.Sleep(10 * time.Second)
 			}
@@ -312,15 +323,26 @@ func TestM12KmsdOutage(t *testing.T) {
 			return err == nil && strings.TrimSpace(got) == "ok"
 		}
 		waitFor(t, "/livez of "+cluster+" to answer ok after the restart", 4*time.Minute, func() (bool, string) { return livez(), "no ok" })
+		if now, err := dockerExec(t, node, "", "sh", "-c", "crictl ps --name '^kube-apiserver$' --state running -q | head -n1"); err != nil || strings.TrimSpace(now) == "" || strings.TrimSpace(now) == id {
+			t.Errorf("the kube-apiserver container of %s is %q after the stop of %q (%v), want a new one", node, strings.TrimSpace(now), id, err)
+		}
 		started := time.Now()
 		failed := false
-		for i := 0; i < 4; i++ {
-			if _, err := m12GetSecret(t, cluster, ns, seed); err != nil {
+		for i := 0; i < 4 && !failed; i++ {
+			if !livez() {
+				t.Errorf("/livez of %s does not answer ok %s after it first did", cluster, time.Since(started).Round(time.Second))
+			}
+			_, err := m12GetSecret(t, cluster, ns, seed)
+			switch {
+			case err == nil:
+				time.Sleep(5 * time.Second)
+			case m12KmsReadErr(err.Error()):
 				failed = true
 				t.Logf("verify row 13: a Secret read of %s failed with kmsd down, %s after /livez answered: %s", cluster, time.Since(started).Round(time.Second), m12Short(err))
-				break
+			default:
+				t.Errorf("a Secret read of %s failed with an error that is not a KMS error: %s", cluster, m12Short(err))
+				failed = true
 			}
-			time.Sleep(5 * time.Second)
 		}
 		if !failed {
 			t.Errorf("a Secret read of %s succeeded after the restart of its API server with kmsd down", cluster)
@@ -329,12 +351,12 @@ func TestM12KmsdOutage(t *testing.T) {
 		if !livez() {
 			t.Errorf("/livez of %s does not answer ok 15 seconds later", cluster)
 		}
-		t.Logf("verify row 13: /livez of %s stayed ok while kmsd was down", cluster)
+		t.Logf("verify row 13: /livez of %s was polled while kmsd was down", cluster)
 	})
 
 	t.Run("recovers", func(t *testing.T) {
 		if o, err := m8Command(t, m12KmsdBound, "", "run", "kms:serve", "--", "start"); err != nil {
-			t.Fatalf("start kmsd: %v\n%s", err, o)
+			t.Fatalf("start kmsd: %v\n%s", m12Scrub(err.Error(), item), m12Scrub(o, item))
 		}
 		if !m12KmsdAnswers(t) {
 			t.Fatal("kmsd does not answer after kms:serve -- start")
@@ -381,6 +403,9 @@ func TestM12KekRotation(t *testing.T) {
 	}
 	const cluster = "dev-cell-2"
 	item := os.Getenv("POC_KMS_ITEM")
+	if item == "" {
+		t.Log("POC_KMS_ITEM is not in the environment of the test, so the output of kms:rotate-kek is not scrubbed")
+	}
 	st := m12KmsdStatus(t)
 	if !st.answers() {
 		t.Fatal("kmsd does not answer. Run: mise run kms:serve -- start")
@@ -486,6 +511,7 @@ func TestM12KekRotation(t *testing.T) {
 			t.Errorf("etcd of %s holds %s Secrets under %s, want 0", cluster, got, oldKey)
 		}
 		c := m12KmsdStatus(t).Kmsd.Clusters[cluster]
+		t.Logf("kmsd offers no unwrap verb, so the retired KEK %s is judged by the count under it (0) and by the kmsd state: retired %d (was %d), not active, not retiring", oldKey, c.Retired, oldRetired)
 		if c.KeyID == oldKey || slices.Contains(c.Retiring, oldKey) || c.Retired <= oldRetired {
 			t.Errorf("kmsd holds %+v for %s, want %s neither active nor retiring and the retired count above %d", c, cluster, oldKey, oldRetired)
 		}

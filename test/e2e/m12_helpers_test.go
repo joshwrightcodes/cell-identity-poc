@@ -117,3 +117,27 @@ func tempObjects(t *testing.T, cluster, ns, name string, kinds [2]string, first,
 		}
 	}
 }
+
+// m12Track records an object that a test creates in build/gate/m12-roles before the create, and deletes it when the test ends. The line goes only after
+// the delete succeeds, so a failed delete leaves it for gate:m12:repair. kind is a kubectl kind in lower case. ns is "-" for a cluster-scoped object.
+func m12Track(t *testing.T, cluster, ns, kind, name string) {
+	t.Helper()
+	line := m12RolesLine(cluster, ns, kind, name)
+	added := m10Mark(t, "m12-roles", line)
+	t.Cleanup(func() {
+		args := []string{"delete", kind, name, "--ignore-not-found", "--wait=false"}
+		if ns != "-" {
+			args = append([]string{"-n", ns}, args...)
+		}
+		if kind == "application" {
+			args = append(args, "--cascade=orphan")
+		}
+		if _, err := kubectl(t, cluster, "", args...); err != nil {
+			t.Errorf("delete the %s %s of %s: %v. Run: mise run gate:m12:repair", kind, name, cluster, err)
+			return
+		}
+		if added {
+			m10Unmark(t, "m12-roles", line)
+		}
+	})
+}

@@ -224,7 +224,7 @@ func namespaceCreatesWithoutDeny(t *testing.T, dir string) []string {
 	}
 	fset := token.NewFileSet()
 	for _, path := range paths {
-		if filepath.Base(path) == "m12_pure_unit_test.go" {
+		if base := filepath.Base(path); base == "m12_pure_unit_test.go" || base == "m12_store_pure_test.go" {
 			continue
 		}
 		f, err := parser.ParseFile(fset, path, nil, 0)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,33 +37,39 @@ func TestM12StoreScope(t *testing.T) {
 		t.Fatalf("read the store of the ExternalSecret %s: %d fields, %v", m12ScopeOwn, len(storeRef), err)
 	}
 	run := randomHex(t, 3)
+	ctrlKey, err := kubectl(t, cluster, "", "-n", m12ScopeNamespace, "get", "externalsecret", m12ScopeOwn, "-o", "jsonpath={.spec.data[0].remoteRef.key}")
+	if err != nil || strings.TrimSpace(ctrlKey) == "" {
+		t.Fatalf("read the first remote key of the ExternalSecret %s: %v", m12ScopeOwn, err)
+	}
+	scrub = func(err error) string {
+		return m12Scrub(m12Short(err), slices.Concat(probes, []string{strings.TrimSpace(ctrlKey)})...)
+	}
+	control := fmt.Sprintf("m12-scope-%s-own", run)
 	names := make([]string, count)
-	for i, key := range probes {
-		names[i] = fmt.Sprintf("m12-scope-%s-%d", run, i)
+	create := func(name, remote string) {
 		body, err := json.Marshal(map[string]any{
 			"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
-			"metadata": map[string]any{"name": names[i], "namespace": m12ScopeNamespace, "labels": map[string]any{testNamespaceLabel: "true"}},
+			"metadata": map[string]any{"name": name, "namespace": m12ScopeNamespace, "labels": map[string]any{testNamespaceLabel: "true"}},
 			"spec": map[string]any{
 				"refreshInterval": "1h",
 				"secretStoreRef":  map[string]any{"kind": storeRef[0], "name": storeRef[1]},
-				"target":          map[string]any{"name": names[i], "creationPolicy": "Owner"},
-				"data":            []any{map[string]any{"secretKey": "v", "remoteRef": map[string]any{"key": key}}},
+				"target":          map[string]any{"name": name, "creationPolicy": "Owner"},
+				"data":            []any{map[string]any{"secretKey": "v", "remoteRef": map[string]any{"key": remote}}},
 			},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		name := names[i]
-		t.Cleanup(func() {
-			for _, kind := range []string{"externalsecret", "secret"} {
-				if _, err := kubectl(t, cluster, "", "-n", m12ScopeNamespace, "delete", kind, name, "--ignore-not-found", "--wait=false"); err != nil {
-					t.Errorf("delete the %s %s of %s: %s", kind, name, cluster, scrub(err))
-				}
-			}
-		})
+		m12Track(t, cluster, m12ScopeNamespace, "externalsecret", name)
+		m12Track(t, cluster, m12ScopeNamespace, "secret", name)
 		if _, err := kubectl(t, cluster, string(body), "create", "-f", "-"); err != nil {
-			t.Fatalf("create the ExternalSecret %d of %d in %s: %s", i+1, count, cluster, scrub(err))
+			t.Fatalf("create the ExternalSecret %s in %s: %s", name, cluster, scrub(err))
 		}
+	}
+	create(control, strings.TrimSpace(ctrlKey))
+	for i, key := range probes {
+		names[i] = fmt.Sprintf("m12-scope-%s-%d", run, i)
+		create(names[i], key)
 	}
 
 	t.Run("foreign_items_refused", func(t *testing.T) {
@@ -100,6 +107,14 @@ func TestM12StoreScope(t *testing.T) {
 	})
 
 	t.Run("own_items_read", func(t *testing.T) {
+		waitFor(t, "the store of "+cluster+" to read the own item into a target Secret", m12ScopeWindow, func() (bool, string) {
+			ready, err := kubectl(t, cluster, "", "-n", m12ScopeNamespace, "get", "externalsecret", control, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
+			if err != nil {
+				return false, scrub(err)
+			}
+			got, err := kubectl(t, cluster, "", "-n", m12ScopeNamespace, "get", "secret", control, "--ignore-not-found", "-o", "name")
+			return strings.TrimSpace(ready) == "True" && err == nil && strings.TrimSpace(got) != "", "Ready " + strings.TrimSpace(ready)
+		})
 		ready, err := kubectl(t, cluster, "", "-n", m12ScopeNamespace, "get", "externalsecret", m12ScopeOwn, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
 		if err != nil || strings.TrimSpace(ready) != "True" {
 			t.Errorf("the ExternalSecret %s of %s has Ready %q (%v), want True", m12ScopeOwn, cluster, strings.TrimSpace(ready), err)

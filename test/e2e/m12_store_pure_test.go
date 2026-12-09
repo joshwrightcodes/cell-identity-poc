@@ -102,6 +102,7 @@ func m12ParseEnc(out string) (m12EncStatus, error) {
 type m12Pod struct {
 	UID      string
 	Restarts int
+	Job      bool
 }
 
 // m12ParsePods reads the JSON of a pod list into the restart state of each pod, keyed by namespace/name. It keeps no field but the
@@ -113,6 +114,9 @@ func m12ParsePods(raw []byte) (map[string]m12Pod, error) {
 				Namespace string `json:"namespace"`
 				Name      string `json:"name"`
 				UID       string `json:"uid"`
+				Owners    []struct {
+					Kind string `json:"kind"`
+				} `json:"ownerReferences"`
 			} `json:"metadata"`
 			Status struct {
 				ContainerStatuses     []struct{ RestartCount int } `json:"containerStatuses"`
@@ -126,6 +130,9 @@ func m12ParsePods(raw []byte) (map[string]m12Pod, error) {
 	out := map[string]m12Pod{}
 	for _, it := range list.Items {
 		p := m12Pod{UID: it.Metadata.UID}
+		for _, o := range it.Metadata.Owners {
+			p.Job = p.Job || o.Kind == "Job"
+		}
 		for _, c := range it.Status.ContainerStatuses {
 			p.Restarts += c.RestartCount
 		}
@@ -137,20 +144,28 @@ func m12ParsePods(raw []byte) (map[string]m12Pod, error) {
 	return out, nil
 }
 
-// m12RestartDiff lists each pod of before that restarted or was replaced in after. A pod that after lacks is left out, because a finished Job
-// pod goes away. skip drops a pod by its key.
+// m12RestartDiff lists each pod that restarted, was replaced under the same name, went away, or appeared under a new name. A pod that a Job owns may go
+// away or appear. skip drops a pod by its key.
 func m12RestartDiff(before, after map[string]m12Pod, skip func(key string) bool) []string {
 	var bad []string
 	for key, b := range before {
-		a, ok := after[key]
-		if !ok || (skip != nil && skip(key)) {
+		if skip != nil && skip(key) {
 			continue
 		}
+		a, ok := after[key]
 		switch {
+		case !ok && !b.Job:
+			bad = append(bad, key+" is gone")
+		case !ok:
 		case a.UID != b.UID:
 			bad = append(bad, key+" was replaced")
 		case a.Restarts > b.Restarts:
 			bad = append(bad, fmt.Sprintf("%s restarted %d times", key, a.Restarts-b.Restarts))
+		}
+	}
+	for key, a := range after {
+		if _, ok := before[key]; !ok && !a.Job && (skip == nil || !skip(key)) {
+			bad = append(bad, key+" is new")
 		}
 	}
 	slices.Sort(bad)
@@ -161,6 +176,28 @@ func m12RestartDiff(before, after map[string]m12Pod, skip func(key string) bool)
 func m12OutsideKubeSystem(key string) bool { return strings.HasPrefix(key, "kube-system/") }
 
 func m12ProbeNamespace(key string) bool { return strings.HasPrefix(key, "m12-probe-") }
+
+// m12KmsWriteErr reports whether a write error is the one of a KMS provider whose data key expired.
+func m12KmsWriteErr(text string) bool {
+	return strings.Contains(text, "encryptedDEKSource") && strings.Contains(text, "expired")
+}
+
+// m12KmsReadErr reports whether a read error is the one of a Secret that the API server cannot decrypt.
+func m12KmsReadErr(text string) bool {
+	return strings.Contains(text, "not transformable") || strings.Contains(text, "StorageError")
+}
+
+// m12MovedRefusal tells which layer refused the sync of the bundle of the moved tag: the AppProject for the exact kind, or the policy
+// platform-cluster-objects for the exact object. The text of an Application that the project refuses for its source or its destination answers "".
+func m12MovedRefusal(text, kind, name string) string {
+	switch {
+	case strings.Contains(text, "rbac.authorization.k8s.io:"+kind+" is not permitted in project"):
+		return "appproject"
+	case strings.Contains(text, "platform-cluster-objects") && (strings.Contains(text, name) || strings.Contains(text, kind)):
+		return "platform-cluster-objects"
+	}
+	return ""
+}
 
 // m12ScopeProbes splits the value of POC_SECRET_SCOPE_PROBES into its remote keys.
 func m12ScopeProbes(env string) []string { return strings.Fields(env) }
@@ -194,7 +231,7 @@ func m12DropCluster(text, cluster string) string {
 
 // m12LogLeaks lists each call of t.Log, t.Error, t.Fatal or t.Skip in the Go source whose arguments name a probe, or read an environment
 // variable.
-func m12LogLeaks(src string) ([]string, error) {
+func m12LogLeaks(src string, names ...string) ([]string, error) {
 	f, err := parser.ParseFile(token.NewFileSet(), "src.go", src, 0)
 	if err != nil {
 		return nil, err
@@ -217,7 +254,7 @@ func m12LogLeaks(src string) ([]string, error) {
 			ast.Inspect(arg, func(a ast.Node) bool {
 				switch a := a.(type) {
 				case *ast.Ident:
-					if a.Name == "probe" || a.Name == "probes" {
+					if a.Name == "probe" || a.Name == "probes" || slices.Contains(names, a.Name) {
 						bad = append(bad, "t."+sel.Sel.Name+" names "+a.Name)
 					}
 				case *ast.CallExpr:
@@ -304,8 +341,15 @@ func TestM12RestartDiff(t *testing.T) {
 		t.Errorf("a check that skips kube-system gave %v", bad)
 	}
 	gone := pods(`{"items":[]}`)
-	if bad := m12RestartDiff(before, gone, nil); len(bad) != 0 {
-		t.Errorf("pods that went away gave %v", bad)
+	if bad := m12RestartDiff(before, gone, nil); len(bad) != 3 {
+		t.Errorf("pods that went away gave %v, want 3", bad)
+	}
+	renamed := pods(`{"items":[{"metadata":{"namespace":"a","name":"p-2","uid":"u7"},"status":{}},{"metadata":{"namespace":"j","name":"job-x","uid":"u8","ownerReferences":[{"kind":"Job"}]},"status":{}}]}`)
+	if bad := m12RestartDiff(map[string]m12Pod{"a/p": {UID: "u1"}}, renamed, nil); !slices.Equal(bad, []string{"a/p is gone", "a/p-2 is new"}) {
+		t.Errorf("a pod replaced under a new name gave %v", bad)
+	}
+	if bad := m12RestartDiff(map[string]m12Pod{"j/job-old": {UID: "u9", Job: true}}, renamed, func(k string) bool { return k == "a/p-2" }); len(bad) != 0 {
+		t.Errorf("Job pods that come and go gave %v", bad)
 	}
 	if !m12ProbeNamespace("m12-probe-ab/x") || m12ProbeNamespace("a/p") {
 		t.Error("m12ProbeNamespace does not tell a probe namespace")
@@ -350,13 +394,20 @@ func TestStoreScopeLogsNoName(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bad, err := m12LogLeaks(string(src))
+		var names []string
+		if file == "m12_store_test.go" {
+			names = []string{"key", "body", "ctrlKey"}
+		}
+		bad, err := m12LogLeaks(string(src), names...)
 		if err != nil {
 			t.Fatalf("parse %s: %v", file, err)
 		}
 		if len(bad) != 0 {
 			t.Errorf("%s: %v", file, bad)
 		}
+	}
+	if bad, err := m12LogLeaks("package p\nfunc f(t T) { t.Logf(\"%s\", key); t.Fatalf(\"%s\", body) }\n", "key", "body"); err != nil || len(bad) != 2 {
+		t.Errorf("a source that logs the key and the body gave %v, %v, want 2 leaks", bad, err)
 	}
 	bad, err := m12LogLeaks("package p\nfunc f(t T) { for _, probe := range probes { t.Logf(\"%s\", probe); t.Errorf(\"%s\", os.Getenv(\"X\")); t.Logf(\"%d\", len(probes)) } }\n")
 	if err != nil || len(bad) != 3 {
@@ -382,7 +433,7 @@ func m12DropDefaultDeny(objs []map[string]any, ns string) ([]map[string]any, boo
 // TestM12DefaultDenyProbeRefused runs the embedded policy on the objects of the probe namespace_default_deny: the Namespace apps-demo of the
 // component namespaces, listed in objectNamespaces, with a set that holds no default-deny for it.
 func TestM12DefaultDenyProbeRefused(t *testing.T) {
-	ns := "apiVersion: v1\nkind: Names" + "pace\nmetadata:\n  name: apps-demo\n  labels: {istio-injection: enabled, cell.poc.internal/workloads: \"true\", pod-security.kubernetes.io/enforce: restricted}\n"
+	ns := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: apps-demo\n  labels: {istio-injection: enabled, cell.poc.internal/workloads: \"true\", pod-security.kubernetes.io/enforce: restricted}\n"
 	policy := func(name string) string {
 		return "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: " + name +
 			"\nspec:\n  podSelector: {}\n  policyTypes: [Ingress, Egress]\n"
@@ -420,5 +471,31 @@ func TestM12DefaultDenyProbeRefused(t *testing.T) {
 	kept, dropped := m12DropDefaultDeny([]map[string]any{{"kind": "NetworkPolicy", "metadata": map[string]any{"name": "default-deny", "namespace": "apps-demo"}}, {"kind": "ConfigMap"}}, "apps-demo")
 	if !dropped || len(kept) != 1 {
 		t.Errorf("m12DropDefaultDeny kept %d objects, dropped %v", len(kept), dropped)
+	}
+}
+
+func TestM12MovedRefusal(t *testing.T) {
+	const kind, name = "ClusterRoleBinding", "m12-moved-binding"
+	for text, want := range map[string]string{
+		`{"message":"resource rbac.authorization.k8s.io:ClusterRoleBinding is not permitted in project cell"}`: "appproject",
+		`{"message":"ValidatingAdmissionPolicy 'platform-cluster-objects' denied request: m12-moved-binding"}`: "platform-cluster-objects",
+		`{"message":"application destination server is not permitted in project cell"}`:                        "",
+		`{"message":"resource rbac.authorization.k8s.io:ClusterRole is not permitted in project cell"}`:        "",
+		`{"message":"ValidatingAdmissionPolicy 'other' denied"}`:                                               "",
+	} {
+		if got := m12MovedRefusal(text, kind, name); got != want {
+			t.Errorf("%s gave %q, want %q", text, got, want)
+		}
+	}
+}
+
+func TestM12KmsErrors(t *testing.T) {
+	const write = `Internal error occurred: encryptedDEKSource with keyID hash "sha256:x" expired at 2026-12-09T00:31:23Z (current time is 2026-12-09T00:31:28Z)`
+	const read = `Internal error occurred: StorageError: corrupt object, Code: 7, AdditionalErrorMsg: data from the storage is not transformable revision=0: got unexpected nil transformer`
+	if !m12KmsWriteErr(write) || m12KmsWriteErr("etcdserver: leader changed") || m12KmsWriteErr(read) {
+		t.Error("m12KmsWriteErr does not tell the expiry of a data key")
+	}
+	if !m12KmsReadErr(read) || m12KmsReadErr("the server is currently unable to handle the request") || m12KmsReadErr(write) {
+		t.Error("m12KmsReadErr does not tell a Secret that cannot be decrypted")
 	}
 }
