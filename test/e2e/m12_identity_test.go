@@ -200,6 +200,21 @@ func TestM12PodAsCelld(t *testing.T) {
 		}
 		t.Skip("no ControllerRevision in istio-system")
 	})
+	t.Run("gc_revision_changes_revision_refused", func(t *testing.T) {
+		for _, rev := range m12ListLive(t, cell, "get", "controllerrevisions", "-A", "-o", "json") {
+			meta, _ := rev["metadata"].(map[string]any)
+			revNs, _ := meta["namespace"].(string)
+			if revNs != "istio-system" {
+				continue
+			}
+			name, _ := meta["name"].(string)
+			n, _ := rev["revision"].(float64)
+			err := m12Patch(t, cell, m12As(m12GCUser), "controllerrevision", revNs, name, map[string]any{"revision": int64(n) + 1})
+			m12Refused(t, err, "identity-pods")
+			return
+		}
+		t.Skip("no ControllerRevision in istio-system")
+	})
 }
 
 func TestM12TokenPaths(t *testing.T) {
@@ -256,10 +271,10 @@ func TestM12TokenPaths(t *testing.T) {
 		m12Refused(t, send(m12Request{method: "GET", path: m12Path("api", "v1", "nodes", nodeName, "proxy", "healthz")}), "identity-connect")
 	})
 
-	// The harness group lets celld pass RBAC, which holds no grant of serviceaccounts/token for it, so that only admission answers.
+	// celld passes RBAC through its own grant of serviceaccounts/token for the account celld, so that only admission answers.
 	tokenURL := m12Path("api", "v1", "namespaces", celldNamespace, "serviceaccounts", celldAccount, "token") + "?dryRun=All"
 	celldAsk := func(t *testing.T, body map[string]any, extra ...string) error {
-		args := append(asUser(m12CelldUser, m12Masters), extra...)
+		args := append(asUser(m12CelldUser), extra...)
 		_, err := kubectl(t, cell, m12JSON(t, body), append(args, "create", "--raw", tokenURL, "-f", "-")...)
 		return err
 	}

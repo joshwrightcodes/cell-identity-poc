@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -559,6 +560,10 @@ func m12PrivilegedRows(e *m12Env) []m12Row {
 				continue
 			}
 			rows = append(rows, m12Row{"privileged_pod_by_creator_of_other_account_" + other.Namespace + "_" + other.Account, m12Denied("identity-pods"), create(other.Namespace, other.Account)})
+			self := "system:serviceaccount:" + other.Namespace + ":" + other.Account
+			rows = append(rows, m12Row{"privileged_pod_by_own_account_not_in_creators_" + other.Namespace + "_" + other.Account, m12Denied("identity-pods"), func(t *testing.T) error {
+				return dryRun(t, e.cluster, self, m12Object("Pod", "m12-"+e.suffix, other.Namespace, m12PodSpec(other.Account, nil)), m12Masters)
+			}})
 			break
 		}
 	}
@@ -732,6 +737,22 @@ func m12WriterRows(e *m12Env) []m12Row {
 			for _, u := range o.Users {
 				rows = append(rows, m12Row{"writer_secret_" + key + "_owner_" + u[strings.LastIndex(u, ":")+1:], m12AllowedAfter("AlreadyExists"), exists(m12As(u))})
 			}
+			gcPatch := func(patch map[string]any) func(t *testing.T) error {
+				return func(t *testing.T) error {
+					if _, err := kubectl(t, e.cluster, "", "-n", o.Namespace, "get", "secret", o.Name, "-o", "name"); err != nil {
+						if strings.Contains(err.Error(), "NotFound") {
+							m12Absent(t, false, fmt.Sprintf("secret %s/%s does not exist in %s", o.Namespace, o.Name, e.cluster))
+						}
+						t.Fatalf("get secret %s/%s in %s: %v", o.Namespace, o.Name, e.cluster, err)
+					}
+					return m12Patch(t, e.cluster, m12As(m12GCUser), "secret", o.Namespace, o.Name, patch)
+				}
+			}
+			rows = append(rows,
+				m12Row{"writer_secret_" + key + "_gc_metadata_only", m12Allowed(), gcPatch(map[string]any{"metadata": map[string]any{"ownerReferences": nil}})},
+				m12Row{"writer_secret_" + key + "_gc_changes_data", denied, gcPatch(map[string]any{"data": map[string]any{"m12-probe": base64.StdEncoding.EncodeToString([]byte(e.suffix))}})},
+				m12Row{"writer_secret_" + key + "_gc_changes_label", denied, gcPatch(map[string]any{"metadata": map[string]any{"labels": map[string]any{"m12-probe": e.suffix}}})},
+			)
 			continue
 		}
 		replace := func(a m12Actor) func(t *testing.T) error {
@@ -751,6 +772,28 @@ func m12WriterRows(e *m12Env) []m12Row {
 						obj["data"] = data
 					}
 					data["m12-probe"] = e.suffix
+				})
+			}},
+			m12Row{"writer_" + key + "_gc_changes_label", denied, func(t *testing.T) error {
+				return m12Replace(t, e.cluster, m12As(m12GCUser), "configmap", o.Namespace, o.Name, true, func(obj map[string]any) {
+					meta, _ := obj["metadata"].(map[string]any)
+					labels, _ := meta["labels"].(map[string]any)
+					if labels == nil {
+						labels = map[string]any{}
+						meta["labels"] = labels
+					}
+					labels["m12-probe"] = e.suffix
+				})
+			}},
+			m12Row{"writer_" + key + "_gc_changes_annotation", denied, func(t *testing.T) error {
+				return m12Replace(t, e.cluster, m12As(m12GCUser), "configmap", o.Namespace, o.Name, true, func(obj map[string]any) {
+					meta, _ := obj["metadata"].(map[string]any)
+					ann, _ := meta["annotations"].(map[string]any)
+					if ann == nil {
+						ann = map[string]any{}
+						meta["annotations"] = ann
+					}
+					ann["m12-probe"] = e.suffix
 				})
 			}},
 		)
