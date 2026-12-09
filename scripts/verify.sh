@@ -1002,6 +1002,7 @@ if has_harness admission; then
   done
   check "Each admission binding of the bundle exists and denies" check_admission_bound
   check "No admission binding only warns" check_admission_warn_only
+  check "Namespace kube-system holds no bootstrap token Secret of kubeadm" check_no_bootstrap_token
   check "Every namespace holds a default-deny NetworkPolicy of the required shape" check_default_deny_everywhere
   check "No NetworkPolicy selects a hostNetwork pod" check_hostnetwork_not_in_policy
   check "No node IP is in the set podips-v4 of kindnet" check_node_ip_not_in_podips

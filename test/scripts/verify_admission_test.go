@@ -18,6 +18,7 @@ args=" $* "
 serve() { if [[ -f "$STUB_DIR/$1" ]]; then cat "$STUB_DIR/$1"; else echo '{"items":[]}'; fi; }
 case "$args" in
   *" get validatingadmissionpolicybindings "*) [[ ! -f "$STUB_DIR/bindings.fail" ]] || { echo "refused" >&2; exit 1; }; serve bindings.json ;;
+  *" get secrets "*) [[ ! -f "$STUB_DIR/secrets.fail" ]] || { echo "refused" >&2; exit 1; }; serve secrets.json ;;
   *" get namespaces "*) serve namespaces.json ;;
   *" get nodes "*) [[ ! -f "$STUB_DIR/nodes.fail" ]] || { echo "refused" >&2; exit 1; }; serve nodes.json ;;
   *" get networkpolicies -A "*) [[ ! -f "$STUB_DIR/netpol.fail" ]] || { echo "refused" >&2; exit 1; }; serve netpol.json ;;
@@ -518,7 +519,7 @@ func TestVerifyShShowsTheAdmissionChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fn := range []string{"check_admission_bound", "check_admission_warn_only", "check_default_deny_everywhere", "check_hostnetwork_not_in_policy", "check_node_ip_not_in_podips", "check_privileged_listed",
+	for _, fn := range []string{"check_admission_bound", "check_admission_warn_only", "check_no_bootstrap_token", "check_default_deny_everywhere", "check_hostnetwork_not_in_policy", "check_node_ip_not_in_podips", "check_privileged_listed",
 		"check_exposure_listed", "check_controller_role_narrow", "check_encryption_active", "store_settings_legacy_warning", "check_harness_objects admission"} {
 		if !strings.Contains(string(src), fn) {
 			t.Errorf("scripts/verify.sh does not run %s", fn)
@@ -652,4 +653,26 @@ func TestVerifyPrivilegedListedBootstrapAndGroups(t *testing.T) {
 	r.expect("check_privileged_listed", "apps/builder holds a strong right through ClusterRoleBinding/system:sneaky")
 	r.write("stub/crb.json", `{"items":[{"metadata":{"name":"grp"},"roleRef":{"kind":"ClusterRole","name":"power"},"subjects":[{"kind":"Group","name":"system:serviceaccounts:apps"}]}]}`)
 	r.expect("check_privileged_listed", "group system:serviceaccounts:apps holds a strong right through ClusterRoleBinding/grp")
+}
+
+func TestVerifyNoBootstrapToken(t *testing.T) {
+	t.Parallel()
+	r := newVerifyRig(t)
+	r.expect("check_no_bootstrap_token")
+	r.write("stub/secrets.json", `{"items":[{"metadata":{"name":"bootstrap-token-abcdef"},"type":"bootstrap.kubernetes.io/token"}]}`)
+	r.expect("check_no_bootstrap_token", "bootstrap-token-abcdef", "mise run hostsvc -- up --only management")
+	r.write("stub/secrets.json", `{"items":[]}`)
+	r.write("stub/secrets.fail", "")
+	r.expect("check_no_bootstrap_token", "could not list the bootstrap token Secrets")
+}
+
+func TestVerifyRunsTheBootstrapTokenRowForEveryAdmissionCluster(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile("../../scripts/verify.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), `check "Namespace kube-system holds no bootstrap token Secret of kubeadm" check_no_bootstrap_token`) {
+		t.Error("scripts/verify.sh has no row for the bootstrap token")
+	}
 }

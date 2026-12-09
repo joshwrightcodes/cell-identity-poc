@@ -1316,6 +1316,17 @@ check_admission_warn_only() {
   return 1
 }
 
+# check_no_bootstrap_token fails while kube-system holds a Secret of type bootstrap.kubernetes.io/token. kind leaves one after kubeadm init,
+# and a peer on the kind network can use it to ask for a node client certificate. The check reads names only and prints no token.
+check_no_bootstrap_token() {
+  local names
+  names="$(set -o pipefail; k -n kube-system get secrets --field-selector type=bootstrap.kubernetes.io/token -o json | jq -r '[.items[].metadata.name] | join(" ")')" \
+    || { echo "could not list the bootstrap token Secrets of kube-system in $CELL_NAME"; return 1; }
+  [[ -z "$names" ]] && return 0
+  echo "kube-system of $CELL_NAME holds the bootstrap token Secret $names, so a peer on the kind network may ask for a node client certificate. Run: mise run hostsvc -- up --only $CELL_NAME"
+  return 1
+}
+
 # check_default_deny_everywhere fails for each live namespace with no NetworkPolicy default-deny of the required shape. It covers the binding
 # namespace-default-deny, whose refusal counter does not count a missing policy.
 check_default_deny_everywhere() {
