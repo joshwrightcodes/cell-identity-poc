@@ -706,3 +706,31 @@ func TestDaemonLogsNoItemName(t *testing.T) {
 		}
 	}
 }
+
+type mismatchSecrets struct{}
+
+func (mismatchSecrets) Write(context.Context, string, []byte) error { return nil }
+func (mismatchSecrets) Read(context.Context, string) ([]byte, error) {
+	return []byte("other\n"), nil
+}
+
+func TestSecretErrorsHoldNoItemName(t *testing.T) {
+	t.Parallel()
+	const item = "sample-item/sec/20261201T000000Z"
+	line := FormatKEKLine("a", idA, key(1))
+	fail := CmdSecrets{WriteCmd: "cat >/dev/null; exit 3", ReadCmd: "exit 4"}
+	errs := map[string]error{
+		"write":    fail.Write(context.Background(), item, line),
+		"mismatch": storeAndCheck(context.Background(), mismatchSecrets{}, item, line),
+		"unset":    CmdSecrets{}.Write(context.Background(), item, line),
+	}
+	_, errs["read"] = fail.Read(context.Background(), item)
+	for k, err := range errs {
+		if err == nil {
+			t.Fatalf("%s: no error", k)
+		}
+		if strings.Contains(err.Error(), item) || strings.Contains(err.Error(), "sample-item") {
+			t.Fatalf("%s error holds the item name: %v", k, err)
+		}
+	}
+}

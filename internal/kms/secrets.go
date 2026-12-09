@@ -64,7 +64,7 @@ func (c CmdSecrets) Write(ctx context.Context, name string, line []byte) error {
 	defer clear(msg)
 	cmd.Stdin = bytes.NewReader(msg)
 	if err := runGroup(cmd); err != nil {
-		return fmt.Errorf("write command for %s failed: %s", name, exitText(ctx, err))
+		return fmt.Errorf("the secret write command failed: %s", exitText(ctx, err))
 	}
 	return nil
 }
@@ -103,7 +103,7 @@ func (c CmdSecrets) Read(ctx context.Context, name string) ([]byte, error) {
 	cmd.Stdout = out
 	if err := runGroup(cmd); err != nil {
 		clear(out.b)
-		return nil, fmt.Errorf("read command for %s failed: %s", name, exitText(ctx, err))
+		return nil, fmt.Errorf("the secret read command failed: %s", exitText(ctx, err))
 	}
 	return out.b, nil
 }
@@ -131,7 +131,7 @@ func storeAndCheck(ctx context.Context, s Secrets, name string, line []byte) err
 	defer clear(got)
 	got = bytes.TrimSuffix(got, []byte("\n"))
 	if subtle.ConstantTimeCompare(got, line) != 1 {
-		return fmt.Errorf("the value read back at %s differs from the value written", name)
+		return errors.New("the value read back from the secret store differs from the value written")
 	}
 	return nil
 }

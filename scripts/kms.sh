@@ -92,7 +92,7 @@ cache_names() {
       "kek active" | "kek retiring" | "tls active") ;;
       *) continue ;;
     esac
-    [[ "$name" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/[0-9]{8}T[0-9]{6}Z$ ]] || die "$cachefile holds the invalid name '$name'"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/[0-9]{8}T[0-9]{6}Z$ ]] || die "$cachefile holds an invalid name"
     printf '%s\n' "$name"
   done <"$cachefile"
 }
