@@ -24,7 +24,7 @@
 # the M5 components for a token afterwards. It skips TestM11RootRotationIsland unless GATE_M11_ROOT=1, and TestM11PlannedKeyRotation and TestM11QuorumKeyRemoval unless GATE_M11_MGMTKEY=1, and TestM11OldBackupRefused unless GATE_M11_RESTORE=1.
 # m12 runs the checks of m6 to m8, gate-m9-repair.sh --check to gate-m12-repair.sh --check, then the image check of m8 and the status of kmsd (mise run kms:serve -- status), which must
 # show a running kmsd; m6 and m6-provision check kmsd too. Like m10, m12 needs POC_APPROVER and exits with status 3 without it. It then runs the tests that match ^TestM12 with the timeout of
-# harness/versions.env, and scans the logs for a token afterwards. It skips TestM12KekRotation unless GATE_M12_ROTATE=1, which adds 30 minutes to the budget and the timeout.
+# harness/versions.env, and scans the logs for a token afterwards. It skips TestM12KekRotation unless GATE_M12_ROTATE=1, which adds 5 minutes to the budget and 10 minutes to the timeout.
 # m8, m9, m10, m11, m12 and m15 export POC_APPROVER in the same way, because the Go helpers approve cell sets as that approver.
 # m9 runs the slow tier of "The slow tier" in the M9 plan. Phase 0: gate-m6-repair.sh, gate-m7-repair.sh,
 # gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in spire-server-0 of dev-cp, cell-proxy of the
@@ -472,8 +472,8 @@ fi
 # The KEK rotation test of M12 runs only with GATE_M12_ROTATE=1, and it adds its own minutes to the timeout and the budget.
 if [[ "$milestone" == m12 ]]; then
   if [[ "${GATE_M12_ROTATE:-}" == 1 ]]; then
-    test_timeout=$((test_timeout + 30))
-    budget_minutes=$((budget_minutes + 30))
+    test_timeout=$((test_timeout + 10))
+    budget_minutes=$((budget_minutes + 5))
   else
     set -- -skip '^(TestM12KekRotation)$' "$@"
   fi

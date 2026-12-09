@@ -39,14 +39,14 @@ func TestGateM12Wired(t *testing.T) {
 		t.Errorf("the description of poc:gate does not list gate:m12 between gate:m10 and gate:m15")
 	}
 	env := readRepoFile(t, "harness/versions.env")
-	for _, want := range []string{"\nGATE_M12_BUDGET_MINUTES=75\n", "\nGATE_M12_TEST_TIMEOUT_MINUTES=150\n"} {
+	for _, want := range []string{"\nGATE_M12_BUDGET_MINUTES=25\n", "\nGATE_M12_TEST_TIMEOUT_MINUTES=50\n"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("harness/versions.env lacks the line %q", strings.TrimSpace(want))
 		}
 	}
 	j := strings.Index(env, "# gate:m12 budget")
-	if j < 0 || !strings.Contains(env[j:j+200], "provisional until the live part") {
-		t.Errorf("harness/versions.env has no comment above the limits of M12 that names them provisional until the live part")
+	if j < 0 || !strings.Contains(env[j:j+400], "2026-12-09") || strings.Contains(env, "provisional") {
+		t.Errorf("harness/versions.env has no dated, measured comment above the limits of M12, or it still names a limit provisional")
 	}
 	if info, err := os.Stat("../../scripts/gate-m12-repair.sh"); err != nil || info.Mode()&0o111 == 0 {
 		t.Errorf("scripts/gate-m12-repair.sh is missing or not executable: %v", err)
@@ -82,8 +82,8 @@ func TestGateM12Chains(t *testing.T) {
 			}
 		}
 		runs := goRuns(calls)
-		if len(runs) != 1 || !strings.Contains(runs[0], " -timeout 150m ") || !strings.Contains(runs[0], "-tags e2e") {
-			t.Errorf("runs %q, want one run with -timeout 150m", runs)
+		if len(runs) != 1 || !strings.Contains(runs[0], " -timeout 50m ") || !strings.Contains(runs[0], "-tags e2e") {
+			t.Errorf("runs %q, want one run with -timeout 50m", runs)
 		}
 		if strings.Contains(calls, "m15 repair") {
 			t.Errorf("gate m12 ran the check of M15:\n%s", calls)
@@ -178,7 +178,7 @@ func TestGateM12RotateFlag(t *testing.T) {
 		for _, tc := range []struct {
 			env  []string
 			want string
-		}{{nil, " -timeout 150m "}, {[]string{"GATE_M12_ROTATE=1"}, " -timeout 180m "}} {
+		}{{nil, " -timeout 50m "}, {[]string{"GATE_M12_ROTATE=1"}, " -timeout 60m "}} {
 			r := newGateM12Rig(t)
 			_, errOut, code := r.run("gate.sh", append([]string{m10Approver}, tc.env...), "m12")
 			if runs := goRuns(r.calls()); code != 0 || len(runs) != 1 || !strings.Contains(runs[0], tc.want) {
