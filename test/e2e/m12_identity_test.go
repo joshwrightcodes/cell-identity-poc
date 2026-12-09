@@ -279,6 +279,17 @@ func TestM12TokenPaths(t *testing.T) {
 		for _, p := range celldPods(t, cell) {
 			old[p.Metadata.UID] = true
 		}
+		t.Cleanup(func() {
+			_, err := kubectl(t, cell, "", "-n", celldNamespace, "patch", "deployment", celldDeployment, "--type=json",
+				"-p", `[{"op":"remove","path":"/spec/template/metadata/annotations/kubectl.kubernetes.io~1restartedAt"}]`)
+			if err != nil && !strings.Contains(err.Error(), "does not exist") && !strings.Contains(err.Error(), "NotFound") {
+				t.Errorf("remove the restart annotation of %s: %v", celldDeployment, err)
+				return
+			}
+			if _, err := kubectl(t, cell, "", "-n", celldNamespace, "rollout", "status", "deployment/"+celldDeployment, "--timeout=300s"); err != nil {
+				t.Errorf("rollout of %s after the cleanup: %v", celldDeployment, err)
+			}
+		})
 		if _, err := kubectl(t, cell, "", "-n", celldNamespace, "rollout", "restart", "deployment/"+celldDeployment); err != nil {
 			t.Fatal(err)
 		}
