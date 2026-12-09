@@ -221,7 +221,7 @@ func identityPods(r Rules, in Inputs) []map[string]any {
 		variable("noWorkload", "variables.accounts.exists(a, ("+keyExpr+") in "+celList(priv.noWorkload)+")"),
 		variable("kubeSystemOther", "variables.accounts.exists(a, a != '' && request.namespace == 'kube-system' && !(("+keyExpr+") in "+celList(priv.all)+"))"),
 		variable("statusWrite", "has(request.subResource) && request.subResource == 'status'"),
-		variable("revisionMetadataOnly", "request.operation == 'UPDATE' && request.userInfo.username == "+celStr(garbageCollector)+" && object.revision == oldObject.revision && has(object.data) == has(oldObject.data) && (!has(object.data) || object.data == oldObject.data)"),
+		variable("revisionMetadataOnly", "request.operation == 'UPDATE' && request.userInfo.username == "+celStr(garbageCollector)+" && object.revision == oldObject.revision && has(object.data) == has(oldObject.data) && (!has(object.data) || object.data == oldObject.data) && "+unchanged("metadata.labels")+" && "+unchanged("metadata.annotations")),
 		variable("revisionController", "(request.kind.kind == 'StatefulSet' && request.userInfo.username == "+celStr(statefulSetCtl)+") || (request.kind.kind == 'DaemonSet' && request.userInfo.username == "+celStr(daemonSetCtl)+")"),
 		variable("templateControllers", "{"+strings.Join(ctl, ", ")+"}"),
 		variable("templateController", "request.kind.kind in variables.templateControllers && variables.templateControllers[request.kind.kind] == request.userInfo.username"),

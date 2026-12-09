@@ -74,3 +74,8 @@ func Encode(w io.Writer, docs []map[string]any) error {
 	}
 	return nil
 }
+
+// unchanged is the CEL term that a top-level field of the object has the same presence and value as in oldObject.
+func unchanged(field string) string {
+	return "(has(object." + field + ") == has(oldObject." + field + ") && (!has(object." + field + ") || object." + field + " == oldObject." + field + "))"
+}
