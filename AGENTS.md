@@ -71,7 +71,7 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 - Extra Application fields for a component go in `components/<name>/application.yaml`.
 - Each new rule in the design gets a check in `scripts/verify.sh`.
 - Pin every image by digest.
-- Add each new account, node port, host field or writer of harness ConfigMaps to `internal/admission/rules.json` in the same change. A new platform cluster object goes in `internal/bundle/allow.json`.
+- Add each new account, node port, host field or writer of harness ConfigMaps to `internal/admission/rules.json` in the same change. A new platform cluster object belongs in `internal/bundle/allow.json`.
 - Review third-party files before they run, and record the result in `vendor/README.md`.
 - `build/` is generated. Do not edit it or commit it.
 

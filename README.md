@@ -638,10 +638,10 @@ A live fact that a render reads from a cluster is not a file, so a change in it 
 | You rotate the store tokens | `CELL=<cluster> STORE_TOKENS=1 mise run cell:restart` | New pods get new projected tokens |
 | `vm:up` runs, or the mirror has a new address | `CELL=<cell> HARNESS_ONLY=cell-identity mise run cell:up` for each cell, then `CELL=dev-cp HARNESS_ONLY=envd mise run cell:up` | The rules N45 and N48 admit the mirror by address. When the SPIRE server pod in `dev-cp` has run for a long time, run a full `cell:up` for the cell instead |
 | A subject joins `SPIRE_CELL_SUBJECTS` or `SPIRE_LOCAL_WORKLOADS` | `HARNESS_ONLY=admission CELL=<cluster> mise run cell:up` in each cluster that it names | The render of `admission` reads the lists |
-| A node port, a host field or a writer changes | Edit `internal/admission/rules.json`, then run the same command in each cluster of the role | The policies pin exact objects |
-| A platform bundle adds a cluster-scoped RBAC or webhook object | Edit `internal/bundle/allow.json`, run `mise run images`, roll the appliers, then publish the signed set | The engine and the AppProjects read the allow-list |
+| A node port, a host field or a writer changes | Edit `internal/admission/rules.json`. Run the same command in each cluster of the role | The policies pin exact objects |
+| A platform bundle adds a cluster-scoped RBAC or webhook object | Edit `internal/bundle/allow.json`. Then follow the row for `allow.json` above | The engine and the AppProjects read the allow-list |
 | A cluster joins the topology | `mise run kms:create-kek -- --cluster <name>` with `kmsd` up, before its create, and the set `admission` in its topology entry | The host service refuses a create with no KEK |
-| A node container restarts | `mise run harness:readdress -- --check`, then `mise run harness:readdress` when it reports a move | The NetworkPolicies of N51 and N52, and the collector egress to the API server, hold node /32 addresses. N50 holds the node Docker DNS ports, which change at each start of the node container |
+| A node container restarts | `mise run harness:readdress -- --check`. When it reports a move, run `mise run harness:readdress` | The NetworkPolicies of N51 and N52, and the collector egress to the API server, hold node /32 addresses. N50 holds the Docker DNS ports of the node, which change at each start of the node container |
 | The `management` node moves or is created again | `mise run kms:serve -- restart` | The port-forward N54 of `kmsd` targets the collector Service of `management`, and a restart opens it again |
 | The Mac restarts | `mise run kms:serve -- start`, then `mise run hostsvc:serve -- start` | `kmsd` holds the KEKs in memory only |
 
@@ -1513,7 +1513,7 @@ As of 2026-12-08, `gate:m11` with no flag took 1016 s and 1067 s. With `GATE_M11
 ## Least privilege
 
 M12 limits who runs, reads and writes what in a cluster.
-Seven ValidatingAdmissionPolicies do this in `management`, `dev-cp` and both cells. `rogue` holds none.
+Seven ValidatingAdmissionPolicies do this in `dev-cp` and both cells. `management` holds six, with no `platform-cluster-objects`. `rogue` holds none.
 The harness is the kind admin user (`kubernetes-admin` in the group `kubeadm:cluster-admins`).
 No other identity marks the harness, so every cluster admin holds each identity of its cluster.
 
@@ -1567,14 +1567,14 @@ N54 needs no NetworkPolicy rule, because the port-forward enters the pod through
 ### Warn mode and break glass
 
 `ADMISSION_WARN_ONLY=1` binds the policies with the action Warn.
-The API server then lets each request pass, and the client prints the warning.
-This is the way to roll the policies out, and it is the break glass when a policy refuses a system object:
+The API server then lets each request pass, and the client prints a warn message.
+Use it to introduce the policies, and as the break glass when a policy refuses a system object:
 
 ```sh
 ADMISSION_WARN_ONLY=1 HARNESS_ONLY=admission CELL=<cluster> mise run cell:up
 ```
 
-Repair the cause, then run the same command with the variable unset.
+Repair the cause. Then run the same command with the variable unset.
 `cell:verify` and `harness:status` fail while a binding of `admission` only warns, and they print the command.
 
 `namespace-default-deny` is the exception.
@@ -1591,7 +1591,7 @@ The break glass of this one policy is a delete of its binding by the harness:
 kubectl --context kind-<cluster> delete validatingadmissionpolicybinding namespace-default-deny
 ```
 
-Add the absent NetworkPolicy, then run `HARNESS_ONLY=admission CELL=<cluster> mise run cell:up` again.
+Add the absent NetworkPolicy. Then run `HARNESS_ONLY=admission CELL=<cluster> mise run cell:up` again.
 
 ### Platform bundles
 
@@ -1600,7 +1600,7 @@ Each listed ClusterRole and webhook has a pinned content digest.
 The policy `platform-cluster-objects` checks the names, the role references, the subjects and the webhook targets when the Argo CD controller writes.
 The engine of `celld` and `envd` checks the content digests.
 The narrowed ClusterRole of the Argo CD controller has no `impersonate`, `escalate` or `bind` verb.
-It has no write on admission policies except its own two guards.
+In `dev-cp` and the cells, it can create any admission policy or binding, and it can change or delete only its own two guards. In `management`, it writes the whole admission group.
 A CRD group that Argo CD reads needs an entry in `readGroups` of `cmd/bundlectl/controller_role.go`. Argo CD skips a missed group quietly, so the render test is the main guard.
 
 ### Runbook: least privilege
@@ -1608,8 +1608,8 @@ A CRD group that Argo CD reads needs an entry in `readGroups` of `cmd/bundlectl/
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | A system pod, such as `coredns`, `kindnet` or `kms-plugin`, does not start after a restart, and the event starts with a policy name | The pod or its workload is not in the rules file | Read the message. Add the entry to `internal/admission/rules.json`. Run the `cell:up` command above in each cluster of the role. To start the pod at once, use warn mode first |
-| A sync of an Application is refused after a chart update, with `platform-cluster-objects:` in the Application message, or a set ends `component_not_allowed` | The chart adds a cluster object, or changes the content of a pinned one | Review the change. Run `mise run test -- ./test/render -run TestClusterContentPinsMatchRenders`, and copy the printed digest into `internal/bundle/allow.json`. Then follow the row for `allow.json` in [After a change](#after-a-change) |
-| A pod is refused with `no params found for policy binding` | The namespace has no NetworkPolicy `default-deny` of the right shape | Add `default-deny`: `podSelector: {}`, both policy types and no rule. In `kube-system`, use the selector that the refusal names. If the cluster is stuck, delete the binding as the section above shows |
+| Argo CD refuses a sync after a chart update, with `platform-cluster-objects:` in the Application message, or a set ends `component_not_allowed` | The chart adds a cluster object, or changes the content of a pinned one | Review the change. Run `mise run test -- ./test/render -run TestClusterContentPinsMatchRenders`. Copy the printed digest into `internal/bundle/allow.json`. Then follow the row for `allow.json` in [After a change](#after-a-change) |
+| The API server refuses a pod with `no params found for policy binding` | The namespace has no NetworkPolicy `default-deny` of the right shape | Add `default-deny`: `podSelector: {}`, both policy types and no rule. In `kube-system`, use the selector that the refusal names. If the cluster is stuck, delete the binding as the section above shows |
 | `harness:status` reports the encryption row, or a Secret read fails with a KMS error | `kmsd` is down | See [Runbook: encryption at rest](#runbook-encryption-at-rest) |
 | After a node restart, outside names do not resolve | The node got new Docker DNS ports | Run `mise run harness:readdress -- --check`, then `mise run harness:readdress` when it reports a move |
 
@@ -1619,7 +1619,7 @@ Each cluster with the component `admission` encrypts its Secrets in etcd with KM
 The Mac plays the cloud KMS. `kmsd` holds the key-encryption key (KEK) of each cluster in memory only.
 Each KEK also lives in the secret manager, at the item that `POC_KMS_ITEM` names.
 A `kms-plugin` static pod on each node forwards each wrap and unwrap of a DEK to `kmsd` over mTLS.
-The plugin signs in with the kubelet client certificate of its node, so no new credential reaches a node.
+The plugin authenticates with the kubelet client certificate of its node, so no new credential reaches a node.
 `rogue` has no KEK, and its Secrets stay plain.
 
 The tasks are:
@@ -1628,7 +1628,7 @@ The tasks are:
 | --- | --- |
 | `mise run kms:serve -- start` | Starts `kmsd`. It reads each key of `build/kms/keys.env` through `POC_SECRET_READ_CMD` into a pipe. The arguments `stop`, `restart` and `status` also work |
 | `mise run kms:create-kek -- --all` | Makes one KEK for each cluster with `admission`, and stores it through `POC_SECRET_WRITE_CMD`. The first run also makes the TLS key of `kmsd`. `--cluster <name>` makes one |
-| `mise run kms:encrypt -- init --cluster <name>` | Binds the cluster in `kmsd`, starts the plugin, turns the API server on and rewrites every Secret. It expects no plain value. `status` shows the plugin, the active `key_id` and the count of Secrets under each `key_id` |
+| `mise run kms:encrypt -- init --cluster <name>` | Binds the cluster in `kmsd`, starts the plugin, enables encryption in the API server and rewrites every Secret. It expects no plain value. `status` shows the plugin, the active `key_id` and the count of Secrets under each `key_id` |
 | `mise run kms:rotate-kek -- --cluster <name>` | Makes a new KEK active, rewrites every Secret and retires the old KEK |
 | `mise run kms:rotate-tls -- --all` | Rotates the TLS key of `kmsd`. A failure keeps the old key |
 | `mise run kms:node-restart -- --cluster <name>` | Restarts the node container, waits for a Ready node, and runs `harness:readdress -- --check --advise` |
@@ -1646,7 +1646,7 @@ mise run kms:serve -- start
 mise run hostsvc:serve -- start
 ```
 
-A node restart needs no person. The plugin starts as a static pod and dials `kmsd`.
+The plugin needs no person after a node restart. It starts as a static pod and dials `kmsd`.
 A node restart can move the Docker DNS ports of the node. When `kms:node-restart` advises `harness:readdress`, run that command.
 When `management` moves or is created again, run `mise run kms:serve -- restart`, because the OTLP forward of `kmsd` targets the collector of `management`.
 
@@ -1655,15 +1655,15 @@ When `management` moves or is created again, run `mise run kms:serve -- restart`
 An API server that runs reads Secrets from its cache.
 Writes of Secrets fail after about three minutes, with an InternalError that names an expired `encryptedDEKSource`.
 An API server that restarts cannot read Secrets until `kmsd` returns, and its `/livez` stays OK.
-Nothing is lost. After `kms:serve -- start`, reads and writes work again within seconds.
+`kmsd` loses no data. After `kms:serve -- start`, reads and writes work again within seconds.
 The alert `poc-kms-unhealthy` fires when `kmsd` no longer answers for a cluster.
 
 ### A lost KEK
 
 A KEK lives in the secret manager and in the memory of `kmsd`.
-When the item is lost and `kmsd` stops, no tool can unwrap the DEKs, and the Secrets of that cluster stay unreadable.
+When the secret manager loses the item and `kmsd` stops, no tool can unwrap the DEKs, and the Secrets of that cluster stay unreadable.
 Recreate the cluster, as [Rebuild one cluster](#rebuild-one-cluster) describes.
-A cluster that is rebuilt reuses the KEK of its name when the item still exists.
+A rebuilt cluster reuses the KEK of its name when the item still exists.
 
 ### Runbook: encryption at rest
 
@@ -1688,19 +1688,19 @@ A Go timeout skips every cleanup, so run `gate:m12:repair` after a timeout.
 
 The gate makes these checks:
 
-1. `TestM12PodAsCelld` shows that RBAC still lets `istiod` and the Argo CD controller create a Deployment in `cell-identity-system`, and that admission refuses it. A probe pod with a granted Role fails too.
-2. `TestM12TokenPaths` refuses a token request, a legacy token Secret, exec, port forward, an ephemeral container and `nodes/proxy`. The own pod and the kubelet still get their token.
-3. `TestM12ControllerRole` checks that the controller role lacks the removed verbs and cannot impersonate the harness. `TestM12SystemPods` restarts CoreDNS, `istio-cni-node`, the local-path provisioner and the `kms-plugin` mirror pod.
-4. `TestM12PolicyMatrix` runs each policy against server dry runs of its allowed and refused objects.
-5. `TestM12PlatformSetRefused` signs platform sets with a new ClusterRoleBinding, a changed binding, a new webhook and a webhook with a `url`. It also signs a wide ClusterRole and a namespace with no `default-deny`. Each set fails, and a moved tag fails at the AppProject.
-6. `TestM12SecretsEncrypted` reads `spire-upstream` from etcd and expects the prefix `k8s:enc:kms:v2:poc-kms:`. Each cluster holds no plain Secret, and no node holds a KEK.
-7. `TestM12KmsdOutage` stops `kmsd` and checks reads, the first refused write, a restart of the API server and the recovery.
-8. `TestM12KekRotation` rotates the KEK of `dev-cell-2` and checks that a canary Secret moves to the new `key_id` and no pod restarts.
-9. `TestM12StoreScope` checks that the store token of `dev-cp` reads only the items of `dev-cp`. It skips until the owner splits the vault.
+- `TestM12PodAsCelld` shows that RBAC still lets `istiod` and the Argo CD controller create a Deployment in `cell-identity-system`, and that admission refuses it. A probe pod with a granted Role fails too.
+- `TestM12TokenPaths` refuses a token request, a legacy token Secret, exec, port forward, an ephemeral container and `nodes/proxy`. The own pod and the kubelet still get their token.
+- `TestM12ControllerRole` checks that the controller role lacks the removed verbs and cannot impersonate the harness. `TestM12SystemPods` restarts CoreDNS, `istio-cni-node`, the local-path provisioner and the `kms-plugin` mirror pod.
+- `TestM12PolicyMatrix` runs each policy against server dry runs of its allowed and refused objects.
+- `TestM12PlatformSetRefused` signs platform sets with a new ClusterRoleBinding, a changed binding, a new webhook and a webhook with a `url`. It also signs a wide ClusterRole and a namespace with no `default-deny`. Each set fails, and a moved tag fails at the AppProject.
+- `TestM12SecretsEncrypted` reads `spire-upstream` from etcd and expects the prefix `k8s:enc:kms:v2:poc-kms:`. Each cluster holds no plain Secret, and no node holds a KEK.
+- `TestM12KmsdOutage` stops `kmsd` and checks reads, the first refused write, a restart of the API server and the recovery.
+- `TestM12KekRotation` rotates the KEK of `dev-cell-2` and checks that a canary Secret moves to the new `key_id` and no pod restarts.
+- `TestM12StoreScope` checks that the store token of `dev-cp` reads only the items of `dev-cp`. It skips until the owner splits the vault.
 
 The measured values of the live runs on 2026-12-09:
 
-- The first refused Secret write of `dev-cell-2` came 2 minutes 42 seconds after `kmsd` stopped. Reads continued for 5 minutes.
+- The first refused Secret write of `dev-cell-2` came 2 minutes 42 seconds after `kmsd` stopped. Reads worked for the whole 5-minute test window.
 - An API server that restarted with `kmsd` down kept `/livez` OK and refused Secret reads. A read worked 2 seconds after `kmsd` started.
 - The KEK rotation of `dev-cell-2` took 28 seconds. The canary Secret was under the new `key_id` 26 seconds after the start.
 - The tests of identity, tokens, the controller role, system pods and the policy matrix took 374 seconds together. The tests of encryption, the `kmsd` outage and platform sets took 590 seconds.
@@ -3098,8 +3098,8 @@ Because of this, an error line never reaches your secret manager.
    ```
 
 `secrets:connect` acts on `dev-cp` unless `CELL` names another cluster with a store.
-Each cluster with a store has its own token, its own vault and its own block in `POC_SECRET_STORE_PROVIDER`.
-`management` and the cells hold no token.
+Each cluster with a store has its own token and its own block in `POC_SECRET_STORE_PROVIDER`.
+Only `dev-cp` has a store, so `management` and the cells hold no token.
 It needs the operator in the cluster, so it first waits up to `SECRETS_CONNECT_ESO_WAIT` seconds for it.
 The default is 300 seconds.
 `cell:up` for `dev-cp` runs it when `POC_SECRET_TOKEN_CMD` is set and the store is not connected.
