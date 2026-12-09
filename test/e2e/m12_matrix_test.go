@@ -431,6 +431,8 @@ func TestM12PolicyMatrix(t *testing.T) {
 			rows = append(rows, m12DefaultDenyRows(e)...)
 			rows = append(rows, m12WriterRows(e)...)
 			rows = append(rows, m12ClusterObjectRows(e)...)
+			rows = append(rows, m12WebhookRows(e)...)
+			rows = append(rows, m12PinnedTemplateRows(e)...)
 			rows = append(rows, m12CelldRows(e)...)
 			rows = append(rows, m12MiscRows(e)...)
 			seen := map[string]bool{}
@@ -834,7 +836,7 @@ func m12WriterRows(e *m12Env) []m12Row {
 }
 
 func m12ClusterObjectRows(e *m12Env) []m12Row {
-	if !e.rendered["platform-cluster-objects"] {
+	if !e.rendered["platform-cluster-objects"] || e.role == admission.RoleOpen {
 		return nil
 	}
 	denied := m12Denied("platform-cluster-objects")
@@ -895,6 +897,133 @@ func m12ClusterObjectRows(e *m12Env) []m12Row {
 			return m12Replace(t, e.cluster, e.argo, "clusterrolebinding", "", pinned, true, nil)
 		}},
 	}
+	return rows
+}
+
+const m12ESOCertUser = "system:serviceaccount:external-secrets:external-secrets-cert-controller"
+
+// m12WebhookConfigs are the webhook configurations that istiod maintains, with the kind of each.
+var m12WebhookConfigs = []struct{ kind, name string }{
+	{"mutatingwebhookconfiguration", "istio-sidecar-injector"},
+	{"validatingwebhookconfiguration", "istio-validator-istio-system"},
+	{"validatingwebhookconfiguration", "istiod-default-validator"},
+}
+
+// m12WebhookRows covers the writers of webhook configurations as server dry runs of a replace of the live object. Only the policy
+// platform-cluster-objects matches a webhook configuration.
+func m12WebhookRows(e *m12Env) []m12Row {
+	denied := m12Denied("platform-cluster-objects")
+	var rows []m12Row
+	probe := m12As("system:serviceaccount:default:m12-probe")
+	replace := func(a m12Actor, cfg struct{ kind, name string }, change func(w map[string]any)) func(t *testing.T) error {
+		return func(t *testing.T) error {
+			return m12Replace(t, e.cluster, a, cfg.kind, "", cfg.name, true, func(obj map[string]any) {
+				webhooks, _ := obj["webhooks"].([]any)
+				if len(webhooks) == 0 {
+					t.Fatalf("%s %s of %s holds no webhook", cfg.kind, cfg.name, e.cluster)
+				}
+				for _, w := range webhooks {
+					change(w.(map[string]any))
+				}
+			})
+		}
+	}
+	caBundle := func(w map[string]any) {
+		cc, _ := w["clientConfig"].(map[string]any)
+		raw, _ := cc["caBundle"].(string)
+		if raw == "" {
+			return
+		}
+		pem, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil {
+			return
+		}
+		cc["caBundle"] = base64.StdEncoding.EncodeToString(append(pem, '\n'))
+	}
+	for _, cfg := range m12WebhookConfigs {
+		cfg := cfg
+		id := cfg.name
+		rows = append(rows,
+			m12Row{"webhook_" + id + "_istiod_ca_bundle_only", m12Allowed(), replace(e.istiod, cfg, caBundle)},
+			m12Row{"webhook_" + id + "_istiod_url", denied, replace(e.istiod, cfg, func(w map[string]any) {
+				w["clientConfig"] = map[string]any{"url": "https://rogue.invalid/inject", "caBundle": w["clientConfig"].(map[string]any)["caBundle"]}
+			})},
+			m12Row{"webhook_" + id + "_istiod_namespace_selector", denied, replace(e.istiod, cfg, func(w map[string]any) { w["namespaceSelector"] = map[string]any{} })},
+			m12Row{"webhook_" + id + "_istiod_object_selector", denied, replace(e.istiod, cfg, func(w map[string]any) { w["objectSelector"] = map[string]any{} })},
+			m12Row{"webhook_" + id + "_istiod_service", denied, replace(e.istiod, cfg, func(w map[string]any) {
+				w["clientConfig"].(map[string]any)["service"].(map[string]any)["name"] = "m12-rogue"
+			})},
+			m12Row{"webhook_" + id + "_probe_with_a_granted_role", denied, replace(probe, cfg, caBundle)},
+			m12Row{"webhook_" + id + "_cert_controller", denied, replace(m12As(m12ESOCertUser), cfg, caBundle)},
+			m12Row{"webhook_" + id + "_istiod_delete", denied, func(t *testing.T) error {
+				if !m12Exists(t, e.cluster, cfg.kind, "", cfg.name) {
+					m12Absent(t, true, fmt.Sprintf("%s %s does not exist in %s", cfg.kind, cfg.name, e.cluster))
+				}
+				return m12Do(t, e.cluster, e.istiod, "", "delete", cfg.kind, cfg.name, "--dry-run=server")
+			}},
+			m12Row{"webhook_" + id + "_harness", m12Allowed(), replace(e.harness, cfg, func(w map[string]any) { w["namespaceSelector"] = map[string]any{} })},
+		)
+	}
+	rows = append(rows,
+		m12Row{"webhook_create_by_probe", denied, func(t *testing.T) error {
+			obj := map[string]any{"apiVersion": "admissionregistration.k8s.io/v1", "kind": "MutatingWebhookConfiguration", "metadata": map[string]any{"name": "m12-probe-" + e.suffix},
+				"webhooks": []any{map[string]any{"name": "m12.probe.poc.internal", "admissionReviewVersions": []any{"v1"}, "sideEffects": "None",
+					"clientConfig": map[string]any{"service": map[string]any{"namespace": "default", "name": "m12", "path": "/x"}}}}}
+			return dryRun(t, e.cluster, probe.user, obj, probe.groups...)
+		}},
+	)
+	return rows
+}
+
+// m12PinnedTemplateRows covers the writers of the pod template of a privileged or identity workload, and the Deployments of istiod.
+func m12PinnedTemplateRows(e *m12Env) []m12Row {
+	denied := m12Denied("identity-pods", "exposure-limits")
+	var rows []m12Row
+	image := func(a m12Actor, kind, ns, name string) func(t *testing.T) error {
+		return func(t *testing.T) error {
+			return m12Replace(t, e.cluster, a, kind, ns, name, true, func(obj map[string]any) {
+				spec, _ := obj["spec"].(map[string]any)
+				tmpl, _ := spec["template"].(map[string]any)
+				tspec, _ := tmpl["spec"].(map[string]any)
+				cs, _ := tspec["containers"].([]any)
+				if len(cs) == 0 {
+					return
+				}
+				c := cs[0].(map[string]any)
+				c["image"] = fmt.Sprint(c["image"]) + "-m12-" + e.suffix
+			})
+		}
+	}
+	for _, p := range e.roleRules.Privileged {
+		if len(p.Workloads) == 0 || !m12MustRun(p) {
+			continue
+		}
+		w := p.Workloads[0]
+		key := p.Namespace + "_" + w.Name
+		kind := m12Lower(w.Kind)
+		rows = append(rows,
+			m12Row{"pinned_template_istiod_" + key, denied, image(e.istiod, kind, p.Namespace, w.Name)},
+			m12Row{"pinned_template_probe_" + key, denied, image(e.probe, kind, p.Namespace, w.Name)},
+			m12Row{"pinned_template_harness_" + key, m12Allowed(), image(e.harness, kind, p.Namespace, w.Name)},
+		)
+	}
+	for _, tw := range e.roleRules.TemplateWriters {
+		rows = append(rows, m12Row{"identity_template_istiod_" + tw.Namespace + "_" + tw.Name, denied, image(e.istiod, m12Lower(tw.Kind), tw.Namespace, tw.Name)})
+	}
+	gateway := func(owners []any) func(t *testing.T) error {
+		return func(t *testing.T) error {
+			obj := m12Object("Deployment", "m12-gw-"+e.suffix, e.ns, m12PodSpec("", nil))
+			if owners != nil {
+				obj["metadata"].(map[string]any)["ownerReferences"] = owners
+			}
+			return dryRun(t, e.cluster, e.istiod.user, obj, e.istiod.groups...)
+		}
+	}
+	owner := []any{map[string]any{"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "name": "m12-gw", "uid": "00000000-0000-0000-0000-000000000000"}}
+	rows = append(rows,
+		m12Row{"istiod_deployment_of_a_gateway", m12Allowed(), gateway(owner)},
+		m12Row{"istiod_deployment_without_a_gateway", m12Denied("identity-pods"), gateway(nil)},
+	)
 	return rows
 }
 
