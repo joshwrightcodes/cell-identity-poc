@@ -164,32 +164,24 @@ func TestM12PlatformSetRefused(t *testing.T) {
 		if got := m8StoreHead(t, addr, "bundles/"+component, digest); got != 404 {
 			t.Errorf("HEAD of %s in the store of %s gives %d, want 404", digest, target, got)
 		}
+		if got := m8StoreHead(t, addr, "bundles/"+component, m8LiveDigest(live, component)); got != 200 {
+			t.Errorf("HEAD of the live digest of %s in the store of %s gives %d, want 200", component, target, got)
+		}
 	})
 
 	t.Run("moved_tag", func(t *testing.T) {
 		const name, binding = "m12-moved-tag", "m12-moved-binding"
 		digest := m8PushTo(t, store, "bundles/"+name, m12MovedBundle())
-		t.Cleanup(func() {
-			if _, err := kubectl(t, target, "", "delete", "clusterrolebinding", binding, "--ignore-not-found"); err != nil {
-				t.Errorf("delete the ClusterRoleBinding %s of %s: %v", binding, target, err)
-			}
-		})
+		m12Track(t, target, "-", "clusterrolebinding", binding)
+		m12Track(t, target, "argocd", "application", name)
 		m8CreateApplication(t, target, name, "cell", name, digest, "default")
-		var text string
-		waitFor(t, fmt.Sprintf("the Application %s of %s to report a refusal of the AppProject or of platform-cluster-objects", name, target), 3*time.Minute,
+		var layer string
+		waitFor(t, fmt.Sprintf("the Application %s of %s to report a refusal of %s by the AppProject or by platform-cluster-objects", name, target, binding), 3*time.Minute,
 			func() (bool, string) {
-				text = m8ApplicationText(t, target, name)
-				if strings.Contains(text, "not permitted in project") || strings.Contains(text, "platform-cluster-objects") {
-					return true, ""
-				}
-				return false, "no refusal text yet"
+				layer = m12MovedRefusal(m8ApplicationText(t, target, name), "ClusterRoleBinding", binding)
+				return layer != "", "no refusal of the binding yet"
 			})
-		switch {
-		case strings.Contains(text, "not permitted in project"):
-			t.Logf("verify row 4: the AppProject of %s refused the sync", target)
-		default:
-			t.Logf("verify row 4: the policy platform-cluster-objects refused the sync of %s", target)
-		}
+		t.Logf("verify row 4: %s refused the sync of the ClusterRoleBinding in %s", layer, target)
 		if got := m8ClusterResourceVersion(t, target, "clusterrolebinding", binding); got != "" {
 			t.Errorf("the ClusterRoleBinding %s exists in %s with the resource version %s, want none", binding, target, got)
 		}
