@@ -22,7 +22,7 @@ func (r request) vars() map[string]any {
 		"operation": r.op, "userInfo": info, "namespace": r.ns, "name": r.name,
 		"kind": map[string]any{"kind": r.kind}, "resource": map[string]any{"resource": r.resource},
 	}
-	out := map[string]any{"request": req, "object": map[string]any{}, "oldObject": map[string]any{}}
+	out := map[string]any{"request": req, "object": nil, "oldObject": nil}
 	if r.object != nil {
 		out["object"] = r.object
 	}
