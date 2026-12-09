@@ -350,6 +350,9 @@ func (s *Service) bringUp(ctx context.Context, c topology.Cluster, found bool) (
 		if err := s.configureNode(ctx, f.NodeName); err != nil {
 			return Facts{}, err
 		}
+		if err := s.dropBootstrapTokens(ctx, f.NodeName); err != nil {
+			return Facts{}, err
+		}
 		if s.needsEncryption(name) {
 			if err := s.finishEncryption(ctx, name); err != nil {
 				return Facts{}, err
@@ -376,6 +379,9 @@ func (s *Service) bringUp(ctx context.Context, c topology.Cluster, found bool) (
 		return Facts{}, err
 	}
 	if err := s.configureNode(ctx, name+"-control-plane"); err != nil {
+		return Facts{}, err
+	}
+	if err := s.dropBootstrapTokens(ctx, name+"-control-plane"); err != nil {
 		return Facts{}, err
 	}
 	if s.needsEncryption(name) {
