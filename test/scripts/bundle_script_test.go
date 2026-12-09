@@ -84,6 +84,11 @@ case "$*" in
   "run bundlectl -- push "*)
     [[ -z "${STUB_PUSH_FAIL:-}" ]] || fail "push failed"
     echo "$comps" ;;
+  "run bundlectl -- set "*)
+    echo "$comps" ;;
+  "run bundlectl -- compose "*)
+    cat >"$STUB_STATE/compose.stdin"
+    printf '{"digest":"%s","manifest":"bWFuaWZlc3Q="}\n' "${STUB_ROOT_PUSHED:-$root}" ;;
   "run bundlectl -- push-root "*)
     cat >"$STUB_STATE/push-root.stdin"
     printf '{"digest":"%s","manifest":"bWFuaWZlc3Q="}\n' "${STUB_ROOT_PUSHED:-$root}" ;;
@@ -1713,5 +1718,33 @@ func TestBundleVerifyKeys(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestBundleDigestSignsAndPushesNothing: bundle.sh digest prints the root digest of the hydrated bundles through bundlectl set and compose, and it neither pushes,
+// signs nor attaches. A render that is older than its inputs, and a role open, stop it.
+func TestBundleDigestSignsAndPushesNothing(t *testing.T) {
+	t.Parallel()
+	r := newBundleRoot(t, "dev-cell-1")
+	out, errOut, log, err := r.run("bundle.sh", nil, "digest", "--target", "dev-cell-1")
+	if err != nil || strings.TrimSpace(out) != stubRootSHA {
+		t.Fatalf("digest: %v, output %q, stderr %q\n%s", err, out, errOut, log)
+	}
+	if callIndex(log, "run bundlectl -- set --target dev-cell-1") < 0 || callIndex(log, "run bundlectl -- compose --role cell --set -") < 0 {
+		t.Errorf("digest did not call bundlectl set and compose:\n%s", log)
+	}
+	for _, bad := range []string{"bundlectl -- push", "bundle sign", "attach", "hostsvc", "kubectl", "mgmt"} {
+		if strings.Contains(log, bad) {
+			t.Errorf("digest ran %q:\n%s", bad, log)
+		}
+	}
+	if got := r.file("state", "compose.stdin"); !strings.Contains(got, `"argocd"`) {
+		t.Errorf("compose read %q, want the set of bundlectl set", got)
+	}
+	if _, _, log, err := newBundleRoot(t, "dev-cell-1").run("bundle.sh", nil, "digest", "--target", "management"); err == nil || strings.Contains(log, "bundlectl") {
+		t.Errorf("digest of role open: err %v\n%s", err, log)
+	}
+	if _, _, _, err := r.run("bundle.sh", nil, "digest"); err == nil {
+		t.Error("digest with no target passed")
 	}
 }
