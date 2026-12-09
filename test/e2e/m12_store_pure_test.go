@@ -5,8 +5,10 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -15,6 +17,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
 )
 
 // m12EncPrefix starts the value of an encrypted Secret in etcd: the KMS v2 provider poc-kms.
@@ -356,5 +361,64 @@ func TestStoreScopeLogsNoName(t *testing.T) {
 	bad, err := m12LogLeaks("package p\nfunc f(t T) { for _, probe := range probes { t.Logf(\"%s\", probe); t.Errorf(\"%s\", os.Getenv(\"X\")); t.Logf(\"%d\", len(probes)) } }\n")
 	if err != nil || len(bad) != 3 {
 		t.Errorf("a mutated source gave %v, %v, want 3 leaks", bad, err)
+	}
+}
+
+// m12DropDefaultDeny returns objs without the NetworkPolicy default-deny of the namespace, and whether it held one.
+func m12DropDefaultDeny(objs []map[string]any, ns string) ([]map[string]any, bool) {
+	var kept []map[string]any
+	dropped := false
+	for _, o := range objs {
+		meta, _ := o["metadata"].(map[string]any)
+		if o["kind"] == "NetworkPolicy" && meta["name"] == "default-deny" && meta["namespace"] == ns {
+			dropped = true
+			continue
+		}
+		kept = append(kept, o)
+	}
+	return kept, dropped
+}
+
+// TestM12DefaultDenyProbeRefused runs the embedded policy on the objects of the probe namespace_default_deny: the Namespace apps-demo of the
+// component namespaces, listed in objectNamespaces, with a set that holds no default-deny for it.
+func TestM12DefaultDenyProbeRefused(t *testing.T) {
+	ns := "apiVersion: v1\nkind: Names" + "pace\nmetadata:\n  name: apps-demo\n  labels: {istio-injection: enabled, cell.poc.internal/workloads: \"true\", pod-security.kubernetes.io/enforce: restricted}\n"
+	policy := func(name string) string {
+		return "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: " + name +
+			"\nspec:\n  podSelector: {}\n  policyTypes: [Ingress, Egress]\n"
+	}
+	objs, err := bundleapply.Decode([]byte(ns), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, others := range map[string][]string{"none": nil, "others only": {"argocd", "cell-system", "istio-system"}} {
+		c, err := bundleapply.NewChecker("cell", bundle.DefaultPolicy(), bundleapply.HarnessRefs{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var denies []bundleapply.Object
+		for _, o := range others {
+			d, err := bundleapply.Decode([]byte(policy(o)), 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			denies = append(denies, d...)
+		}
+		c.AddDefaultDenies(bundleapply.DefaultDenyNamespaces(denies))
+		err = c.Check(context.Background(), "namespaces", objs)
+		var ref *bundleapply.Refusal
+		if !errors.As(err, &ref) || ref.Detail != "namespace_default_deny" {
+			t.Errorf("%s: the policy answered %v, want the detail namespace_default_deny", name, err)
+		}
+	}
+	c, _ := bundleapply.NewChecker("cell", bundle.DefaultPolicy(), bundleapply.HarnessRefs{})
+	d, _ := bundleapply.Decode([]byte(policy("apps-demo")), 10)
+	c.AddDefaultDenies(bundleapply.DefaultDenyNamespaces(d))
+	if err := c.Check(context.Background(), "namespaces", objs); err != nil {
+		t.Errorf("a set with the default-deny gave %v, want none", err)
+	}
+	kept, dropped := m12DropDefaultDeny([]map[string]any{{"kind": "NetworkPolicy", "metadata": map[string]any{"name": "default-deny", "namespace": "apps-demo"}}, {"kind": "ConfigMap"}}, "apps-demo")
+	if !dropped || len(kept) != 1 {
+		t.Errorf("m12DropDefaultDeny kept %d objects, dropped %v", len(kept), dropped)
 	}
 }

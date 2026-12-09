@@ -149,18 +149,14 @@ func TestM12PlatformSetRefused(t *testing.T) {
 	m8RunRefusals(t, target, addr, live, m12PlatformCases())
 
 	t.Run("namespace_default_deny", func(t *testing.T) {
-		run := randomHex(t, 4)
-		ns := map[string]any{
-			"apiVersion": "v1", "kind": "Namespace",
-			"metadata": map[string]any{
-				"name":   m12Prefix + "nodeny-" + run,
-				"labels": map[string]any{testNamespaceLabel: "true", "istio-injection": "disabled", podSecurityLabel: "restricted"},
-			},
-		}
-		const component = "namespaces"
+		const component, ns = "network-policy", m8PlatformNS
 		objs := m8Objects(t, m8LiveManifests(t, target, component, m8LiveDigest(live, component)))
-		m8Annotate(ns, "cell.poc.internal/e2e-run", "m12-"+run)
-		digest := m8PushBundle(t, target, component, m8Render(t, append(objs, ns)))
+		kept, dropped := m12DropDefaultDeny(objs, ns)
+		if !dropped {
+			t.Fatalf("the live bundle %s of %s holds no default-deny of namespace %s", component, target, ns)
+		}
+		m8Annotate(kept[0], "cell.poc.internal/e2e-run", "m12-"+randomHex(t, 4))
+		digest := m8PushBundle(t, target, component, m8Render(t, kept))
 		before := m8Snapshot(t, target)
 		_, tb := m8Offer(t, target, m8WithDigest(live, component, 0, "", digest), m8RefusalWait)
 		m8WantResult(t, tb.Result, op.OutcomeRefused, op.ReasonComponentNotAllowed, "namespace_default_deny")
