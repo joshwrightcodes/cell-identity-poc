@@ -263,7 +263,9 @@ island cannot starve the live view. Kiln's listener admits only relays.
 
 The network isolation bullets in the PoC form:
 
-- `dev-cp` and the cells hold seven ValidatingAdmissionPolicies, which one rules file and the subject lists in the cell env files describe. `management` holds six, with no `platform-cluster-objects`, and `rogue` holds none. The names are `identity-pods`, `identity-tokens`, `identity-connect`, `exposure-limits`, `namespace-default-deny`, `harness-writers` and `platform-cluster-objects`.
+- `dev-cp`, `management` and the cells hold seven ValidatingAdmissionPolicies, which one rules file and the subject lists in the cell env files describe. `rogue` holds none. In `management`, `platform-cluster-objects` holds only the rule for webhook configurations. The names are `identity-pods`, `identity-tokens`, `identity-connect`, `exposure-limits`, `namespace-default-deny`, `harness-writers` and `platform-cluster-objects`.
+- `identity-pods` also limits who writes the pod template of a privileged workload. Only the harness, the Argo CD controller or the workload controller of its kind may. `platform-cluster-objects` lets only the harness and the Argo CD controller write a webhook configuration. `istiod` may change only the `caBundle` of its own three.
+- The host service deletes the kubeadm bootstrap token of each cluster. A peer on the kind network then cannot ask for a node client certificate. `cell:verify` checks it.
 - `exposure-limits` lists the exact NodePort Services, host paths and privileged containers. Each exemption names an account and an object. It also refuses `hostPID`, `hostIPC`, `externalIPs` and load balancer status.
 - `namespace-default-deny` reads NetworkPolicy `default-deny` in the namespace of each pod, through `paramRef`. A pod fails when the policy is absent or has the wrong shape.
 - In `kube-system`, `default-deny` selects pods with `tier DoesNotExist` and `k8s-app NotIn [kube-proxy]`. `namespace-default-deny` requires each pod outside that selector to use the host network. The node address then stays out of the set of pod addresses.

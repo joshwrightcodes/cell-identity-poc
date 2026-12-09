@@ -51,7 +51,7 @@ clusters:
       - lgtm: Grafana, Loki, Tempo and Prometheus in one StatefulSet.
       - kiali and mesh-view-hub: read-only mesh view of each cell through tunnels.
       - spire-server: own SPIRE server for management workloads.
-      - admission: six ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny and harness-writers. No platform-cluster-objects in management. A harness component, applied last by cell:up. (README "Least privilege")
+      - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects, which holds only the webhook rule in management. A harness component, applied last by cell:up. (README "Least privilege")
       - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
   - name: dev-cp
     trust_domain: dev.env.poc.internal
@@ -304,13 +304,13 @@ connections:
 
 flows:
   least_privilege: >-
-    dev-cp and the cells hold seven ValidatingAdmissionPolicies, and management holds six, with no platform-cluster-objects. identity-pods lets only the harness write a workload that runs as an identity account.
+    dev-cp, management and the cells hold seven ValidatingAdmissionPolicies. identity-pods lets only the harness write a workload that runs as an identity account. Only the harness, the Argo CD controller or the workload controller write the pod template of a privileged account.
     identity-tokens lets a token of such an account come only from its own pod, the kubelet or the harness.
     identity-connect lets only the harness exec, attach, port-forward, proxy or add an ephemeral container to those pods.
     exposure-limits refuses NodePort, LoadBalancer, externalIPs, host network, host ports and host paths outside an exact list.
     namespace-default-deny refuses a pod in a namespace with no default-deny NetworkPolicy.
     harness-writers limits the writers of harness ConfigMaps and Secrets.
-    platform-cluster-objects limits the Argo CD controller to listed cluster RBAC and webhook objects.
+    platform-cluster-objects limits the Argo CD controller to listed cluster RBAC and webhook objects. It lets only the harness and the Argo CD controller write a webhook configuration, and istiod may change only the caBundle of its own.
     The warn mode and its break glass are ADMISSION_WARN_ONLY=1 and, for namespace-default-deny, a delete of its binding by the harness. (README "Least privilege")
   encryption_at_rest: >-
     The API server of each cluster with admission encrypts Secrets with KMS v2. The plugin on each node sends each wrap and unwrap to kmsd, which holds the KEK in memory only.
