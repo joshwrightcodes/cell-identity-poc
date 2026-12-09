@@ -19,8 +19,9 @@ const (
 )
 
 // TestM12StoreScope, in dev-cp (gate check 5): the store of dev-cp reads its own items and no other. For each remote key in POC_SECRET_SCOPE_PROBES, an
-// ExternalSecret of spire-system gets no target Secret and stays not Ready for 60 seconds, and spire-upstream stays Ready. The test skips while the list is
-// empty, which is until the owner step. It logs the count of the probes and never a key, an error of the store or a message of a provider.
+// ExternalSecret of spire-system stays not Ready for 60 seconds, and spire-upstream stays Ready. Each probe has a constant template that replaces the
+// data of the store, so a store that answers a foreign item still copies no value into a Secret. The test judges the Ready condition only. It skips while
+// the list is empty, which is until the owner step. It logs the count of the probes and never a key, an error of the store or a message of a provider.
 func TestM12StoreScope(t *testing.T) {
 	probes := m12ScopeProbes(os.Getenv("POC_SECRET_SCOPE_PROBES"))
 	if len(probes) == 0 {
@@ -47,16 +48,7 @@ func TestM12StoreScope(t *testing.T) {
 	control := fmt.Sprintf("m12-scope-%s-own", run)
 	names := make([]string, count)
 	create := func(name, remote string) {
-		body, err := json.Marshal(map[string]any{
-			"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
-			"metadata": map[string]any{"name": name, "namespace": m12ScopeNamespace, "labels": map[string]any{testNamespaceLabel: "true"}},
-			"spec": map[string]any{
-				"refreshInterval": "1h",
-				"secretStoreRef":  map[string]any{"kind": storeRef[0], "name": storeRef[1]},
-				"target":          map[string]any{"name": name, "creationPolicy": "Owner"},
-				"data":            []any{map[string]any{"secretKey": "v", "remoteRef": map[string]any{"key": remote}}},
-			},
-		})
+		body, err := json.Marshal(m12ScopeExternalSecret(m12ScopeNamespace, name, remote, storeRef[0], storeRef[1], map[string]any{testNamespaceLabel: "true"}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -77,11 +69,6 @@ func TestM12StoreScope(t *testing.T) {
 		end := time.Now().Add(m12ScopeWindow)
 		for {
 			for i, name := range names {
-				if got, err := kubectl(t, cluster, "", "-n", m12ScopeNamespace, "get", "secret", name, "--ignore-not-found", "-o", "name"); err != nil {
-					t.Errorf("read the target Secret %d: %s", i+1, scrub(err))
-				} else if strings.TrimSpace(got) != "" {
-					t.Errorf("the store of %s gave the target Secret of foreign item %d of %d", cluster, i+1, count)
-				}
 				ready, err := kubectl(t, cluster, "", "-n", m12ScopeNamespace, "get", "externalsecret", name, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
 				if err != nil {
 					t.Errorf("read the ExternalSecret %d: %s", i+1, scrub(err))

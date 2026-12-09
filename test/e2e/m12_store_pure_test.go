@@ -205,6 +205,22 @@ func m12ScopeProbes(env string) []string { return strings.Fields(env) }
 // m12ScopeLog is the only text that the scope test writes about its probes: the count.
 func m12ScopeLog(n int) string { return fmt.Sprintf("the store of dev-cp refuses %d foreign items", n) }
 
+// m12ScopeExternalSecret is the probe ExternalSecret of the store scope test. Its target has a constant template with mergePolicy Replace, so the
+// value of the store never reaches the Secret, even when the store answers a foreign item.
+func m12ScopeExternalSecret(ns, name, remote, storeKind, store string, labels map[string]any) map[string]any {
+	return map[string]any{
+		"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+		"metadata": map[string]any{"name": name, "namespace": ns, "labels": labels},
+		"spec": map[string]any{
+			"refreshInterval": "1h",
+			"secretStoreRef":  map[string]any{"kind": storeKind, "name": store},
+			"target": map[string]any{"name": name, "creationPolicy": "Owner",
+				"template": map[string]any{"mergePolicy": "Replace", "data": map[string]any{"v": "m12-scope-probe"}}},
+			"data": []any{map[string]any{"secretKey": "v", "remoteRef": map[string]any{"key": remote}}},
+		},
+	}
+}
+
 // m12Scrub replaces each name in text, so a message of a tool never carries a probe or an item name into a log.
 func m12Scrub(text string, names ...string) string {
 	for _, n := range names {
@@ -497,5 +513,27 @@ func TestM12KmsErrors(t *testing.T) {
 	}
 	if !m12KmsReadErr(read) || m12KmsReadErr("the server is currently unable to handle the request") || m12KmsReadErr(write) {
 		t.Error("m12KmsReadErr does not tell a Secret that cannot be decrypted")
+	}
+}
+
+func TestM12ScopeProbeNeverTemplatesTheStoreValue(t *testing.T) {
+	es := m12ScopeExternalSecret("spire-system", "m12-scope-x-0", "remote/item", "ClusterSecretStore", "s", map[string]any{"a": "true"})
+	spec := es["spec"].(map[string]any)
+	target := spec["target"].(map[string]any)
+	tpl, _ := target["template"].(map[string]any)
+	if tpl["mergePolicy"] != "Replace" {
+		t.Errorf("mergePolicy = %v, want Replace", tpl["mergePolicy"])
+	}
+	data, _ := tpl["data"].(map[string]any)
+	if len(data) == 0 {
+		t.Fatal("the template has no constant data, so the value of the store would fill the Secret")
+	}
+	for k, v := range data {
+		if text, _ := v.(string); strings.Contains(text, "{{") {
+			t.Errorf("template key %s reads a value: %s", k, text)
+		}
+	}
+	if target["creationPolicy"] == "Merge" {
+		t.Error("creationPolicy Merge would write into a foreign Secret")
 	}
 }
