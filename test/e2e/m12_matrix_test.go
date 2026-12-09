@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -922,10 +923,36 @@ func m12WebhookRows(e *m12Env) []m12Row {
 				if len(webhooks) == 0 {
 					t.Fatalf("%s %s of %s holds no webhook", cfg.kind, cfg.name, e.cluster)
 				}
+				before, err := json.Marshal(webhooks)
+				if err != nil {
+					t.Fatalf("marshal the webhooks of %s: %v", cfg.name, err)
+				}
 				for _, w := range webhooks {
 					change(w.(map[string]any))
 				}
+				after, err := json.Marshal(webhooks)
+				if err != nil {
+					t.Fatalf("marshal the changed webhooks of %s: %v", cfg.name, err)
+				}
+				if bytes.Equal(before, after) {
+					t.Fatalf("the probe leaves %s %s of %s unchanged, so it is a no-op update", cfg.kind, cfg.name, e.cluster)
+				}
 			})
+		}
+	}
+	selector := func(field string) func(w map[string]any) {
+		return func(w map[string]any) {
+			sel, _ := w[field].(map[string]any)
+			if sel == nil {
+				sel = map[string]any{}
+			}
+			labels, _ := sel["matchLabels"].(map[string]any)
+			if labels == nil {
+				labels = map[string]any{}
+			}
+			labels["m12.poc.internal/probe"] = "x"
+			sel["matchLabels"] = labels
+			w[field] = sel
 		}
 	}
 	caBundle := func(w map[string]any) {
@@ -948,8 +975,8 @@ func m12WebhookRows(e *m12Env) []m12Row {
 			m12Row{"webhook_" + id + "_istiod_url", denied, replace(e.istiod, cfg, func(w map[string]any) {
 				w["clientConfig"] = map[string]any{"url": "https://rogue.invalid/inject", "caBundle": w["clientConfig"].(map[string]any)["caBundle"]}
 			})},
-			m12Row{"webhook_" + id + "_istiod_namespace_selector", denied, replace(e.istiod, cfg, func(w map[string]any) { w["namespaceSelector"] = map[string]any{} })},
-			m12Row{"webhook_" + id + "_istiod_object_selector", denied, replace(e.istiod, cfg, func(w map[string]any) { w["objectSelector"] = map[string]any{} })},
+			m12Row{"webhook_" + id + "_istiod_namespace_selector", denied, replace(e.istiod, cfg, selector("namespaceSelector"))},
+			m12Row{"webhook_" + id + "_istiod_object_selector", denied, replace(e.istiod, cfg, selector("objectSelector"))},
 			m12Row{"webhook_" + id + "_istiod_service", denied, replace(e.istiod, cfg, func(w map[string]any) {
 				w["clientConfig"].(map[string]any)["service"].(map[string]any)["name"] = "m12-rogue"
 			})},
@@ -961,7 +988,7 @@ func m12WebhookRows(e *m12Env) []m12Row {
 				}
 				return m12Do(t, e.cluster, e.istiod, "", "delete", cfg.kind, cfg.name, "--dry-run=server")
 			}},
-			m12Row{"webhook_" + id + "_harness", m12Allowed(), replace(e.harness, cfg, func(w map[string]any) { w["namespaceSelector"] = map[string]any{} })},
+			m12Row{"webhook_" + id + "_harness", m12Allowed(), replace(e.harness, cfg, selector("namespaceSelector"))},
 		)
 	}
 	rows = append(rows,
