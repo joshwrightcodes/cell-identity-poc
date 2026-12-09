@@ -78,7 +78,8 @@ func (w renderedWriters) guarded(ns, kind, name string) bool {
 	return slices.Contains(w.namespaces, ns) || slices.Contains(w.keys, ns+"/"+kind+"/"+name)
 }
 
-// admits reports whether a non-harness user passes the validation of the policy.
+// admits reports whether a non-harness user passes the validation of the policy for a request that changes the content, the labels,
+// the annotations or immutable of the object. The metadataOnly clause is modelled by admitsMetadataOnly.
 func (w renderedWriters) admits(op, user, ns, kind, name string) bool {
 	if !w.guarded(ns, kind, name) {
 		return true
@@ -87,6 +88,11 @@ func (w renderedWriters) admits(op, user, ns, kind, name string) bool {
 		slices.Contains(w.objects[ns+"/"+kind+"/"+name], user) ||
 		slices.Contains(w.nsUsers[ns], user) ||
 		slices.Contains(w.system[kind+"/"+name], user)
+}
+
+// admitsMetadataOnly is admits for an UPDATE that leaves content, labels, annotations and immutable as they are.
+func (w renderedWriters) admitsMetadataOnly(op, user, ns, kind, name string) bool {
+	return (op == "UPDATE" && user == garbageCollector) || w.admits(op, user, ns, kind, name)
 }
 
 const writersValidationExpr = "variables.harness || variables.deleter || variables.objectWriter || variables.namespaceWriter || variables.systemWriter || variables.metadataOnly"
@@ -331,7 +337,11 @@ func TestWritersClusterControllers(t *testing.T) {
 					want := op == "DELETE"
 					for _, kind := range []string{"ConfigMap", "Secret"} {
 						if got := w.admits(op, del, ns, kind, "any-name"); got != want {
-							t.Errorf("%s: %s %s on %s/%s = %v, want %v", role, del, op, ns, kind, got, want)
+							t.Errorf("%s: %s %s with a content change on %s/%s = %v, want %v", role, del, op, ns, kind, got, want)
+						}
+						wantMeta := op != "CREATE" && (op == "DELETE" || del == gc)
+						if got := w.admitsMetadataOnly(op, del, ns, kind, "any-name"); got != wantMeta {
+							t.Errorf("%s: %s %s metadata-only on %s/%s = %v, want %v", role, del, op, ns, kind, got, wantMeta)
 						}
 					}
 				}
@@ -463,7 +473,7 @@ func TestWritersGarbageCollectorMetadataOnly(t *testing.T) {
 	if !strings.HasPrefix(e, "request.operation == 'UPDATE' && request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' && ") {
 		t.Errorf("metadataOnly = %s", e)
 	}
-	for _, f := range []string{"data", "binaryData", "stringData", "type"} {
+	for _, f := range []string{"data", "binaryData", "stringData", "type", "metadata.labels", "metadata.annotations", "immutable"} {
 		term := "(has(object." + f + ") == has(oldObject." + f + ") && (!has(object." + f + ") || object." + f + " == oldObject." + f + "))"
 		if strings.Count(e, term) != 1 {
 			t.Errorf("metadataOnly lacks the unchanged term of %s: %s", f, e)

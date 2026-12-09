@@ -697,16 +697,19 @@ func TestRevisionGarbageCollectorMetadataOnly(t *testing.T) {
 	p := policyOf(t, "identity-pods")
 	e := p.variable(t, "revisionMetadataOnly")
 	const want = "request.operation == 'UPDATE' && request.userInfo.username == 'system:serviceaccount:kube-system:generic-garbage-collector' && " +
-		"object.revision == oldObject.revision && has(object.data) == has(oldObject.data) && (!has(object.data) || object.data == oldObject.data)"
+		"object.revision == oldObject.revision && has(object.data) == has(oldObject.data) && (!has(object.data) || object.data == oldObject.data) && " +
+		"(has(object.metadata.labels) == has(oldObject.metadata.labels) && (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels)) && (has(object.metadata.annotations) == has(oldObject.metadata.annotations) && (!has(object.metadata.annotations) || object.metadata.annotations == oldObject.metadata.annotations))"
 	if e != want {
 		t.Errorf("revisionMetadataOnly = %s", e)
 	}
 	for name, term := range map[string]string{
-		"update only":        "request.operation == 'UPDATE'",
-		"garbage collector":  "generic-garbage-collector",
-		"revision unchanged": "object.revision == oldObject.revision",
-		"data presence":      "has(object.data) == has(oldObject.data)",
-		"data unchanged":     "object.data == oldObject.data",
+		"update only":           "request.operation == 'UPDATE'",
+		"garbage collector":     "generic-garbage-collector",
+		"revision unchanged":    "object.revision == oldObject.revision",
+		"data presence":         "has(object.data) == has(oldObject.data)",
+		"data unchanged":        "object.data == oldObject.data",
+		"labels unchanged":      "object.metadata.labels == oldObject.metadata.labels",
+		"annotations unchanged": "object.metadata.annotations == oldObject.metadata.annotations",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if !strings.Contains(e, term) {
