@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -478,7 +479,7 @@ func TestDaemonRefusesCacheKeyThatDidNotArrive(t *testing.T) {
 	if err := SaveCache(cache, []CacheEntry{{Kind: KindKEK, Cluster: "a", KeyID: idA, State: StateActive, Name: "poc/a-kek/" + idA}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewDaemon(Config{CachePath: cache}, NewKeyRing()); err == nil || !strings.Contains(err.Error(), "poc/a-kek/"+idA) {
+	if _, err := NewDaemon(Config{CachePath: cache}, NewKeyRing()); err == nil || !strings.Contains(err.Error(), idA) || strings.Contains(err.Error(), "poc/a-kek") {
 		t.Fatalf("a cache key that did not arrive: %v", err)
 	}
 	ring := NewKeyRing()
@@ -675,5 +676,33 @@ func TestDaemonStatusListsStaleTLSKeys(t *testing.T) {
 	}
 	if got := d.Handle(ctx, CtlRequest{Cmd: "retire-tls", KeyID: a.KeyID}); !got.OK {
 		t.Fatalf("retire-tls of the stale key: %+v", got)
+	}
+}
+
+func TestDaemonLogsNoItemName(t *testing.T) {
+	t.Parallel()
+	dir := shortDir(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	var logs bytes.Buffer
+	d, err := NewDaemon(Config{
+		Listen: "127.0.0.1:0", Socket: filepath.Join(dir, "kms", "ctl.sock"),
+		BindingsPath: filepath.Join(dir, "kms", "bindings.json"), CachePath: filepath.Join(dir, "kms", "keys.env"),
+		Item: "poc-kms", Secrets: &fakeSecrets{}, Now: func() time.Time { return now },
+		Log: slog.New(slog.NewTextHandler(&logs, nil)),
+	}, NewKeyRing())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp := d.Handle(context.Background(), CtlRequest{Cmd: "create-kek", Cluster: "dev-cp"}); !resp.OK {
+		t.Fatalf("create-kek: %+v", resp)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "kmsd made a KEK") || !strings.Contains(out, "kmsd made a TLS key") || !strings.Contains(out, "key_id=20261208T100000Z") {
+		t.Fatalf("the log lacks the key lines:\n%s", out)
+	}
+	for _, bad := range []string{"poc-kms", "-kek/", "kmsd-tls/", "name="} {
+		if strings.Contains(out, bad) {
+			t.Errorf("the log holds %q:\n%s", bad, out)
+		}
 	}
 }

@@ -128,7 +128,7 @@ func NewDaemon(cfg Config, ring KeyRing) (*Daemon, error) {
 			_, held = ring.TLSKey(e.KeyID)
 		}
 		if !held {
-			return nil, fmt.Errorf("the key cache names %s, but kmsd did not receive that key at start", e.Name)
+			return nil, fmt.Errorf("the key cache names the key %s, but kmsd did not receive that key at start", e.KeyID)
 		}
 	}
 	changed := false
@@ -382,9 +382,9 @@ func (d *Daemon) createTLS(ctx context.Context) CtlResponse {
 		state = StateActive
 	}
 	if err := d.addCacheLocked(CacheEntry{Kind: KindTLS, Cluster: "-", KeyID: id, State: state, Name: name}); err != nil {
-		return fail("create-tls: the key is stored at %s, but the cache did not save: %v", name, err)
+		return fail("create-tls: the key %s is stored, but the cache did not save: %v", id, err)
 	}
-	d.cfg.Log.Info("kmsd made a TLS key", "key_id", id, "name", name, "state", state)
+	d.cfg.Log.Info("kmsd made a TLS key", "key_id", id, "state", state)
 	return CtlResponse{OK: true, KeyID: id, Name: name}
 }
 
@@ -460,10 +460,10 @@ func (d *Daemon) createKEK(ctx context.Context, req CtlRequest, rotate bool) Ctl
 		return fail("create-kek: %v", err)
 	}
 	if err := d.addCacheLocked(CacheEntry{Kind: KindKEK, Cluster: req.Cluster, KeyID: id, State: StateActive, Name: name}); err != nil {
-		return fail("create-kek: the key is stored at %s, but the cache did not save: %v", name, err)
+		return fail("create-kek: the key %s is stored, but the cache did not save: %v", id, err)
 	}
 	isActive := d.ring.Active(req.Cluster) == id
-	d.cfg.Log.Info("kmsd made a KEK", "cluster", req.Cluster, "key_id", id, "name", name, "active", isActive)
+	d.cfg.Log.Info("kmsd made a KEK", "cluster", req.Cluster, "key_id", id, "active", isActive)
 	if err := d.ensureListenerLocked(); err != nil {
 		return CtlResponse{OK: false, KeyID: id, Name: name, Active: &isActive, Error: fmt.Sprintf("the KEK is made, but the listener did not open: %v", err)}
 	}
