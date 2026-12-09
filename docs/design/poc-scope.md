@@ -37,6 +37,7 @@ It also shows three properties that the owner set:
 | Proof to the management plane | `celld` sends status and results with a projected token whose audience names the management plane and binds the item: the body digest of a report, the TLS session of a stream, or the nonce of a bind. A result counts only for the envelope that the management plane signed | Second proof for traffic to Kiln |
 | The management plane's root in cells | Pinned in the bootstrap set, and read from a static file, never from the Workload API | Network flows |
 | Bundles | `celld` in each cell and envd in `dev-cp` apply bundle sets that the management plane signs. Each applier pushes the bundles to the bundle store, and Argo CD applies them. A rollback points the root back at the last good root that the management plane signed | Bundles, Argo CD and safe updates |
+| Least privilege | ValidatingAdmissionPolicies in each cluster limit who runs and reads each identity, what a workload exposes, and what the Argo CD controller writes. Platform bundles add only listed cluster RBAC and webhook objects. Secrets rest in etcd under KMS v2 envelope encryption. A key service on the Mac holds each key-encryption key in memory only, and each cluster with a store reads its own vault | Network isolation |
 | Approvals | Each cell record carries an approver directory that approvers sign. `celld` checks one approval on each bundle set, by the class of the changed components, and a floor that approvers sign. The environment control plane keeps the rule of M8 | Approvals in the cell |
 | Key sets | Each cell record carries signed key sets for the recovery keys, the keys of the management plane and the roots of `dev-cp`. `celld` checks the signers of each set against the set that it holds, and applies it before any work. A quorum of 3 of 5 recovery keys signs root changes, emergency key removals and epoch bumps | Key rotation and recovery |
 | Restore | `mgmtd` and the cell gateway copy their stores onto their own volumes. A restored `mgmtd` signs nothing until the quorum bumps the epoch. A restored gateway admits no stream until envd sends the records and the local revocations again | Restore and counters |
@@ -61,6 +62,7 @@ These stay in the target architecture, and come in later increments:
 | Watchdog and blue/green updates of `celld` and Argo CD | In the PoC, the harness updates `celld`, and a bundle updates Argo CD. The residual limits say what a bundle can still change |
 | HPA fan-out, cross-environment requests, alert evaluators inside each cluster, alert notifications, the personal-data canary test | Scale and operations work |
 | EKS, ACK, the tailnet and AWS-specific network rules | The second environment target |
+| A cloud KMS, HA for the key service, narrower reads for Argo CD and Istio, and a harness identity apart from the cluster admin | The PoC proves the admission limits and envelope encryption with the Mac as the KMS. These need a cloud KMS or an Argo CD change |
 | Integration tests in GitHub CI | Hosted runners for private repositories have 2 CPUs and 8 GB. CI runs unit and component tests only |
 
 ## Simplifications **[call]**
@@ -75,7 +77,8 @@ These stay in the target architecture, and come in later increments:
 - Observability uses the `otel-lgtm` all-in-one image, with local storage and no HA.
 - The management plane stand-in keeps its key and its state in files on its own persistent volume.
 - Upstream components keep their Prometheus endpoints. Only the collector in the same cluster scrapes them, and signals leave a cluster only as OTLP.
-- The External Secrets Operator is the provider-neutral sync from the secret manager into each cluster. A cluster gets its own install when it first needs a secret. In M2, only `dev-cp` has one. In M3, `management` has an operator with no store, for its Password generator.
+- The External Secrets Operator is the provider-neutral sync from the secret manager into each cluster. A cluster gets its own install, vault and token when it first needs a secret. Only `dev-cp` has a store. `management` has an operator with no store, for its Password generator.
+- The harness is the kind admin user. No separate identity marks the harness, so every cluster admin holds each identity of its cluster.
 
 ## Bespoke components
 
@@ -114,9 +117,10 @@ it exists.
 | M9 | Island mode and revocation | Both island levels hold for three SVID lifetimes, with no pod restarts. Revocation works connected and locally |
 | M10 | Approvals in the cell | A bundle set for a cell that only the management plane signs fails with `approval_missing`. A self-approval, an approval with the wrong role, an approval of another item and a set below the signed floor fail too. A `root:current` tag that Argo CD synced outside the signed path returns to the signed root, and `celld` logs the move |
 | M11 | Key sets, recovery and restore | A cell refuses a key set with a lower version, and a set with two quorum signatures where three are needed. The root of `dev-cp` rotates while one cell is in an island, and that cell trusts the old root until it reconnects. An old backup of `mgmtd` stays refused until the quorum bumps the epoch. A restore of the cell gateway store raises the queue epoch and reapplies the local revocations |
+| M12 | Least privilege in the cell | Only the harness writes a workload that runs as an identity account, and a token of that account comes only from its own pod. `istiod`, the Argo CD controller and a probe pod with a granted Role cannot run a pod as `celld` or read its token. Node ports, the host network, host ports and host paths fail outside an exact list. A pod fails in a namespace with no default deny. A platform bundle with a new ClusterRoleBinding or webhook fails. An etcd read of Secret `spire-upstream` shows ciphertext. The store token of `dev-cp` reads only the items of `dev-cp` |
 | M15 | Dashboards and alert rules | Grafana in `management` provisions eight dashboards and eight alert rules from files in the `observability-store` bundle. Each panel query returns data on a fresh harness. A revoke, a cut and a key rotation each show on their dashboard within one minute. Each alert rule fires and clears in `gate:m15` |
 
-The full gate runs on the Mac. The fast tier covers M1 to M8, M10 and M15, and the slow tier covers M9 and M11. Each tier has a
+The full gate runs on the Mac. The fast tier covers M1 to M8, M10, M12 and M15, and the slow tier covers M9 and M11. Each tier has a
 time budget, set at M1. The Mac must stay awake for the whole gate, so a keep-awake tool must run.
 macOS still sleeps when the lid closes on battery power.
 
