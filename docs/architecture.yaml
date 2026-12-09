@@ -51,7 +51,7 @@ clusters:
       - lgtm: Grafana, Loki, Tempo and Prometheus in one StatefulSet.
       - kiali and mesh-view-hub: read-only mesh view of each cell through tunnels.
       - spire-server: own SPIRE server for management workloads.
-      - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects. A harness component, applied last by cell:up. (README "Least privilege")
+      - admission: six ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny and harness-writers. No platform-cluster-objects in management. A harness component, applied last by cell:up. (README "Least privilege")
       - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
   - name: dev-cp
     trust_domain: dev.env.poc.internal
@@ -270,37 +270,41 @@ connections:
   - id: 23
     from: kmsd
     to: the secret manager
-    transport: POC_SECRET_READ_CMD and POC_SECRET_WRITE_CMD, through pipes
-    purpose: read each KEK at start, and store a new KEK
+    transport: POC_SECRET_READ_CMD and POC_SECRET_WRITE_CMD
+    purpose: kmsd stores a new KEK through the write command. At start, scripts/kms.sh serve start reads each KEK through the read command and pipes it to kmsd
     authentication: write identity of the operator on the Mac
   - id: 24
     flow: N49
     from: every pod in a cluster with admission
     to: CoreDNS
     port: 53 (TCP and UDP)
+    transport: DNS
     purpose: name resolution under default-deny in kube-system
   - id: 25
     flow: N50
     from: CoreDNS
     to: the Lima host resolver 192.168.5.2/32, and 127.0.0.11/32 on the two Docker DNS ports of the node
     port: 53 and NODE_DNS_UDP_PORT, NODE_DNS_TCP_PORT
+    transport: DNS
     purpose: names outside the cluster; the ports change at each node restart, so run harness:readdress
   - id: 26
     flow: N51
     from: CoreDNS and the local-path provisioner
     to: the node address
     port: 6443
+    transport: HTTPS
     purpose: Kubernetes API
   - id: 27
     flow: N52
     from: the node address
     to: CoreDNS
     port: 8080 and 8181
+    transport: HTTP
     purpose: health and readiness probes of the kubelet
 
 flows:
   least_privilege: >-
-    Each cluster with components holds seven ValidatingAdmissionPolicies. identity-pods lets only the harness write a workload that runs as an identity account.
+    dev-cp and the cells hold seven ValidatingAdmissionPolicies, and management holds six, with no platform-cluster-objects. identity-pods lets only the harness write a workload that runs as an identity account.
     identity-tokens lets a token of such an account come only from its own pod, the kubelet or the harness.
     identity-connect lets only the harness exec, attach, port-forward, proxy or add an ephemeral container to those pods.
     exposure-limits refuses NodePort, LoadBalancer, externalIPs, host network, host ports and host paths outside an exact list.
@@ -309,7 +313,7 @@ flows:
     platform-cluster-objects limits the Argo CD controller to listed cluster RBAC and webhook objects.
     The warn mode and its break glass are ADMISSION_WARN_ONLY=1 and, for namespace-default-deny, a delete of its binding by the harness. (README "Least privilege")
   encryption_at_rest: >-
-    The API server of each cluster encrypts Secrets with KMS v2. The plugin on each node sends each wrap and unwrap to kmsd, which holds the KEK in memory only.
+    The API server of each cluster with admission encrypts Secrets with KMS v2. The plugin on each node sends each wrap and unwrap to kmsd, which holds the KEK in memory only.
     While kmsd is down, an API server that runs reads Secrets from its cache. A restarted API server cannot read them until kmsd returns.
     kms:rotate-kek rotates one KEK, and kms:rotate-tls rotates the TLS key of kmsd. (README "Encryption at rest")
   attestation: >-

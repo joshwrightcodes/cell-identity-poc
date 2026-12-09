@@ -50,9 +50,9 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 
 ## Start the key service
 
-Each cluster encrypts its Secrets in etcd with a key that only `kmsd` holds.
-`kmsd` runs on the Mac and keeps each KEK in memory.
-Start it, then make one KEK for each cluster:
+Each cluster with the component `admission` encrypts its Secrets in etcd. `rogue` stays plain.
+`kmsd` runs on the Mac and holds each KEK in memory. The secret manager stores a copy.
+Start `kmsd`. Then make one KEK for each cluster:
 
 ```sh
 mise run kms:serve -- start
@@ -61,7 +61,8 @@ mise run kms:create-kek -- --all
 
 `kms:create-kek` stores each KEK in the secret manager through `POC_SECRET_WRITE_CMD`.
 Run both commands once on a new Mac, before `harness:up`.
-After a Mac restart, run only `mise run kms:serve -- start`, and run it before `harness:up` or `hostsvc:serve`.
+After a Mac restart, run only `mise run kms:serve -- start`.
+Run it before `harness:up` or `hostsvc:serve`.
 [Encryption at rest](../README.md#encryption-at-rest) gives the details.
 
 ## Start the PoC
@@ -89,7 +90,8 @@ Step 3 connects the secret store of `dev-cp` with `POC_SECRET_TOKEN_CMD`.
 Only `dev-cp` has a store. The other clusters hold no token.
 Without that value, step 3 prints `CELL=dev-cp mise run secrets:connect` once a minute.
 Run that command in a second shell.
-If a second cluster gets a store, add its block to `POC_SECRET_STORE_PROVIDER` and make `POC_SECRET_TOKEN_CMD` print its own token.
+If a second cluster gets a store, add its block to `POC_SECRET_STORE_PROVIDER`.
+Make `POC_SECRET_TOKEN_CMD` print the token of that cluster.
 
 ### The operator key
 
