@@ -48,15 +48,23 @@ func TestClusterObjectsRendersForCellAndCP(t *testing.T) {
 	}
 }
 
-func TestClusterObjectsRoleOpenRendersNone(t *testing.T) {
+func TestClusterObjectsRoleOpenRendersOnlyTheWebhookRule(t *testing.T) {
 	docs := renderTest(t, RoleOpen, false)
-	for key := range docs {
-		if strings.Contains(key, "platform-cluster-objects") {
-			t.Errorf("role open renders %s", key)
-		}
+	p, ok := docs["ValidatingAdmissionPolicy/platform-cluster-objects"]
+	if !ok {
+		t.Fatal("role open renders no platform-cluster-objects")
 	}
-	if len(docs) != 12 {
-		t.Errorf("role open renders %d objects, want 12", len(docs))
+	if _, ok := docs["ValidatingAdmissionPolicyBinding/platform-cluster-objects"]; !ok {
+		t.Error("role open renders no binding platform-cluster-objects")
+	}
+	if len(p.Spec.Validations) != 1 {
+		t.Errorf("role open validations = %d, want 1", len(p.Spec.Validations))
+	}
+	if p.covers("UPDATE", "rbac.authorization.k8s.io", "clusterroles") || p.covers("UPDATE", "apiextensions.k8s.io", "customresourcedefinitions") {
+		t.Error("role open matches a ClusterRole or a CustomResourceDefinition")
+	}
+	if len(docs) != 14 {
+		t.Errorf("role open renders %d objects, want 14", len(docs))
 	}
 }
 

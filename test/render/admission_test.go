@@ -71,7 +71,7 @@ func expectedAdmission(t *testing.T, cluster, role string) map[string]object {
 
 var admissionNamespaces = []string{"default", "kube-public", "kube-node-lease", "kube-system", "local-path-storage"}
 
-// TestAdmissionRenderEachRole: each cluster gets the policies and bindings of its role, seven for cell and cp and six for open, and the default-deny policies.
+// TestAdmissionRenderEachRole: each cluster gets the policies and bindings of its role, seven for every role, and the default-deny policies.
 func TestAdmissionRenderEachRole(t *testing.T) {
 	t.Parallel()
 	for cluster, role := range roleOf {
@@ -88,9 +88,6 @@ func TestAdmissionRenderEachRole(t *testing.T) {
 				}
 			}
 			want := 7
-			if role == admission.RoleOpen {
-				want = 6
-			}
 			if policies != want || bindings != want {
 				t.Errorf("%s (role %s) has %d policies and %d bindings, want %d each: %v", cluster, role, policies, bindings, want, keysOfObjects(objs))
 			}
