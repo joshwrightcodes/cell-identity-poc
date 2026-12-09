@@ -394,7 +394,7 @@ var m12Mise = strings.Replace(strings.Replace(strings.Replace(m11Mise, `      "k
 `, 1)
 
 // m12Kubectl is m11Kubectl for the namespaces m12-, and it accepts the delete of a Role or a binding.
-var m12Kubectl = strings.Replace(strings.Replace(m11Kubectl, `m11-*`, `m12-*`, 1), `  *) echo "unexpected kubectl call`, `  *" delete role "*|*" delete rolebinding "*|*" delete clusterrole "*|*" delete clusterrolebinding "*)
+var m12Kubectl = strings.Replace(strings.Replace(m11Kubectl, `m11-*`, `m12-*`, 1), `  *) echo "unexpected kubectl call`, `  *" delete role "*|*" delete application "*|*" delete externalsecret "*|*" delete secret "*|*" delete rolebinding "*|*" delete clusterrole "*|*" delete clusterrolebinding "*)
     [[ ! -e "$d/role-delete-fail" ]] || exit 1
     kind="" name="" args=("$@")
     for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[i]}" != delete ]] || { kind="${args[i+1]}"; name="${args[i+2]}"; }; done
@@ -654,11 +654,13 @@ func TestGateM12RepairSteps(t *testing.T) {
 	t.Run("the kind of a Roles line in any case", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM12Rig(t)
-		r.write("build/gate/m12-roles", "dev-cell-2 m12-ab12cd role m12-temp-sa\ndev-cell-2 m12-ab12cd rolebinding m12-temp-sa\ndev-cp m12-x RoleBinding m12-temp-b\ndev-cp - clusterrole m12-c\n")
+		r.write("build/gate/m12-roles", "dev-cell-2 m12-ab12cd role m12-temp-sa\ndev-cell-2 m12-ab12cd rolebinding m12-temp-sa\ndev-cp m12-x RoleBinding m12-temp-b\ndev-cp - clusterrole m12-c\ndev-cell-2 argocd Application m12-moved-tag\ndev-cp spire-system ExternalSecret m12-scope-ab-0\ndev-cp spire-system secret m12-scope-ab-0\ndev-cell-2 - clusterrolebinding m12-moved-binding\n")
 		_, errOut, code := r.run("gate-m12-repair.sh", m12Env)
 		calls := r.calls()
 		for _, want := range []string{"kind-dev-cell-2 -n m12-ab12cd delete role m12-temp-sa", "kind-dev-cell-2 -n m12-ab12cd delete rolebinding m12-temp-sa",
-			"kind-dev-cp -n m12-x delete rolebinding m12-temp-b", "kind-dev-cp delete clusterrole m12-c"} {
+			"kind-dev-cp -n m12-x delete rolebinding m12-temp-b", "kind-dev-cp delete clusterrole m12-c",
+			"kind-dev-cell-2 -n argocd delete application m12-moved-tag --cascade=orphan", "kind-dev-cp -n spire-system delete externalsecret m12-scope-ab-0",
+			"kind-dev-cp -n spire-system delete secret m12-scope-ab-0", "kind-dev-cell-2 delete clusterrolebinding m12-moved-binding"} {
 			if !strings.Contains(calls, want) {
 				t.Errorf("calls lack %q", want)
 			}
@@ -880,6 +882,7 @@ func TestGateM12RepairCheck(t *testing.T) {
 		}, "kmsd does not run"},
 		{"kmsd file", func(r *m9Rig) { r.write("build/gate/m12-kmsd", "stopped 2026-12-08T01:02:03Z\n") }, "build/gate/m12-kmsd exists"},
 		{"roles", func(r *m9Rig) { r.write("build/gate/m12-roles", "dev-cell-2 m12-ab role m12-temp-probe\n") }, "build/gate/m12-roles names the role dev-cell-2/m12-ab"},
+		{"application", func(r *m9Rig) { r.write("build/gate/m12-roles", "dev-cell-2 argocd application m12-moved-tag\n") }, "build/gate/m12-roles names the application dev-cell-2/argocd"},
 		{"warn", func(r *m9Rig) { r.write("build/gate/m12-warn", "dev-cell-1\n") }, "build/gate/m12-warn names dev-cell-1"},
 		{"sets", func(r *m9Rig) { r.write("build/gate/m12-sets", "dev-cell-2 "+m12Digest+"\n") }, "build/gate/m12-sets names dev-cell-2"},
 		{"roll marker", func(r *m9Rig) { r.write("build/gate/m12-roll", "roll\n") }, "build/gate/m12-roll exists"},

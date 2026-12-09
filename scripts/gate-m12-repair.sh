@@ -18,7 +18,7 @@
 #      a probe set, and the content is the last good content. It removes the file;
 #   8. runs mise run harness:status until it passes.
 # Line formats: m12-kmsd "stopped <UTC>"; m12-rotation "<cluster> <phase> <old key_id> <new key_id>"; m12-roles "<cluster> <namespace> <kind> <name>", where kind is Role, RoleBinding,
-# ClusterRole or ClusterRoleBinding in any case, and a cluster-scoped kind ignores the namespace field; m12-warn "<cluster>"; m12-sets "<cluster> <last good root digest>", with or without the prefix sha256:.
+# ClusterRole, ClusterRoleBinding, Application, ExternalSecret or Secret in any case, and a cluster-scoped kind ignores the namespace field; m12-warn "<cluster>"; m12-sets "<cluster> <last good root digest>", with or without the prefix sha256:.
 # After each publish, the rootDigest that bundle -- publish prints must equal that digest, or the script stops.
 # A line that does not fit its format stops the script. It is safe to run again.
 #
@@ -238,15 +238,18 @@ if [[ -n "$out" ]]; then
     [[ -n "$c" ]] || continue
     k="$(tr '[:upper:]' '[:lower:]' <<<"$k")"
     [[ "$c" =~ $name_re && "$n" =~ ^[a-z0-9]([-a-z0-9.:]*[a-z0-9])?$ ]] || die "build/gate/m12-roles holds '$c $ns $k $n', which has no valid name"
-    case "$k" in role | rolebinding) [[ "$ns" =~ $name_re ]] || die "build/gate/m12-roles holds '$c $ns $k $n', which has no valid namespace" ;; esac
+    case "$k" in role | rolebinding | application | externalsecret | secret) [[ "$ns" =~ $name_re ]] || die "build/gate/m12-roles holds '$c $ns $k $n', which has no valid namespace" ;; esac
     case "$k" in
-      role | rolebinding)
+      role | rolebinding | externalsecret | secret)
         log "deleting the $k $n in $ns of $c"
         kubectl --context "kind-$c" -n "$ns" delete "$k" "$n" --ignore-not-found >/dev/null || die "could not delete the $k $n in $ns of $c" ;;
+      application)
+        log "deleting the $k $n in $ns of $c, and its objects stay"
+        kubectl --context "kind-$c" -n "$ns" delete "$k" "$n" --cascade=orphan --ignore-not-found >/dev/null || die "could not delete the $k $n in $ns of $c" ;;
       clusterrole | clusterrolebinding)
         log "deleting the $k $n of $c"
         kubectl --context "kind-$c" delete "$k" "$n" --ignore-not-found >/dev/null || die "could not delete the $k $n of $c" ;;
-      *) die "build/gate/m12-roles holds the kind '$k', which is no Role, RoleBinding, ClusterRole or ClusterRoleBinding" ;;
+      *) die "build/gate/m12-roles holds the kind '$k', which is no Role, RoleBinding, ClusterRole, ClusterRoleBinding, Application, ExternalSecret or Secret" ;;
     esac
   done <<<"$out"
   rm -f "$roles_file"
