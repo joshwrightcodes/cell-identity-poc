@@ -1513,19 +1513,20 @@ As of 2026-12-08, `gate:m11` with no flag took 1016 s and 1067 s. With `GATE_M11
 ## Least privilege
 
 M12 limits who runs, reads and writes what in a cluster.
-Seven ValidatingAdmissionPolicies do this in `dev-cp` and both cells. `management` holds six, with no `platform-cluster-objects`. `rogue` holds none.
+Seven ValidatingAdmissionPolicies do this in `dev-cp`, `management` and both cells. `rogue` holds none.
+In `management`, `platform-cluster-objects` holds only the rule for webhook configurations.
 The harness is the kind admin user (`kubernetes-admin` in the group `kubeadm:cluster-admins`).
 No other identity marks the harness, so every cluster admin holds each identity of its cluster.
 
 | Policy | What it refuses |
 | --- | --- |
-| `identity-pods` | A workload that runs as an identity account, unless the harness wrote it. Only the workload controller of its kind creates the pod. A powerful upstream account, such as the Argo CD controller or `istiod`, runs only in its own pinned workload |
+| `identity-pods` | A workload that runs as an identity account, unless the harness wrote it. Only the workload controller of its kind creates the pod. A powerful upstream account, such as the Argo CD controller or `istiod`, runs only in its own pinned workload. Only the harness, the Argo CD controller or the workload controller of its kind changes the pod template of such a workload. `istiod` writes only the Deployments that one of its Gateways owns, in a namespace with no guarded account |
 | `identity-tokens` | A token for such an account, unless it comes from its own pod, the kubelet or the harness. A legacy token Secret fails too |
 | `identity-connect` | Exec, attach, port forward, proxy and ephemeral containers on those pods, and `nodes/proxy`. Only the harness does these |
 | `exposure-limits` | NodePort, LoadBalancer, `externalIPs`, load balancer status, `hostNetwork`, `hostPort`, `hostPath`, `hostPID`, `hostIPC` and privileged containers, outside an exact list |
 | `namespace-default-deny` | A pod in a namespace with no NetworkPolicy `default-deny` of the right shape |
 | `harness-writers` | A write to a ConfigMap or Secret of the harness by an account that the rules file does not list for it |
-| `platform-cluster-objects` | A write by the Argo CD controller to a cluster RBAC or webhook object that `allow.json` does not list. It also refuses a change to the pinned role reference, subjects or targets |
+| `platform-cluster-objects` | A write by the Argo CD controller to a cluster RBAC or webhook object that `allow.json` does not list. It also refuses a change to the pinned role reference, subjects or targets, and an `aggregate-to` label on a ClusterRole. Every other writer of a webhook configuration fails, except the harness. `istiod` may change only `caBundle` of its own three configurations, and `failurePolicy` of a validating one |
 
 A refusal starts with the name of the policy and a colon, for example `exposure-limits: hostPath`.
 The policy `celld-owner-restart-only` in each cell is a separate policy from M11. It limits what `celld` writes to its four trust bundles and their Deployments.
@@ -1599,9 +1600,20 @@ The class `platform` adds only the cluster RBAC and webhook objects that `intern
 Each listed ClusterRole and webhook has a pinned content digest.
 The policy `platform-cluster-objects` checks the names, the role references, the subjects and the webhook targets when the Argo CD controller writes.
 The engine of `celld` and `envd` checks the content digests.
+The same policy guards the webhook configurations of every cluster. Only the harness and the Argo CD controller write them.
+`istiod` may update only `istio-sidecar-injector`, `istio-validator-istio-system` and `istiod-default-validator`. The update may change `caBundle`, and `failurePolicy` of a validating configuration. The policy compares each field with the old object.
+The External Secrets webhook and cert controller are off in this PoC, so no other component maintains a `caBundle`.
 The narrowed ClusterRole of the Argo CD controller has no `impersonate`, `escalate` or `bind` verb.
 In `dev-cp` and the cells, it can create any admission policy or binding, and it can change or delete only its own two guards. In `management`, it writes the whole admission group.
 A CRD group that Argo CD reads needs an entry in `readGroups` of `cmd/bundlectl/controller_role.go`. Argo CD skips a missed group quietly, so the render test is the main guard.
+
+### The kind bootstrap token
+
+kind leaves a bootstrap token Secret in `kube-system` after `kubeadm init`.
+A peer on the kind network could use it to ask for a node client certificate, which `kmsd` and `identity-tokens` trust.
+The host service deletes each Secret of type `bootstrap.kubernetes.io/token` at every `hostsvc up`, for a new and an existing cluster.
+A single-node cluster never joins a node, so nothing needs the token later.
+`cell:verify` fails while one exists, and `harness:status` reports it through its verify run. Run `mise run hostsvc -- up --only <cluster>` to delete it.
 
 ### Runbook: least privilege
 
@@ -1610,6 +1622,7 @@ A CRD group that Argo CD reads needs an entry in `readGroups` of `cmd/bundlectl/
 | A system pod, such as `coredns`, `kindnet` or `kms-plugin`, does not start after a restart, and the event starts with a policy name | The pod or its workload is not in the rules file | Read the message. Add the entry to `internal/admission/rules.json`. Run the `cell:up` command above in each cluster of the role. To start the pod at once, use warn mode first |
 | Argo CD refuses a sync after a chart update, with `platform-cluster-objects:` in the Application message, or a set ends `component_not_allowed` | The chart adds a cluster object, or changes the content of a pinned one | Review the change. Run `mise run test -- ./test/render -run TestClusterContentPinsMatchRenders`. Copy the printed digest into `internal/bundle/allow.json`. Then follow the row for `allow.json` in [After a change](#after-a-change) |
 | The API server refuses a pod with `no params found for policy binding` | The namespace has no NetworkPolicy `default-deny` of the right shape | Add `default-deny`: `podSelector: {}`, both policy types and no rule. In `kube-system`, use the selector that the refusal names. If the cluster is stuck, delete the binding as the section above shows |
+| `cell:verify` reports a bootstrap token Secret in `kube-system` | The cluster came up before the host service deleted the token | Run `mise run hostsvc -- up --only <cluster>` |
 | `harness:status` reports the encryption row, or a Secret read fails with a KMS error | `kmsd` is down | See [Runbook: encryption at rest](#runbook-encryption-at-rest) |
 | After a node restart, outside names do not resolve | The node got new Docker DNS ports | Run `mise run harness:readdress -- --check`, then `mise run harness:readdress` when it reports a move |
 
@@ -1689,7 +1702,7 @@ A Go timeout skips every cleanup, so run `gate:m12:repair` after a timeout.
 The gate makes these checks:
 
 - `TestM12PodAsCelld` shows that RBAC still lets `istiod` and the Argo CD controller create a Deployment in `cell-identity-system`, and that admission refuses it. A probe pod with a granted Role fails too.
-- `TestM12TokenPaths` refuses a token request, a legacy token Secret, exec, port forward, an ephemeral container and `nodes/proxy`. The own pod and the kubelet still get their token.
+- `TestM12TokenPaths` refuses a token request, a legacy token Secret, exec, port forward, an ephemeral container and `nodes/proxy`. A pod still gets its own token, and the kubelet still gets tokens.
 - `TestM12ControllerRole` checks that the controller role lacks the removed verbs and cannot impersonate the harness. `TestM12SystemPods` restarts CoreDNS, `istio-cni-node`, the local-path provisioner and the `kms-plugin` mirror pod.
 - `TestM12PolicyMatrix` runs each policy against server dry runs of its allowed and refused objects.
 - `TestM12PlatformSetRefused` signs platform sets with a new ClusterRoleBinding, a changed binding, a new webhook and a webhook with a `url`. It also signs a wide ClusterRole and a namespace with no `default-deny`. Each set fails, and a moved tag fails at the AppProject.
