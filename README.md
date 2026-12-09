@@ -1043,7 +1043,7 @@ The gate runs in phases:
 A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
 `mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10`, `gate:m12` and `gate:m15`, and stops at the first failure.
-`GATE_FAST_BUDGET_MINUTES` is 525. This is 1.5 times one clean run, 20932 s on 2026-12-01, rounded up to 5 minutes.
+`GATE_FAST_BUDGET_MINUTES` is 515. This is 1.5 times one clean run, 20525 s on 2026-12-09, rounded up to 5 minutes.
 `mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11` with `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` set to 1. The slow tier skips the root rotation test, because each run leaves one more retired root in `dev-cp`. `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. A run of both tiers takes about 11 hours, as of 2026-12-08. The fast tier took 5 h 49 min on 2026-12-01. The slow tier took 5 h 7 min: `gate:m9` took 4 h 18 min and `gate:m11` took 49 min, in two runs. The budget of `gate:m11` is `GATE_M11_BUDGET_MINUTES`, 30 minutes as of 2026-12-08. For each flag that is set, `gate.sh` adds the minutes of that test to its budget and its timeout.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
 
@@ -1695,8 +1695,8 @@ A rebuilt cluster reuses the KEK of its name when the item still exists.
 It needs `POC_APPROVER` in `.envrc.local`, and it exits with status 3 without it.
 It runs the repair checks of M6 to M12, the image check of M8 and the status of `kmsd`. Then it runs the tests whose names start with `TestM12`.
 Afterwards it scans the logs for a token.
-`TestM12KekRotation` runs only with `GATE_M12_ROTATE=1`, because each rotation writes a new item to the secret manager. The flag adds 30 minutes to the budget and the timeout.
-`GATE_M12_BUDGET_MINUTES` is 75, and `GATE_M12_TEST_TIMEOUT_MINUTES` is 150. Both values are provisional until the clean live runs set them.
+`TestM12KekRotation` runs only with `GATE_M12_ROTATE=1`, because each rotation writes a new item to the secret manager. The flag adds 5 minutes to the budget and 10 minutes to the timeout.
+`GATE_M12_BUDGET_MINUTES` is 25, and `GATE_M12_TEST_TIMEOUT_MINUTES` is 50. The budget is 1.5 times the slower of two clean runs, rounded up to 5 minutes.
 A Go timeout skips every cleanup, so run `gate:m12:repair` after a timeout.
 
 The gate makes these checks:
@@ -1712,6 +1712,10 @@ The gate makes these checks:
 - `TestM12StoreScope` checks that the store token of `dev-cp` reads only the items of `dev-cp`. It skips until the owner splits the vault.
 
 The measured values of the live runs on 2026-12-09:
+
+- Two clean runs of `gate:m12` at `81cbfd2` took 16 minutes 40 seconds each, and the tests took 976 seconds each. Each run had 1550 passes and one skip, `TestM12StoreScope`.
+- The run with `GATE_M12_ROTATE=1` took 60 seconds, and its tests took 35 seconds. It had 5 passes.
+- The fast tier passed in 20525 seconds. The tests of each gate took these seconds: `m1` 105, `m2` 429, `m3` 2850, `m4` 979, `m5` 3129, `m6` 1012, `m6:provision` 2323, `m7` 727, `m8` 4046, `m10` 2348, `m12` 999 and `m15` 1298.
 
 - The first refused Secret write of `dev-cell-2` came 2 minutes 42 seconds after `kmsd` stopped. Reads worked for the whole 5-minute test window.
 - An API server that restarted with `kmsd` down kept `/livez` OK and refused Secret reads. A read worked 2 seconds after `kmsd` started.
