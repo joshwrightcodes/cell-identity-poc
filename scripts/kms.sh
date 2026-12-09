@@ -310,12 +310,12 @@ do_create() {
   for c in "${clusters[@]}"; do valid_cluster "$c" || die "'$c' is not a cluster name"; done
   for c in "${clusters[@]}"; do
     if [[ "$(cluster_state "$c")" == active ]]; then
-      ((all)) || die "cluster $c has a KEK already. Rotate it with: CELL=$c mise run kms:rotate-kek"
+      ((all)) || die "cluster $c has a KEK already. Rotate it with: mise run kms:rotate-kek -- --cluster $c"
       skipped+=("$c")
       continue
     fi
     resp="$(ctl create-kek --cluster "$c")" || die "create-kek for $c failed: $(jq -r '.error // empty' <<<"$resp")"
-    created+=("$(jq -c --arg c "$c" '{cluster: $c, key_id, name}' <<<"$resp")")
+    created+=("$(jq -c --arg c "$c" '{cluster: $c, key_id}' <<<"$resp")")
     log "made the KEK of $c"
   done
   out="$(printf '%s\n' ${created[@]+"${created[@]}"} | jq -sc 'map(select(. != null))')"

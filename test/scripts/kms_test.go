@@ -504,8 +504,8 @@ func TestKmsCreateWritesCache(t *testing.T) {
 		t.Fatalf("create-kek --all: %d\n%s\n%s", code, out, errOut)
 	}
 	var res struct {
-		Created []struct{ Cluster, Key_id, Name string } `json:"created"`
-		Skipped []string                                 `json:"skipped"`
+		Created []struct{ Cluster, Key_id string } `json:"created"`
+		Skipped []string                           `json:"skipped"`
 	}
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		t.Fatalf("%v: %s", err, out)
@@ -514,16 +514,16 @@ func TestKmsCreateWritesCache(t *testing.T) {
 	var got []string
 	for _, c := range res.Created {
 		got = append(got, c.Cluster)
-		if c.Name != "poc-kms/"+c.Cluster+"-kek/"+c.Key_id {
-			t.Errorf("name %q for key_id %q", c.Name, c.Key_id)
-		}
+	}
+	if strings.Contains(out, "poc-kms") || strings.Contains(out, `"name"`) {
+		t.Errorf("create-kek printed an item name: %s", out)
 	}
 	if len(got) != 4 {
 		t.Fatalf("created %v, want %v", got, want)
 	}
 	cache := r.cacheText()
 	for _, c := range res.Created {
-		if !strings.Contains(cache, "kek "+c.Cluster+" "+c.Key_id+" active "+c.Name+"\n") {
+		if !strings.Contains(cache, "kek "+c.Cluster+" "+c.Key_id+" active poc-kms/"+c.Cluster+"-kek/"+c.Key_id+"\n") {
 			t.Errorf("the cache has no line for %s:\n%s", c.Cluster, cache)
 		}
 	}
@@ -565,7 +565,7 @@ func TestKmsCreateRefusesKnownCluster(t *testing.T) {
 	r.mustRun("create-kek", "--cluster", "dev-cp")
 	writes := len(r.callLines())
 	_, errOut, code := r.run(nil, "create-kek", "--cluster", "dev-cp")
-	if code == 0 || !strings.Contains(errOut, "has a KEK already") || !strings.Contains(errOut, "kms:rotate-kek") {
+	if code == 0 || !strings.Contains(errOut, "has a KEK already") || !strings.Contains(errOut, "mise run kms:rotate-kek -- --cluster dev-cp") {
 		t.Fatalf("create-kek for a known cluster: %d %s", code, errOut)
 	}
 	if len(r.callLines()) != writes {
