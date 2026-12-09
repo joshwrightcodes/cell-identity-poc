@@ -1,11 +1,11 @@
-# Machine-readable reference of the PoC architecture, as built at M9 (commit 550bebd).
+# Machine-readable reference of the PoC architecture, as built at M9 (commit 550bebd), with the least privilege and encryption additions of M12.
 # The diagram for people is docs/images/retrospective-architecture.svg, described in docs/retrospective.md.
 # Each entry names its source: TA = docs/design/target-architecture.md, SC = docs/design/poc-scope.md,
 # BC = docs/design/base-cell.md, README = README.md (section name).
 # Ports are kind NodePorts on node addresses of the shared kind network unless a connection says otherwise.
 
 version: 1
-as_of: "2026-11-25"
+as_of: "2026-12-09"
 
 layers:
   - name: management plane
@@ -22,6 +22,8 @@ rules:
   - No credential is copied between clusters. (TA)
   - Trust domains do not federate. Each plane pins the root of the other plane. (TA, SC)
   - Island mode - each layer keeps its last known state when the layer above is down. Removing trust is allowed in an island, adding trust is not. (TA)
+  - Only the harness writes a workload that runs as an identity account. A token of that account comes only from its own pod, the kubelet or the harness. (SC, README "Least privilege")
+  - Secrets rest in etcd under KMS v2 envelope encryption. Each KEK lives only in the secret manager and in the memory of kmsd on the Mac. (SC, README "Encryption at rest")
 
 trust_domains:
   - name: mgmt.poc.internal
@@ -49,6 +51,8 @@ clusters:
       - lgtm: Grafana, Loki, Tempo and Prometheus in one StatefulSet.
       - kiali and mesh-view-hub: read-only mesh view of each cell through tunnels.
       - spire-server: own SPIRE server for management workloads.
+      - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects. A harness component, applied last by cell:up. (README "Least privilege")
+      - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
   - name: dev-cp
     trust_domain: dev.env.poc.internal
     components:
@@ -59,6 +63,8 @@ clusters:
       - relay-view and relay-telemetry: TLS passthrough relays to management.
       - external-secrets: syncs the intermediate CA from the secret manager into spire-system only.
       - otel-uplink: telemetry of dev-cp to the telemetry gateway.
+      - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects. A harness component, applied last by cell:up. (README "Least privilege")
+      - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
   - name: dev-cell-1
     trust_domain: identities from dev.env.poc.internal; mesh in dev-cell-1.mesh.poc.internal
     components:
@@ -68,6 +74,8 @@ clusters:
       - otel-uplink: cell-proxy that exports OTLP to the telemetry gateway.
       - mesh-view: cell-proxy tunnel that carries Kiali reads.
       - istio: sidecar mode with istio-cni and its own self-signed CA.
+      - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects. A harness component, applied last by cell:up. (README "Least privilege")
+      - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
   - name: dev-cell-2
     trust_domain: identities from dev.env.poc.internal; mesh in dev-cell-2.mesh.poc.internal
     components:
@@ -77,6 +85,8 @@ clusters:
       - otel-uplink: cell-proxy that exports OTLP to the telemetry gateway.
       - mesh-view: cell-proxy tunnel that carries Kiali reads.
       - istio: sidecar mode with istio-cni and its own self-signed CA.
+      - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects. A harness component, applied last by cell:up. (README "Least privilege")
+      - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
   - name: rogue
     trust_domain: none (unregistered)
     components:
@@ -85,6 +95,7 @@ clusters:
     components:
       - hostsvc: stands in for the cloud provider. Creates clusters, serves JWKS over pinned TLS, runs signed steps.
       - registry-mirror: shared OCI registry on the kind network; bundle bytes by digest.
+      - kmsd: key service that plays the cloud KMS. Holds the KEK of each cluster in memory only, and answers the KMS plugin of each node over mTLS on 127.0.0.1:17447. Started by mise run kms:serve -- start. (README "Encryption at rest")
 
 spiffe_ids:
   - id: spiffe://mgmt.poc.internal/api
@@ -240,7 +251,67 @@ connections:
     purpose: local revocation during an island
     authentication: entry signed with the operator key from the secret manager
 
+  - id: 21
+    flow: N53
+    from: kms-plugin static pod on each node
+    to: kmsd on the Mac
+    port: 17447 through host.docker.internal
+    transport: mTLS, TLS 1.3, pinned key of kmsd
+    purpose: wrap and unwrap each DEK of the API server
+    authentication: kubelet client certificate of the node; the plugin pins the SPKI of kmsd
+  - id: 22
+    flow: N54
+    from: kmsd
+    to: otel-collector in management
+    port: 127.0.0.1:17448 through a supervised kubectl port-forward
+    transport: OTLP
+    purpose: kmsd.requests and kmsd.keys
+    authentication: the kubelet path of the port-forward; no NetworkPolicy rule applies
+  - id: 23
+    from: kmsd
+    to: the secret manager
+    transport: POC_SECRET_READ_CMD and POC_SECRET_WRITE_CMD, through pipes
+    purpose: read each KEK at start, and store a new KEK
+    authentication: write identity of the operator on the Mac
+  - id: 24
+    flow: N49
+    from: every pod in a cluster with admission
+    to: CoreDNS
+    port: 53 (TCP and UDP)
+    purpose: name resolution under default-deny in kube-system
+  - id: 25
+    flow: N50
+    from: CoreDNS
+    to: the Lima host resolver 192.168.5.2/32, and 127.0.0.11/32 on the two Docker DNS ports of the node
+    port: 53 and NODE_DNS_UDP_PORT, NODE_DNS_TCP_PORT
+    purpose: names outside the cluster; the ports change at each node restart, so run harness:readdress
+  - id: 26
+    flow: N51
+    from: CoreDNS and the local-path provisioner
+    to: the node address
+    port: 6443
+    purpose: Kubernetes API
+  - id: 27
+    flow: N52
+    from: the node address
+    to: CoreDNS
+    port: 8080 and 8181
+    purpose: health and readiness probes of the kubelet
+
 flows:
+  least_privilege: >-
+    Each cluster with components holds seven ValidatingAdmissionPolicies. identity-pods lets only the harness write a workload that runs as an identity account.
+    identity-tokens lets a token of such an account come only from its own pod, the kubelet or the harness.
+    identity-connect lets only the harness exec, attach, port-forward, proxy or add an ephemeral container to those pods.
+    exposure-limits refuses NodePort, LoadBalancer, externalIPs, host network, host ports and host paths outside an exact list.
+    namespace-default-deny refuses a pod in a namespace with no default-deny NetworkPolicy.
+    harness-writers limits the writers of harness ConfigMaps and Secrets.
+    platform-cluster-objects limits the Argo CD controller to listed cluster RBAC and webhook objects.
+    The warn mode and its break glass are ADMISSION_WARN_ONLY=1 and, for namespace-default-deny, a delete of its binding by the harness. (README "Least privilege")
+  encryption_at_rest: >-
+    The API server of each cluster encrypts Secrets with KMS v2. The plugin on each node sends each wrap and unwrap to kmsd, which holds the KEK in memory only.
+    While kmsd is down, an API server that runs reads Secrets from its cache. A restarted API server cannot read them until kmsd returns.
+    kms:rotate-kek rotates one KEK, and kms:rotate-tls rotates the TLS key of kmsd. (README "Encryption at rest")
   attestation: >-
     The cluster_jwt plugin loads the cell record from the signed spec and any local overlay, rejects an unknown key ID first,
     checks namespace and service account, requires a pod-bound token of at most 15 minutes with the audience spire-<env>/<nonce>,
