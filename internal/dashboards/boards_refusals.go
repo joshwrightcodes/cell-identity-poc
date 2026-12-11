@@ -17,6 +17,9 @@ func refusalSources() []refusalSource {
 		{"store proxy", inc("store_proxy_denials_total", clusterRe)},
 		{"cell proxy tunnel", inc("cell_proxy_tunnel_refused_requests_total", clusterRe)},
 		{"telemetry gateway", inc("cellproxy_gateway_exports_denied_total", pinMgmt)},
+		{"key sets", inc("celld_keysets_refused_total", clusterRe)},
+		{"epoch", inc("envd_epoch_refused_total", pinCP)},
+		{"record frames", inc("cellgw_record_frames_refused_total", pinCP)},
 		{"cluster_jwt", inc("cluster_jwt_attestations_total", pinCP, `result="refused"`)},
 		{"relay", inc("relay_connections_total", pinCP, `result=~"overloaded|source_limit|upstream_write_failed"`)},
 	}
@@ -60,5 +63,18 @@ func refusalsBoard() Dashboard {
 		event(instant("sum by (k8s_cluster_name, detail) ("+Born(S("celld_approvers_refused_total", clusterRe), rng)+")", "{{k8s_cluster_name}} directory {{detail}}"), true))
 	approvals.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}
 	b.add(approvals)
+
+	keysets := barGauge("Key set refusals", "Key sets and epoch statements that celld refused in the time range (celld_keysets_refused_total), by cell, class and detail.", 0, 19, 10, 8, "none",
+		event(instant("sum by (k8s_cluster_name, class, detail) ("+Born(S("celld_keysets_refused_total", clusterRe), rng)+")", "{{k8s_cluster_name}} {{class}} {{detail}}"), true))
+	keysets.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}
+	b.add(keysets)
+	epoch := barGauge("Epoch refusals", "Rounds in which envd refused the spec because the epoch statement is missing or does not verify (envd_epoch_refused_total), by detail.", 10, 19, 7, 8, "none",
+		event(instant("sum by (detail) ("+Born(S("envd_epoch_refused_total", pinCP), rng)+")", "{{detail}}"), true))
+	epoch.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}
+	b.add(epoch)
+	frames := barGauge("Record frames refused", "Record frames above the frame limit that the gateway refused (cellgw_record_frames_refused_total), by cell. The counter counts attempts, and it rises again on each new stream.", 17, 19, 7, 8, "none",
+		event(instant("sum by (cell) ("+Born(S("cellgw_record_frames_refused_total", pinCP), rng)+")", "{{cell}}"), true))
+	frames.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}
+	b.add(coloured(frames))
 	return b.d
 }

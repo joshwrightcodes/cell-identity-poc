@@ -18,6 +18,16 @@ export POC_SECRET_STORE_PROVIDER='<provider block JSON for your secret manager>'
 # key as "$1". The read command prints the value of that key. The write command stores its standard
 # input at that key. Use a write identity that can change these items, and not the cluster access
 # token.
+# A name with exactly three parts, <item>/<section>/<field>, addresses one field of one section of one item.
+# When that field exists, the read command prints its value byte for byte, with one newline at the end.
+# Otherwise the read command prints the single value of the item whose title is the full name.
+# On a failure, the read command prints no value and exits with a non-zero status.
+# For a three-part name, the write command stores standard input as that field.
+# It creates a missing item or section, and it replaces the value of an existing field.
+# It drops one newline at the end of standard input.
+# For any other name, the write command creates one new item with that title. It never prints the value.
+# A seed name has a prefix, an approver ID for approver seeds, and a time, so it can have three parts.
+# A seed that an earlier write stored as an item still reads through its item title.
 export POC_SECRET_READ_CMD='<your secret CLI> read "$1"'
 export POC_SECRET_WRITE_CMD='<your secret CLI> write "$1"'
 # operator:create-key, operator:check-key, operator:rotate-key and revoke only. The prefix of the
@@ -26,8 +36,18 @@ export POC_OPERATOR_KEY='<remote key prefix for the operator key>'
 # approver:create-key, approver:check-key, approver:rotate-key and the approve tasks only. The prefix of the
 # remote keys that hold the approver keys. Each key lives at <prefix>/<approver ID>/<UTC time>.
 export POC_APPROVER_KEY='<remote key prefix for the approver keys>'
+# recovery:create-key, recovery:restore-key, recovery:check-key and recovery:rotate-key only. The item that holds the
+# recovery seeds, as one word with no slash. Each seed lives at <item>/recovery-<index>/<UTC time>, a new field at each write.
+export POC_RECOVERY_ITEM='<item for the recovery seeds>'
+# The indices of the recovery keys that sign without the owner, as a comma list. A rotation needs three other indices.
+export POC_RECOVERY_SIGNERS='1,2,3'
 # The approver for harness publishes and gates, and the author that they put on a set.
 export POC_APPROVER='approver-a'
 export POC_AUTHOR='harness'
-# The remote key of the root CA bundle.
-export POC_ROOT_CA_BUNDLE='<reference to the root CA bundle>'
+# The two platform approvers that sign a planned rotation of the mgmtd signing key, as a comma list of two different approver IDs.
+# mise run mgmt -- rotate-signing-key also takes --approvers <id>,<id>, which wins over this setting.
+export POC_ROTATE_APPROVERS='approver-a,approver-b'
+# The <item>/<section> of the root CA. Its fields are key and cert. Only the owner reads the key, through pki:rotate-intermediate.
+export POC_ROOT_CA='<item>/<section> of the root CA'
+# The item that takes the new root CAs of a root rotation.
+export POC_ROOT_CA_ITEM='<item for new root CAs>'

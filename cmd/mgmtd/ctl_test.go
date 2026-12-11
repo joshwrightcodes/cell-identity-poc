@@ -38,7 +38,7 @@ func TestAdminCommandsPrintOneLine(t *testing.T) {
 	in, err := mgmt.LoadIntent(f.args["intent"])
 	must(t, err)
 	plane, err := mgmt.NewPlane(mgmt.Config{
-		Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
+		AssumeReport: true, Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
 		Store: &mgmt.FileStore{Path: filepath.Join(f.dir, "data", "state.json")},
 	})
 	must(t, err)
@@ -140,7 +140,7 @@ func newAdminRig(t *testing.T, publish func(context.Context, ed25519.PublicKey) 
 	in, err := mgmt.LoadIntent(f.args["intent"])
 	must(t, err)
 	plane, err := mgmt.NewPlane(mgmt.Config{
-		Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
+		AssumeReport: true, Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
 		Store: &mgmt.FileStore{Path: filepath.Join(f.dir, "data", "state.json")},
 	})
 	must(t, err)
@@ -316,7 +316,7 @@ func seedRequestedState(t *testing.T, f *fixture) {
 	in, err := mgmt.LoadIntent(f.args["intent"])
 	must(t, err)
 	plane, err := mgmt.NewPlane(mgmt.Config{
-		Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
+		AssumeReport: true, Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
 		Store: &mgmt.FileStore{Path: filepath.Join(f.dir, "data", "state.json")},
 	})
 	must(t, err)
@@ -331,8 +331,8 @@ func seedBoundState(t *testing.T, f *fixture) *mgmt.Plane {
 	in, err := mgmt.LoadIntent(f.args["intent"])
 	must(t, err)
 	plane, err := mgmt.NewPlane(mgmt.Config{
-		Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: signerKeys{signer},
-		Store: &mgmt.FileStore{Path: filepath.Join(f.dir, "data", "state.json")},
+		AssumeReport: true, Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: signerKeys{signer},
+		Store: &mgmt.FileStore{Path: filepath.Join(f.dir, "data", "state.json")}, StatePath: filepath.Join(f.dir, "data", "state.json"),
 	})
 	must(t, err)
 	requestCell(t, plane)
@@ -519,7 +519,7 @@ func newPortalRig(t *testing.T) *portalRig {
 	in, err := mgmt.LoadIntent(f.args["intent"])
 	must(t, err)
 	plane, err := mgmt.NewPlane(mgmt.Config{
-		Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
+		AssumeReport: true, Intent: in, KeyPath: filepath.Join(f.dir, "data", "ed25519.key"), Keys: stubKeys{},
 		Store: &mgmt.FileStore{Path: filepath.Join(f.dir, "data", "state.json")},
 	})
 	must(t, err)

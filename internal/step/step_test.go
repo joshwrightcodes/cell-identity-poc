@@ -364,8 +364,9 @@ func TestDetailStrings(t *testing.T) {
 		DetailRevisionOld: "revision_old", DetailPeerNotAllowed: "peer_not_allowed", DetailRateLimited: "rate_limited",
 		DetailQueueFull: "queue_full", DetailSpecBehind: "spec_behind", DetailJournalCorrupt: "journal_corrupt",
 		DetailCancelled: "cancelled", DetailTimeout: "timeout", DetailInterrupted: "interrupted", DetailStageFailed: "stage_failed",
+		DetailEpochUnproven: "epoch_unproven",
 	}
-	if len(want) != 21 {
+	if len(want) != 22 {
 		t.Fatalf("two detail constants share a string: %v", want)
 	}
 	for got, w := range want {
@@ -373,7 +374,7 @@ func TestDetailStrings(t *testing.T) {
 			t.Errorf("detail %q, want %q", got, w)
 		}
 	}
-	if len(Details()) != 21 {
+	if len(Details()) != 22 {
 		t.Fatalf("Details() lists %d", len(Details()))
 	}
 	for _, d := range Details() {

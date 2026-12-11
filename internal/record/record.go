@@ -35,6 +35,12 @@ type Cell struct {
 	// first. It is the same in every record of an environment, and it is absent while the
 	// environment has no directory.
 	Approvers json.RawMessage `json:"approvers,omitempty"`
+	// KeySets holds the key set envelopes that the record carries, ordered by class name and then
+	// version. It is absent while no key set exists.
+	KeySets []json.RawMessage `json:"keySets,omitempty"`
+	// EpochProof is the envelope of the statement of the current epoch. It is absent while no
+	// statement exists.
+	EpochProof json.RawMessage `json:"epochProof,omitempty"`
 }
 
 // Sign returns a DSSE envelope that holds the cell record signed with key.
@@ -72,6 +78,9 @@ func VerifyWithPayload(envelope []byte, keys []ed25519.PublicKey) (Cell, []byte,
 	// A null field is an absent field, so a reader that tests len(c.Approvers) sees no directory.
 	if string(bytes.TrimSpace(c.Approvers)) == "null" {
 		c.Approvers = nil
+	}
+	if string(bytes.TrimSpace(c.EpochProof)) == "null" {
+		c.EpochProof = nil
 	}
 	if err := c.validate(); err != nil {
 		return Cell{}, nil, fmt.Errorf("%w record: %v", ErrDecode, err)

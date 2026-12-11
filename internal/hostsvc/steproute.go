@@ -149,6 +149,8 @@ func (h *stepHandler) put(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrConflict):
 		h.refuse(w, r, http.StatusForbidden, "", step.DetailStepConflict, nil, "step", id, "cell", cell)
+	case errors.Is(err, ErrSpecBehind):
+		h.refuse(w, r, http.StatusServiceUnavailable, retryAfterBehind, step.DetailSpecBehind, nil, "step", id, "cell", cell)
 	case errors.Is(err, ErrQueueFull):
 		h.refuse(w, r, http.StatusServiceUnavailable, retryAfterBusy, step.DetailQueueFull, nil, "step", id, "cell", cell)
 	case errors.Is(err, ErrJournalCorrupt):
@@ -220,7 +222,7 @@ func NewSpecHandler(s *SpecStore, log *slog.Logger) http.Handler {
 	return mux
 }
 
-func (h *specHandler) refuse(w http.ResponseWriter, r *http.Request, status int, reason string, err error) {
+func (h *specHandler) refuse(w http.ResponseWriter, r *http.Request, status int, reason string, err error, attrs ...any) {
 	rid := deny(w, status, "")
 	_, ok, suppressed, _ := h.lim.Allow(reason)
 	if !ok {
@@ -228,6 +230,7 @@ func (h *specHandler) refuse(w http.ResponseWriter, r *http.Request, status int,
 	}
 	peer, _ := PeerID(r.Context())
 	a := []any{"reason", reason, "status", status, "request_id", rid, "peer", peer.String(), "suppressed", suppressed}
+	a = append(a, attrs...)
 	if err != nil {
 		a = append(a, "error", err.Error())
 	}
@@ -244,6 +247,11 @@ func (h *specHandler) put(w http.ResponseWriter, r *http.Request) {
 	var se *step.Error
 	switch {
 	case errors.As(err, &se):
+		var re *revisionError
+		if errors.As(err, &re) {
+			h.refuse(w, r, http.StatusForbidden, se.Detail, nil, "revision", re.rev)
+			return
+		}
 		h.refuse(w, r, http.StatusForbidden, se.Detail, nil)
 	case err != nil:
 		h.refuse(w, r, http.StatusInternalServerError, "internal", err)

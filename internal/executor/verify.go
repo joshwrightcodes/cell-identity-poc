@@ -34,7 +34,19 @@ func (e *Executor) recorded(ctx context.Context, id string) (bool, error) {
 // check verifies the envelope and every rule that needs no cell state. It returns the operation, or
 // the refusal result. It writes nothing.
 func (e *Executor) check(ctx context.Context, envelope []byte, f op.Fence, sha string) (op.Operation, *op.Result) {
-	o, _, err := op.Verify(envelope, e.cfg.Keys)
+	keys := e.cfg.Keys
+	if src := e.cfg.KeySource; src != nil {
+		held, kerr := src.MgmtKeys(ctx)
+		if kerr != nil {
+			res := e.result("", op.OutcomeLeaseLost, ReasonStoreError, f, sha)
+			if id, _, _, perr := op.Peek(envelope); perr == nil {
+				res.PeekedID = id
+			}
+			return op.Operation{}, &res
+		}
+		keys = held
+	}
+	o, _, err := op.Verify(envelope, keys)
 	if err != nil {
 		reason := op.ReasonPayloadInvalid
 		if errors.Is(err, record.ErrSignature) {

@@ -49,9 +49,10 @@ echo 172.18.0.5
 // rotated:true in its error line, as mgmtd does when the publish of the public key fails. STUB_FAIL names one cell command that fails,
 // and STUB_FAIL_AT its occurrence (default 1). hostsvc:serve -- sync is logged, and STUB_SYNC_FAIL makes its STUB_SYNC_FAIL_AT occurrence
 // fail (default 1). hostsvc:serve -- stages prints STUB_STAGES (the lines of the running stages, none by default), and fails with STUB_STEPS_FAIL. It prints a task header and a warning on standard error. Each cell command
-// records CLUSTER_LOCK_WAIT in the file lockwait.
+// records CLUSTER_LOCK_WAIT in the file lockwait. mgmt -- keysets get answers STUB_KEYSETS_VIEW (no key sets by default) and logs nothing.
 const rotateKeyMise = `#!/usr/bin/env bash
 case "$*" in
+  "run mgmt -- keysets get") if [[ -n "${STUB_KEYSETS_VIEW:-}" ]]; then printf '%s\n' "$STUB_KEYSETS_VIEW"; else echo '{"classes":{}}'; fi ;;
   "run mgmt -- pubkey")
     echo "mgmt pubkey" >>"$STUB_DIR/calls"
     if [[ -e "$STUB_DIR/rotated" ]]; then

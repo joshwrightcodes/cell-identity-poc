@@ -218,7 +218,13 @@ case "$args" in
     s=Synced; h=Healthy
     [[ "$ctx" == "kind-${STUB_APP_BAD:-none}" ]] && s=OutOfSync
     [[ "$ctx" == "kind-${STUB_APP_PROGRESSING:-none}" ]] && h=Progressing
-    echo '{"items":[{"metadata":{"name":"root"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}},{"metadata":{"name":"istiod"},"status":{"sync":{"status":"'$s'"},"health":{"status":"'$h'"}}}]}' ;;
+    extra=""
+    [[ "$ctx" == "kind-${STUB_APP_EXTRA:-none}" ]] && extra=',{"metadata":{"name":"apps-sample"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}}'
+    echo '{"items":[{"metadata":{"name":"root"},"status":{"sync":{"status":"Synced"},"health":{"status":"Healthy"}}},{"metadata":{"name":"istiod"},"status":{"sync":{"status":"'$s'"},"health":{"status":"'$h'"}}}'"$extra"']}' ;;
+  *" get networkpolicy -A -o json "*)
+    [[ -z "${STUB_NETPOL_FAIL:-}" ]] || { echo "connection refused" >&2; exit 1; }
+    var="STUB_NETPOL_${ctx#kind-}"; var="${var//-/_}"
+    if [[ -n "${!var+x}" ]]; then printf '%s' "${!var}"; else echo '{"items":[]}'; fi ;;
   *" logs deploy/argocd-agent-principal "*) printf '%s\n' "${STUB_PRINCIPAL:-}" ;;
   *" exec lgtm-0 "*) printf '%s' "${STUB_SAMPLES:-}" ;;
   *" get deployment kiali "*) printf '%s' "${STUB_KIALI_READY-1}" ;;
@@ -272,6 +278,8 @@ case "$*" in
   "run mgmt -- op list")
     if [[ -n "${STUB_MGMT_OPS:-}" ]]; then printf '%s\n' "$STUB_MGMT_OPS"; else echo '{"ops":[]}'; fi
     exit "${STUB_MGMT_OPS_RC:-0}" ;;
+  "run mgmt -- epoch get") e='{"epoch":1}'; printf '%s\n' "${STUB_EPOCH:-$e}" ;;
+  "run mgmt -- keys held") printf '%s\n' "${STUB_KEYS_HELD:-[]}" ;;
   "run mgmt -- pubkey") printf '{"spec.pub":"%s"}\n' "${STUB_PUBKEY:-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=}" ;;
   "run gw -- status")
     printf '%s\n' "${STUB_GW_STATUS:-}"
@@ -331,6 +339,7 @@ const nodeClockDocker = `#!/usr/bin/env bash
 if [[ "$1" == inspect ]]; then
   name="${*: -1}"; cell="${name%-control-plane}"
   if [[ " ${STUB_NO_NODE_IP:-} " == *" $cell "* ]]; then echo; exit 0; fi
+  if [[ "$cell" == rogue && -n "${STUB_ROGUE_IP:-}" ]]; then echo "$STUB_ROGUE_IP"; exit 0; fi
   case "$cell" in dev-cell-1) echo 172.18.0.5 ;; dev-cell-2) echo 172.18.0.6 ;; *) echo 172.18.0.9 ;; esac
   exit 0
 fi
@@ -394,7 +403,7 @@ func healthyPlane(mutate func(m map[string]any)) string {
 // fakeServeStatus is what hostsvc-serve.sh status prints for a running service with this certificate and root.
 func fakeServeStatus(cert, root string, mutate func(m map[string]any)) string {
 	m := map[string]any{"running": true, "pid": 4242, "cert_sha256": cert, "root_sha256": root, "expires_soon": false, "last_error": "",
-		"dev_root_sha256": strings.Repeat("d", 64), "keys": []string{stubPubSHA}, "spec_revision": map[string]any{"epoch": 1, "counter": 4}}
+		"dev_root_sha256": strings.Repeat("d", 64), "keys": []string{stubPubSHA}, "spec_revision": map[string]any{"epoch": 1, "counter": 4}, "recovery_version": map[string]any{"epoch": 1, "counter": 2}}
 	if mutate != nil {
 		mutate(m)
 	}
@@ -535,6 +544,8 @@ func TestStatusReportsEachBadValue(t *testing.T) {
 			func(m map[string]any) any { return m["applications"] }, `istiod: OutOfSync and Healthy`, "Application istiod: OutOfSync"},
 		{"an Application that is not Healthy", []string{"STUB_APP_PROGRESSING=dev-cell-1"}, "dev-cell-1",
 			func(m map[string]any) any { return m["applications"] }, `istiod: Synced and Progressing`, "Application istiod: Synced and Progressing"},
+		{"an Application that is no component", []string{"STUB_APP_EXTRA=dev-cell-1"}, "dev-cell-1",
+			func(m map[string]any) any { return m["applications"] }, `apps-sample: not a component of the cluster`, "Application apps-sample: not a component of the cluster"},
 		{"a failing telemetry hop", []string{"STUB_UPLINK_BAD=dev-cp"}, "dev-cp",
 			func(m map[string]any) any { return m["telemetry"] }, `"ok":false`, "mise run obs:uplink-status dev-cp"},
 		{"an agent without a stream", []string{"STUB_PRINCIPAL=" + stubConnected + "\n" + `{"client":"dev-dev-cell-2","msg":"Closing EventStream"}`}, "management",
@@ -903,7 +914,7 @@ func TestStatusReportsTheManagementPlane(t *testing.T) {
 		{"a cell has untrusted keys", plane(cellCheck("dev-cell-2", "keys_untrusted")),
 			[]string{"dev-cell-2", "keys_untrusted", "CELL=dev-cell-2 mise run cell:restart"}},
 		{"a cell has an untrusted issuer", plane(cellCheck("dev-cell-2", "issuer_untrusted")),
-			[]string{"dev-cell-2", "issuer_untrusted", restart}},
+			[]string{"dev-cell-2", "issuer_untrusted", "mise run mgmt -- keycheck --cell dev-cell-2"}},
 		{"a cell has an unavailable issuer", plane(cellCheck("dev-cell-2", "issuer_unavailable")),
 			[]string{"dev-cell-2", "issuer_unavailable", "mise run hostsvc:serve -- status"}},
 		{"a cell with cell-identity is unbound", plane(func(m map[string]any) {
@@ -1053,7 +1064,7 @@ func TestStatusReportsTheGatewayAndSignedWork(t *testing.T) {
 		{"a hint check says keys_untrusted", plane(cellOf(map[string]any{"lastHintCheck": "keys_untrusted"})), "management",
 			[]string{"dev-cell-2", "hint check", "keys_untrusted", "CELL=dev-cell-2 mise run cell:restart"}},
 		{"a hint check says issuer_untrusted", plane(cellOf(map[string]any{"lastHintCheck": "issuer_untrusted"})), "management",
-			[]string{"dev-cell-2", "issuer_untrusted", "mise run hostsvc:serve -- restart"}},
+			[]string{"dev-cell-2", "issuer_untrusted", "mise run mgmt -- keycheck --cell dev-cell-2"}},
 		{"a hint check says issuer_unavailable", plane(cellOf(map[string]any{"lastHintCheck": "issuer_unavailable"})), "management",
 			[]string{"dev-cell-2", "issuer_unavailable", "mise run hostsvc:serve -- status"}},
 		{"the list of operations fails", []string{"STUB_MGMT_OPS_RC=1", `STUB_MGMT_OPS={"level":"ERROR","msg":"mgmt failed","error":"boom"}`}, "management",

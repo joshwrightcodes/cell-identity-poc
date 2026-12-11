@@ -135,6 +135,19 @@ func AppendSignature(envelopeData []byte, payloadType string, s Signature) ([]by
 	return json.Marshal(env)
 }
 
+// Assemble returns an envelope that holds body under payloadType with the signatures sigs, in the
+// given order. It verifies nothing. It refuses an empty list and more than MaxSignatures signatures.
+func Assemble(payloadType string, body []byte, sigs []Signature) ([]byte, error) {
+	if len(sigs) == 0 || len(sigs) > MaxSignatures {
+		return nil, fmt.Errorf("%w envelope: %d signatures, want 1 to %d", ErrDecode, len(sigs), MaxSignatures)
+	}
+	env := envelope{PayloadType: payloadType, Payload: base64.StdEncoding.EncodeToString(body)}
+	for _, s := range sigs {
+		env.Signatures = append(env.Signatures, signature{KeyID: s.KeyID, Sig: base64.StdEncoding.EncodeToString(s.Sig)})
+	}
+	return json.Marshal(env)
+}
+
 // decodeEnvelope makes the checks that come before the signature loop of VerifyEnvelope.
 func decodeEnvelope(data []byte, payloadType string) (envelope, []byte, error) {
 	var env envelope

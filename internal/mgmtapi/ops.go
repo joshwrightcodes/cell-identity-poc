@@ -87,12 +87,16 @@ type BindRefusal struct {
 // that RecordOld last rose. Records holds the record revision that the gateway has for each cell,
 // and KeyHints holds the hints from the hellos that it refused.
 type GatewayStatus struct {
-	Epoch           uint64                   `json:"epoch"`
-	SyncedAt        time.Time                `json:"syncedAt"`
-	OldestOutboxAt  time.Time                `json:"oldestOutboxAt"`
-	EpochChangedAt  time.Time                `json:"epochChangedAt"`
-	DroppedAt       time.Time                `json:"droppedAt"`
-	RecordOldAt     time.Time                `json:"recordOldAt"`
+	Epoch          uint64    `json:"epoch"`
+	SyncedAt       time.Time `json:"syncedAt"`
+	OldestOutboxAt time.Time `json:"oldestOutboxAt"`
+	EpochChangedAt time.Time `json:"epochChangedAt"`
+	DroppedAt      time.Time `json:"droppedAt"`
+	RecordOldAt    time.Time `json:"recordOldAt"`
+	// Restoring is true while the gateway runs on a restored store and has no accepted envd sync.
+	Restoring bool `json:"restoring,omitempty"`
+	// RestoredAt is the time of the last open of a restored store, or zero.
+	RestoredAt      time.Time                `json:"restoredAt,omitzero"`
 	OutboxItems     int                      `json:"outboxItems"`
 	Dropped         uint64                   `json:"dropped"`
 	RecordOld       uint64                   `json:"recordOld"`
@@ -103,6 +107,16 @@ type GatewayStatus struct {
 	LastBindRefusal map[string]BindRefusal   `json:"lastBindRefusal"`
 	KeyHints        []KeyHint                `json:"keyHints"`
 	StoreError      string                   `json:"storeError"`
+	// RecordFramesRefused holds, for each cell, the last record frame that passed the frame limit.
+	// A later frame of the cell that fits clears its entry.
+	RecordFramesRefused map[string]FrameRefusal `json:"recordFramesRefused,omitempty"`
+}
+
+// FrameRefusal is a record frame that the gateway did not send because it passed the frame limit.
+type FrameRefusal struct {
+	At       time.Time     `json:"at"`
+	Revision spec.Revision `json:"revision"`
+	Bytes    int           `json:"bytes"`
 }
 
 // BundleSignResult is what mgmtd returns for a signed bundle set: the operation, the version, the

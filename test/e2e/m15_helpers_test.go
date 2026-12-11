@@ -18,6 +18,7 @@ import (
 const (
 	m15DashboardGlob = "../../components/observability-store/grafana/dashboards/*.json"
 	m15RulesFile     = "../../components/observability-store/grafana/alerting/rules.json"
+	m15RuleCount     = 17
 )
 
 // m15Dashboard is one committed dashboard file. Panels keeps the decoded panels for the comparison with the Grafana copy.
@@ -278,8 +279,8 @@ func TestM15DashboardFilesParse(t *testing.T) {
 	if len(ds) != 8 || len(targets) == 0 {
 		t.Fatalf("found %d dashboards and %d targets", len(ds), len(targets))
 	}
-	if n := len(m15RuleUIDs(t)); n != 11 {
-		t.Fatalf("found %d alert rules, want 11", n)
+	if n := len(m15RuleUIDs(t)); n != m15RuleCount {
+		t.Fatalf("found %d alert rules, want %d", n, m15RuleCount)
 	}
 	for _, tg := range targets {
 		if strings.Contains(tg.Expr, "$") && !strings.Contains(tg.Expr, "$1") {

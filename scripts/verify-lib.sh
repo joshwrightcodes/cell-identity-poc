@@ -3,6 +3,7 @@
 # check_mgmt_* need scripts/lib.sh and the helpers of components/lib/hostsvc-pin.sh, peer-root.sh and mgmt-key.sh.
 # The operator checks need scripts/lib.sh. This file sources components/lib/operator-key.sh itself.
 source "$ROOT/components/lib/operator-key.sh"
+source "$ROOT/components/lib/keysets.sh"
 
 # pem_lines prints each PEM certificate on standard input as one line, sorted.
 pem_lines() {
@@ -43,11 +44,11 @@ node_ip() {
 # The host service serves the live dev root, trusts the keys that mgmtd holds, and knows the spec that mgmtd signed last. The
 # served dev_root_sha256 must equal the DER SHA-256 of the live dev root of dev-cp (while dev-cp exists), the served keys must
 # equal the SHA-256 of the key that `mise run mgmt -- pubkey` prints and of stagedKey of `mise run mgmt -- status`, and
-# spec_revision must equal the signed revision. A mismatch prints mise run hostsvc:serve -- sync, and a mgmtd that does not
+# spec_revision must equal the signed revision. A mismatch prints mise run hostsvc:serve -- sync, except a spec_revision above the signed one, which prints mise run hostsvc:serve -- spec --reset, and a mgmtd that does not
 # answer prints the link of mgmt-api. A kind that does not answer prints the error of kind and the Colima hint, because a sync would
 # fail for the same reason.
 check_hostsvc_roots() {
-  local serve status mgmt pub staged clusters kind_problem="" live_dev want_keys flag problems=() link="CELL=management LINK_ONLY=mgmt-api mise run cell:link"
+  local serve status mgmt pub staged clusters kind_problem="" live_dev want_keys want_rec envd_rec got_rec flag above=0 problems=() link="CELL=management LINK_ONLY=mgmt-api mise run cell:link"
   serve="$(hostsvc_serve_script)"
   status="$("$serve" status)" || { echo "the host service status failed"; return 1; }
   [[ "$(jq -r '.running' <<<"$status")" == true ]] || { echo "the host service does not run."; echo "Run: mise run hostsvc:serve -- start"; return 1; }
@@ -73,12 +74,27 @@ check_hostsvc_roots() {
     || problems+=("the host service trusts the keys $(jq -c '.keys' <<<"$status"), and mgmtd holds $want_keys (the signing key and the staged key)")
   [[ "$(jq -cS '.spec_revision' <<<"$status")" == "$(jq -cS '.signed' <<<"$mgmt")" ]] \
     || problems+=("the host service knows the spec revision $(jq -c '.spec_revision' <<<"$status"), and mgmtd signed $(jq -c '.signed' <<<"$mgmt")")
+  want_rec="$(jq -c '.keySets.recovery // null' <<<"$mgmt")"
+  envd_rec="$(jq -c '.envdKeySets // null' <<<"$mgmt")"
+  got_rec="$(jq -c '.recovery_version // null' <<<"$status")"
+  if [[ "$want_rec" != null && "$got_rec" == null ]]; then
+    problems+=("mgmtd holds the recovery set $want_rec, and the host service has no recovery pin, so it takes a spec at a higher epoch with no statement")
+  elif [[ "$got_rec" != null && ( "$want_rec" != null && "$got_rec" != "$want_rec" || "$envd_rec" != null && "$got_rec" != "$envd_rec" ) ]]; then
+    problems+=("the host service pins the recovery set $got_rec, mgmtd holds $want_rec, and envd holds $envd_rec")
+  fi
+  if jq -ne --argjson s "$status" --argjson m "$mgmt" '($s.spec_revision | type) == "object" and ($m.signed | type) == "object"
+    and [$s.spec_revision.epoch, $s.spec_revision.counter] > [$m.signed.epoch, $m.signed.counter]' >/dev/null 2>&1; then
+    above=1
+  fi
   if [[ -n "$kind_problem" ]]; then
     echo "$kind_problem"
     echo "Check the Colima VM, then run: CELL=management mise run cell:verify"
   fi
   if ((${#problems[@]} > 0)); then
     printf '%s\n' "${problems[@]}"
+    if ((above)); then
+      echo "The host service holds a spec revision above mgmtd, and a sync does not lower it. Run: mise run hostsvc:serve -- spec --reset"
+    fi
     echo "Run: mise run hostsvc:serve -- sync. If mgmtd pushes no spec, run: $link"
     return 1
   fi
@@ -417,35 +433,205 @@ check_envd_peer_root() {
   peer_root_pods_current envd-system envd peer-root "CELL=$CELL_NAME mise run cell:up" || return 1
 }
 
+# held_keyset_keys <class> prints the data of each key of the held <class> key set of the cell, one per line, from the envelope in
+# ConfigMap cell-ops-system/keyset-state. It prints nothing while the cell holds no such set, and fails when the ConfigMap cannot be read.
+held_keyset_keys() {
+  local out raw
+  out="$(k -n cell-ops-system get configmap keyset-state --ignore-not-found -o json)" || return 1
+  [[ -n "$out" ]] || return 0
+  raw="$(jq -r '.data["keysets.json"] // ""' <<<"$out")"
+  [[ -n "$raw" ]] || return 0
+  jq -r --arg c "$1" '.[$c].payload // empty | @base64d | fromjson | .keys[].data' <<<"$raw" 2>/dev/null || return 0
+}
+
+# held_keyset_envelope <class> prints the held <class> envelope of the cell as one JSON line, from ConfigMap cell-ops-system/keyset-state. It prints
+# nothing while the cell holds no such set, and fails when the ConfigMap cannot be read.
+held_keyset_envelope() {
+  local out raw
+  out="$(k -n cell-ops-system get configmap keyset-state --ignore-not-found -o json)" || return 1
+  [[ -n "$out" ]] || return 0
+  raw="$(jq -r '.data["keysets.json"] // ""' <<<"$out")"
+  [[ -n "$raw" ]] || return 0
+  jq -c --arg c "$1" '.[$c] // empty' <<<"$raw" 2>/dev/null || return 0
+}
+
 # check_op_key_pinned succeeds when each key in ConfigMap cell-identity-system/mgmt-op-key is the live signing key of
-# mgmtd (`mgmt -- pubkey`) or the key that mgmtd has staged for the next rotation (the SHA-256 of its bytes equals
-# `stagedKey` in `mgmt -- status`), when the live key is among them, and when each running celld pod carries the
-# checksum of the ConfigMap. celld trusts an operation signed by any key in the mount, and loads the mount only at start.
+# mgmtd (`mgmt -- pubkey`), the key that mgmtd has staged for the next rotation (the SHA-256 of its bytes equals
+# `stagedKey` in `mgmt -- status`), a key of the held mgmt-keys set of the cell, or a key of a set in build/keysets/mgmt-keys.chain.json (the sets
+# before the live one), when the live key is among them or in the held set, and when each running celld pod carries the checksum of the
+# ConfigMap. celld trusts an operation signed by any key in the mount, and loads the mount only at start. A rotation that no cell pass followed
+# leaves the old key in the mount, and that key is in the chain. Any other key in the mount fails.
 check_op_key_pinned() {
-  local fix="CELL=$CELL_NAME mise run cell:up" live status staged cm name value fp sum got pods bad problems=() found=0
+  local fix="CELL=$CELL_NAME mise run cell:up" live status staged cm name value fp sum got pods bad problems=() found=0 held held_live=0 chain="" earlier=""
   live="$(cd "$ROOT" && mise run mgmt -- pubkey 2>/dev/null | jq -r '."spec.pub" // ""')" || live=""
   [[ -n "$live" ]] || { echo "mise run mgmt -- pubkey gave no key."; echo "Run: CELL=management LINK_ONLY=mgmt-api mise run cell:link"; return 1; }
   status="$(cd "$ROOT" && mise run mgmt -- status 2>/dev/null)" || status='{}'
   staged="$(jq -r '.stagedKey // ""' <<<"$status" 2>/dev/null)" || staged=""
   cm="$(k -n cell-identity-system get configmap mgmt-op-key -o json 2>/dev/null)" \
     || { echo "ConfigMap cell-identity-system/mgmt-op-key is absent."; echo "Run: $fix"; return 1; }
+  held="$(held_keyset_keys mgmt-keys)" || { echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
+  grep -qxF -- "$live" <<<"$held" && held_live=1
+  if [[ -s "$BUILD_ROOT/keysets/mgmt-keys.chain.json" ]]; then
+    chain="$(jq -r '.[]? | .payload | @base64d | fromjson | .keys[].data' "$BUILD_ROOT/keysets/mgmt-keys.chain.json" 2>/dev/null)" \
+      || { echo "build/keysets/mgmt-keys.chain.json is no chain of key sets."; echo "Run: mise run keysets -- restore"; return 1; }
+  fi
+  earlier="$(printf '%s\n%s\n' "$held" "$chain" | sed '/^$/d')"
   while IFS=$'\t' read -r name value; do
     [[ -n "$name" ]] || continue
+    if [[ -z "$value" ]]; then
+      problems+=("mgmt-op-key holds an empty $name, which is no key")
+      continue
+    fi
     fp="$(printf '%s' "$value" | base64 -d 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"
     if [[ "$value" == "$live" ]]; then
       found=1
-    elif [[ -n "$staged" && "$fp" == "$staged" ]]; then
+    elif [[ -n "$staged" && "$fp" == "$staged" ]] || grep -qxF -- "$value" <<<"$earlier"; then
       :
     else
-      problems+=("mgmt-op-key holds $name = $value, which is neither the live key of mgmtd nor its staged key")
+      problems+=("mgmt-op-key holds $name = $value, which is neither the live key of mgmtd, nor its staged key, nor a key of an earlier mgmt-keys set")
     fi
   done < <(jq -r '((.data // {}) + ((.binaryData // {}) | map_values(@base64d))) | to_entries[] | select(.key | endswith(".pub")) | [.key, .value] | @tsv' <<<"$cm")
-  ((found == 1)) || problems+=("mgmt-op-key holds no key that equals the live key $live")
+  if ((held_live)); then found=1; fi
+  ((found == 1)) || problems+=("mgmt-op-key holds no key that equals the live key $live, and the held mgmt-keys set of the cell does not hold it")
   sum="$(jq -r '.metadata.annotations["poc.internal/op-key-sha256"] // ""' <<<"$cm")"
   pods="$(k -n cell-identity-system get pods -l app.kubernetes.io/name=celld -o json)" || { echo "could not read the pods of celld"; return 1; }
   bad="$(jq -r --arg want "$sum" '.items[] | select(.metadata.deletionTimestamp == null)
     | (.metadata.annotations["poc.internal/op-key-sha256"] // "none") as $got | select($got != $want) | "\(.metadata.name) carries the key checksum \($got)"' <<<"$pods")"
   [[ -z "$bad" ]] || problems+=("$bad, and mgmt-op-key has $sum, which celld reads only at start")
+  if ((${#problems[@]} > 0)); then
+    printf '%s\n' "${problems[@]}"
+    echo "Run: $fix"
+    return 1
+  fi
+}
+
+# keyset_pin_trails <class> <pin> <held envelope> <render> succeeds when the pin is a set of the class and env of the cell, at or below the version of
+# the held envelope, with the held payload when it is at the held version, and a link of build/keysets/<class>.chain.json (the held envelope also
+# counts as a link). Without that file only a pin that equals the held payload or the bytes of the render counts. Otherwise it prints the reason and
+# fails. A pin only seeds a class that the cell holds no set of, so a pin that trails the held set is no fault.
+keyset_pin_trails() {
+  local class="$1" pin="$2" held="$3" render="${4:-}" pv hv pclass penv chain="$BUILD_ROOT/keysets/$1.chain.json" payload held_payload
+  read -r pclass penv pv < <(jq -r '(.payload | @base64d | fromjson) | "\(.class) \(.env) \((.version.epoch * 1000000000) + .version.counter)"' <<<"$pin" 2>/dev/null) \
+    || { echo "keysets-pin of $CELL_NAME holds no $class set that parses"; return 1; }
+  hv="$(jq -r '.payload | @base64d | fromjson | (.version.epoch * 1000000000) + .version.counter' <<<"$held" 2>/dev/null)" \
+    || { echo "the held $class set of $CELL_NAME does not parse"; return 1; }
+  if [[ "$pclass" != "$class" || "$penv" != "$POC_ENV" ]]; then
+    echo "keysets-pin of $CELL_NAME holds a $pclass set of env $penv for the $class pin, and the cell is in env $POC_ENV"
+    return 1
+  fi
+  if ((pv > hv)); then
+    echo "keysets-pin of $CELL_NAME holds the $class set above the held version, so celld refused the pin or has not read it"
+    return 1
+  fi
+  payload="$(jq -r '.payload' <<<"$pin")"
+  held_payload="$(jq -r '.payload' <<<"$held")"
+  if ((pv == hv)) && [[ "$payload" != "$held_payload" ]]; then
+    echo "keysets-pin of $CELL_NAME holds a $class set at the held version with another payload than the held set, so celld refuses the pin"
+    return 1
+  fi
+  if [[ "$payload" == "$held_payload" || "$pin" == "$render" ]]; then return 0; fi
+  if [[ -s "$chain" ]]; then
+    keyset_pin_reachable "$chain" "$held" "$payload" && return 0
+    echo "keysets-pin of $CELL_NAME holds a $class set that no link of build/keysets/$class.chain.json joins to the held set"
+  else
+    echo "keysets-pin of $CELL_NAME holds a $class set that is neither the held set nor the render, and build/keysets/$class.chain.json is absent, so the lineage is unknown"
+  fi
+  return 1
+}
+
+# keyset_pin_reachable <chain file> <held envelope> <pin payload> succeeds when the payload is an entry that real links join to the held set: the
+# walk starts at the held set and goes back one entry at a time, and an entry joins the walk to the one before only when previousSHA256 names it.
+# The oldest entry of a run of links counts, and a break ends the walk.
+keyset_pin_reachable() {
+  local with
+  with="$(jq -c --argjson h "$2" 'if (.[-1].payload // "") == $h.payload then . else . + [$h] end' "$1" 2>/dev/null | keyset_chain_annotate)" || return 1
+  printf '%s' "$with" | jq -e --arg p "$3" '. as $c | [range(length - 1; -1; -1)] as $idx
+    | (reduce $idx[] as $i ({go: true, ok: false}; if .go then .ok = (.ok or $c[$i].payload == $p) | .go = $c[$i].linked else . end)) | .ok' >/dev/null 2>&1
+}
+
+# check_keysets_pin succeeds when ConfigMap cell-identity-system/keysets-pin holds, for each class, a pin that celld takes, and when each running
+# celld pod carries the checksum of the pin. For a class that the cell holds a set of (ConfigMap cell-ops-system/keyset-state), the pin must be a
+# set of the same class and env at or below the held version, a link of build/keysets/<class>.chain.json (with no file, the held set or the render), and the held payload at the held version: the pin only seeds the
+# class, and a key set change needs no render. For any other class the pin equals the bytes that the render of cell-identity prints
+# (mgmt_keyset_pin: the key <class>.json of ConfigMap mgmt-system/keysets in management, and no recovery pin while build/recovery/keys.env is
+# absent), so a set that management holds and the pin lacks waits for a render.
+check_keysets_pin() {
+  local fix="CELL=$CELL_NAME mise run cell:up" got class sum pods bad problems=() sums_want sums_got errf rc held live why
+  mgmt_keysets_load || { echo "could not read ConfigMap mgmt-system/keysets in management."; echo "Run: mise run harness:status"; return 1; }
+  got="$(k -n cell-identity-system get configmap keysets-pin --ignore-not-found -o json)" \
+    || { echo "could not read ConfigMap cell-identity-system/keysets-pin."; echo "Run: $fix"; return 1; }
+  errf="$(mktemp)" || return 1
+  for class in recovery mgmt-keys env-roots; do
+    rc=0
+    mgmt_keyset_pin "$class" "$POC_ENV" 2>"$errf" || rc=$?
+    if ((rc != 0)); then
+      problems+=("the render of cell-identity would stop for the $class set: $(tr '\n' ' ' <"$errf")")
+      continue
+    fi
+    held="$(held_keyset_envelope "$class")" || { rm -f "$errf"; echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
+    live="$(jq -j --arg k "$class.json" '.data[$k] // ""' <<<"${got:-null}" 2>/dev/null)"
+    if [[ -n "$held" && -n "$live" ]]; then
+      why="$(keyset_pin_trails "$class" "$live" "$held" "$KEYSET_PIN")" || problems+=("$why")
+      continue
+    fi
+    sums_want="$(printf '%s' "$KEYSET_PIN" | shasum -a 256 | cut -d' ' -f1)"
+    sums_got="$(printf '%s' "$live" | shasum -a 256 | cut -d' ' -f1)"
+    [[ "$sums_want" == "$sums_got" ]] \
+      || problems+=("keysets-pin of $CELL_NAME holds the $class set with SHA-256 $sums_got, and the render would print SHA-256 $sums_want, so a newer set waits for a render")
+  done
+  rm -f "$errf"
+  sum="$(jq -r '.metadata.annotations["poc.internal/keysets-pin-sha256"] // "absent"' <<<"${got:-null}")"
+  pods="$(k -n cell-identity-system get pods -l app.kubernetes.io/name=celld -o json)" || { echo "could not read the pods of celld"; return 1; }
+  bad="$(jq -r --arg want "$sum" '.items[] | select(.metadata.deletionTimestamp == null)
+    | (.metadata.annotations["poc.internal/keysets-pin-sha256"] // "absent") as $got | select($got != $want) | "\(.metadata.name) carries the key set checksum \($got)"' <<<"$pods")"
+  [[ -z "$bad" ]] || problems+=("$bad, and keysets-pin has $sum, which celld reads only at start")
+  if ((${#problems[@]} > 0)); then
+    printf '%s\n' "${problems[@]}"
+    echo "Run: $fix"
+    return 1
+  fi
+}
+
+# check_cell_trust_bundles succeeds when each of the four ConfigMaps spire-trust-bundle* of the cell holds exactly the roots of the held
+# env-roots set. A cell that holds no such set passes while mgmtd publishes no env-roots set (ConfigMap mgmt-system/keysets in management,
+# which check_keysets_pin reads too), and fails when mgmtd publishes one, because celld has not taken it: the render has not pinned it, or celld
+# reads its pins only at start and has not restarted. celld writes the four ConfigMaps from the held set.
+check_cell_trust_bundles() {
+  local fix="CELL=$CELL_NAME mise run cell:up" held pin want got target ns name errf rc problems=()
+  held="$(held_keyset_keys env-roots)" || { echo "could not read ConfigMap cell-ops-system/keyset-state."; echo "Run: $fix"; return 1; }
+  if [[ -z "$held" ]]; then
+    mgmt_keysets_load || { echo "could not read ConfigMap mgmt-system/keysets in management, so the check cannot tell whether mgmtd publishes an env-roots set."; echo "Run: mise run harness:status"; return 1; }
+    errf="$(mktemp)" || return 1
+    rc=0
+    mgmt_keyset_pin env-roots "$POC_ENV" 2>"$errf" || rc=$?
+    if ((rc != 0)); then
+      echo "ConfigMap mgmt-system/keysets in management holds an env-roots set that is no valid pin: $(tr '\n' ' ' <"$errf")"
+      rm -f "$errf"
+      return 1
+    fi
+    rm -f "$errf"
+    [[ -n "$KEYSET_PIN" ]] || return 0
+    pin="$(k -n cell-identity-system get configmap keysets-pin --ignore-not-found -o json)" \
+      || { echo "could not read ConfigMap cell-identity-system/keysets-pin."; echo "Run: $fix"; return 1; }
+    echo "mgmtd publishes an env-roots set, and keyset-state of $CELL_NAME holds none, so celld did not take it."
+    if [[ -n "$pin" && -n "$(jq -r '.data["env-roots.json"] // ""' <<<"$pin")" ]]; then
+      echo "ConfigMap cell-identity-system/keysets-pin holds env-roots.json, and celld reads its pins only at start, so cell:up does not restart it."
+      echo "Run: HARNESS_ONLY=cell-identity CELL=$CELL_NAME mise run cell:restart"
+    else
+      echo "ConfigMap cell-identity-system/keysets-pin holds no env-roots.json, so the render has not pinned the set."
+      echo "Run: $fix"
+    fi
+    return 1
+  fi
+  want="$(while IFS= read -r d; do printf '%s' "$d" | base64 -d | shasum -a 256 | cut -d' ' -f1; done <<<"$held" | sort)"
+  for target in argocd/spire-trust-bundle-argocd-agent mesh-view-system/spire-trust-bundle-mesh-view \
+    observability-system/spire-trust-bundle-otel-uplink cell-identity-system/spire-trust-bundle; do
+    ns="${target%%/*}" name="${target#*/}"
+    got="$(k -n "$ns" get configmap "$name" -o jsonpath='{.data.bundle\.crt}')" || { problems+=("could not read ConfigMap $target"); continue; }
+    got="$(awk '/-----BEGIN CERTIFICATE-----/ { body = ""; next } /-----END CERTIFICATE-----/ { print body; next } { gsub(/[ \t\r]/, ""); body = body $0 }' <<<"$got" \
+      | while IFS= read -r b; do printf '%s' "$b" | base64 -d | shasum -a 256 | cut -d' ' -f1; done | sort)"
+    [[ "$got" == "$want" ]] || problems+=("ConfigMap $target holds the roots [$(tr '\n' ' ' <<<"$got" | sed 's/ $//')], and the held env-roots set holds [$(tr '\n' ' ' <<<"$want" | sed 's/ $//')]")
+  done
   if ((${#problems[@]} > 0)); then
     printf '%s\n' "${problems[@]}"
     echo "Run: $fix"
@@ -703,16 +889,18 @@ check_cell_controller_address() {
 bundle_allow_json() { printf '%s\n' "${BUNDLE_ALLOW_JSON:-$ROOT/internal/bundle/allow.json}"; }
 
 # check_signed_root succeeds when cosign verifies, on this Mac and offline, that mgmtd signed the root that the bundle state of the cluster records
-# (mise run bundle -- verify). A bootstrap state has no signed root.
+# (mise run bundle -- verify): with the current key of mgmtd, a held key or a key that a planned set retired. A bootstrap state has no signed root.
 check_signed_root() {
   local out reason
   if ! out="$(cd "$ROOT" && mise run bundle -- verify --target "$CELL_NAME" 2>&1)"; then
     reason="$(grep '^error:' <<<"$out" | tail -n 1 || true)"
     reason="${reason:-$(tail -n 1 <<<"$out")}"
     printf '%s\n' "$reason"
-    # A new set fixes a bootstrap state or a missing state. A root that fails cosign says its own command (after a key rotation, bundle -- cosign), a set that was signed but never attached needs bundle -- cosign too, and a
-    # mirror or mgmtd that does not answer needs the harness first: a publish needs both.
-    if [[ "$reason" == *"bootstrap root"* || "$reason" == *"no bundle state"* || "$reason" == *"no root digest"* ]]; then
+    # A new set fixes a bootstrap state, a missing state, or a root that only a removed key signed (an owner action after a review). A root that fails cosign
+    # says its own command, a set that was signed but never attached needs bundle -- cosign, and a mirror or mgmtd that does not answer needs the harness first.
+    if [[ "$reason" == *"that the quorum removed"* ]]; then
+      echo "Run: mise run bundle -- publish --target $CELL_NAME --wait"
+    elif [[ "$reason" == *"bootstrap root"* || "$reason" == *"no bundle state"* || "$reason" == *"no root digest"* ]]; then
       echo "Run: mise run bundle -- publish --target $CELL_NAME --wait"
     elif [[ "$reason" == *"no signed statement"* ]]; then
       echo "Run: mise run bundle -- cosign --target $CELL_NAME"
@@ -943,18 +1131,20 @@ approvers_version_of() {
     | "\(.env) \(.version.epoch).\(.version.counter)"' <<<"$1" 2>/dev/null
 }
 
-# The harness applies its components without Argo CD, so cell:verify compares them with the bundle. The pin of the approver directory only
-# anchors a first directory and may lag behind the directory of mgmtd, so the comparison of cell-identity leaves out the data of ConfigMap
-# approvers-pin, its digest annotation and the same annotation in the pod template of celld. check_approvers_pin checks the pin instead.
-# Every other field of those two objects, and every other object, stays in the comparison.
+# The harness applies its components without Argo CD, so cell:verify compares them with the bundle. Some fields are not a plain render: the pins of
+# cell-identity only anchor a first set and may lag behind what mgmtd holds, and celld writes the trust bundles of its four components from the held
+# env-roots set. The comparison follows the live value of those fields, and the dedicated checks stay the authority (check_approvers_pin,
+# check_keysets_pin, check_op_key_pinned and check_cell_trust_bundles). Every other field, and every other object, stays in the comparison.
 check_harness_drift() {
   local bundle="$BUNDLES/$1/manifests.yaml" file out rc
   [[ -f "$bundle" ]] || { echo "no $bundle. Run: $(fix_command "$1")"; return 1; }
   file="$bundle"
-  if [[ "$1" == cell-identity ]]; then
-    file="$(mktemp)" || { echo "could not make a temporary file"; return 1; }
-    follow_live_pin "$bundle" "$file" || { rm -f "$file"; return 1; }
-  fi
+  case "$1" in
+    cell-identity|otel-uplink|mesh-view|argocd-agent)
+      file="$(mktemp)" || { echo "could not make a temporary file"; return 1; }
+      follow_live_anchors "$1" "$bundle" "$file" || { rm -f "$file"; return 1; }
+      ;;
+  esac
   out="$(k diff --server-side --force-conflicts -f "$file" 2>&1)"
   rc=$?
   [[ "$file" == "$bundle" ]] || rm -f "$file"
@@ -965,30 +1155,57 @@ check_harness_drift() {
   esac
 }
 
-# follow_live_pin <bundle> <out> writes the bundle with the pin of the live objects in place of the pin of the render: the data and the
-# digest annotation of ConfigMap approvers-pin, and the digest annotation of the pod template of Deployment celld. An object that is absent
-# in the cluster keeps the render, so the diff shows it as missing.
-follow_live_pin() {
-  local cm dep pin sum tsum key="poc.internal/approvers-pin-sha256"
-  cm="$(k -n cell-identity-system get configmap approvers-pin --ignore-not-found -o json)" || { echo "could not read ConfigMap approvers-pin in cell-identity-system"; return 1; }
-  dep="$(k -n cell-identity-system get deployment celld --ignore-not-found -o json)" || { echo "could not read Deployment celld in cell-identity-system"; return 1; }
-  cp "$1" "$2" || return 1
-  if [[ -n "$cm" ]]; then
-    pin="$(jq -r '.data["directory.json"] // empty' <<<"$cm")"
-    sum="$(jq -r --arg k "$key" '.metadata.annotations[$k] // empty' <<<"$cm")"
-    if [[ -n "$pin" ]]; then
-      PIN="$pin" yq -i '(select(.kind == "ConfigMap" and .metadata.name == "approvers-pin") | .data["directory.json"]) = strenv(PIN)' "$2" || return 1
-    fi
-    if [[ -n "$sum" ]]; then
-      SUM="$sum" KEY="$key" yq -i '(select(.kind == "ConfigMap" and .metadata.name == "approvers-pin") | .metadata.annotations[strenv(KEY)]) = strenv(SUM)' "$2" || return 1
+# yq_set <file> <selector> <path> <value> sets the string at the path of the documents that the selector picks.
+yq_set() {
+  VAL="$4" yq -i "(select($2) | $3) = strenv(VAL)" "$1"
+}
+
+# follow_live_cm <file> <name> <data key>... gives ConfigMap <name> of the file the live data of the keys, and the live digest annotation
+# poc.internal/<annotation>. An absent object keeps the render, so the diff shows it as missing.
+follow_live_cm() {
+  local file="$1" name="$2" ann="$3" cm key val sum sel
+  shift 3
+  cm="$(k -n cell-identity-system get configmap "$name" --ignore-not-found -o json)" || { echo "could not read ConfigMap $name in cell-identity-system"; return 1; }
+  [[ -n "$cm" ]] || return 0
+  sel=".kind == \"ConfigMap\" and .metadata.name == \"$name\""
+  for key in "$@"; do
+    val="$(jq -j --arg k "$key" '.data[$k] // empty' <<<"$cm"; printf x)"
+    val="${val%x}"
+    [[ -z "$val" ]] || yq_set "$file" "$sel" ".data[\"$key\"]" "$val" || return 1
+  done
+  sum="$(jq -r --arg k "$ann" '.metadata.annotations[$k] // empty' <<<"$cm")"
+  [[ -z "$sum" ]] || yq_set "$file" "$sel" ".metadata.annotations[\"$ann\"]" "$sum" || return 1
+}
+
+# follow_live_anchors <component> <bundle> <out> writes the bundle with the live value in place of the render for the fields that the component
+# does not own. For cell-identity: the data and the digest annotation of ConfigMaps approvers-pin, keysets-pin and mgmt-op-key, and the same
+# annotations in the pod template of Deployment celld. For the four components with a trust bundle, while the cell holds an env-roots set: the
+# bundle.crt of each ConfigMap spire-trust-bundle*, which celld writes.
+follow_live_anchors() {
+  local comp="$1" ann dep tsum entry ns name cm pem
+  cp "$2" "$3" || return 1
+  if [[ "$comp" == cell-identity ]]; then
+    follow_live_cm "$3" approvers-pin poc.internal/approvers-pin-sha256 directory.json || return 1
+    follow_live_cm "$3" keysets-pin poc.internal/keysets-pin-sha256 recovery.json mgmt-keys.json env-roots.json || return 1
+    follow_live_cm "$3" mgmt-op-key poc.internal/op-key-sha256 op.pub op.next.pub || return 1
+    dep="$(k -n cell-identity-system get deployment celld --ignore-not-found -o json)" || { echo "could not read Deployment celld in cell-identity-system"; return 1; }
+    if [[ -n "$dep" ]]; then
+      for ann in poc.internal/approvers-pin-sha256 poc.internal/keysets-pin-sha256 poc.internal/op-key-sha256; do
+        tsum="$(jq -r --arg k "$ann" '.spec.template.metadata.annotations[$k] // empty' <<<"$dep")"
+        [[ -z "$tsum" ]] || yq_set "$3" '.kind == "Deployment" and .metadata.name == "celld"' ".spec.template.metadata.annotations[\"$ann\"]" "$tsum" || return 1
+      done
     fi
   fi
-  if [[ -n "$dep" ]]; then
-    tsum="$(jq -r --arg k "$key" '.spec.template.metadata.annotations[$k] // empty' <<<"$dep")"
-    if [[ -n "$tsum" ]]; then
-      SUM="$tsum" KEY="$key" yq -i '(select(.kind == "Deployment" and .metadata.name == "celld") | .spec.template.metadata.annotations[strenv(KEY)]) = strenv(SUM)' "$2" || return 1
-    fi
-  fi
+  [[ -n "$(held_keyset_keys env-roots)" ]] || return 0
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    ns="${entry%%/*}" name="${entry#*/}"
+    cm="$(k -n "$ns" get configmap "$name" --ignore-not-found -o json)" || { echo "could not read ConfigMap $name in $ns"; return 1; }
+    [[ -n "$cm" ]] || continue
+    pem="$(jq -j '.data["bundle.crt"] // empty' <<<"$cm"; printf x)"
+    pem="${pem%x}"
+    [[ -z "$pem" ]] || yq_set "$3" ".kind == \"ConfigMap\" and .metadata.name == \"$name\"" '.data["bundle.crt"]' "$pem" || return 1
+  done < <(yq 'select(.kind == "ConfigMap" and (.metadata.name | test("^spire-trust-bundle"))) | .metadata.namespace + "/" + .metadata.name' "$2")
 }
 
 # check_approvers_pin succeeds when ConfigMap approvers-pin of cell-identity-system holds a directory envelope that parses, names the env of the harness

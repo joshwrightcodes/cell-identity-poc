@@ -10,6 +10,9 @@
 # and every peer copy of it stays valid.
 # The script deletes the pods and lets the controller replace them. It does not change the
 # Deployment or the StatefulSet, so their field managers stay the same.
+# RESTART_SCOPE=server restarts only the SPIRE server, and RESTART_SCOPE=harness restarts only the harness and link workloads. Another
+# value fails. pki:rotate-intermediate and pki:rotate-root use the two scopes in turn, so that the check of the active authority runs
+# between them.
 # HARNESS_ONLY=<component> restarts only the workloads of that harness component, and leaves the SPIRE server and the other
 # components alone. An unknown name fails.
 # STORE_TOKENS=1 also restarts bundle-store-0 and argocd-repo-server, first the store and then the repo server. Their pods hold
@@ -25,6 +28,12 @@ if [[ -n "${HARNESS_ONLY:-}" ]]; then
   restart_entries=("$(harness_only_entry)") || exit 1
   runs_spire_server=0
 fi
+case "${RESTART_SCOPE:-}" in
+  "") ;;
+  server) restart_entries=() ;;
+  harness) runs_spire_server=0 ;;
+  *) die "RESTART_SCOPE is server or harness, and '$RESTART_SCOPE' is neither" ;;
+esac
 ((${#restart_entries[@]} > 0 || runs_spire_server)) || [[ "${STORE_TOKENS:-}" == 1 ]] \
   || die "cluster $CELL_NAME has no harness or link component and no SPIRE server in harness/topology.yaml, so cell:restart has nothing to restart"
 

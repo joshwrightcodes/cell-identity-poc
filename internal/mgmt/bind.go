@@ -139,6 +139,7 @@ func (p *Plane) Bind(ctx context.Context, cell string, req mgmtapi.BindRequest) 
 		}
 		cur.Issuer, cur.JWKS = keys.Issuer, jwks
 		cur.KeysUpdatedAt, cur.CheckedAt, cur.LastCheck = t.now, t.now, ""
+		t.dropHeld(cell)
 		if err := t.signCell(cell); err != nil {
 			return err
 		}

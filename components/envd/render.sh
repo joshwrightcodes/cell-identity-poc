@@ -2,7 +2,7 @@
 # Render envd, the environment executor of dev-cp, a harness component in namespace envd-system.
 #
 # The bundle holds Namespace envd-system, ServiceAccount envd, Deployment envd with the k8s_psat SPIRE
-# agent sidecar, ConfigMaps peer-root, mgmt-spec-key and operator-key, Role and RoleBinding envd-revocations, the objects of
+# agent sidecar, ConfigMaps peer-root, mgmt-spec-key, operator-key and (with a recovery genesis) recovery-pin, Role and RoleBinding envd-revocations, the objects of
 # the sidecar, the
 # NetworkPolicies default-deny, allow-dns and envd (flows N30, N31, N35, N39, N8, N11 and N23), and Role
 # and RoleBinding envd-records in spire-system. The Role lets envd write ConfigMap
@@ -41,13 +41,20 @@
 #     one key on each line. The pin guard operator_pub_keys (components/lib/operator-key.sh) refuses a change of a live pin
 #     unless OPERATOR_KEY_ACCEPT_CHANGE=1, and stops the render while operator-pub is absent. The cell gateway and the
 #     SPIRE server of this cluster pin the same keys.
+#   - the recovery genesis, the version 1.1 recovery set of key recovery.json of ConfigMap keysets in management, or the 1.1 link of
+#     build/keysets/recovery.chain.json when the chain holds the newest set too. The keys of the newest set must equal build/recovery/keys.env.
+#     The render prints it as key recovery.json of ConfigMap recovery-pin and passes
+#     --recovery-pin to envd. While management holds no genesis, the render logs one line and passes no flag.
+#   - the current recovery set, key recovery.json of ConfigMap keysets in management, when it is above the genesis. Its keys equal
+#     build/recovery/keys.env, as the render checks for the genesis. The render prints it as key current.json of ConfigMap recovery-pin
+#     and passes --recovery-current. envd starts from it while its own store holds no recovery set or one that does not chain.
 #   - the root of the environment trust domain, from the live SPIRE server of this cluster, for the
 #     trust bundle of the sidecar.
 #   - the address of the registry mirror on the kind network, from the host service (facts --registry). envd reads the
 #     signed bundle sets from it (flow N48), and the policy of envd admits only that address on port 5000.
 #   - the node address of each live cell, from the host service.
 #   - the envd image that `mise run images` built, by digest.
-# The pod template carries the SHA-256 of the peer root and of the key, so a change restarts the pod. envd reads the operator
+# The pod template carries the SHA-256 of the peer root, of the key and of the recovery pins, so a change restarts the pod. envd reads the operator
 # keys again on each use.
 # mgmtd and the cell gateway refuse a member of an envd report that they do not know. A new envd that holds a local
 # revocation entry reports it, so roll mgmtd and the cell gateway before envd each time.
@@ -71,6 +78,7 @@ source "$root/scripts/ko-image.sh"
 source "$root/components/lib/addresses.sh"
 source "$root/components/lib/peer-root.sh"
 source "$root/components/lib/mgmt-key.sh"
+source "$root/components/lib/keysets.sh"
 source "$root/components/lib/operator-key.sh"
 source "$root/components/lib/spire-sidecar.sh"
 source "$root/components/lib/live-cells.sh"
@@ -160,15 +168,44 @@ operator_keys="$(operator_pub_keys "$CELL_NAME")" || exit 1
 operator_key="$(NS="$namespace" KEYS="$operator_keys" yq -n '
   .apiVersion = "v1" | .kind = "ConfigMap" | .metadata.name = "operator-key" | .metadata.namespace = strenv(NS)
   | .data["keys.pub"] = strenv(KEYS) + "\n" | .data["keys.pub"] style="literal"')"
+mgmt_keysets_load || exit 1
+mgmt_recovery_genesis "$POC_ENV" || exit 1
+recovery_pin="" recovery_current=""
+if [[ -n "$RECOVERY_GENESIS" ]]; then
+  recovery_pin="$(NS="$namespace" PIN="$RECOVERY_GENESIS" yq -n '
+    .apiVersion = "v1" | .kind = "ConfigMap" | .metadata.name = "recovery-pin" | .metadata.namespace = strenv(NS)
+    | .data["recovery.json"] = strenv(PIN)')"
+  if [[ "$KEYSET_PIN" != "$RECOVERY_GENESIS" ]]; then
+    recovery_current="$KEYSET_PIN"
+    recovery_pin="$(CUR="$recovery_current" yq '.data["current.json"] = strenv(CUR)' <<<"$recovery_pin")"
+  fi
+elif [[ -n "$KEYSET_SKIP" ]]; then
+  printf 'envd render: %s, so envd gets no recovery pin. The owner creates the recovery keys with: mise run recovery:create-key\n' "$KEYSET_SKIP" >&2
+else
+  printf 'envd render: management holds no recovery genesis (the version 1.1 recovery set), so envd gets no recovery pin. The owner creates the key sets with: mise run keysets -- init\n' >&2
+fi
+pin_sum=none
+[[ -z "$recovery_pin" ]] || pin_sum="$(printf '%s\n%s' "$RECOVERY_GENESIS" "$recovery_current" | sha256)"
 own_bundle="$(peer_root_pem "$CELL_NAME" "$SPIRE_TRUST_DOMAIN")" || exit 1
 envd_image="$(ko_image envd)" || die "no envd image"
 
 argo_apps="$(bundle_argo_apps cp)" || die "no Applications of role cp in the allow list"
-manifests="$(sed -e "s|@ENVD_IMAGE@|$envd_image|" -e "s|@PEER_ROOT_SHA256@|$peer_sum|" -e "s|@SPEC_KEY_SHA256@|$spec_sum|" \
+manifests="$(sed -e "s|@ENVD_IMAGE@|$envd_image|" -e "s|@PEER_ROOT_SHA256@|$peer_sum|" -e "s|@SPEC_KEY_SHA256@|$spec_sum|" -e "s|@RECOVERY_PIN_SHA256@|$pin_sum|" \
   -e "s|@UPSTREAM@|$mgmt_ip:$api_port|" -e "s|@CLUSTER@|$CELL_NAME|" -e "s|@REGISTRY_ADDRESS@|$registry_ip:$registry_port|" -e "s|@MGMT_TRUST_DOMAIN@|$mgmt_td|g" -e "s|@POC_ENV@|$POC_ENV|" -e "s|@POC_TRUST_DOMAIN@|$SPIRE_TRUST_DOMAIN|g" "$here/manifests.yaml" \
   | APPS="$argo_apps" yq '(select(.kind == "Role" and .metadata.name == "envd-argocd") | .rules[] | select(.resourceNames == "@ARGOCD_APPS@")
     | .resourceNames) = (env(APPS) | ... style="flow")')"
 grep -q '@[A-Z_]*@' <<<"$manifests" && die "the manifests keep a token that the render does not replace"
+
+if [[ -n "$recovery_pin" ]]; then
+  has_current=0
+  [[ -z "$recovery_current" ]] || has_current=1
+  manifests="$(HAS_CURRENT="$has_current" yq '
+    (select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envd")) |= (
+      .args += ["--recovery-pin=/run/envd/recovery-pin/recovery.json"]
+      | (if env(HAS_CURRENT) == "1" then .args += ["--recovery-current=/run/envd/recovery-pin/current.json"] else . end)
+      | .volumeMounts += [{"name": "recovery-pin", "mountPath": "/run/envd/recovery-pin", "readOnly": true}])
+    | (select(.kind == "Deployment") | .spec.template.spec.volumes) += [{"name": "recovery-pin", "configMap": {"name": "recovery-pin"}}]' <<<"$manifests")"
+fi
 
 deployment="$(yq 'select(.kind == "Deployment")' <<<"$manifests" \
   | SPIRE_SIDECAR_SERVER_ADDRESS=spire-server.spire-system.svc.cluster.local SPIRE_SIDECAR_SERVER_PORT=8081 \
@@ -276,6 +313,10 @@ EOF2
   echo "---"
   echo "$operator_key"
   echo "---"
+  if [[ -n "$recovery_pin" ]]; then
+    echo "$recovery_pin"
+    echo "---"
+  fi
   echo "$policy"
   echo "---"
   echo "$dns"

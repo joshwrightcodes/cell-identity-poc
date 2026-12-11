@@ -374,6 +374,58 @@ load_local_settings() {
   done
 }
 
+# secret_name <item> <section> <field> prints the remote key <item>/<section>/<field>. Each part must be non-empty.
+# A part holds no "/" and no white space. Callers build every remote key through this function.
+# A caller sets a variable from it before use, because a die inside a command substitution ends only the substitution.
+secret_name() {
+  (($# == 3)) || die "secret_name takes three parts: an item, a section and a field"
+  local part
+  for part in "$@"; do
+    [[ -n "$part" && "$part" != */* && "$part" != *[[:space:]]* ]] \
+      || die "the secret name part '$part' is empty, or holds a slash or white space"
+  done
+  printf '%s/%s/%s\n' "$1" "$2" "$3"
+}
+
+# root_ca_parts <item>/<section> prints the item and the section on two lines. It dies when the value does not have two parts.
+root_ca_parts() {
+  [[ "$1" =~ ^([^/[:space:]]+)/([^/[:space:]]+)$ ]] || die "the root CA '$1' does not have two parts: <item>/<section>"
+  printf '%s\n%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+# pki_root_bundle <item>/<section> prints the key of the root CA, then its certificate, to standard output. It reads the fields
+# <item>/<section>/key and <item>/<section>/cert through POC_SECRET_READ_CMD, and fails when a read fails. The output holds a root
+# key, so a caller pipes it under pipefail into one command, and no variable holds it.
+pki_root_bundle() {
+  local parts item section key_name cert_name
+  parts="$(root_ca_parts "$1")" || return 1
+  item="${parts%%$'\n'*}"
+  section="${parts#*$'\n'}"
+  key_name="$(secret_name "$item" "$section" key)" || return 1
+  cert_name="$(secret_name "$item" "$section" cert)" || return 1
+  bash -c "$POC_SECRET_READ_CMD" _ "$key_name" || return 1
+  printf '\n'
+  bash -c "$POC_SECRET_READ_CMD" _ "$cert_name" || return 1
+  printf '\n'
+}
+
+# pki_active_root prints the <item>/<section> of the active root CA: ROOT_CA of build/pki/root.env when that file exists, and else
+# POC_ROOT_CA. It reads the file with grep and never sources it. It dies when the value does not have two parts.
+pki_active_root() {
+  local file="$BUILD_ROOT/pki/root.env" value
+  if [[ -f "$file" ]]; then
+    value="$(grep -m1 '^ROOT_CA=' "$file" | cut -d= -f2-)" || value=""
+    value="${value#[\"\']}"
+    value="${value%[\"\']}"
+    [[ -n "$value" ]] || die "$file has no ROOT_CA line"
+  else
+    value="${POC_ROOT_CA:-}"
+    [[ -n "$value" ]] || die "POC_ROOT_CA is not set, and $file does not exist"
+  fi
+  root_ca_parts "$value" >/dev/null || return 1
+  printf '%s\n' "$value"
+}
+
 # require_approver reads POC_APPROVER from .envrc.local when it is unset, and exports it. It has no default: the approver of a gate
 # or of a repair is a choice of the owner. It stops the script with status 3 while the variable stays unset.
 require_approver() {
@@ -936,6 +988,23 @@ hub_cell_state() {
   k --request-timeout=20s -n mesh-view-system logs deploy/mesh-view-hub -c cell-proxy 2>/dev/null | hub_cell_up "$1"
 }
 
+# island_cells prints each live cell that the gateway holds no stream for. It fails when the status of the gateway is not readable.
+island_cells() {
+  local gw live
+  gw="$(mise run gw -- status 2>/dev/null)" || return 1
+  live="$(live_cells)" || return 1
+  jq -e 'type == "object" and has("streams")' >/dev/null 2>&1 <<<"$gw" || return 1
+  jq -r --arg live "$live" '. as $g | $live | split("\n")[] | select(length > 0) | select(($g.streams[.] // 0) < 1)' <<<"$gw"
+}
+
+# cluster_harness <cluster> [late] prints the harness components of the cluster, one on each line. With late, only the late ones.
+cluster_harness() {
+  ( export CELL="$1"; source "$ROOT/scripts/lib.sh"
+    for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+      if [[ -z "${2:-}" || " ${LATE_HARNESS[*]} " == *" ${entry%%:*} "* ]]; then echo "${entry%%:*}"; fi
+    done )
+}
+
 # new_ready_pods <namespace> <selector> <old UIDs> prints the UIDs of the Ready pods that are not old.
 new_ready_pods() {
   k -n "$1" get pods -l "$2" -o json | jq -r --arg old " $3 " '
@@ -1225,16 +1294,16 @@ check_plane_pods() {
 # with the field manager foo and updates them as argocd-agent (v0.10.0
 # internal/backend/kubernetes/appproject/kubernetes.go lines 88 and 123). Each one keeps the labels
 # of the copy in the cell, so it carries the harness label argocd-agent.
-# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub and ConfigMap mgmt-system/approvers (the approver directory that the
-# render pins into the cells) with the field manager
+# The second case: mgmtd publishes ConfigMap mgmt-system/mgmt-signing-pub, ConfigMap mgmt-system/approvers (the approver directory that the
+# render pins into the cells) and ConfigMap mgmt-system/keysets (the key sets) with the field manager
 # mgmtd, the harness label mgmt-api and the marker label poc.internal/made-by=mgmtd. A listed
 # object counts as a runtime object only when it carries the marker, so a person cannot add an
 # object of that name without it.
 # The third case: mgmtd publishes ConfigMap cell-registry into central-view-system (central-view),
 # observability-system (telemetry-gateway) and mesh-view-system (mesh-view-hub), with the field manager mgmtd, no
 # harness label and the marker label poc.internal/made-by=mgmtd.
-# The fourth case: celld writes the ConfigMaps op-<id> (an operation record) and demo-log in cell-ops-system
-# with the field manager celld and the marker label poc.internal/made-by=celld. The bundle holds neither, so
+# The fourth case: celld writes the ConfigMaps op-<id> (an operation record), demo-log and keyset-state in cell-ops-system
+# with the field manager celld and the marker label poc.internal/made-by=celld. The bundle holds none of them, so
 # the check skips them, and prints no delete hint for them. The ConfigMap bundle-state is a runtime object too:
 # cell:up creates it with kubectl create and the marker poc.internal/made-by=bundle-bootstrap, and celld
 # updates it and changes the marker to celld. In dev-cp, the ConfigMap envd-system/bundle-state of envd follows the same rule,
@@ -1258,12 +1327,12 @@ runtime_objects() {
     return
   fi
   if [[ "$1" == mgmt-api && "$2" == mgmt-system && "$3" == ConfigMap ]]; then
-    jq -cn '[{names: "^(mgmt-signing-pub|approvers)$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
+    jq -cn '[{names: "^(mgmt-signing-pub|approvers|keysets)$", managers: ["mgmtd"], labels: ["mgmt-api"], marker: {key: "poc.internal/made-by", value: "mgmtd"}},
       {names: "^operator-pub$", managers: ["operator"], labels: []}]'
     return
   fi
   if [[ "$1" == cell-identity && "$2" == cell-ops-system && "$3" == ConfigMap ]]; then
-    jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
+    jq -cn '[{names: "^(op-[0-9a-f]{32}|demo-log|keyset-state)$", managers: ["celld"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["celld", "kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}},
       {names: "^bundle-state$", managers: ["kubectl-create"], labels: [], marker: {key: "poc.internal/made-by", value: "bundle-bootstrap"}},
       {names: "^approval-state$", managers: ["celld", "harness-floor"], labels: [], marker: {key: "poc.internal/made-by", value: "celld"}, fields: {"harness-floor": {"f:data": {"f:floor.json": {}}}}}]'
@@ -1289,16 +1358,63 @@ runtime_objects() {
   echo null
 }
 
+# trust_restart_annotations <namespace> prints one line for each trust bundle pair of the namespace whose owner Deployment carries the
+# template annotation cell.poc.internal/trust-bundle-sha256 with a value other than the SHA-256 of the live bundle.crt of the paired
+# ConfigMap, which is how celld computes it, or whose ConfigMap is missing. An owner without the annotation passes.
+trust_restart_annotations() {
+  local pair cm dep deps cms have want got
+  deps="$(k -n "$1" get Deployment -o json)" || return 1
+  cms="$(k -n "$1" get ConfigMap -o json)" || return 1
+  for pair in cell-identity-system/spire-trust-bundle/celld observability-system/spire-trust-bundle-otel-uplink/otel-uplink \
+    mesh-view-system/spire-trust-bundle-mesh-view/mesh-view argocd/spire-trust-bundle-argocd-agent/argocd-agent; do
+    [[ "${pair%%/*}" == "$1" ]] || continue
+    cm="${pair#*/}" dep="${cm#*/}" cm="${cm%%/*}"
+    want="$(jq -r --arg d "$dep" '.items[] | select(.metadata.name == $d) | (.spec.template.metadata.annotations // {}) | select(has("cell.poc.internal/trust-bundle-sha256")) | "v=" + (.["cell.poc.internal/trust-bundle-sha256"] // "")' <<<"$deps")" || return 1
+    [[ -n "$want" ]] || continue
+    want="${want#v=}"
+    have="$(jq -r --arg c "$cm" '[.items[] | select(.metadata.name == $c)] | length' <<<"$cms")" || return 1
+    if [[ "$have" == 0 ]]; then
+      echo "Deployment/$dep in $1 carries the restart annotation $want, and ConfigMap/$cm is missing"
+      continue
+    fi
+    got="$(jq -j --arg c "$cm" '.items[] | select(.metadata.name == $c) | .data["bundle.crt"] // ""' <<<"$cms" | sha256)"
+    [[ "$got" == "$want" ]] || echo "Deployment/$dep in $1 carries the restart annotation $want, and the SHA-256 of bundle.crt of ConfigMap/$cm is $got"
+  done
+}
+
 check_harness_objects() {
   local comp="$1" ns="$2" bundle="$BUNDLES/$1/manifests.yaml" kind want got live bad owned runtime stray problems=()
   [[ -f "$bundle" ]] || { echo "no $bundle. Run: $(fix_command "$comp")"; return 1; }
   owned="$(NS="$ns" yq -N 'select(.kind == "Namespace" and .metadata.name == strenv(NS)) | .metadata.name' "$bundle")"
-  # managers_of <live list> <names> prints each field manager of the named objects other than
+  local trust=false
+  [[ -z "$(NS="$ns" yq -N 'select(.kind == "Role" and .metadata.name == "celld-trust-bundle" and .metadata.namespace == strenv(NS)) | .metadata.name' "$bundle")" ]] || trust=true
+  # celld_trust_ok($o; $ns; $role; $f) is true for the one write that celld makes to each of the four trust bundles: an Update that owns
+  # exactly data.bundle.crt of the ConfigMap, or exactly the template annotation cell.poc.internal/trust-bundle-sha256 of the owner
+  # Deployment. It holds the pairs of the Role celld-trust-bundle (resourceNames) of each render, and only while the bundle holds that Role.
+  local celld_trust='def celld_trust_ok($o; $ns; $role; $f):
+    def own: if $o.kind == "ConfigMap" then {"f:data": {"f:bundle.crt": {}}}
+      else {"f:spec": {"f:template": {"f:metadata": {"f:annotations": {"f:cell.poc.internal/trust-bundle-sha256": {}}}}}} end;
+    def bare: if $o.kind == "ConfigMap" then del(.["f:data"]?["."]?)
+      else del(.["f:spec"]?["f:template"]?["f:metadata"]?["f:annotations"]?["."]?) end;
+    [{kind: "ConfigMap", ns: "cell-identity-system", name: "spire-trust-bundle"},
+     {kind: "ConfigMap", ns: "observability-system", name: "spire-trust-bundle-otel-uplink"},
+     {kind: "ConfigMap", ns: "mesh-view-system", name: "spire-trust-bundle-mesh-view"},
+     {kind: "ConfigMap", ns: "argocd", name: "spire-trust-bundle-argocd-agent"},
+     {kind: "Deployment", ns: "cell-identity-system", name: "celld"},
+     {kind: "Deployment", ns: "observability-system", name: "otel-uplink"},
+     {kind: "Deployment", ns: "mesh-view-system", name: "mesh-view"},
+     {kind: "Deployment", ns: "argocd", name: "argocd-agent"}] as $pairs
+    | $role and $f.manager == "celld" and $f.operation == "Update" and ($f.subresource // null) == null
+      and any($pairs[]; .kind == $o.kind and .ns == $ns and .name == $o.metadata.name)
+      and (($f.fieldsV1 // null) | bare) == own;
+    '
+  # managers_of <live list> <names> <namespace> <role> prints each field manager of the named objects other than
   # kubectl Apply and the status writes named above. The manager harness-replicas (scripts/harness-replicas.sh)
   # is allowed on a StatefulSet or Deployment, as an Update of the scale subresource that owns exactly spec.replicas.
   managers_of() {
-    jq -r --arg want " $2 " '.items[] | .metadata.name as $name | select($want | contains(" " + $name + " "))
+    jq -r --arg want " $2 " --arg ns "$3" --argjson role "$4" "$celld_trust"'.items[] | .metadata.name as $name | select($want | contains(" " + $name + " "))
       | . as $o | $o.metadata.managedFields[]? | select((.manager == "kubectl" and .operation == "Apply")
+        or celld_trust_ok($o; $ns; $role; .)
         or (.manager == "kube-controller-manager" and .subresource == "status")
         or (.manager == "validatingadmissionpolicy-status" and .subresource == "status" and $o.kind == "ValidatingAdmissionPolicy")
         or (.manager == "harness-replicas" and .operation == "Update" and .subresource == "scale"
@@ -1346,15 +1462,19 @@ check_harness_objects() {
         [[ -z "$stray" ]] || problems+=("$ns has the runtime $kind objects '$stray' that a person or another manager wrote")
       fi
     fi
-    bad="$(managers_of "$live" "$want")" || { echo "could not read the field managers of $kind in $ns"; return 1; }
+    bad="$(managers_of "$live" "$want" "$ns" "$trust")" || { echo "could not read the field managers of $kind in $ns"; return 1; }
     [[ -z "$bad" ]] || problems+=("$bad")
   done
+  if [[ "$trust" == true ]]; then
+    bad="$(trust_restart_annotations "$ns")" || { echo "could not read the trust bundles in $ns"; return 1; }
+    [[ -z "$bad" ]] || problems+=("$bad")
+  fi
   for kind in $(yq -N -r 'select(.kind != null and (.metadata.namespace // "") == "") | .kind' "$bundle" | sort -u); do
     want="$(KIND="$kind" yq -o=json -I=0 'select(.kind == strenv(KIND) and (.metadata.namespace // "") == "") | .metadata.name' "$bundle" | jq -rs 'sort | join(" ")')"
     live="$(k get "$kind" -l "$HARNESS_LABEL=$comp" -o json --show-managed-fields)" || { echo "could not list $kind with the label $HARNESS_LABEL=$comp"; return 1; }
     got="$(jq -r '[.items[].metadata.name] | sort | join(" ")' <<<"$live")" || { echo "could not read the $kind objects"; return 1; }
     [[ "$got" == "$want" ]] || problems+=("the cluster has the $kind objects '$got' with the label $HARNESS_LABEL=$comp, and the bundle $comp has '$want'")
-    bad="$(managers_of "$live" "$want")" || { echo "could not read the field managers of $kind"; return 1; }
+    bad="$(managers_of "$live" "$want" "" false)" || { echo "could not read the field managers of $kind"; return 1; }
     [[ -z "$bad" ]] || problems+=("$bad")
   done
   if [[ -n "$owned" ]]; then
@@ -1449,7 +1569,8 @@ dependents_of() {
       echo "CELL=management LINK_ONLY=mgmt-api mise run cell:link"
       echo "CELL=dev-cp mise run cell:up"
       # A new mgmtd holds no approver directory, and each cell publish needs it. Restore it before a cell takes the pin again.
-      echo "mise run approvers -- restore"
+      # With held key sets, mgmt:resume restores the key sets and the directory.
+      if [[ -s "$BUILD_ROOT/keysets/recovery.json" ]]; then echo "mise run mgmt:resume"; else echo "mise run approvers -- restore"; fi
       # A new mgmtd has no request. A request for a cell whose cluster exists skips the creation, and its bind proves the cell to the new plane.
       for cell in $live; do args+=" --cell $cell"; done
       if [[ -n "$args" ]]; then

@@ -36,6 +36,19 @@ func libFunc(t *testing.T, cell, call string, env ...string) (string, string, er
 	return out.String(), errOut.String(), err
 }
 
+// heldKeysetsRoot returns a build root with the cache file of a held recovery set.
+func heldKeysetsRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "keysets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "keysets", "recovery.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 // TestDependentsManagementRebuild: the rebuild order of management runs the first link of mgmt-api before dev-cp and before
 // each cell. A new mgmtd has no request, so the portal asks again for each live cell and waits for it. Each live cell then
 // runs cell:up, because its uplinks and mesh tunnel hold the root and node address of management. The full link comes last.
@@ -57,6 +70,14 @@ func TestDependentsManagementRebuild(t *testing.T) {
 			"mise run portal -- wait --cell dev-cell-1 --cell dev-cell-2",
 			"CELL=dev-cell-1 mise run cell:up",
 			"CELL=dev-cell-2 mise run cell:up",
+			"CELL=management mise run cell:link",
+		}},
+		{"key sets are held", []string{"STUB_KIND=management dev-cp rogue", "POC_BUILD_ROOT=" + heldKeysetsRoot(t)}, []string{
+			"mise run hostsvc -- up --only management",
+			"CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up",
+			"CELL=management LINK_ONLY=mgmt-api mise run cell:link",
+			"CELL=dev-cp mise run cell:up",
+			"mise run mgmt:resume",
 			"CELL=management mise run cell:link",
 		}},
 		{"one cell is live", []string{"STUB_KIND=management dev-cp rogue dev-cell-2"}, []string{

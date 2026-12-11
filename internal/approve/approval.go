@@ -2,6 +2,7 @@ package approve
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -22,8 +23,10 @@ const (
 var faultOrder = []string{DetailSignature, DetailUnknown, DetailSelf, DetailRole}
 
 // IsApproverKeyID reports whether a signature with this keyid can be an approval. A signature with
-// the keyid of mgmtd or with no keyid never is one.
-func IsApproverKeyID(keyID string) bool { return keyID != "" && keyID != KeyIDMgmt }
+// the keyid of mgmtd, with the prefix of a recovery keyid or with no keyid never is one.
+func IsApproverKeyID(keyID string) bool {
+	return keyID != "" && keyID != KeyIDMgmt && !strings.HasPrefix(keyID, KeyIDRecoveryPrefix)
+}
 
 // Check applies the approval policy to an attestation envelope whose signature of mgmtd passed
 // elsewhere. An approval counts when its keyid names an approver of dir, its signature verifies

@@ -10,6 +10,9 @@ import (
 	"io"
 )
 
+// RecoveryPrefix starts the seed line of a recovery key. The gate token scan looks for it.
+const RecoveryPrefix = "RECOVERY-ED25519-SEED:"
+
 // MaxRead is the most bytes that Parse reads.
 const MaxRead = 256
 

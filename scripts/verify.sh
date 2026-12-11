@@ -75,7 +75,14 @@ check_apps_synced() {
   apps_json | jq -e --argjson n "$((${#COMPONENTS[@]} + 1))" '
     (.items | length) == $n and
     all(.items[]; .status.sync.status == "Synced" and .status.health.status == "Healthy")' >/dev/null \
-    || { k get applications -A; return 1; }
+    || {
+      local known
+      known="$(printf '%s\n' "${COMPONENTS[@]%%:*}" root | jq -Rn '[inputs]')"
+      apps_json | jq -r --argjson n "$((${#COMPONENTS[@]} + 1))" --argjson known "$known" '
+        "\(.items | length) Applications, want \($n). Not a component: \([.items[].metadata.name | select(. as $a | $known | index($a) | not)] | join(", ") | if . == "" then "none" else . end)"'
+      k get applications -A
+      return 1
+    }
 }
 
 check_argocd_local_only() {
@@ -366,7 +373,7 @@ check_intermediate_expiry() {
   left="$(jq -r '((.not_after | fromdateiso8601) - now) / 86400 | floor' <<<"$info")"
   if ((left <= 7)); then
     echo "the intermediate CA expires at $(jq -r .not_after <<<"$info"), in $left days."
-    echo "Run: CELL=$CELL_NAME mise run pki:rotate-intermediate"
+    echo "The owner runs: CELL=$CELL_NAME mise run pki:rotate-intermediate. It reads the root CA key, so no unattended step runs it."
     return 1
   fi
   # The server reads the files only when it signs a CA, so its active CA can still chain to an
@@ -821,6 +828,8 @@ if has_harness cell-identity; then
   check "cell-ops-system has exactly the objects of the bundle, besides the records that celld wrote" \
     check_harness_objects cell-identity cell-ops-system
   check "celld pins the live signing key of mgmtd, or the staged key during a rotation" check_op_key_pinned
+  check "celld holds key set pins at or below its held sets, and its pods started with them" check_keysets_pin
+  check "The four spire-trust-bundle ConfigMaps hold the roots of the held env-roots set" check_cell_trust_bundles
   check "The node holds no trace of the M2 key rotation test, and the API server publishes the keys of the record" \
     check_keytest_clean
   check "A probe pod with no app label in cell-identity-system cannot open TCP to the SPIRE node port (steady state)" \

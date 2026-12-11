@@ -95,6 +95,8 @@ func main() {
 			fmt.Println("{\"cancelled\":true}")
 		case "reset-journal":
 			fmt.Println("{\"reset\":true}")
+		case "reset-spec":
+			fmt.Println("{\"reset\":true,\"movedTo\":\"spec.json.20261206T100000Z\"}")
 		case "log":
 			fmt.Println("the log of the step")
 		}
@@ -187,6 +189,7 @@ case " $* " in
   *" get configmap mgmt-signing-pub "*)
     if [[ -n "${STUB_CM_NEXT:-}" ]]; then printf '{"data":{"spec.pub":"%s","next.pub":"%s"}}\n' "$STUB_CM_PUB" "$STUB_CM_NEXT"
     else printf '{"data":{"spec.pub":"%s"}}\n' "$STUB_CM_PUB"; fi ;;
+  *" get configmap keysets "*) printf '%s' "${STUB_KEYSETS:-}" ;;
   *" get configmap mgmt-spec-key "*) printf '%s' "${STUB_PINNED:-}" ;;
   *) echo "kubectl $*" >>"$STUB_STATE/kubectl.log" ;;
 esac
@@ -367,16 +370,17 @@ func (e *serveEnv) mustServe(t *testing.T, verb string, env ...string) string {
 }
 
 type serveStatus struct {
-	Running       bool            `json:"running"`
-	PID           *int            `json:"pid"`
-	CertSHA256    string          `json:"cert_sha256"`
-	RootSHA256    string          `json:"root_sha256"`
-	ExpiresSoon   bool            `json:"expires_soon"`
-	LastError     string          `json:"last_error"`
-	DevRootSHA256 string          `json:"dev_root_sha256"`
-	Keys          []string        `json:"keys"`
-	SpecRevision  json.RawMessage `json:"spec_revision"`
-	BinarySHA256  string          `json:"binary_sha256"`
+	Running         bool            `json:"running"`
+	PID             *int            `json:"pid"`
+	CertSHA256      string          `json:"cert_sha256"`
+	RootSHA256      string          `json:"root_sha256"`
+	ExpiresSoon     bool            `json:"expires_soon"`
+	LastError       string          `json:"last_error"`
+	DevRootSHA256   string          `json:"dev_root_sha256"`
+	Keys            []string        `json:"keys"`
+	SpecRevision    json.RawMessage `json:"spec_revision"`
+	RecoveryVersion json.RawMessage `json:"recovery_version"`
+	BinarySHA256    string          `json:"binary_sha256"`
 }
 
 func (e *serveEnv) status(t *testing.T, env ...string) serveStatus {
@@ -674,7 +678,7 @@ func TestHostsvcServeLifecycle(t *testing.T) {
 		e.mustServe(t, "start")
 		args := strings.Split(strings.TrimSpace(e.read("args")), "\n")
 		for flag, want := range map[string]string{"--repo-root": e.root, "--journal-dir": "build/hostsvc/steps", "--step-keys-dir": "build/hostsvc/mgmt-keys",
-			"--step-client-bundle": "build/hostsvc/dev-root.crt", "--admin-socket": "build/hostsvc/admin.sock"} {
+			"--step-client-bundle": "build/hostsvc/dev-root.crt", "--recovery-dir": "build/hostsvc/recovery", "--admin-socket": "build/hostsvc/admin.sock"} {
 			i := slices.Index(args, flag)
 			if i < 0 || i+1 >= len(args) || args[i+1] != want {
 				t.Errorf("serve flag %s is %v, want %q (args %v)", flag, args[min(i+1, len(args)-1)], want, args)
@@ -982,6 +986,141 @@ func TestHostsvcServeLifecycle(t *testing.T) {
 		}
 		if st := e.status(t); len(st.Keys) != 1 {
 			t.Fatalf("keys %v, want only spec.pub", st.Keys)
+		}
+	})
+
+	t.Run("sync writes the recovery set and the chain", func(t *testing.T) {
+		e := newServeEnv(t)
+		env := []string{"STUB_READY=True", "STUB_CM_PUB=" + keyGood, "STUB_LIVE_PUB=" + keyGood, "POC_ENV=dev"}
+		keys := make([]map[string]string, 5)
+		var keysEnv strings.Builder
+		for i := range keys {
+			data := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(string(rune('a'+i)), 32)))
+			keys[i] = map[string]string{"id": fmt.Sprintf("recovery-%d", i+1), "kind": "ed25519", "data": data}
+			fmt.Fprintf(&keysEnv, "RECOVERY_%d_PUB=%s\n", i+1, data)
+		}
+		payload, _ := json.Marshal(map[string]any{"class": "recovery", "env": "dev", "version": map[string]int{"epoch": 1, "counter": 1}, "keys": keys})
+		genesis, _ := json.Marshal(map[string]any{"payloadType": "application/vnd.poc.keyset+json", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": []any{}})
+		cm, _ := json.Marshal(map[string]any{"data": map[string]string{"recovery.json": string(genesis)}})
+		for path, body := range map[string]string{"recovery/keys.env": keysEnv.String(), "keysets/recovery.chain.json": "[" + string(genesis) + "]\n"} {
+			p := filepath.Join(e.build, path)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// With no recovery genesis in management, sync still succeeds and writes no recovery file.
+		e.mustServe(t, "sync", env...)
+		if _, err := os.Stat(filepath.Join(e.build, "hostsvc", "recovery", "recovery.json")); err == nil {
+			t.Fatal("sync wrote a recovery pin that management does not hold")
+		}
+		e.mustServe(t, "sync", append(env, "STUB_KEYSETS="+string(cm))...)
+		pin, _ := os.ReadFile(filepath.Join(e.build, "hostsvc", "recovery", "recovery.json"))
+		chain, _ := os.ReadFile(filepath.Join(e.build, "hostsvc", "recovery", "recovery.chain.json"))
+		if strings.TrimSpace(string(pin)) != string(genesis) || strings.TrimSpace(string(chain)) != "["+string(genesis)+"]" {
+			t.Fatalf("recovery.json %q, recovery.chain.json %q", pin, chain)
+		}
+		for _, f := range []string{"recovery.json", "recovery.chain.json"} {
+			if fi, _ := os.Stat(filepath.Join(e.build, "hostsvc", "recovery", f)); fi == nil || fi.Mode().Perm() != 0o644 {
+				t.Errorf("%s is not a file of mode 0644: %v", f, fi)
+			}
+		}
+	})
+
+	t.Run("sync pins the newest recovery set and keeps the keys on a recovery error", func(t *testing.T) {
+		e := newServeEnv(t)
+		env := []string{"STUB_READY=True", "STUB_CM_PUB=" + keyGood, "STUB_LIVE_PUB=" + keyGood, "POC_ENV=dev"}
+		keys := make([]map[string]string, 5)
+		var keysEnv strings.Builder
+		for i := range keys {
+			data := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(string(rune('a'+i)), 32)))
+			keys[i] = map[string]string{"id": fmt.Sprintf("recovery-%d", i+1), "kind": "ed25519", "data": data}
+			fmt.Fprintf(&keysEnv, "RECOVERY_%d_PUB=%s\n", i+1, data)
+		}
+		envelope := func(epoch, counter int, previous string) string {
+			payload, _ := json.Marshal(map[string]any{"class": "recovery", "env": "dev", "version": map[string]int{"epoch": epoch, "counter": counter}, "previousSHA256": previous, "keys": keys})
+			out, _ := json.Marshal(map[string]any{"payloadType": "application/vnd.poc.keyset+json", "payload": base64.StdEncoding.EncodeToString(payload), "signatures": []any{}})
+			return string(out)
+		}
+		genesis, newest := envelope(1, 1, ""), envelope(1, 3, strings.Repeat("0", 64))
+		cm, _ := json.Marshal(map[string]any{"data": map[string]string{"recovery.json": newest}})
+		write := func(path, body string) {
+			p := filepath.Join(e.build, path)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		recoveryFile := func(name string) string {
+			b, _ := os.ReadFile(filepath.Join(e.build, "hostsvc", "recovery", name))
+			return strings.TrimSpace(string(b))
+		}
+		// keys.env differs from the keys of the ConfigMap: the keys are written, and no recovery file.
+		write("recovery/keys.env", strings.ReplaceAll(keysEnv.String(), "RECOVERY_1_PUB=", "RECOVERY_1_PUB=x"))
+		write("keysets/recovery.chain.json", "["+genesis+","+newest+"]\n")
+		_, errOut, err := e.serve(t, "sync", append(env, "STUB_KEYSETS="+string(cm))...)
+		if err != nil || !strings.Contains(errOut, "recovery files of the host service stay") {
+			t.Fatalf("sync with a keys.env mismatch: %v\n%s", err, errOut)
+		}
+		if b, _ := os.ReadFile(filepath.Join(e.build, "hostsvc", "mgmt-keys", "spec.pub")); strings.TrimSpace(string(b)) != keyGood {
+			t.Error("the signing key was not written")
+		}
+		if recoveryFile("recovery.json") != "" || recoveryFile("recovery.current.json") != "" {
+			t.Error("sync wrote a recovery file that keys.env does not anchor")
+		}
+		// A ConfigMap with the newest set and a cache that holds the genesis and a link that does not chain.
+		write("recovery/keys.env", keysEnv.String())
+		e.mustServe(t, "sync", append(env, "STUB_KEYSETS="+string(cm))...)
+		if recoveryFile("recovery.json") != genesis || recoveryFile("recovery.current.json") != newest || !strings.Contains(recoveryFile("recovery.chain.json"), genesis) {
+			t.Fatalf("recovery.json %q, current %q, chain %q", recoveryFile("recovery.json"), recoveryFile("recovery.current.json"), recoveryFile("recovery.chain.json"))
+		}
+		e.mustServe(t, "start", append(env, "STUB_KEYSETS="+string(cm))...)
+		if st := e.status(t); string(st.RecoveryVersion) != `{"epoch":1,"counter":3}` {
+			t.Errorf("recovery_version %s, want the newest pinned set 1.3", st.RecoveryVersion)
+		}
+	})
+
+	t.Run("spec --reset", func(t *testing.T) {
+		e := newServeEnv(t)
+		e.mustServe(t, "start")
+		e.mustRun(t, "spec", "--reset")
+		if got := e.read("ctl.log"); !strings.Contains(got, "reset-spec") {
+			t.Errorf("a running service did not get reset-spec: %q", got)
+		}
+		if _, _, err := e.script("hostsvc-serve.sh", []string{"spec"}); err == nil {
+			t.Error("spec without --reset succeeded")
+		}
+		e.mustServe(t, "stop")
+		stepsDir := filepath.Join(e.build, "hostsvc", "steps")
+		if err := os.MkdirAll(stepsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stepsDir, "spec.json"), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stepsDir, "journal.json"), []byte(`{"entries":[{"status":{"id":"s1","cell":"dev-cell-1","state":"creating"}}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, err := e.script("hostsvc-serve.sh", []string{"spec", "--reset"}); err == nil || !strings.Contains(errOut, "a step runs a stage") {
+			t.Fatalf("reset with an open stage: %v %q", err, errOut)
+		}
+		if _, err := os.Stat(filepath.Join(stepsDir, "spec.json")); err != nil {
+			t.Fatal("a refused reset moved the spec")
+		}
+		if err := os.WriteFile(filepath.Join(stepsDir, "journal.json"), []byte(`{"entries":[{"status":{"id":"s1","cell":"dev-cell-1","state":"done"}}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := e.mustRun(t, "spec", "--reset")
+		if _, err := os.Stat(filepath.Join(stepsDir, "spec.json")); err == nil {
+			t.Error("spec.json stays after the reset")
+		}
+		moved, _ := filepath.Glob(filepath.Join(stepsDir, "spec.json.*Z"))
+		if len(moved) != 1 || !strings.Contains(out, `"reset":true`) {
+			t.Errorf("moved files %v, output %q", moved, out)
 		}
 	})
 

@@ -5,9 +5,11 @@ package executor
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approvestore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundleapply"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 )
 
@@ -56,6 +59,16 @@ type Config struct {
 	// Approvals, when set, keeps the approver directory and the floor. A nil value turns the
 	// intake of record frames off.
 	Approvals *approvestore.Store
+	// Keysets, when set, keeps the held key sets and the epoch. The record frame then adopts them
+	// before it verifies the record, and the record verifies under the held mgmt-keys keys.
+	Keysets *keyset.Store
+	// KeySource gives the keys that verify operations, read for each operation. Nil takes the held
+	// mgmt-keys keys of Keysets with Keys as the pin, or Keys alone while Keysets is nil.
+	KeySource bundleapply.KeySource
+	// Bundles, when set, writes the trust bundles of the cell after a record verifies.
+	Bundles *keyset.BundleWriter
+	// PinRoots are the roots of the trust bundle file, which the env-roots pin must equal.
+	PinRoots []*x509.Certificate
 }
 
 // Executor applies signed operations to one cell.
@@ -67,6 +80,12 @@ type Executor struct {
 	results       metric.Int64Counter
 	refusedDirs   metric.Int64Counter
 	refusedLog    refusedLog
+	refusedKeys   metric.Int64Counter
+	// bundleMu guards writtenRoots, the digest of the env-roots set that the trust bundles hold.
+	bundleMu     sync.Mutex
+	writtenRoots string
+	// verifiedRoots is the digest of the env-roots set that a verified record vouched for.
+	verifiedRoots string
 
 	applied, refused, forged, rolledBack, alreadyApplied atomic.Uint64
 
@@ -95,6 +114,9 @@ func New(cfg Config) *Executor {
 	if cfg.Meter == nil {
 		cfg.Meter = metricnoop.NewMeterProvider().Meter("celld")
 	}
+	if cfg.KeySource == nil && cfg.Keysets != nil {
+		cfg.KeySource = &HeldKeys{Store: cfg.Keysets, Pin: cfg.Keys}
+	}
 	e := &Executor{cfg: cfg, renewEvery: renewEvery, margin: effectMargin, statusTimeout: statusReadTimeout}
 	if cfg.Bundle != nil {
 		e.bundle = cfg.Bundle
@@ -103,6 +125,9 @@ func New(cfg Config) *Executor {
 	e.results, _ = cfg.Meter.Int64Counter("celld.ops.results")
 	if cfg.Approvals != nil {
 		e.registerApprovals()
+	}
+	if cfg.Keysets != nil {
+		e.registerKeysets()
 	}
 	return e
 }

@@ -107,7 +107,7 @@ func TestMgmtAPIRender(t *testing.T) {
 	mgmtd := named(t, get[[]any](t, spec, "containers"), "mgmtd")
 	wantArgs := []string{"serve", "--intent=/etc/mgmtd/intent/intent.json", "--data-dir=/var/lib/mgmtd", "--peer-bundle=/etc/mgmtd/peer-root/root.crt",
 		"--peer-trust-domain=dev.env.poc.internal", "--allow-id=spiffe://dev.env.poc.internal/envd", "--hostsvc-addr=192.168.5.2:17443",
-		"--hostsvc-server-name=host.docker.internal", "--hostsvc-pin=/etc/mgmtd/hostsvc-pin/hostsvc.crt", "--public-configmap=mgmt-system/mgmt-signing-pub", "--approvers-configmap=mgmt-system/approvers",
+		"--hostsvc-server-name=host.docker.internal", "--hostsvc-pin=/etc/mgmtd/hostsvc-pin/hostsvc.crt", "--public-configmap=mgmt-system/mgmt-signing-pub", "--approvers-configmap=mgmt-system/approvers", "--keysets-configmap=mgmt-system/keysets",
 		"--registry-namespaces=central-view-system,observability-system,mesh-view-system", "--operator-key-file=/etc/mgmtd/operator-key/keys.pub"}
 	if got := containerArgs(t, mgmtd); !slices.Equal(got, wantArgs) {
 		t.Errorf("mgmtd args\n%v\nwant\n%v", got, wantArgs)
@@ -209,7 +209,7 @@ func TestMgmtAPIRender(t *testing.T) {
 		t.Errorf("Namespace mgmt-system is %v, want restricted and out of the mesh", ns)
 	}
 
-	// The Role has exactly two rules: create on ConfigMaps, and get and update on mgmt-signing-pub and approvers.
+	// The Role has exactly two rules: create on ConfigMaps, and get and update on mgmt-signing-pub, approvers and keysets.
 	rules := get[[]any](t, objs["Role/mgmtd-publish"], "rules")
 	if len(rules) != 2 {
 		t.Fatalf("the Role has %d rules, want 2: %v", len(rules), rules)
@@ -217,8 +217,8 @@ func TestMgmtAPIRender(t *testing.T) {
 	if fmt.Sprint(lookupOr(rules[0], "verbs"), lookupOr(rules[0], "resources"), lookupOr(rules[0], "resourceNames")) != "[create] [configmaps] <nil>" {
 		t.Errorf("rule 1 is %v, want create on configmaps with no name", rules[0])
 	}
-	if fmt.Sprint(lookupOr(rules[1], "verbs"), lookupOr(rules[1], "resources"), lookupOr(rules[1], "resourceNames")) != "[get update] [configmaps] [mgmt-signing-pub approvers]" {
-		t.Errorf("rule 2 is %v, want get and update on mgmt-signing-pub and approvers only", rules[1])
+	if fmt.Sprint(lookupOr(rules[1], "verbs"), lookupOr(rules[1], "resources"), lookupOr(rules[1], "resourceNames")) != "[get update] [configmaps] [mgmt-signing-pub approvers keysets]" {
+		t.Errorf("rule 2 is %v, want get and update on mgmt-signing-pub, approvers and keysets only", rules[1])
 	}
 
 	// The policy of the pod: N26 from the dev-cp node only, N23 from the own node, and the egress
@@ -621,7 +621,7 @@ func TestMgmtdOperatorKeyFile(t *testing.T) {
 }
 
 // TestMgmtdApproversConfigMap: mgmtd publishes the approver directory into ConfigMap mgmt-system/approvers. The Role
-// grants create on ConfigMaps, which cannot name an object, and get and update on that name and mgmt-signing-pub only.
+// grants create on ConfigMaps, which cannot name an object, and get and update on that name, keysets and mgmt-signing-pub only.
 func TestMgmtdApproversConfigMap(t *testing.T) {
 	t.Parallel()
 	objs, _ := mgmtObjects(t)
@@ -647,7 +647,39 @@ func TestMgmtdApproversConfigMap(t *testing.T) {
 	if got := fmt.Sprint(lookupOr(rules[0], "verbs"), lookupOr(rules[0], "resources"), lookupOr(rules[0], "resourceNames")); got != "[create] [configmaps] <nil>" {
 		t.Errorf("rule 1 is %v, want create on configmaps with no name", rules[0])
 	}
-	if got := fmt.Sprint(lookupOr(rules[1], "verbs"), lookupOr(rules[1], "resources"), lookupOr(rules[1], "resourceNames")); got != "[get update] [configmaps] [mgmt-signing-pub approvers]" {
-		t.Errorf("rule 2 is %v, want get and update on mgmt-signing-pub and approvers only", rules[1])
+	if got := fmt.Sprint(lookupOr(rules[1], "verbs"), lookupOr(rules[1], "resources"), lookupOr(rules[1], "resourceNames")); got != "[get update] [configmaps] [mgmt-signing-pub approvers keysets]" {
+		t.Errorf("rule 2 is %v, want get and update on mgmt-signing-pub, approvers and keysets only", rules[1])
+	}
+}
+
+// TestMgmtdKeysetsConfigMap: mgmtd publishes the key sets into ConfigMap mgmt-system/keysets, as it publishes the approver directory.
+// The Role names that ConfigMap with get and update, and still names no other object.
+func TestMgmtdKeysetsConfigMap(t *testing.T) {
+	t.Parallel()
+	objs, _ := mgmtObjects(t)
+	sts := objs["StatefulSet/mgmtd"]
+	pod := get[map[string]any](t, sts, "spec", "template", "spec")
+	args := containerArgs(t, named(t, get[[]any](t, pod, "containers"), "mgmtd"))
+	n := 0
+	for _, a := range args {
+		if strings.HasPrefix(a, "--keysets-configmap") {
+			n++
+			if a != "--keysets-configmap=mgmt-system/keysets" {
+				t.Errorf("flag is %s", a)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("mgmtd has %d --keysets-configmap flags, want 1", n)
+	}
+	rules := get[[]any](t, objs["Role/mgmtd-publish"], "rules")
+	if len(rules) != 2 {
+		t.Fatalf("Role mgmtd-publish has %d rules, want 2: %v", len(rules), rules)
+	}
+	if got := fmt.Sprint(lookupOr(rules[0], "verbs"), lookupOr(rules[0], "resources"), lookupOr(rules[0], "resourceNames")); got != "[create] [configmaps] <nil>" {
+		t.Errorf("rule 1 is %v, want create on configmaps with no name", rules[0])
+	}
+	if got := fmt.Sprint(lookupOr(rules[1], "verbs"), lookupOr(rules[1], "resources"), lookupOr(rules[1], "resourceNames")); got != "[get update] [configmaps] [mgmt-signing-pub approvers keysets]" {
+		t.Errorf("rule 2 is %v, want get and update on mgmt-signing-pub, approvers and keysets only", rules[1])
 	}
 }

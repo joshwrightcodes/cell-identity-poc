@@ -74,6 +74,7 @@ func (p *Plane) dropNext(applied spec.Revision) error {
 			t.st.DropRevision = t.rev
 			t.st.Retired[name] = cs.Record
 			delete(t.st.Cells, name)
+			t.dropHeld(name)
 			delete(t.records, name)
 			return nil
 		}

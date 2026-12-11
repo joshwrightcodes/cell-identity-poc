@@ -71,6 +71,7 @@ func (f *fixture) open() *Store {
 		f.t.Fatal(err)
 	}
 	f.t.Cleanup(func() { _ = s.Close() })
+	s.SetPin([]ed25519.PublicKey{f.pub})
 	return s
 }
 

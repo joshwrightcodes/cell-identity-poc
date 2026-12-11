@@ -326,7 +326,7 @@ func (s *Store) recordRead(ctx context.Context, cell string) (envelope []byte, r
 	if err == nil && found {
 		var c record.Cell
 		if err = json.Unmarshal(body, &c); err == nil {
-			ok = len(c.Approvers) > 0 && string(bytes.TrimSpace(c.Approvers)) != "null"
+			ok = len(c.KeySets) > 0 || len(c.Approvers) > 0 && string(bytes.TrimSpace(c.Approvers)) != "null"
 		}
 	}
 	if err != nil {

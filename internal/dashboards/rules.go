@@ -54,6 +54,24 @@ func ruleSpecs() []ruleSpec {
 		{"poc-tunnel-down", "Kiali tunnel down",
 			`min by (cell) (cell_proxy_tunnel_up{k8s_cluster_name="management", side="hub", cell!=""})`,
 			"lt", "The Kiali tunnel of cell {{ $labels.cell }} is down.", "warning", "5m", 1},
+		{"poc-keyset-refused", "Key set refused",
+			`sum by (k8s_cluster_name) (` + Born(`celld_keysets_refused_total{k8s_cluster_name!=""}`, "5m") + `)`,
+			"gt", "Cell {{ $labels.k8s_cluster_name }} refused a key set or an epoch statement.", "warning", "0s", 0},
+		{"poc-keyset-unacked", "Key set unacknowledged",
+			`max by (class) (` + fresh(`mgmtd_keysets_unacked{k8s_cluster_name="management"}`, freshFast) + `)`,
+			"gt", "Cells have not acknowledged the key set of class {{ $labels.class }} for 30 minutes.", "warning", "30m", 0},
+		{"poc-state-behind", "State behind",
+			`max by (k8s_cluster_name) (` + fresh(`mgmtd_state_behind{k8s_cluster_name="management"}`, freshFast) + `)`,
+			"gt", "The plane in {{ $labels.k8s_cluster_name }} is behind the state of its cells and refuses changes.", "warning", "2m", 0},
+		{"poc-keys-held", "Held keys",
+			`sum by (k8s_cluster_name) (` + Born(`mgmtd_keycheck_results_total{k8s_cluster_name="management", result="keys_held"}`, "5m") + `)`,
+			"gt", "A key check in {{ $labels.k8s_cluster_name }} found held cluster keys.", "warning", "0s", 0},
+		{"poc-gateway-restoring", "Gateway restoring",
+			`max by (k8s_cluster_name) (` + fresh(`cellgw_queue_restoring{k8s_cluster_name="dev-cp"}`, freshFast) + `)`,
+			"gt", "The gateway of {{ $labels.k8s_cluster_name }} has run on a restored queue store for 5 minutes without an envd sync.", "warning", "5m", 0},
+		{"poc-record-frame-refused", "Record frame refused",
+			`sum by (cell) (` + Born(`cellgw_record_frames_refused_total{k8s_cluster_name="dev-cp", cell!=""}`, "5m") + `)`,
+			"gt", "The gateway refused a record frame of cell {{ $labels.cell }}.", "warning", "0s", 0},
 	}
 }
 
@@ -62,6 +80,8 @@ var ruleGroupLabel = map[string]string{
 	"poc-svid-low": "platform_cell", "poc-island": "cluster", "poc-intermediate-ca": "trust_domain", "poc-attest-refusals": "cell",
 	"poc-set-not-applied": "k8s_cluster_name", "poc-collector-queue": "k8s_cluster_name", "poc-tag-overwrite": "sender_cluster", "poc-tunnel-down": "cell",
 	"poc-approval-refused": "k8s_cluster_name", "poc-root-tag-restored": "k8s_cluster_name", "poc-approvers-lag": "platform_cell",
+	"poc-keyset-refused": "k8s_cluster_name", "poc-keyset-unacked": "class", "poc-state-behind": "k8s_cluster_name",
+	"poc-keys-held": "k8s_cluster_name", "poc-gateway-restoring": "k8s_cluster_name", "poc-record-frame-refused": "cell",
 }
 
 // marked adds the label synthetic="true" to each series whose group label holds a value of the gate (m15-<hex>).

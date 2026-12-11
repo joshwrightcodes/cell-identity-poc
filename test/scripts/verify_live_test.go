@@ -283,6 +283,9 @@ func TestCheckHostsvcRoots(t *testing.T) {
 		}
 		return fmt.Sprintf(`{"running":true,"dev_root_sha256":"%s","keys":[%s],"spec_revision":%s}`, dev, strings.Join(quoted, ","), rev)
 	}
+	withRecovery := func(st, version string) string {
+		return strings.Replace(st, `"running":true,`, `"running":true,"recovery_version":`+version+`,`, 1)
+	}
 	devPEM := caPEM(t, 31)
 	devSum := func() string {
 		out, err := exec.Command("bash", "-c", `source "$1/scripts/lib.sh"; pem_der_sha256 <<<"$2"`, "_", "../..", devPEM).Output()
@@ -308,6 +311,18 @@ func TestCheckHostsvcRoots(t *testing.T) {
 			wanted: []string{"the host service trusts the keys", "mise run hostsvc:serve -- sync"}},
 		{name: "the spec is behind", status: status(devSum, keysWant, `{"epoch":1,"counter":6}`),
 			wanted: []string{"knows the spec revision {\"epoch\":1,\"counter\":6}", "mise run hostsvc:serve -- sync"}},
+		{name: "the spec is above mgmtd", status: status(devSum, keysWant, `{"epoch":3,"counter":1}`),
+			wanted: []string{"knows the spec revision {\"epoch\":3,\"counter\":1}", "mise run hostsvc:serve -- spec --reset"}},
+		{name: "the spec is above mgmtd and a key is missing", status: status(devSum, keysWant, `{"epoch":3,"counter":1}`), env: []string{"STUB_STAGED=" + staged},
+			wanted: []string{"spec --reset", "Run: mise run hostsvc:serve -- sync"}},
+		{name: "the recovery set matches", status: withRecovery(status(devSum, keysWant, rev), `{"epoch":1,"counter":3}`),
+			env: []string{`STUB_EXTRA=,"keySets":{"recovery":{"epoch":1,"counter":3}},"envdKeySets":{"epoch":1,"counter":3}`}},
+		{name: "the host service has no recovery pin", status: status(devSum, keysWant, rev),
+			env:    []string{`STUB_EXTRA=,"keySets":{"recovery":{"epoch":1,"counter":3}}`},
+			wanted: []string{"the host service has no recovery pin", "mise run hostsvc:serve -- sync"}},
+		{name: "the host service pins another recovery set", status: withRecovery(status(devSum, keysWant, rev), `{"epoch":1,"counter":1}`),
+			env:    []string{`STUB_EXTRA=,"keySets":{"recovery":{"epoch":1,"counter":3}},"envdKeySets":{"epoch":1,"counter":3}`},
+			wanted: []string{"pins the recovery set {\"epoch\":1,\"counter\":1}", "mgmtd holds {\"epoch\":1,\"counter\":3}"}},
 		{name: "mgmtd does not answer", status: status(devSum, keysWant, rev), mgmtDown: true,
 			wanted: []string{"CELL=management LINK_ONLY=mgmt-api mise run cell:link"}},
 		{name: "the host service does not run", status: `{"running":false}`, wanted: []string{"Run: mise run hostsvc:serve -- start"}},
@@ -327,7 +342,7 @@ func TestCheckHostsvcRoots(t *testing.T) {
 			write("bin/mise", `#!/usr/bin/env bash
 [[ -z "${STUB_MGMT_DOWN:-}" ]] || exit 1
 case "$1 $2 $3 $4" in
-  "run mgmt -- status") printf '{"signed":{"epoch":1,"counter":7},"stagedKey":"%s"}\n' "${STUB_STAGED:-}" ;;
+  "run mgmt -- status") printf '{"signed":{"epoch":1,"counter":7},"stagedKey":"%s"%s}\n' "${STUB_STAGED:-}" "${STUB_EXTRA:-}" ;;
   "run mgmt -- pubkey") printf '{"spec.pub":"%s"}\n' "$STUB_PUB" ;;
   "run pki -- trust-bundle") cat ;;
   *) echo "unexpected mise call: $*" >&2; exit 2 ;;

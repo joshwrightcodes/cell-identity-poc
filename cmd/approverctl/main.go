@@ -10,6 +10,8 @@
 //	approverctl directory sign --id <id> --envelope <file> [--expect <file>]
 //	approverctl directory assemble --envelope <file> --sig <id>=<standard base64> ...
 //	approverctl directory verify --envelope <file> --env <env> --mgmt-key <standard base64> ...
+//	approverctl keyset sign --id <id> --envelope <file> --expect <file>
+//	approverctl keychange sign --id <id> --statement <file> --expect <file>
 //
 // keygen makes a new key. It writes the public key to the public file, one standard base64 line, and refuses a file that exists.
 // Then it prints the seed line on standard output: APPROVER-ED25519-SEED: and the standard base64 of the 32-byte seed. pub reads a
@@ -31,6 +33,11 @@
 // prints a directory envelope with the payload of the file and the given signatures.
 // directory verify checks a directory envelope of any version for env, and prints {"verified":true,"version":...} only when the
 // signature of mgmtd verifies under one of the --mgmt-key values. The render of a cell pin uses it, because celld trusts the pin.
+//
+// keyset sign signs the payload bytes of a pending key set envelope, for a planned change of the mgmt-keys class that two platform
+// approvers sign. keychange sign signs a key-change statement that mgmtd lists in keys held, for the release of held cluster keys.
+// Both need --expect, and sign only when the payload bytes equal the content of that file, so a seed never signs a payload that the
+// caller did not build or show. keychange sign also refuses a statement that is not in the canonical form of mgmtd.
 //
 // The seed moves only through standard input and standard output, so a caller pipes it from or into the secret manager. On failure
 // the command prints one JSON error line on standard output and exits 1. No error line holds a byte of standard input.
@@ -57,13 +64,15 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/cli"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyseed"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
 const usage = "usage: approverctl keygen --public-file <path> | pub | show --envelope <file> [--base <file>] | sign --id <id> --envelope <file> | " +
 	"directory init --env <env> --approver <id>:<role>:<pubfile>... | directory change --from <file> [--add <id>:<role>:<pubfile>] [--remove <id>] [--set-key <id>:<pubfile>] | " +
 	"directory sign --id <id> --envelope <file> [--expect <file>] | directory assemble --envelope <file> --sig <id>=<base64>... | " +
-	"directory verify --envelope <file> --env <env> --mgmt-key <base64>..."
+	"directory verify --envelope <file> --env <env> --mgmt-key <base64>... | keyset sign --id <id> --envelope <file> --expect <file> | " +
+	"keychange sign --id <id> --statement <file> --expect <file>"
 
 // maxFile is the largest file that a command reads. An envelope holds at most a statement of 16 KiB or a directory of 8 KiB.
 const maxFile = 128 << 10
@@ -98,6 +107,8 @@ var commands = map[string]command{
 	"directory sign":     {single: []string{"id", "envelope", "expect"}},
 	"directory assemble": {single: []string{"envelope"}, many: []string{"sig"}},
 	"directory verify":   {single: []string{"envelope", "env"}, many: []string{"mgmt-key"}},
+	"keyset sign":        {single: []string{"id", "envelope", "expect"}},
+	"keychange sign":     {single: []string{"id", "statement", "expect"}},
 }
 
 func dispatch(args []string, stdin io.Reader, out io.Writer) error {
@@ -106,7 +117,7 @@ func dispatch(args []string, stdin io.Reader, out io.Writer) error {
 	}
 	name := args[0]
 	rest := args[1:]
-	if name == "directory" {
+	if name == "directory" || name == "keyset" || name == "keychange" {
 		if len(rest) == 0 {
 			return errors.New(usage)
 		}
@@ -148,6 +159,10 @@ func dispatch(args []string, stdin io.Reader, out io.Writer) error {
 		return directoryChange(out, one("from"), *many["add"], *many["remove"], *many["set-key"])
 	case "directory sign":
 		return sign(stdin, out, one("id"), one("envelope"), one("expect"), true)
+	case "keyset sign":
+		return signKeyset(stdin, out, one("id"), one("envelope"), one("expect"))
+	case "keychange sign":
+		return signKeyChange(stdin, out, one("id"), one("statement"), one("expect"))
 	case "directory verify":
 		return directoryVerify(out, one("envelope"), one("env"), *many["mgmt-key"])
 	default:
@@ -755,4 +770,72 @@ func directoryVerify(out io.Writer, path, env string, keys []string) error {
 		}
 	}
 	return errors.New("directory verify: no valid signature of mgmtd under the given keys")
+}
+
+// signExpected signs body under payloadType with the seed on stdin, after it checks that body equals the content of the expect file.
+func signExpected(stdin io.Reader, out io.Writer, id, payloadType string, body []byte, expect string) error {
+	if !idRE.MatchString(id) || len(id) > 32 || id == approve.KeyIDMgmt {
+		return errors.New("sign needs --id, a DNS label of at most 32 characters")
+	}
+	if expect == "" {
+		return errors.New("--expect is needed, so a seed signs only the payload that the caller built")
+	}
+	want, err := readFile("expect", expect)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(body, bytes.TrimSuffix(want, []byte("\n"))) {
+		return errors.New("the payload is not the content of the expect file, so nothing is signed")
+	}
+	key, err := readSeed(stdin)
+	if err != nil {
+		return err
+	}
+	defer clear(key)
+	signed, err := record.SignEnvelopeAs(payloadType, id, body, key)
+	if err != nil {
+		return errors.New("sign: the signature failed")
+	}
+	_, sigs, err := record.Signatures(signed, payloadType)
+	if err != nil || len(sigs) != 1 {
+		return errors.New("sign: the signature failed")
+	}
+	return json.NewEncoder(out).Encode(struct {
+		KeyID string `json:"keyid"`
+		Sig   string `json:"sig"`
+	}{id, base64.StdEncoding.EncodeToString(sigs[0].Sig)})
+}
+
+// signKeyset signs the payload of a pending key set envelope that keyset.Parse accepts.
+func signKeyset(stdin io.Reader, out io.Writer, id, envelopePath, expect string) error {
+	data, err := readFile("envelope", envelopePath)
+	if err != nil {
+		return err
+	}
+	if _, _, err := keyset.Parse(data); err != nil {
+		return fmt.Errorf("the key set is refused: %s", keyset.Detail(err))
+	}
+	body, _, err := record.Signatures(data, keyset.PayloadType)
+	if err != nil {
+		return errors.New("the key set cannot be decoded")
+	}
+	return signExpected(stdin, out, id, keyset.PayloadType, body, expect)
+}
+
+// signKeyChange signs a key-change statement in the canonical form that mgmtd lists.
+func signKeyChange(stdin io.Reader, out io.Writer, id, statementPath, expect string) error {
+	data, err := readFile("statement", statementPath)
+	if err != nil {
+		return err
+	}
+	body := bytes.TrimSuffix(data, []byte("\n"))
+	var kc approve.KeyChange
+	if err := record.DecodeStrict(body, &kc); err != nil {
+		return errors.New("the file is no key-change statement")
+	}
+	canon, err := kc.Marshal()
+	if err != nil || !bytes.Equal(canon, body) {
+		return errors.New("the statement is not in the canonical form that mgmtd lists")
+	}
+	return signExpected(stdin, out, id, approve.KeyChangePayloadType, body, expect)
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -119,6 +120,32 @@ type State struct {
 	PendingRevokes []PendingRevoke           `json:"pendingRevokes,omitempty"`
 	// Approvers is the held approver directory, and nil until an init or a restore adopts one.
 	Approvers *ApproverState `json:"approvers,omitempty"`
+	// KeySets holds the held key sets by class, and is absent until an init or a restore adopts one.
+	KeySets map[string]*KeysetState `json:"keySets,omitempty"`
+	// Epoch is the envelope of the held epoch statement, and is absent while none is held.
+	Epoch json.RawMessage `json:"epoch,omitempty"`
+	// EpochPending is a proposed epoch statement that waits for recovery signatures, with the
+	// signature of the plane. The plane replaces the value on a change and never mutates it in place.
+	EpochPending json.RawMessage `json:"epochPending,omitempty"`
+	// EpochForced is the bundle that ServeEpoch signed. The plane serves it in place of the newest
+	// revision, and the next signed revision ends it. It changes no held state and no mark.
+	EpochForced *Signed `json:"epochForced,omitempty"`
+	// HeldKeys holds, by cell, the cluster keys that a key check held for an approver.
+	HeldKeys map[string]*HeldKeysState `json:"heldKeys,omitempty"`
+}
+
+// KeysetState is the key set chain of one class. Envelopes holds the adopted envelopes, oldest
+// first, at most keyset.MaxChain, and it ends with the held set. Pending is a proposed set that
+// waits for signatures. Forced is an envelope that ServeKeyset put into the records with no check,
+// and it never becomes the held set. The plane replaces the value on a change and never mutates it
+// in place. Mode and Emergency are the signer rule and the gate skip of the proposal that Pending
+// holds. An emergency proposal adopts only through the quorum rule.
+type KeysetState struct {
+	Envelopes []json.RawMessage `json:"envelopes"`
+	Pending   json.RawMessage   `json:"pending,omitempty"`
+	Mode      keyset.Mode       `json:"mode,omitempty"`
+	Emergency bool              `json:"emergency,omitempty"`
+	Forced    json.RawMessage   `json:"forced,omitempty"`
 }
 
 // ApproverState is the approver directory that the plane holds. Envelope is the adopted
@@ -186,6 +213,15 @@ func (s *State) clone() *State {
 			c.Bundles[k] = &b
 		}
 	}
+	c.KeySets = maps.Clone(s.KeySets)
+	if s.HeldKeys != nil {
+		c.HeldKeys = make(map[string]*HeldKeysState, len(s.HeldKeys))
+		for k, v := range s.HeldKeys {
+			h := *v
+			h.Kids = slices.Clone(v.Kids)
+			c.HeldKeys[k] = &h
+		}
+	}
 	if s.Requests != nil {
 		c.Requests = make(map[string]*Request, len(s.Requests))
 		for k, v := range s.Requests {
@@ -211,6 +247,9 @@ func (s *State) latest() *Signed {
 
 // served returns the bundle that the plane serves.
 func (s *State) served() *Signed {
+	if s.EpochForced != nil {
+		return s.EpochForced
+	}
 	if s.Served != 0 {
 		for i := range s.History {
 			if h := &s.History[i]; h.Revision.Epoch == s.Last.Epoch && h.Revision.Counter == s.Served {
@@ -247,6 +286,11 @@ func (s *State) validate() error {
 	for name, r := range s.Requests {
 		if r == nil {
 			return fmt.Errorf("request for %q is empty", name)
+		}
+	}
+	for class, ks := range s.KeySets {
+		if ks == nil {
+			return fmt.Errorf("key set class %q has no state", class)
 		}
 	}
 	if len(s.OpOrder) != len(s.Ops) {

@@ -176,9 +176,9 @@ func m10RootMoved(t *testing.T, target string) {
 	addr, store := m8ForwardStore(t, target)
 	_ = addr
 	// A failed run leaves a breadcrumb, and gate:m10:repair publishes the hydrated set of the target again.
-	m10Mark(t, "m10-targets", target)
+	added := m10Mark(t, "m10-targets", target)
 	t.Cleanup(func() {
-		if t.Failed() {
+		if t.Failed() || !added {
 			return
 		}
 		m10Unmark(t, "m10-targets", target)

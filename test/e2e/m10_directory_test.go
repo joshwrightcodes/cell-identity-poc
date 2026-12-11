@@ -114,8 +114,8 @@ func m10RecoverCell(t *testing.T, cell string) {
 }
 
 // m10EnsureApprover adds the approver again when the directory lacks it, after the breadcrumb m10-removed named it. A cell that does not
-// follow within the wait gets the recovery of a cell that is far behind. The breadcrumb goes only when the directory holds the approver.
-func m10EnsureApprover(t *testing.T, id string, cells []string) {
+// follow within the wait gets the recovery of a cell that is far behind. The breadcrumb goes only when the directory holds the approver and owned is set: the test added the line.
+func m10EnsureApprover(t *testing.T, id string, cells []string, owned bool) {
 	t.Helper()
 	if !m10Holds(m10View(t), id) {
 		roles, pub := m10KeyEntry(t, id)
@@ -146,7 +146,9 @@ func m10EnsureApprover(t *testing.T, id string, cells []string) {
 		t.Errorf("the directory of mgmtd lacks %s after the restore", id)
 		return
 	}
-	m10Unmark(t, "m10-removed", id)
+	if owned {
+		m10Unmark(t, "m10-removed", id)
+	}
 }
 
 // m10CelldLogHas reports whether the celld log of the cell since the time holds a line with the message and the detail.
@@ -166,7 +168,8 @@ func TestM10DirectoryChange(t *testing.T) {
 	const target = "dev-cell-1"
 	cells := clustersWith(t, agentCellSet)
 	m10RestoreTarget(t, target)
-	t.Cleanup(func() { m10EnsureApprover(t, m10Removed, cells) })
+	removedAdded := false
+	t.Cleanup(func() { m10EnsureApprover(t, m10Removed, cells, removedAdded) })
 	holds := m10Holds(m10View(t), m10Removed)
 	if !holds {
 		t.Fatalf("the directory lacks %s. Run: mise run gate:m10:repair", m10Removed)
@@ -217,7 +220,7 @@ func TestM10DirectoryChange(t *testing.T) {
 	// Two approvers change the directory, and every cell follows. The breadcrumb goes before the removal.
 	t.Run("two_approvers_adopted", func(t *testing.T) {
 		before := mgmtStatus(t).Approvers
-		m10Mark(t, "m10-removed", m10Removed)
+		removedAdded = m10Mark(t, "m10-removed", m10Removed)
 		m10Propose(t, "--remove", m10Removed)
 		began := time.Now()
 		if now := mgmtStatus(t).Approvers; now.Compare(before) <= 0 {
@@ -291,7 +294,8 @@ func TestM10DirectoryFirstOnReconnect(t *testing.T) {
 	}
 	m10RestoreTarget(t, target)
 	// The cleanups run last in first out: the heal goes first, then the approver comes back, and then the hydrated set.
-	t.Cleanup(func() { m10EnsureApprover(t, m10Removed, cells) })
+	removedAdded := false
+	t.Cleanup(func() { m10EnsureApprover(t, m10Removed, cells, removedAdded) })
 	if !m10Holds(m10View(t), m10Removed) {
 		t.Fatalf("the directory lacks %s. Run: mise run gate:m10:repair", m10Removed)
 	}
@@ -299,7 +303,7 @@ func TestM10DirectoryFirstOnReconnect(t *testing.T) {
 	comps := m10Change(t, target, "app")
 	res := m10Sign(t, target, comps, m10Author, false)
 	m10PushRoot(t, target, comps, res)
-	m10Mark(t, "m10-removed", m10Removed)
+	removedAdded = m10Mark(t, "m10-removed", m10Removed)
 
 	cut := cutLink(t, target, spireCluster, "both", 10*time.Minute)
 	waitFor(t, "the gateway to hold no stream of "+target, 3*time.Minute, func() (bool, string) {

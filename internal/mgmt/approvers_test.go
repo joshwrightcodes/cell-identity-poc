@@ -360,7 +360,7 @@ func TestProposeForceAdopts(t *testing.T) {
 	// Only the plane signed it, so a cell that holds the old directory refuses it.
 	old := genesis(t, keys)
 	held := heldOf(t, old)
-	_, _, err = approve.Adopt(&held, view.Envelope, "dev", []ed25519.PublicKey{r.plane.PublicKey()})
+	_, _, err = approve.Adopt(&held, view.Envelope, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{r.plane.PublicKey()}})
 	if approve.RefusalDetail(err) != approve.DetailSigners {
 		t.Fatalf("a cell adopts the forced directory: %v", err)
 	}
@@ -370,7 +370,7 @@ func TestProposeForceAdopts(t *testing.T) {
 	if len(chain) != 1 || !bytes.Equal(chain[0], view.Envelope) {
 		t.Fatalf("the record carries %s after a force", rec.Approvers)
 	}
-	_, _, err = approve.AdoptChain(&held, [][]byte{chain[0]}, "dev", []ed25519.PublicKey{r.plane.PublicKey()})
+	_, _, err = approve.AdoptChain(&held, [][]byte{chain[0]}, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{r.plane.PublicKey()}})
 	if approve.RefusalDetail(err) != approve.DetailSigners {
 		t.Fatalf("a cell adopts the chain with the forced link: %v", err)
 	}
@@ -829,7 +829,7 @@ func TestRestoreUndoesForce(t *testing.T) {
 		links = append(links, l)
 	}
 	for name, h := range map[string]approve.Held{"approved": approvedHeld, "genesis": genesisHeld} {
-		_, _, err := approve.AdoptChain(&h, links, "dev", []ed25519.PublicKey{r.plane.PublicKey()})
+		_, _, err := approve.AdoptChain(&h, links, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{r.plane.PublicKey()}})
 		if approve.RefusalDetail(err) != approve.DetailSigners {
 			t.Fatalf("a cell at the %s directory takes the forced chain: %v", name, err)
 		}
@@ -854,7 +854,7 @@ func TestRestoreUndoesForce(t *testing.T) {
 	for _, l := range chainOf(t, r.verifyRecord(cell1).Approvers) {
 		after = append(after, l)
 	}
-	if got, _, err := approve.AdoptChain(&genesisHeld, after, "dev", []ed25519.PublicKey{r.plane.PublicKey()}); err != nil || got.Directory.Version.Counter != 2 {
+	if got, _, err := approve.AdoptChain(&genesisHeld, after, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{r.plane.PublicKey()}}); err != nil || got.Directory.Version.Counter != 2 {
 		t.Fatalf("a cell cannot follow the chain after the restore: %v", err)
 	}
 	// A following approved change adopts and extends the chain.
@@ -939,14 +939,14 @@ func TestChainAfterRotation(t *testing.T) {
 	// The last link is the forced one, which a cell refuses; the links before it are approved.
 	forcedLink := links[len(links)-1]
 	links = links[:len(links)-1]
-	if _, _, err := approve.AdoptChain(&held, [][]byte{forcedLink}, "dev", []ed25519.PublicKey{newPub}); err == nil {
+	if _, _, err := approve.AdoptChain(&held, [][]byte{forcedLink}, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{newPub}}); err == nil {
 		t.Fatal("a cell takes the forced link")
 	}
-	got, _, err := approve.AdoptChain(&held, links, "dev", []ed25519.PublicKey{newPub})
+	got, _, err := approve.AdoptChain(&held, links, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{newPub}})
 	if err != nil || got.Directory.Version.Counter != 3 {
 		t.Fatalf("a lagging cell with only the new key: %v", err)
 	}
-	if _, _, err := approve.AdoptChain(&held, links, "dev", []ed25519.PublicKey{oldPub}); err == nil {
+	if _, _, err := approve.AdoptChain(&held, links, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{oldPub}}); err == nil {
 		t.Fatal("the old key still verifies the chain")
 	}
 	// The approver signatures stay, and the held envelope and the prior directory carry the new key.
@@ -1106,7 +1106,7 @@ func TestGenesisCarriesMgmtSignature(t *testing.T) {
 	for _, l := range chainOf(t, r.verifyRecord(cell1).Approvers) {
 		links = append(links, l)
 	}
-	if h, _, err := approve.AdoptChain(&pin, links, "dev", []ed25519.PublicKey{r.plane.PublicKey()}); err != nil || h.Directory.Version.Counter != 2 {
+	if h, _, err := approve.AdoptChain(&pin, links, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{r.plane.PublicKey()}}); err != nil || h.Directory.Version.Counter != 2 {
 		t.Fatalf("a cell cannot follow the chain from the signed genesis: %v", err)
 	}
 	// A restore of an envelope with no signature of mgmtd gets one too.

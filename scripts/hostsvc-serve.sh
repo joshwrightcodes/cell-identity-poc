@@ -2,7 +2,7 @@
 # The host service on this Mac: hostsvc serve answers the key requests of mgmtd, the spec pushes of mgmtd and
 # the step requests of the cell controller on 127.0.0.1 at HOSTSVC_PORT. Pods reach it at the address that
 # host.docker.internal has in the node container.
-# Usage: hostsvc-serve.sh start [--force]|stop|restart [--force]|status|pin|sync|stages|steps [--reset]|log --step <id> [--follow]|cancel --cell <c>|--step <id>
+# Usage: hostsvc-serve.sh start [--force]|stop|restart [--force]|status|pin|sync|stages|steps [--reset]|spec --reset|log --step <id> [--follow]|cancel --cell <c>|--step <id>
 #   start    Fetch the live root of management, check it, and write it to build/hostsvc/mgmt-root.crt.
 #            Run sync. Build build/bin/hostsvc, rotate the log, and run serve with nohup under env -i,
 #            with only HOME, PATH, USER, TMPDIR, DOCKER_HOST and the OTEL_* variables. Write the pid file.
@@ -21,15 +21,25 @@
 #            so the cell controller gets it too. It refuses while a step runs a stage, unless --force.
 #   status   Print one JSON line: running, pid, cert_sha256, root_sha256, expires_soon, the last error line
 #            of the log, and dev_root_sha256 (the DER SHA-256 of dev-root.crt), keys (the SHA-256 of the
-#            bytes of each key in mgmt-keys), spec_revision (the revision in steps/spec.json) and binary_sha256.
+#            bytes of each key in mgmt-keys), spec_revision (the revision in steps/spec.json), recovery_version (the newest pinned
+#            recovery set, null without a pin) and binary_sha256.
 #   pin      Print the certificate of the running service as PEM, checked against the serving log line.
 #   sync     Write build/hostsvc/dev-root.crt and the keys of build/hostsvc/mgmt-keys. A key counts only after
 #            the cross-check: spec.pub must equal mise run mgmt -- pubkey, and next.pub must equal the staged key
 #            of mise run mgmt -- status. While mgmtd-0 is not Ready, the files stay and the command fails.
+#            It also writes build/hostsvc/recovery/recovery.json (the version 1.1 recovery set) and recovery.chain.json (the later
+#            sets) and recovery.current.json (the newest set, checked against build/recovery/keys.env), which are public data. A newer
+#            current set replaces the keys of an older one, and a chain link counts only when it adopts from the held set. With them, the service refuses a spec at a higher epoch that has no statement of three
+#            recovery keys, as envd does. Without a genesis, it takes any higher epoch, and sync logs that.
+#            A recovery file that does not parse refuses only a spec above the stored epoch.
+#            A recovery problem does not stop the key files: sync writes them, keeps the old recovery files and prints a warning. Status then shows the old recovery_version.
 #            No restart: the server reloads the files within 10 seconds.
 #   stages   Print one line "<id> <cell> <state>" for each step that runs a stage, and nothing when none runs. It reads
 #            the running service, or journal.json when the service does not run. It fails when it cannot read the steps.
 #   steps    Print the journal as one JSON line (hostsvc ctl steps). --reset resets a corrupt journal and refuses a healthy one.
+#   spec     --reset moves steps/spec.json aside as spec.json.<UTC time>, which keeps the file as evidence, and clears the revision
+#            mark of the service. It refuses while a step is creating, admitting or bootstrapping. Use it when status shows a spec
+#            revision above the revision that mgmtd signed. mgmtd pushes its spec again within 60 seconds. No restart.
 #   log      Print the log of a step, or follow it (hostsvc ctl log).
 #   cancel   Cancel the open step of a cell or the step with an ID at the host service. An answer that no
 #            step is open is no failure.
@@ -40,6 +50,7 @@ CELL="${CELL:-management}"
 source "$(dirname "$0")/lib.sh"
 source "$ROOT/components/lib/peer-root.sh"
 source "$ROOT/components/lib/mgmt-key.sh"
+source "$ROOT/components/lib/keysets.sh"
 
 dir="$BUILD_ROOT/hostsvc"
 bin="$BUILD_ROOT/bin/hostsvc"
@@ -48,6 +59,7 @@ logfile="$dir/serve.log"
 rootfile="$dir/mgmt-root.crt"
 devrootfile="$dir/dev-root.crt"
 keysdir="$dir/mgmt-keys"
+recoverydir="$dir/recovery"
 stepsdir="$dir/steps"
 sockfile="$dir/admin.sock"
 : "${HOSTSVC_PORT:?}"
@@ -124,6 +136,16 @@ key_fingerprints() {
   printf '%s\n' ${sums[@]+"${sums[@]}"} | jq -Rcn '[inputs | select(length > 0)] | sort'
 }
 
+# recovery_version prints the version {epoch, counter} of the newest pinned recovery set, and null when sync wrote no pin.
+recovery_version() {
+  local f out=()
+  for f in "$recoverydir/recovery.json" "$recoverydir/recovery.current.json"; do
+    [[ -s "$f" ]] || continue
+    out+=("$(jq -c '.payload | @base64d | fromjson | .version | {epoch, counter}' "$f" 2>/dev/null)") || true
+  done
+  printf '%s\n' ${out[@]+"${out[@]}"} | jq -sc 'map(select(. != null)) | sort_by([.epoch, .counter]) | last // null'
+}
+
 # spec_revision prints the revision of the spec in steps/spec.json as JSON, and null when the file is absent or unreadable.
 spec_revision() {
   [[ -f "$stepsdir/spec.json" ]] || { echo null; return 0; }
@@ -140,9 +162,9 @@ do_status() {
   [[ ! -f "$devrootfile" ]] || devroot="$(pem_der_sha256 <"$devrootfile")"
   jq -nc --argjson running "$running" --arg pid "$pid" --arg cert "$(log_field cert_sha256)" --arg root "$(log_field root_sha256)" \
     --argjson soon "$soon" --arg err "$(last_error)" --arg dev "$devroot" --argjson keys "$(key_fingerprints)" \
-    --argjson rev "$(spec_revision)" --arg bin "$(log_field binary_sha256)" \
+    --argjson rev "$(spec_revision)" --argjson recovery "$(recovery_version)" --arg bin "$(log_field binary_sha256)" \
     '{running: $running, pid: (if $pid == "" then null else ($pid | tonumber) end), cert_sha256: $cert, root_sha256: $root, expires_soon: $soon,
-      last_error: $err, dev_root_sha256: $dev, keys: $keys, spec_revision: $rev, binary_sha256: $bin}'
+      last_error: $err, dev_root_sha256: $dev, keys: $keys, spec_revision: $rev, recovery_version: $recovery, binary_sha256: $bin}'
 }
 
 do_pin() {
@@ -168,7 +190,7 @@ write_if_changed() {
 # do_sync writes the dev root and the keys of the service after the cross-check. Nothing is written unless every
 # value checks. It fails with the reason, and keeps the files, while mgmtd-0 is not Ready.
 do_sync() {
-  local ready clusters dev_pem spec_pub next_pub changed=()
+  local ready clusters dev_pem spec_pub next_pub recovery_chain recovery_current recovery_ok changed=()
   ready="$(kubectl --context kind-management -n mgmt-system get pod mgmtd-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
   if [[ "$ready" != True ]]; then
     printf 'error: mgmtd-0 is not Ready, so the key files and the dev root of the host service stay as they are. Start mgmtd with: CELL=management LINK_ONLY=mgmt-api mise run cell:link\n' >&2
@@ -185,6 +207,16 @@ do_sync() {
   fi
   spec_pub="$(mgmt_signing_pub)" || return 1
   next_pub="$(mgmt_signing_next_pub)" || return 1
+  recovery_ok=1 recovery_current="" recovery_chain="[]"
+  if mgmt_keysets_load && mgmt_recovery_genesis "${POC_ENV:-dev}"; then
+    recovery_current="$KEYSET_PIN"
+    if [[ -n "$RECOVERY_GENESIS" && -s "$BUILD_ROOT/keysets/recovery.chain.json" ]]; then
+      recovery_chain="$(jq -ce 'select(type == "array")' "$BUILD_ROOT/keysets/recovery.chain.json" 2>/dev/null)" || recovery_chain="[]"
+    fi
+  else
+    recovery_ok=0 RECOVERY_GENESIS=""
+    printf 'warning: the recovery set of management could not be read or does not match the recovery keys, so the recovery files of the host service stay as they are\n' >&2
+  fi
   mkdir -p "$keysdir"
   if [[ -n "$dev_pem" ]]; then
     if write_if_changed "$devrootfile" "$dev_pem" 0644; then changed+=(dev-root.crt); fi
@@ -197,6 +229,14 @@ do_sync() {
   elif [[ -f "$keysdir/next.pub" ]]; then
     rm -f "$keysdir/next.pub"
     changed+=("next.pub removed")
+  fi
+  if [[ -n "$RECOVERY_GENESIS" ]]; then
+    mkdir -p "$recoverydir"
+    if write_if_changed "$recoverydir/recovery.json" "$RECOVERY_GENESIS" 0644; then changed+=(recovery.json); fi
+    if write_if_changed "$recoverydir/recovery.chain.json" "$recovery_chain" 0644; then changed+=(recovery.chain.json); fi
+    if [[ -n "$recovery_current" ]] && write_if_changed "$recoverydir/recovery.current.json" "$recovery_current" 0644; then changed+=(recovery.current.json); fi
+  elif ((recovery_ok)); then
+    log "management holds no recovery genesis that matches the recovery keys, so the host service takes a higher epoch with no statement until a sync writes it"
   fi
   if ((${#changed[@]} > 0)); then
     log "synced the host service files: ${changed[*]}"
@@ -318,7 +358,7 @@ do_start() {
   else
     refuse_during_stage "$force"
   fi
-  mkdir -p "$dir" "$stepsdir" "$keysdir" "$(dirname "$bin")"
+  mkdir -p "$dir" "$stepsdir" "$keysdir" "$recoverydir" "$(dirname "$bin")"
   # The root is public. The service reads it only at start.
   printf '%s\n' "$root_pem" >"$rootfile.tmp"
   mv "$rootfile.tmp" "$rootfile"
@@ -338,7 +378,7 @@ do_start() {
   # Job control gives the service its own process group, so a Ctrl-C of the task that started it does not reach it.
   set -m
   nohup env -i "${envs[@]}" "$bin" serve --listen "$addr" --client-bundle "$rootfile" \
-    --step-client-bundle "$(rel "$devrootfile")" --step-keys-dir "$(rel "$keysdir")" --journal-dir "$(rel "$stepsdir")" \
+    --step-client-bundle "$(rel "$devrootfile")" --step-keys-dir "$(rel "$keysdir")" --recovery-dir "$(rel "$recoverydir")" --journal-dir "$(rel "$stepsdir")" \
     --repo-root "$ROOT" --admin-socket "$(rel "$sockfile")" >"$logfile" 2>&1 </dev/null &
   pid=$!
   set +m
@@ -369,6 +409,23 @@ do_start() {
 ctl() {
   [[ -x "$bin" ]] || die "the host service is not built: $bin is missing. Run: mise run hostsvc:serve -- start"
   (cd "$ROOT" && "$bin" ctl "$1" --admin-socket "$(rel "$sockfile")" "${@:2}")
+}
+
+# do_spec_reset moves the stored spec aside. A running service does it under its own lock and refuses while a stage runs.
+# A stopped service has no stage, so the script reads journal.json for the open steps and moves the file.
+do_spec_reset() {
+  local open moved
+  if [[ -n "$(running_pid)" ]]; then
+    ctl reset-spec
+    return
+  fi
+  open="$(stage_entries)" || return 1
+  [[ -z "$open" ]] || die "a step runs a stage, so the stored spec stays: $open"
+  [[ -f "$stepsdir/spec.json" ]] || { printf '{"reset":true,"movedTo":""}\n'; return 0; }
+  moved="spec.json.$(date -u +%Y%m%dT%H%M%SZ)"
+  log "spec_reset reason=admin: the stored spec moves to $moved"
+  mv "$stepsdir/spec.json" "$stepsdir/$moved"
+  printf '{"reset":true,"movedTo":"%s"}\n' "$moved"
 }
 
 do_cancel() {
@@ -411,7 +468,12 @@ case "${1:-}" in
       --reset) ctl reset-journal ;;
       *) die "usage: hostsvc-serve.sh steps [--reset]" ;;
     esac ;;
+  spec)
+    case "${2:-}" in
+      --reset) do_spec_reset ;;
+      *) die "usage: hostsvc-serve.sh spec --reset" ;;
+    esac ;;
   log) shift; ctl log "$@" ;;
   cancel) shift; do_cancel "$@" ;;
-  *) die "usage: hostsvc-serve.sh start [--force]|stop|restart [--force]|status|pin|sync|stages|steps [--reset]|log --step <id> [--follow]|cancel --cell <c>|--step <id>" ;;
+  *) die "usage: hostsvc-serve.sh start [--force]|stop|restart [--force]|status|pin|sync|stages|steps [--reset]|spec --reset|log --step <id> [--follow]|cancel --cell <c>|--step <id>" ;;
 esac

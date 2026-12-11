@@ -64,7 +64,7 @@ type adminHandler struct {
 }
 
 // NewAdminHandler serves the admin socket: GET /steps, GET /log?step=<id>[&follow=1],
-// POST /cancel?cell=<c> or ?step=<id>, and POST /reset-journal. The socket mode is the only access
+// POST /cancel?cell=<c> or ?step=<id>, POST /reset-journal and POST /reset-spec. The socket mode is the only access
 // control.
 func NewAdminHandler(a *Actor, j *Journal) http.Handler {
 	h := &adminHandler{a: a, j: j}
@@ -73,6 +73,7 @@ func NewAdminHandler(a *Actor, j *Journal) http.Handler {
 	mux.HandleFunc("GET /log", h.log)
 	mux.HandleFunc("POST /cancel", h.cancel)
 	mux.HandleFunc("POST /reset-journal", h.reset)
+	mux.HandleFunc("POST /reset-spec", h.resetSpec)
 	return mux
 }
 
@@ -108,6 +109,15 @@ func (h *adminHandler) reset(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"reset": true})
+}
+
+func (h *adminHandler) resetSpec(w http.ResponseWriter, _ *http.Request) {
+	moved, err := h.a.ResetSpec()
+	if err != nil {
+		adminError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reset": true, "movedTo": moved})
 }
 
 func (h *adminHandler) log(w http.ResponseWriter, r *http.Request) {

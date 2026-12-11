@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 )
 
@@ -36,6 +37,20 @@ func NewStatus(cell, pod, podUID, version string, svidExpiry func() time.Time, e
 			if h, err := e.cfg.Approvals.Held(ctx); err == nil && h != nil {
 				s.Approvers = h.Directory.Version
 			}
+		}
+		if ks := e.cfg.Keysets; ks != nil {
+			// A read loads the stored state, so a status after a restart reports what the cell holds.
+			_, _ = ks.Held(ctx)
+			v := ks.Versions()
+			// The cell acknowledges an env-roots set only after its trust bundles hold it.
+			if !e.bundlesCurrent() {
+				delete(v, keyset.ClassEnvRoots)
+			}
+			if len(v) > 0 {
+				s.KeySets = v
+			}
+			s.Epoch = ks.Epoch()
+			s.StatementMissing = ks.StatementMissing()
 		}
 		if e.bundle != nil {
 			if b, err := e.bundle.Status(ctx); err == nil {

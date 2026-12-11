@@ -632,6 +632,263 @@
     },
     {
       "id": 10,
+      "type": "timeseries",
+      "title": "Key set versions",
+      "description": "Counter of the key set of each class that mgmtd (mgmtd_keysets_version) and each celld (celld_keysets_version) hold. Reads mgmtd_keysets_version, celld_keysets_version.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 24
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (class) (last_over_time(mgmtd_keysets_version{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[1m]))",
+          "range": true,
+          "legendFormat": "mgmtd {{class}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (platform_cell, class) (last_over_time(celld_keysets_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m]))",
+          "range": true,
+          "legendFormat": "{{platform_cell}} {{class}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Roots per cell",
+      "description": "Distinct root certificates in the bundle of each cell (trust_ca_not_after_seconds, ca root, source bundle), counted by sha256. More than one means a root overlap. Reads trust_ca_not_after_seconds.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 24
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count by (k8s_cluster_name) (count by (k8s_cluster_name, sha256) (last_over_time(trust_ca_not_after_seconds{k8s_cluster_name=~\"$cluster\", ca=\"root\", source=\"bundle\", service_name!=\"m15-synthetic\"}[2m])))",
+          "range": true,
+          "legendFormat": "{{k8s_cluster_name}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#3987e5",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-2"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#d95926",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cp"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#199e70",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Epoch",
+      "description": "Epoch that mgmtd (mgmtd_epoch) and each celld (celld_epoch) hold. Only a statement of the recovery quorum raises it. Reads mgmtd_epoch, celld_epoch.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 24
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(last_over_time(mgmtd_epoch{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[1m]))",
+          "range": true,
+          "legendFormat": "mgmtd"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (platform_cell) (last_over_time(celld_epoch{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m]))",
+          "range": true,
+          "legendFormat": "{{platform_cell}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#3987e5",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-2"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#d95926",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cp"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#199e70",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 13,
       "type": "table",
       "title": "Trust anchors",
       "description": "CA certificates that the clusters report, and the mesh roots. Expires is the time left. Pinned by is the cluster that reports the row. Reads trust_ca_not_after_seconds, citadel_server_root_cert_expiry_timestamp.",

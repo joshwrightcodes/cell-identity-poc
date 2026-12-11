@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -97,14 +98,14 @@ func TestStoreRoundTrip(t *testing.T) {
 		t.Fatalf("empty store held %v, %v", h, err)
 	}
 	g := genesis(t)
-	if ok, err := s.Pin(t.Context(), g, "dev", mgmtKeys); !ok || err != nil {
+	if ok, err := s.Pin(t.Context(), g, "dev", approve.Signers{MgmtKeys: mgmtKeys}); !ok || err != nil {
 		t.Fatalf("pin %v, %v", ok, err)
 	}
 	if got := stored(t, c)["directory.json"]; got != string(g) {
 		t.Fatalf("stored %q", got)
 	}
 	d2 := next(t, g)
-	if ok, err := s.Adopt(t.Context(), chain(d2), "dev", mgmtKeys); !ok || err != nil {
+	if ok, err := s.Adopt(t.Context(), chain(d2), "dev", approve.Signers{MgmtKeys: mgmtKeys}); !ok || err != nil {
 		t.Fatalf("adopt %v, %v", ok, err)
 	}
 	if got := stored(t, c)["directory.json"]; got != string(d2) {
@@ -130,7 +131,7 @@ func TestStoreMarksTheConfigMap(t *testing.T) {
 	}
 	t.Run("created", func(t *testing.T) {
 		s, c := newStore()
-		if _, err := s.Pin(t.Context(), genesis(t), "dev", mgmtKeys); err != nil {
+		if _, err := s.Pin(t.Context(), genesis(t), "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
 			t.Fatal(err)
 		}
 		if got := labels(c)["poc.internal/made-by"]; got != "celld" {
@@ -159,7 +160,7 @@ func TestStoreFailsClosedWhenReadFails(t *testing.T) {
 	if _, err := s.Held(t.Context()); !errors.Is(err, ErrRead) {
 		t.Fatalf("Held error %v, want ErrRead", err)
 	}
-	if _, err := s.Pin(t.Context(), genesis(t), "dev", mgmtKeys); !errors.Is(err, ErrRead) {
+	if _, err := s.Pin(t.Context(), genesis(t), "dev", approve.Signers{MgmtKeys: mgmtKeys}); !errors.Is(err, ErrRead) {
 		t.Fatalf("Pin error %v, want ErrRead: a cell that cannot read its state must not take a pin", err)
 	}
 	if _, ok := s.Current(); ok {
@@ -252,7 +253,7 @@ func TestStoreFailedWriteKeepsDirectoryAndRetries(t *testing.T) {
 	d2 := next(t, g)
 	rec := chain(d2)
 	// Sign d2 so that the approvers of g approve it: next() does that, and mgmtd signs it.
-	ok, err := s.Adopt(t.Context(), rec, "dev", mgmtKeys)
+	ok, err := s.Adopt(t.Context(), rec, "dev", approve.Signers{MgmtKeys: mgmtKeys})
 	if !ok || !errors.Is(err, ErrWrite) {
 		t.Fatalf("adopt %v, %v, want a change and ErrWrite", ok, err)
 	}
@@ -264,7 +265,7 @@ func TestStoreFailedWriteKeepsDirectoryAndRetries(t *testing.T) {
 	}
 	fail = false
 	// The next frame writes the directory that memory holds, with no new change.
-	if ok, err := s.Adopt(t.Context(), rec, "dev", mgmtKeys); ok || err != nil {
+	if ok, err := s.Adopt(t.Context(), rec, "dev", approve.Signers{MgmtKeys: mgmtKeys}); ok || err != nil {
 		t.Fatalf("second adopt %v, %v", ok, err)
 	}
 	if stored(t, c)["directory.json"] != string(d2) {
@@ -302,11 +303,11 @@ func TestStoreFloorNeverFalls(t *testing.T) {
 func TestStoreAdoptRefusesWithNoDirectory(t *testing.T) {
 	s, _ := newStore()
 	g := genesis(t)
-	_, err := s.Adopt(t.Context(), chain(next(t, g)), "dev", mgmtKeys)
+	_, err := s.Adopt(t.Context(), chain(next(t, g)), "dev", approve.Signers{MgmtKeys: mgmtKeys})
 	if approve.RefusalDetail(err) != approve.DetailUnpinned {
 		t.Fatalf("error %v, want detail unpinned", err)
 	}
-	_, err = s.Adopt(t.Context(), []byte(`{"not":"an array"}`), "dev", mgmtKeys)
+	_, err = s.Adopt(t.Context(), []byte(`{"not":"an array"}`), "dev", approve.Signers{MgmtKeys: mgmtKeys})
 	if err == nil {
 		t.Fatal("a field that is not an array was accepted")
 	}
@@ -316,7 +317,7 @@ func TestStoreHeldNeverFallsInProcess(t *testing.T) {
 	s, c := newStore()
 	g := genesis(t)
 	d2 := next(t, g)
-	if _, err := s.Pin(t.Context(), d2, "dev", mgmtKeys); err != nil {
+	if _, err := s.Pin(t.Context(), d2, "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
 		t.Fatal(err)
 	}
 	// Another writer puts the lower directory back into the ConfigMap.
@@ -394,7 +395,7 @@ func TestStoreReadAdoptsOnlyAChainedDirectory(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, c := newStore()
 			s.Env, s.Keys = "dev", mgmtKeys
-			if _, err := s.Pin(t.Context(), g, "dev", mgmtKeys); err != nil {
+			if _, err := s.Pin(t.Context(), g, "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
 				t.Fatal(err)
 			}
 			putDirectory(t, c, tc.cm)
@@ -407,6 +408,47 @@ func TestStoreReadAdoptsOnlyAChainedDirectory(t *testing.T) {
 			}
 		})
 	}
+	t.Run("foreign_directory_is_logged", func(t *testing.T) {
+		var logs bytes.Buffer
+		s, c := newStore()
+		s.Env, s.Keys, s.Log = "dev", mgmtKeys, slog.New(slog.NewJSONHandler(&logs, nil))
+		if _, err := s.Pin(t.Context(), g, "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
+			t.Fatal(err)
+		}
+		putDirectory(t, c, next(t, next(t, g)))
+		if _, err := s.Held(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(logs.String(), "approvers_store_foreign") {
+			t.Fatalf("log %s", logs.String())
+		}
+	})
+	// After a key rotation with no render, mgmtd signs a directory with the new key, and the pin still holds the old one.
+	t.Run("held keys check the stored directory", func(t *testing.T) {
+		stale := []ed25519.PublicKey{seedKey(7).Public().(ed25519.PublicKey)}
+		for name, tc := range map[string]struct {
+			held func() []ed25519.PublicKey
+			want uint64
+		}{
+			"held_keys_sign_it":     {func() []ed25519.PublicKey { return mgmtKeys }, 2},
+			"no_held_set":           {func() []ed25519.PublicKey { return nil }, 1},
+			"no_source":             {nil, 1},
+			"held_keys_do_not_sign": {func() []ed25519.PublicKey { return stale }, 1},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s, c := newStore()
+				s.Env, s.Keys, s.HeldKeys = "dev", stale, tc.held
+				if _, err := s.Pin(t.Context(), g, "dev", approve.Signers{MgmtKeys: mgmtKeys}); err != nil {
+					t.Fatal(err)
+				}
+				putDirectory(t, c, next(t, g))
+				h, err := s.Held(t.Context())
+				if err != nil || h == nil || h.Directory.Version.Counter != tc.want {
+					t.Fatalf("held %+v, %v, want counter %d", h, err, tc.want)
+				}
+			})
+		}
+	})
 	t.Run("cold start in another env", func(t *testing.T) {
 		s, c := newStore()
 		s.Env, s.Keys = "dev", mgmtKeys

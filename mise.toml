@@ -36,12 +36,8 @@ DOCKER_HOST = "unix://{{env.HOME}}/.colima/poc/docker.sock"
 KO_DEFAULTPLATFORMS = "linux/arm64"
 
 [tasks."vm:up"]
-description = "Start the Colima VM that runs the kind clusters"
-run = [
-  "colima start --profile poc --vm-type vz --cpu 14 --memory 40 --disk 120 --runtime docker",
-  # Five kind nodes need more inotify instances than the default of 128. The setting resets on VM restart.
-  "colima ssh --profile poc -- sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=1048576",
-]
+description = "Start the Colima VM that runs the kind clusters. When it starts the VM, it prints the repair command when a node address moved"
+run = "scripts/vm-up.sh"
 
 [tasks."vm:down"]
 description = "Stop the Colima VM. kind clusters stop with it"
@@ -81,7 +77,7 @@ description = "Start the sidecars of the cluster CELL again: delete the pods of 
 run = "scripts/restart-mesh.sh"
 
 [tasks."cell:link"]
-description = "Run the link phase of the cluster CELL (default management): render each link component with the live facts of the other clusters, apply it, run its Jobs and wait for its rollouts"
+description = "Run the link phase of the cluster CELL (default management): render each link component with the live facts of the other clusters, apply it, run its Jobs and wait for its rollouts. LINK_ISLANDS_OK=1 skips the hub tunnel wait for a cell that the gateway holds no stream for"
 env = { CELL = "{{get_env(name='CELL', default='management')}}" }
 run = "scripts/link.sh"
 
@@ -163,9 +159,14 @@ env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
 run = "scripts/eso-migrate.sh"
 
 [tasks."pki:rotate-intermediate"]
-description = "Sign a new intermediate CA, write it to the secret manager, sync it with secrets:connect, restart the SPIRE server of CELL (default dev-cp) and check its CA"
+description = "Owner only, because it reads the root CA key: sign a new intermediate CA, write it to the secret manager, sync it with secrets:connect, restart the SPIRE server of CELL (default dev-cp) and check its CA"
 env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
 run = "scripts/pki-rotate-intermediate.sh"
+
+[tasks."pki:rotate-root"]
+description = "Owner only: add a new dev-cp root CA to the env-roots set with the recovery quorum, check that the cells trust it, sign the intermediate from it, and retire the old root, with --step add|switch|retire and --emergency"
+env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
+run = "scripts/pki-rotate-root.sh"
 
 [tasks.hostsvc]
 description = "Run the host service: up, down or facts (facts --cluster <name>, or facts --registry for the address of the registry mirror), with the arguments after --"
@@ -202,6 +203,10 @@ run = "scripts/harness-verify.sh"
 description = "Report whether the PoC is healthy. Print one JSON object for each cluster with components: Applications, cell:verify, telemetry, and for management the agents, the Prometheus samples, Kiali and the mesh view. Exit status 1 when a value is bad"
 env = { CELL = "management" }
 run = "scripts/status.sh"
+
+[tasks."harness:readdress"]
+description = "Repair the harness after the kind node addresses move (for example after a VM restart): build the images when their stamp is older than the code, apply the NetworkPolicies of the fresh render of management, publish, apply and run cell:up of management, apply the late harness components of dev-cp, run cell:up of dev-cp, refresh the harness components of each live cell, then run harness:status. Every cell:up runs with no secret manager command. With --check, only print one JSON line with the moved clusters and the stale NetworkPolicy rules, and exit 1 when something moved. Approves nothing. Safe to run again"
+run = "scripts/readdress.sh"
 
 [tasks."harness:logs"]
 description = "Print the JSON log lines of the pods that match a label selector, each with the field cluster. The first argument is a cluster or all. For example: mise run harness:logs all app.kubernetes.io/name=argocd-agent-principal"
@@ -318,6 +323,14 @@ run = "scripts/gate.sh m10"
 description = "Repair what a gate:m10 run left: heal every cut of the partition tool, restore a forced directory, drop a pending one (also one that a person started), add a removed approver again, close the expired operations, restore a raised floor, publish the hydrated set of each target in build/gate/m10-targets, remove a guard pause and delete the namespaces m10-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
 run = "scripts/gate-m10-repair.sh"
 
+[tasks."gate:m11"]
+description = "Run the M11 end-to-end tests: key sets, epochs, the restore of mgmtd and the rotation of the root CA (the root rotation test runs only with GATE_M11_ROOT=1, the two rotations of the mgmtd key only with GATE_M11_MGMTKEY=1, and the restore of an old backup only with GATE_M11_RESTORE=1), plus the go test arguments after --. It needs POC_APPROVER in .envrc.local and exits with status 3 without it. It runs the repair checks of M6 to M11 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
+run = "scripts/gate.sh m11"
+
+[tasks."gate:m11:repair"]
+description = "Repair what a gate:m11 run left: build every image again with no overlay and roll the cells, dev-cp and the management workloads (a roll marker keeps a stopped roll), heal every cut of the partition tool, end a restore with mgmt:resume (when the marker records a reset-state, undo the reset with mgmt:restore-state --undo-reset and restore no backup), put the sets that mgmtd holds back after a forced set, finish a root rotation that is in flight with pki:rotate-root, finish a rotation of the mgmtd signing key that is in flight with mgmt -- rotate-signing-key, approve the held cluster keys of a cell that a test recorded (not dev-cell-1) and repair the API server of dev-cell-1, and delete the namespaces m11-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
+run = "scripts/gate-m11-repair.sh"
+
 [tasks."gate:m15"]
 description = "Run the M15 end-to-end tests: dashboards, alert rules and the checks of the observability store, plus the go test arguments after --. It runs the repair checks of M6 to M9 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
 run = "scripts/gate.sh m15"
@@ -331,7 +344,7 @@ description = "Switch the SVID lifetime of dev-cp for the slow tier, with the ar
 run = "scripts/svid-ttl.sh"
 
 [tasks."poc:gate"]
-description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10 and gate:m15, and stops at the first failure, slow runs gate:m9, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
+description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10 and gate:m15, and stops at the first failure, slow runs gate:m9 and then gate:m11, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
 run = "scripts/poc-gate.sh"
 
 [tasks.partition]
@@ -352,6 +365,16 @@ run = "scripts/ops.sh"
 description = "Break-glass: start the cell gateway with an empty store. Set its replicas to 0, delete the volume claim store-cell-gateway-0, set the replicas to 1, wait for Ready and for the first sync of envd, and print one JSON line with the old and the new epoch"
 env = { CELL = "dev-cp" }
 run = "scripts/gw-reset.sh"
+
+[tasks."gw:restore"]
+description = "Restore the queue store of the cell gateway from a backup on its volume. Argument after --: --from <name>, a name that gw -- backups lists. It sets the replicas to 0, runs a Job that moves queue.db aside and copies the backup in place, sets the replicas to 1, and prints one JSON line. The gateway answers restoring until the next sync of envd"
+env = { CELL = "dev-cp" }
+run = "scripts/gw-restore.sh"
+
+[tasks."mgmt:restore-state"]
+description = "Restore the state of mgmtd from a backup on its volume. Argument after --: --from <name>, a name that mgmt -- backups lists. It sets the replicas to 0, runs a Job that moves state.json aside and copies the backup in place, sets the replicas to 1, and prints one JSON line. Then run mgmt:resume"
+env = { CELL = "management" }
+run = "scripts/mgmt-restore-state.sh"
 
 [tasks."mgmt:rotate-ca"]
 description = "Replace the CA of the SPIRE server in CELL (default management) with a new root: prepare, refresh every peer copy, activate, revoke the old root, refresh again"
@@ -399,12 +422,44 @@ run = "scripts/approver-key.sh check"
 description = "Rotate the key of one approver, with --id <id> [--emergency]: a new seed, a directory change that two other approvers sign, and keys.env. Refuses while mgmtd holds a pending directory"
 run = "scripts/approver-key.sh rotate"
 
+[tasks.keysetctl]
+description = "Run keysetctl, the key set and recovery key tool of this Mac, with the arguments after --: keygen --public-file <path>, pub, show --envelope <file> [--held <file>], sign --id <id> --envelope <file> [--expect <file>], pop --id <id> --set <file>, genesis --id <id> --recovery <file> [--pop] [--sign <file>], assemble --set <file> --sig <id>=<base64>, build --class <c> --from <file> --add|--remove|--replace, build --genesis, epoch build [--issued-at <time>]|show. The seed moves only through standard input and standard output. See cmd/keysetctl"
+run = "go run ./cmd/keysetctl"
+
+[tasks.keysets]
+description = "Make, read, restore and serve the key sets of mgmtd, with the arguments after --: init (the genesis of recovery, mgmt-keys and env-roots, with the recovery seeds in pipes), show [--write], approve [--as <id>] [--yes] (a platform approver signs the pending mgmt-keys set of a planned change), restore (from build/keysets, else from a live cell, link by link), mgmt-key (put the key of mgmtd into the mgmt-keys set with the recovery quorum) or serve --class <c> --envelope <file>. See scripts/keysets.sh"
+run = "scripts/keysets.sh"
+
+[tasks.epoch]
+description = "Read and raise the epoch of the environment, with the arguments after --: show or bump [--signers a,b,c] (three recovery signers, each in its own pipe, each over the statement that keysetctl built). See scripts/epoch.sh"
+run = "scripts/epoch.sh"
+
+[tasks."mgmt:resume"]
+description = "Bring mgmtd back after a restore of its state: epoch bump, keysets restore, approvers restore, the key of mgmtd into the mgmt-keys set when it is outside, then wait until mgmt status shows behind:false. Arguments after --: --signers a,b,c, --wait <seconds>. See scripts/mgmt-resume.sh"
+run = "scripts/mgmt-resume.sh"
+
+[tasks."recovery:create-key"]
+description = "Write a new recovery key to the secret manager through POC_SECRET_WRITE_CMD, read it back, then write build/recovery/keys.env. Arguments after --: --index <1 to 5>. See scripts/recovery-key.sh"
+run = "scripts/recovery-key.sh create"
+
+[tasks."recovery:restore-key"]
+description = "Read each recovery key through POC_SECRET_READ_CMD and compare its public key with build/recovery/keys.env. Prints one JSON line with match"
+run = "scripts/recovery-key.sh restore"
+
+[tasks."recovery:check-key"]
+description = "Read each recovery key through POC_SECRET_READ_CMD and compare its public key with build/recovery/keys.env and the recovery set of mgmtd. Prints one JSON line with match"
+run = "scripts/recovery-key.sh check"
+
+[tasks."recovery:rotate-key"]
+description = "Rotate one recovery key, with --index <1 to 5>: a new seed, a recovery set that three other indices and the new key sign, and keys.env. Reads no old seed of that index. Refuses while mgmtd holds a pending recovery change"
+run = "scripts/recovery-key.sh rotate"
+
 [tasks.approve]
-description = "Show and approve the signed set that mgmtd holds for a cell, with the arguments after --: show --target <cell>, sign --target <cell> [--as <id>] [--yes] [--print-only] (asks on a terminal unless --yes, refuses the author, posts the signature) or pending [--target <cell>]. See scripts/approve.sh"
+description = "Show and approve the signed set that mgmtd holds for a cell, with the arguments after --: show --target <cell>, sign --target <cell> [--as <id>] [--yes] [--print-only] (asks on a terminal unless --yes, refuses the author, posts the signature), pending [--target <cell>] or keys --cell <cell> [--as <id>] [--yes] [--print-only] (shows the held cluster keys and signs the key-change statement). See scripts/approve.sh"
 run = "scripts/approve.sh"
 
 [tasks.approvers]
-description = "Make, read and restore the approver directory of mgmtd, with the arguments after --: init (the genesis from build/approvers/keys.env), show, propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> (signed by POC_APPROVER and one other approver) or restore (from build/approvers/directory.json, else from a live cell). See scripts/approvers.sh"
+description = "Make, read and restore the approver directory of mgmtd, with the arguments after --: init (the genesis from build/approvers/keys.env), show, propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> [--quorum [--signers a,b,c]] (signed by POC_APPROVER and one other approver, or by three recovery keys with --quorum) or restore (from build/approvers/directory.json, else from a live cell). See scripts/approvers.sh"
 run = "scripts/approvers.sh"
 
 [tasks.revoke]

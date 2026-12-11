@@ -243,6 +243,7 @@ const (
 	ReasonOverloaded       = "overloaded"
 	ReasonLeaseLost        = "lease_lost"
 	ReasonRecordOld        = "record_old"
+	ReasonRestoring        = "restoring"
 	ReasonEnvelopeConflict = "envelope_conflict"
 )
 

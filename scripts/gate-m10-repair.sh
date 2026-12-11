@@ -13,16 +13,17 @@
 #      approval-state of the target. A running celld keeps the higher floor in memory and writes the ConfigMap again, so the step scales celld to 0, waits until no pod
 #      is left, patches the ConfigMap, scales celld to 1, waits for the rollout and reads the floor again. The engine never lowers a floor, so only
 #      this step does;
-#   6. publishes the hydrated set of each target in build/gate/m10-targets (one cluster on each line, written before a test lowers the mark of its bundle
-#      state or signs a set for it), as POC_APPROVER, so that the version rises above a mark that a test lowered. It removes the file when every publish ended;
+#   6. publishes the hydrated set of each target in build/gate/m10-targets and of each target that holds a probe object, as POC_APPROVER.
+#      The version then rises above a mark that a test lowered. A test writes its line before it lowers the mark of the bundle state or signs a set.
+#      A probe object is the Application apps-sample or the ConfigMap m10-marker in apps-sample or apps-demo. After a publish it deletes the ConfigMap m10-marker with the label from that target. It removes the file when every publish ended;
 #   7. removes the annotation cell.poc.internal/root-guard from ConfigMap bundle-state of each target, which the break glass of the root guard sets;
 #   8. deletes each namespace m10-<name> that a test made, with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   9. runs mise run harness:status until it passes, up to HARNESS_STATUS_WAIT seconds (default 600).
 # It touches no object without the label and none with another prefix. It is safe to run again.
 #
 # Usage: gate-m10-repair.sh [--check]
-#   --check lists each trace with the repair command, and exits 1 when it finds one. A pending directory and a bound cell that reports another
-#   version than mgmtd are traces. It changes nothing. An expired operation that no served set used is only information. It exits 0 when it finds no trace.
+#   --check lists each trace with the repair command, and exits 1 when it finds one. A pending directory, a probe object and a bound cell that reports
+#   another version than mgmtd are traces. It changes nothing. An expired operation that no served set used is only information. It exits 0 when it finds no trace.
 # GATE_M10_WAIT bounds the wait for the namespaces in seconds (default 180), GATE_M10_OPEN_WAIT the wait for an open operation (default 2100, as long as
 # the expiry of a served set plus margin), GATE_M10_DIRECTORY_WAIT the wait for the cell versions (default 180), and GATE_M10_POLL the seconds between two reads (default 5).
 # The steps 3 and 6 need POC_APPROVER (from the environment or .envrc.local, with no default). The script stops with status 3 without it.
@@ -44,6 +45,8 @@ removed="$BUILD_ROOT/gate/m10-removed"
 recorded="$BUILD_ROOT/gate/m10-targets"
 floors="$BUILD_ROOT/gate/m10-floors"
 guard_annotation="cell.poc.internal/root-guard"
+marker_cm=m10-marker
+marker_namespaces=(apps-sample apps-demo)
 wait_seconds="${GATE_M10_WAIT:-180}"
 open_wait="${GATE_M10_OPEN_WAIT:-2100}"
 poll="${GATE_M10_POLL:-5}"
@@ -105,6 +108,23 @@ m10_namespaces() {
   grep '^namespace/m10-' <<<"$out" | sed 's|^namespace/||' || true
 }
 
+# probes prints one line for each probe object that a test left in a target: "<target> holds ...".
+probes() {
+  local target apps ns
+  for target in "${targets[@]}"; do
+    apps="$(kubectl --context "kind-$target" -n argocd get applications -o json | jq -r '.items[].metadata.name')" \
+      || die "could not list the Applications of $target"
+    if grep -qx apps-sample <<<"$apps"; then
+      printf '%s holds the Application apps-sample\n' "$target"
+    fi
+    for ns in "${marker_namespaces[@]}"; do
+      if [[ -n "$(kubectl --context "kind-$target" -n "$ns" get configmap "$marker_cm" --ignore-not-found -o name)" ]]; then
+        printf '%s holds the ConfigMap %s in %s\n' "$target" "$marker_cm" "$ns"
+      fi
+    done
+  done
+}
+
 # op_ids <jq filter> prints the IDs of the bundle.apply operations of mgmtd that match the filter.
 op_ids() {
   local ops
@@ -159,6 +179,8 @@ traces() {
   for id in $ids; do
     echo "build/gate/m10-targets names $id, so a test changed its signed set or lowered the mark of its bundle state"
   done
+  out="$(probes)" || exit 1
+  [[ -z "$out" ]] || printf '%s\n' "$out"
   out="$(directory_view)" || exit 1
   if [[ -n "$out" ]] && jq -e '(.pending // null) != null' >/dev/null <<<"$out"; then
     echo "mgmtd holds a pending approver directory, which an interrupted change left, so it refuses a new proposal"
@@ -321,6 +343,8 @@ fi
 
 # Step 6: the hydrated set of each recorded target, which raises the version above a lowered mark.
 ids="$(crumb_ids "$recorded")" || exit 1
+probed="$(probes)" || exit 1
+ids="$(printf '%s\n%s\n' "$ids" "$(awk '{print $1}' <<<"$probed")" | sed '/^$/d')"
 if [[ -n "$ids" ]]; then
   require_approver
   for target in "${targets[@]}"; do
@@ -332,6 +356,10 @@ if [[ -n "$ids" ]]; then
       fi
       die "could not publish the hydrated set of $target: ${err##*$'\n'}. Run: CELL=$target mise run cell:hydrate, then mise run bundle -- publish --target $target --wait"
     fi
+    for ns in "${marker_namespaces[@]}"; do
+      kubectl --context "kind-$target" -n "$ns" delete configmap -l "$test_label=true" --field-selector "metadata.name=$marker_cm" --ignore-not-found >/dev/null \
+        || die "could not delete the ConfigMap $ns/$marker_cm of $target"
+    done
   done
   rm -f "$recorded"
 fi

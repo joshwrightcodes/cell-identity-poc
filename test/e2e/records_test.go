@@ -64,18 +64,24 @@ func liveRecords(t *testing.T) (spec.Spec, map[string]record.Cell) {
 
 func readLiveRecords(t *testing.T) (spec.Spec, map[string]record.Cell, error) {
 	t.Helper()
+	return readLiveRecordsUnder(t, mgmtSigningPub(t))
+}
+
+// readLiveRecordsUnder is readLiveRecords with the base64 public key that verifies the spec and the records.
+func readLiveRecordsUnder(t *testing.T, pub string) (spec.Spec, map[string]record.Cell, error) {
+	t.Helper()
 	data, _, _, err := recordsConfigMap(t)
 	if err != nil {
 		return spec.Spec{}, nil, err
 	}
-	raw, err := base64.StdEncoding.DecodeString(mgmtSigningPub(t))
+	raw, err := base64.StdEncoding.DecodeString(pub)
 	if err != nil || len(raw) != ed25519.PublicKeySize {
-		return spec.Spec{}, nil, fmt.Errorf("mgmt-signing-pub is no Ed25519 key: %v", err)
+		return spec.Spec{}, nil, fmt.Errorf("the key is no Ed25519 key: %v", err)
 	}
 	keys := []ed25519.PublicKey{ed25519.PublicKey(raw)}
 	sp, _, err := spec.Verify([]byte(data["spec-envelope.json"]), keys)
 	if err != nil {
-		return spec.Spec{}, nil, fmt.Errorf("the spec in %s does not verify under mgmt-signing-pub: %w", recordsMap, err)
+		return spec.Spec{}, nil, fmt.Errorf("the spec in %s does not verify under the key: %w", recordsMap, err)
 	}
 	cells := map[string]record.Cell{}
 	for _, e := range sp.Cells {

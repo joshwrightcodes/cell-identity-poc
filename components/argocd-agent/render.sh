@@ -43,6 +43,7 @@ die() { printf 'error: argocd-agent render: %s\n' "$*" >&2; exit 1; }
 source "$root/scripts/ko-image.sh"
 source "$root/components/lib/addresses.sh"
 source "$root/components/lib/peer-root.sh"
+source "$root/components/lib/keysets.sh"
 source "$root/components/lib/spire-sidecar.sh"
 
 [[ "$ARGOCD_AGENT_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] || die "ARGOCD_AGENT_IMAGE '$ARGOCD_AGENT_IMAGE' is not pinned by digest"
@@ -63,7 +64,8 @@ cell_proxy_image="$(ko_image cell-proxy)" || die "no cell-proxy image"
 mgmt_root="$(peer_root_configmap mgmt-root "$namespace" "$mgmt_cluster" "$mgmt_td")" || exit 1
 mgmt_sum="$(yq -r '.metadata.annotations["poc.internal/peer-root-sha256"]' <<<"$mgmt_root")"
 [[ "$mgmt_sum" =~ ^[0-9a-f]{64}$ ]] || die "ConfigMap mgmt-root has no checksum"
-env_bundle="$(peer_root_pem "$SPIRE_SERVER_CLUSTER" "$env_td")" || exit 1
+cell_trust_bundle "$CELL_NAME" "$SPIRE_SERVER_CLUSTER" "$env_td" || exit 1
+env_bundle="$CELL_TRUST_BUNDLE"
 
 # The read rules. kinds holds each kind of the bundles once, as {group, kind, ns}.
 [[ -d "$bundles" ]] || die "no bundles in $bundles. Run: CELL=$CELL_NAME mise run cell:hydrate"
@@ -137,6 +139,8 @@ deployment="$(yq 'select(.kind == "Deployment" and .metadata.name == "argocd-age
   echo "$deployment"
   echo "---"
   echo "$mgmt_root"
+  echo "---"
+  trust_bundle_role spire-trust-bundle-argocd-agent argocd-agent "$namespace"
   echo "$read_rbac"
   echo "---"
   sed "s|@POC_ENV@|$POC_ENV|g" "$here/guard.yaml"

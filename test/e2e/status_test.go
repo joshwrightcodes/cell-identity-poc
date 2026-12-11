@@ -87,6 +87,65 @@ type statusObject struct {
 		Configured string `json:"configured"`
 		Marker     bool   `json:"marker"`
 	} `json:"svidTTL"`
+	// The M11 fields: the key sets in the management object, and the restore state of the gateway in the dev-cp object.
+	Management *struct {
+		Keysets *statusKeysets `json:"keysets"`
+	} `json:"management"`
+	Gateway *struct {
+		Restoring           bool                       `json:"restoring"`
+		RecordFramesRefused map[string]json.RawMessage `json:"recordFramesRefused"`
+	} `json:"gateway"`
+}
+
+// statusKeysets is the field keysets of the management object of harness:status.
+type statusKeysets struct {
+	Mgmtd struct {
+		Versions map[string]bundle.Version `json:"versions"`
+		Epoch    *uint64                   `json:"epoch"`
+		Behind   bool                      `json:"behind"`
+	} `json:"mgmtd"`
+	Envd struct {
+		Recovery *bundle.Version `json:"recovery"`
+		Epoch    *uint64         `json:"epoch"`
+	} `json:"envd"`
+	Cells []struct {
+		Name      string                    `json:"name"`
+		Connected bool                      `json:"connected"`
+		Versions  map[string]bundle.Version `json:"versions"`
+		Epoch     *uint64                   `json:"epoch"`
+		LagSince  map[string]string         `json:"lagSince"`
+	} `json:"cells"`
+	HeldKeys     []json.RawMessage `json:"heldKeys"`
+	RetiredRoots []struct {
+		RootSHA256 string `json:"rootSha256"`
+		DaysLeft   *int   `json:"daysLeft"`
+	} `json:"retiredRoots"`
+	Errors []string `json:"errors"`
+}
+
+// TestStatusObjectReadsKeysets decodes an object of the shape that scripts/status.sh prints, so a renamed field fails here and not in a live run.
+func TestStatusObjectReadsKeysets(t *testing.T) {
+	t.Parallel()
+	const line = `{"cluster":"management","ok":true,"management":{"keysets":{"mgmtd":{"versions":{"recovery":{"epoch":1,"counter":2}},"epoch":4,"behind":false},
+"envd":{"recovery":{"epoch":1,"counter":2},"epoch":4},"cells":[{"name":"dev-cell-1","connected":true,"versions":{"env-roots":{"epoch":1,"counter":3}},"epoch":4,"lagSince":{"env-roots":"2026-12-05T01:00:00Z"}}],
+"heldKeys":[{"cell":"dev-cell-2"}],"retiredRoots":[{"rootSha256":"aa","daysLeft":10}],"errors":[]}},"gateway":null}`
+	var o statusObject
+	if err := json.Unmarshal([]byte(line), &o); err != nil {
+		t.Fatal(err)
+	}
+	k := o.Management.Keysets
+	if k.Mgmtd.Versions["recovery"].Counter != 2 || *k.Mgmtd.Epoch != 4 || k.Mgmtd.Behind || *k.Envd.Recovery != (bundle.Version{Epoch: 1, Counter: 2}) ||
+		len(k.Cells) != 1 || k.Cells[0].Versions["env-roots"].Counter != 3 || k.Cells[0].LagSince["env-roots"] == "" || len(k.HeldKeys) != 1 || *k.RetiredRoots[0].DaysLeft != 10 {
+		t.Errorf("decoded %+v", k)
+	}
+	const gw = `{"cluster":"dev-cp","gateway":{"restoring":true,"recordFramesRefused":{"dev-cell-2":{"bytes":9}}}}`
+	var cp statusObject
+	if err := json.Unmarshal([]byte(gw), &cp); err != nil {
+		t.Fatal(err)
+	}
+	if !cp.Gateway.Restoring || len(cp.Gateway.RecordFramesRefused) != 1 {
+		t.Errorf("decoded %+v", cp.Gateway)
+	}
 }
 
 // statusOnce runs harness:status and returns the object of each cluster by name, and the exit status.
@@ -138,6 +197,12 @@ func TestM3StatusHealthy(t *testing.T) {
 	mgmt := objs[mgmtCluster]
 	if mgmt.Agents == nil || mgmt.Kiali == nil {
 		t.Fatalf("the management object has no agents or kiali field:\n%s", stdout)
+	}
+	if mgmt.Management == nil || mgmt.Management.Keysets == nil || mgmt.Management.Keysets.Mgmtd.Behind || len(mgmt.Management.Keysets.Errors) > 0 {
+		t.Errorf("the management object lacks the field keysets, or mgmtd is behind or a read failed:\n%s", stdout)
+	}
+	if gw := objs["dev-cp"].Gateway; gw == nil || gw.Restoring || len(gw.RecordFramesRefused) > 0 {
+		t.Errorf("the dev-cp gateway restores or names a cell in recordFramesRefused:\n%s", stdout)
 	}
 	for _, cell := range viewCells(t) {
 		if !slices.Contains(mgmt.Agents.Connected, agentName(cell)) {

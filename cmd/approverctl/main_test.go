@@ -14,6 +14,7 @@ import (
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 )
 
@@ -276,7 +277,7 @@ func TestDirectoryInitAndChange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, changed, err := approve.Adopt(&held, pending, "dev", []ed25519.PublicKey{mgmt.Public().(ed25519.PublicKey)})
+	got, changed, err := approve.Adopt(&held, pending, "dev", approve.Signers{MgmtKeys: []ed25519.PublicKey{mgmt.Public().(ed25519.PublicKey)}})
 	if err != nil || !changed {
 		t.Fatalf("Adopt: changed %v, %v", changed, err)
 	}
@@ -511,5 +512,82 @@ func TestApproverctlShowListsOnlyCountedApprovals(t *testing.T) {
 				t.Errorf("show says none:\n%s", out)
 			}
 		})
+	}
+}
+
+// TestKeysetAndKeyChangeSignNeedExpect: keyset sign and keychange sign sign only the payload bytes that the expect file holds, refuse a
+// call with no --expect before they read a seed, and keychange sign refuses a statement that mgmtd would not list.
+func TestKeysetAndKeyChangeSignNeedExpect(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a := newApprover(t, dir, "approver-a")
+	_, recKey, _ := ed25519.GenerateKey(rand.Reader)
+	set := keyset.Set{Class: keyset.ClassMgmtKeys, Env: "dev", Version: keyset.Version{Epoch: 1, Counter: 1}, Keys: []keyset.Key{
+		{ID: keyset.MgmtKeyID(a.pub), Kind: keyset.KindEd25519, Data: base64.StdEncoding.EncodeToString(a.pub)}}}
+	env, err := keyset.Sign(set, "mgmtd", recKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := record.Signatures(env, keyset.PayloadType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envPath := filepath.Join(dir, "set.env")
+	expect := filepath.Join(dir, "expect.json")
+	other := filepath.Join(dir, "other.json")
+	for p, b := range map[string][]byte{envPath: env, expect: append(append([]byte{}, body...), '\n'), other: []byte(`{"class":"mgmt-keys"}`)} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := must(t, a.seed, "keyset", "sign", "--id", "approver-a", "--envelope", envPath, "--expect", expect)
+	var res struct{ KeyID, Sig string }
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.KeyID != "approver-a" {
+		t.Fatalf("keyset sign printed %q", out)
+	}
+	sig, _ := base64.StdEncoding.DecodeString(res.Sig)
+	if !record.VerifySignature(keyset.PayloadType, body, record.Signature{KeyID: "approver-a", Sig: sig}, a.pub) {
+		t.Fatal("the signature does not verify over the key set payload")
+	}
+	for name, args := range map[string][]string{
+		"no expect":    {"keyset", "sign", "--id", "approver-a", "--envelope", envPath},
+		"other expect": {"keyset", "sign", "--id", "approver-a", "--envelope", envPath, "--expect", other},
+		"id mgmtd":     {"keyset", "sign", "--id", "mgmtd", "--envelope", envPath, "--expect", expect},
+	} {
+		if o, code := run(t, a.seed, args...); code != 1 || strings.Contains(o, `"sig"`) || strings.Contains(o, approve.SeedPrefix) {
+			t.Errorf("%s: exit %d, %s", name, code, o)
+		}
+	}
+
+	kc := approve.KeyChange{Env: "dev", Cell: "dev-cell-1", Record: approve.KeyChangeRecord{Epoch: 1, Counter: 4}, JWKSSHA256: strings.Repeat("a", 64),
+		Added: []string{"k1", "k2", "k3"}, HeldAt: "2026-12-02T10:00:00Z"}
+	canon, err := kc.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt := filepath.Join(dir, "statement.json")
+	kexpect := filepath.Join(dir, "kexpect.json")
+	spaced := filepath.Join(dir, "spaced.json")
+	for p, b := range map[string][]byte{stmt: append(append([]byte{}, canon...), '\n'), kexpect: canon, spaced: []byte(strings.Replace(string(canon), ",", ", ", 1))} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out = must(t, a.seed, "keychange", "sign", "--id", "approver-a", "--statement", stmt, "--expect", kexpect)
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("keychange sign printed %q", out)
+	}
+	sig, _ = base64.StdEncoding.DecodeString(res.Sig)
+	if !record.VerifySignature(approve.KeyChangePayloadType, canon, record.Signature{KeyID: "approver-a", Sig: sig}, a.pub) {
+		t.Fatal("the signature does not verify over the statement bytes")
+	}
+	for name, args := range map[string][]string{
+		"no expect":      {"keychange", "sign", "--id", "approver-a", "--statement", stmt},
+		"another expect": {"keychange", "sign", "--id", "approver-a", "--statement", stmt, "--expect", other},
+		"not canonical":  {"keychange", "sign", "--id", "approver-a", "--statement", spaced, "--expect", spaced},
+	} {
+		if o, code := run(t, a.seed, args...); code != 1 || strings.Contains(o, `"sig"`) {
+			t.Errorf("%s: exit %d, %s", name, code, o)
+		}
 	}
 }

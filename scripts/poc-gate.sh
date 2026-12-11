@@ -2,7 +2,7 @@
 # Run the gates of the PoC as tiers. Usage: poc-gate.sh fast|slow|all
 #   fast  gate:m1 to gate:m8, gate:m10 and gate:m15, with gate:m6:provision after gate:m6. It stops at the first failure. GATE_FAST_BUDGET_MINUTES in
 #         harness/versions.env bounds the tier when it is set.
-#   slow  gate:m9, the slow tier at the SVID lifetime of GATE_M9_SVID_TTL, which takes the night.
+#   slow  gate:m9, the slow tier at the SVID lifetime of GATE_M9_SVID_TTL, which takes the night, then gate:m11 with GATE_M11_MGMTKEY=1 and GATE_M11_RESTORE=1. The slow tier skips the root rotation test, because each run leaves a retired root in dev-cp.
 #   all   fast, then slow.
 # gate:m4:rotate, gate:m5:soak and gate:m5:drill stay manual drills. The script runs under keep_awake, and it refuses a start on battery
 # power unless GATE_ALLOW_BATTERY=1. It prints one JSON line with the tier, the gates that passed and the seconds.
@@ -25,11 +25,13 @@ start="$(date +%s)"
 
 # run_gates <gate...> runs each gate in order and stops at the first failure.
 run_gates() {
-  local gate began
+  local gate began flags
   for gate in "$@"; do
     began="$(date +%s)"
     log "poc:gate runs $gate"
-    mise run "$gate" || die "$gate failed after $(($(date +%s) - began))s, so poc:gate $tier stops. Passed: ${passed[*]:-none}"
+    flags=()
+    [[ "$gate" != gate:m11 ]] || flags=(GATE_M11_MGMTKEY=1 GATE_M11_RESTORE=1)
+    env ${flags[@]+"${flags[@]}"} mise run "$gate" || die "$gate failed after $(($(date +%s) - began))s, so poc:gate $tier stops. Passed: ${passed[*]:-none}"
     log "$gate passed in $(($(date +%s) - began))s"
     passed+=("$gate")
   done
@@ -43,5 +45,5 @@ if [[ "$tier" == fast || "$tier" == all ]]; then
   fi
   log "the fast tier passed in ${took}s"
 fi
-[[ "$tier" == fast ]] || run_gates gate:m9
+[[ "$tier" == fast ]] || run_gates gate:m9 gate:m11
 jq -nc --arg tier "$tier" --argjson seconds "$(($(date +%s) - start))" '{tier: $tier, passed: $ARGS.positional, seconds: $seconds}' --args ${passed[@]+"${passed[@]}"}

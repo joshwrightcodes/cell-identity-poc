@@ -248,6 +248,12 @@ const (
 	ReasonApprovalMissing     = "approval_missing"
 )
 
+// The reasons of a key set or an epoch statement that a pod refuses.
+const (
+	ReasonKeysetInvalid = "keyset_invalid"
+	ReasonEpochUnproven = "epoch_unproven"
+)
+
 // IsFinal reports whether outcome ends an operation: applied, already_applied, expired, refused or
 // rolled_back.
 func IsFinal(outcome string) bool {
@@ -300,6 +306,13 @@ type Status struct {
 	Bundle *BundleStatus `json:"bundle,omitempty"`
 	// Approvers is the version of the approver directory that the pod holds, and is absent when it holds none.
 	Approvers bundle.Version `json:"approvers,omitzero"`
+	// KeySets is the version of each key set class that the pod holds, and is absent when it holds none.
+	KeySets map[string]bundle.Version `json:"keySets,omitempty"`
+	// Epoch is the epoch of the statement that the pod holds, and is absent while it is zero.
+	Epoch uint64 `json:"epoch,omitzero"`
+	// StatementMissing is true while the epoch is above zero and the held recovery set verifies no
+	// statement for it, which follows the rotation of a signer of that statement.
+	StatementMissing bool `json:"statementMissing,omitempty"`
 }
 
 // BundleStatus is the state of the bundle applier of a cluster: the version of the last set that
