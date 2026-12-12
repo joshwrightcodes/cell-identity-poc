@@ -70,7 +70,7 @@ func spiffeBoard() Dashboard {
 		instant("max("+fresh(S("cluster_jwt_sources_limited", pinCP), freshSlow)+")", "")))
 	b.add(timeSeries("Gate refusals by reason", "Connections that the attest gate refused (attestgate_refusals_total), in each 10 minutes, by reason.", 12, 32, 12, 8, "none",
 		event(series("sum by (reason) ("+Born(S("attestgate_refusals_total", pinCP), "10m")+")", "{{reason}}"), true)))
-	b.add(timeSeries("Gate connections open", "Connections that each attest gate holds open (attestgate_connections_open). The gate refuses new connections at the cap of 256.", 12, 40, 12, 8, "none",
+	b.add(timeSeries("Gate connections open", "Connections that each attest gate holds open (attestgate_connections_open). At the cap of 256 a new connection waits until a slot frees.", 12, 40, 12, 8, "none",
 		series("max by (instance) ("+fresh(S("attestgate_connections_open", pinCP), freshFast)+")", "{{instance}}"),
 		series(constLine(fresh(S("attestgate_connections_open", pinCP), freshFast), 256), "cap")))
 	return b.d

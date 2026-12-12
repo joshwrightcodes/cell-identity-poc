@@ -1224,7 +1224,7 @@
       "id": 18,
       "type": "timeseries",
       "title": "Gate connections open",
-      "description": "Connections that each attest gate holds open (attestgate_connections_open). The gate refuses new connections at the cap of 256. Reads attestgate_connections_open.",
+      "description": "Connections that each attest gate holds open (attestgate_connections_open). At the cap of 256 a new connection waits until a slot frees. Reads attestgate_connections_open.",
       "gridPos": {
         "h": 8,
         "w": 12,
