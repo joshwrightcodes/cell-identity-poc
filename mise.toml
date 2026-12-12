@@ -18,7 +18,7 @@ jq = "1.8.2"
 kind = "0.33.0"
 # Keep the same version as ARGOCD_VERSION in cells/common.env.
 argocd = "3.6.1"
-go = "1.27.3"
+go = "1.27.5"
 ko = "0.19.1"
 # Mac-only tools. conftest runs the bundle policy over the renders, and cosign checks a signed bundle set.
 conftest = "0.71.1"
