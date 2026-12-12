@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
@@ -13,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +21,7 @@ const (
 	defaultFloodWorkers = 16
 	defaultFloodMix     = "unknown,hold,badtoken"
 	defaultSummaryEvery = 10 * time.Second
+	errorBackoff        = 100 * time.Millisecond
 
 	floodUnknown  = "unknown"
 	floodHold     = "hold"
@@ -148,8 +149,16 @@ func runFlood(ctx context.Context, cfg config, d deps, w io.Writer) error {
 		go func() {
 			defer wg.Done()
 			for ctx.Err() == nil {
-				if outcome := floodAttempt(ctx, cfg, d, mint, kind); outcome != "" {
-					counts.add(outcome)
+				outcome := floodAttempt(ctx, cfg, d, mint, kind)
+				if outcome == "" {
+					continue
+				}
+				counts.add(outcome)
+				if outcome == "error" {
+					select {
+					case <-time.After(errorBackoff):
+					case <-ctx.Done():
+					}
 				}
 			}
 		}()
@@ -193,10 +202,8 @@ func floodAttempt(ctx context.Context, cfg config, d deps, mint func(context.Con
 	if kind == floodUnknown {
 		cell = unknownCell()
 	}
-	var holding atomic.Bool
 	if kind == floodHold {
 		mint = func(ctx context.Context, _ string) (string, error) {
-			holding.Store(true)
 			<-ctx.Done()
 			return "", errHeld
 		}
@@ -220,10 +227,7 @@ func floodAttempt(ctx context.Context, cfg config, d deps, mint func(context.Con
 	case r = <-res:
 	case <-ctx.Done():
 		closeConn()
-		if holding.Load() {
-			return "held"
-		}
-		return ""
+		r = <-res
 	}
 	switch {
 	case errors.Is(r.err, errHeld):
@@ -250,19 +254,30 @@ func unknownCell() string {
 	return "flood-unknown-" + hex.EncodeToString(b)
 }
 
-// intermediateSKI returns the subject key ID of the certificate that signed the leaf of the chain.
+// skiUnknown stands for the SKI of a chain that holds no intermediate beyond the SPIRE CA.
+const skiUnknown = "unknown"
+
+// intermediateSKI returns the subject key ID of the staged intermediate: the highest certificate of
+// the chain that is not self-signed. The chain is the leaf, the SPIRE CA of the server, then the
+// intermediate that the upstream root signed. It returns skiUnknown when no certificate beyond the
+// SPIRE CA is in the chain.
 func intermediateSKI(chain [][]byte) (string, error) {
-	if len(chain) < 2 {
-		return "", errors.New("the chain holds no intermediate")
+	var top *x509.Certificate
+	for i := len(chain) - 1; i >= 2; i-- {
+		cert, err := x509.ParseCertificate(chain[i])
+		if err != nil {
+			return "", fmt.Errorf("parse certificate %d of the chain: %w", i, err)
+		}
+		if bytes.Equal(cert.RawIssuer, cert.RawSubject) {
+			continue
+		}
+		top = cert
+		break
 	}
-	cert, err := x509.ParseCertificate(chain[1])
-	if err != nil {
-		return "", fmt.Errorf("parse the intermediate: %w", err)
+	if top == nil || len(top.SubjectKeyId) == 0 {
+		return skiUnknown, nil
 	}
-	if len(cert.SubjectKeyId) == 0 {
-		return "", errors.New("the intermediate has no subject key ID")
-	}
-	return hex.EncodeToString(cert.SubjectKeyId), nil
+	return hex.EncodeToString(top.SubjectKeyId), nil
 }
 
 // runRepeat attests cfg.repeat times with a pause of cfg.every and prints one line for each:

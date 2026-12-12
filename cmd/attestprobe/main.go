@@ -13,7 +13,7 @@
 // line on stdout and exits 1.
 //
 // With --repeat the probe attests n times and prints issued:<agent ID> ski:<hex> for each issued
-// identity, where ski is the subject key ID of the intermediate in the returned chain, then one
+// identity, where ski is the subject key ID of the staged intermediate in the returned chain (unknown when the chain holds none), then one
 // summary line. With --flood it attests in parallel with a mix of bad attempts and prints one JSON
 // summary line each 10 s. See flood.go.
 //

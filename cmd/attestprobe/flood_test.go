@@ -10,8 +10,10 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,7 +23,11 @@ import (
 	"github.com/spiffe/spire-api-sdk/proto/spire/api/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/clusterjwt"
 )
@@ -34,6 +40,7 @@ type fakeAgent struct {
 	answers   map[string]int
 	tokens    []string
 	victimErr string
+	own       *ownAccount
 }
 
 func newFakeAgent() *fakeAgent {
@@ -92,9 +99,58 @@ func (s *agentStream) Recv() (*agentv1.AttestAgentResponse, error) {
 	return nil, status.Error(codes.PermissionDenied, "nodeattestor(cluster_jwt): cluster_jwt: "+reason)
 }
 
+func (a *fakeAgent) received() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.tokens)
+}
+
+// ownAccount is a fake clientset that mints "own-<n>" for the service account of the test pod and
+// "foreign-<n>" for any other account. It records the tokens that it minted.
+type ownAccount struct {
+	mu     sync.Mutex
+	minted map[string]bool
+}
+
+func newOwnAccount() (*fake.Clientset, *ownAccount) {
+	o := &ownAccount{minted: map[string]bool{}}
+	cs := fake.NewClientset()
+	cs.PrependReactor("create", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		ca, ok := a.(k8stesting.CreateActionImpl)
+		if !ok || a.GetSubresource() != "token" {
+			return false, nil, nil
+		}
+		req, ok := ca.GetObject().(*authenticationv1.TokenRequest)
+		if !ok {
+			return true, nil, errors.New("not a TokenRequest")
+		}
+		pod := testPod()
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		kind := "own"
+		if ca.GetNamespace() != pod.namespace || ca.Name != pod.serviceAccount {
+			kind = "foreign"
+		}
+		out := req.DeepCopy()
+		out.Status.Token = fmt.Sprintf("%s-%d", kind, len(o.minted)+1)
+		if kind == "own" {
+			o.minted[out.Status.Token] = true
+		}
+		return true, out, nil
+	})
+	return cs, o
+}
+
+func (o *ownAccount) has(tok string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.minted[tok]
+}
+
 func (a *fakeAgent) deps(t *testing.T, every time.Duration) deps {
 	t.Helper()
-	cs, _ := tokenServer(t)
+	cs, own := newOwnAccount()
+	a.own = own
 	return deps{
 		lookupEnv:    podEnv(nil),
 		readFile:     func(string) ([]byte, error) { return nil, fmt.Errorf("no file") },
@@ -107,7 +163,7 @@ func (a *fakeAgent) deps(t *testing.T, every time.Duration) deps {
 }
 
 func floodArgs(duration, mix string, workers int) []string {
-	return append([]string{"--flood", "--duration", duration, "--mix", mix, "--workers", fmt.Sprint(workers)}, baseArgs...)
+	return append([]string{"--flood", "--duration", duration, "--mix", mix, "--workers", fmt.Sprint(workers), "--timeout", "30s"}, baseArgs...)
 }
 
 func runFloodTest(t *testing.T, d deps, args []string) ([]map[string]any, int) {
@@ -157,9 +213,13 @@ func TestFloodMix(t *testing.T) {
 	if p, ans := a.stats("dev-cell-1"); p == 0 || ans == 0 {
 		t.Fatalf("want attempts and answers for the victim, got %d and %d", p, ans)
 	}
-	for _, tok := range a.tokens {
-		if !strings.HasPrefix(tok, "token-") {
-			t.Fatalf("want only tokens of the account of the probe, got %q", tok)
+	toks := a.received()
+	if len(toks) == 0 {
+		t.Fatal("the server received no token")
+	}
+	for _, tok := range toks {
+		if !a.own.has(tok) {
+			t.Fatalf("the server received %q, which is not a token minted for the account of the probe", tok)
 		}
 	}
 }
@@ -168,8 +228,8 @@ func TestFloodHoldNeverAnswers(t *testing.T) {
 	a := newFakeAgent()
 	lines, _ := runFloodTest(t, a.deps(t, 0), floodArgs("200ms", "hold", 3))
 	p, ans := a.stats("dev-cell-1")
-	if p < 3 || ans != 0 || len(a.tokens) != 0 {
-		t.Fatalf("want at least 3 held attempts for the victim and no answer, got %d params, %d answers, %d tokens", p, ans, len(a.tokens))
+	if p < 3 || ans != 0 || len(a.received()) != 0 {
+		t.Fatalf("want at least 3 held attempts for the victim and no answer, got %d params, %d answers, %d tokens", p, ans, len(a.received()))
 	}
 	if got := outcomeCount(lines[len(lines)-1], "held"); got != 3 {
 		t.Fatalf("want 3 held, got %d", got)
@@ -234,26 +294,45 @@ func TestFloodParse(t *testing.T) {
 	}
 }
 
-// chainWithSKI returns the DER of a leaf and of an intermediate that carries ski.
-func chainWithSKI(t *testing.T, ski []byte) [][]byte {
+// pki is a root, a staged intermediate, the SPIRE CA of a server and a leaf, each signed by the one
+// above. Go sets the AKI of each from the SKI of its signer.
+type pki struct {
+	root, intermediate, spireCA, leaf *x509.Certificate
+}
+
+func newPKI(t *testing.T, name string) pki {
 	t.Helper()
-	make1 := func(serial int64, id []byte) []byte {
+	var parent *x509.Certificate
+	var parentKey *ecdsa.PrivateKey
+	var certs []*x509.Certificate
+	for i, cn := range []string{"root", "intermediate", "spire-ca", "leaf"} {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
 		tpl := &x509.Certificate{
-			SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "c"}, SubjectKeyId: id,
+			SerialNumber: big.NewInt(int64(i + 1)), Subject: pkix.Name{CommonName: name + "-" + cn},
+			SubjectKeyId: []byte(name + "-" + cn + "-ski"), IsCA: cn != "leaf", BasicConstraintsValid: true,
 			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		}
-		der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+		if parent == nil {
+			parent, parentKey = tpl, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tpl, parent, &key.PublicKey, parentKey)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return der
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certs = append(certs, cert)
+		parent, parentKey = cert, key
 	}
-	return [][]byte{make1(1, []byte("leaf-key-id-0123456789")), make1(2, ski)}
+	return pki{certs[0], certs[1], certs[2], certs[3]}
 }
+
+func (p pki) skiHex(c *x509.Certificate) string { return hex.EncodeToString(c.SubjectKeyId) }
 
 func resultChain(chain [][]byte) func([]*agentv1.AttestAgentRequest) (*agentv1.AttestAgentResponse, error) {
 	return func([]*agentv1.AttestAgentRequest) (*agentv1.AttestAgentResponse, error) {
@@ -283,10 +362,13 @@ func script(fns ...func([]*agentv1.AttestAgentRequest) (*agentv1.AttestAgentResp
 }
 
 func TestRepeatPrintsIntermediateSKI(t *testing.T) {
-	skiA, skiB := []byte{0xaa, 0xbb, 0xcc, 0x01}, []byte{0x10, 0x20, 0x30, 0x40}
+	a, b := newPKI(t, "a"), newPKI(t, "b")
+	if a.leaf.AuthorityKeyId == nil || string(a.leaf.AuthorityKeyId) != string(a.spireCA.SubjectKeyId) {
+		t.Fatal("the fixture does not link the leaf to the SPIRE CA by key ID")
+	}
 	d := scriptedDeps(t,
-		script(challenge(testNonce), resultChain(chainWithSKI(t, skiA))),
-		script(challenge(testNonce), resultChain(chainWithSKI(t, skiB))),
+		script(challenge(testNonce), resultChain([][]byte{a.leaf.Raw, a.spireCA.Raw, a.intermediate.Raw})),
+		script(challenge(testNonce), resultChain([][]byte{b.leaf.Raw, b.spireCA.Raw, b.intermediate.Raw, b.root.Raw})),
 	)
 	var out bytes.Buffer
 	args := append([]string{"--repeat", "2", "--every", "1ms", "--variant", "good"}, baseArgs...)
@@ -295,8 +377,8 @@ func TestRepeatPrintsIntermediateSKI(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	want := []string{
-		"issued:spiffe://dev.env.poc.internal/spire/agent/x ski:" + hex.EncodeToString(skiA),
-		"issued:spiffe://dev.env.poc.internal/spire/agent/x ski:" + hex.EncodeToString(skiB),
+		"issued:spiffe://dev.env.poc.internal/spire/agent/x ski:" + a.skiHex(a.intermediate),
+		"issued:spiffe://dev.env.poc.internal/spire/agent/x ski:" + b.skiHex(b.intermediate),
 		"repeat attempts:2 issued:2 denied:0 errors:0",
 	}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
@@ -304,9 +386,30 @@ func TestRepeatPrintsIntermediateSKI(t *testing.T) {
 	}
 }
 
+func TestRepeatMarksAChainWithoutAnIntermediate(t *testing.T) {
+	p := newPKI(t, "a")
+	d := scriptedDeps(t,
+		script(challenge(testNonce), resultChain([][]byte{p.leaf.Raw, p.spireCA.Raw})),
+		script(challenge(testNonce), resultChain([][]byte{p.leaf.Raw, p.spireCA.Raw, p.root.Raw})),
+		script(challenge(testNonce), resultChain(nil)),
+	)
+	var out bytes.Buffer
+	args := append([]string{"--repeat", "3", "--variant", "good"}, baseArgs...)
+	if code := execute(context.Background(), args, &out, d); code != 0 {
+		t.Fatalf("exit code %d, output %q", code, out.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	for _, l := range lines[:3] {
+		if !strings.HasSuffix(l, " ski:unknown") {
+			t.Fatalf("want ski:unknown, got %q", l)
+		}
+	}
+}
+
 func TestRepeatCountsDenials(t *testing.T) {
 	denied := fail(status.Error(codes.PermissionDenied, "nodeattestor(cluster_jwt): cluster_jwt: source_busy"))
-	chain := chainWithSKI(t, []byte{1, 2, 3})
+	p := newPKI(t, "a")
+	chain := [][]byte{p.leaf.Raw, p.spireCA.Raw, p.intermediate.Raw}
 	d := scriptedDeps(t,
 		script(challenge(testNonce), resultChain(chain)),
 		script(challenge(testNonce), denied),

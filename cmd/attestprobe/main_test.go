@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,6 +47,7 @@ func tokenServer(t *testing.T) (*fake.Clientset, *[]*authenticationv1.TokenReque
 	t.Helper()
 	cs := fake.NewClientset()
 	var seen []*authenticationv1.TokenRequest
+	var mu sync.Mutex
 	cs.PrependReactor("create", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		ca, ok := a.(k8stesting.CreateAction)
 		if !ok || a.GetSubresource() != "token" {
@@ -55,6 +57,8 @@ func tokenServer(t *testing.T) (*fake.Clientset, *[]*authenticationv1.TokenReque
 		if !ok {
 			return true, nil, errors.New("not a TokenRequest")
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		seen = append(seen, req.DeepCopy())
 		out := req.DeepCopy()
 		out.Status.Token = "token-" + string(rune('0'+len(seen)))
