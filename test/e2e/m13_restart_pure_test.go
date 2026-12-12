@@ -28,6 +28,7 @@ const (
 	m13ServerDownAlert = "SPIRE server down"
 	m13ChecksumKey     = "cell.poc.internal/config-checksum"
 	m13OldCheckSkipped = "the check of the old password is skipped"
+	m13OldRefusedLine  = "the old password no longer signs in over the address of spire-datastore-0"
 )
 
 // m13LimitsEntry is one source of the limits file of the cluster_jwt plugin.
@@ -44,7 +45,7 @@ func parseM13LimitsFile(raw, source string) (m13LimitsEntry, bool, error) {
 		Sources []m13LimitsEntry `json:"sources"`
 	}
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return m13LimitsEntry{}, false, fmt.Errorf("the limits file is no JSON: %w: %.200s", err, raw)
+		return m13LimitsEntry{}, false, fmt.Errorf("the limits file of %d bytes is no JSON: %w", len(raw), err)
 	}
 	if doc.Version != 1 {
 		return m13LimitsEntry{}, false, fmt.Errorf("the limits file has the version %d, want 1", doc.Version)

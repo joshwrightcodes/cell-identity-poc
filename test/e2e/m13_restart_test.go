@@ -320,8 +320,8 @@ func TestM13DatastoreRestart(t *testing.T) {
 		}
 	})
 	t.Run("agents_renew", func(t *testing.T) {
-		renewed := dsSeen
-		if renewed.IsZero() {
+		renewed := dsNew.ReadySince
+		if dsSeen.IsZero() {
 			renewed = windowEnd
 		}
 		r := m13JudgeLive(base, endPods, series, ttl, deleted, windowEnd, renewed, m13TTLSlack)
@@ -476,8 +476,10 @@ func TestM13DatastorePasswordRotation(t *testing.T) {
 			t.Errorf("the rotation did not finish, so its check of the old password did not pass: %s", out.Error)
 		case strings.Contains(res.Stderr, m13OldCheckSkipped):
 			t.Errorf("the rotation skipped its check of the old password, because Secret spire-datastore held no password before the run")
+		case !slices.Contains(m13ScriptLog(res.Stderr), m13OldRefusedLine):
+			t.Errorf("the rotation printed rotated true but no line %q", m13OldRefusedLine)
 		default:
-			t.Logf("the rotation printed rotated true, which it prints only after its own sign-in check over the pod address of %s refused the old password", m13DatastoreName)
+			t.Logf("the rotation logged its own check over the pod address of %s: %s", m13DatastoreName, m13OldRefusedLine)
 		}
 	})
 	t.Run("no_agent_restarts", func(t *testing.T) {
@@ -509,7 +511,9 @@ func TestM13DatastorePasswordRotation(t *testing.T) {
 			t.Error("the probe made no attempt in the rotation, so verify row 11 has no record")
 		}
 	})
-	m13WaitServersReady(t, m13ServerWait, m13ServerPair...)
+	if !recordLeft {
+		m13WaitServersReady(t, m13ServerWait, m13ServerPair...)
+	}
 }
 
 // m13NeedServerPair fails the test unless the StatefulSet spire-server of dev-cp has two replicas.

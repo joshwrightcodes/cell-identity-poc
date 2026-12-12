@@ -254,6 +254,9 @@ func TestRotateDatastorePasswordOrder(t *testing.T) {
 			if res["rotated"] != true || !jsonEqual(res["restarted"], []any{"spire-server-0", "spire-server-1"}) {
 				t.Errorf("result %v, want rotated and both servers restarted", res)
 			}
+			if !strings.Contains(errOut, "==> the old password no longer signs in over the address of spire-datastore-0\n") {
+				t.Errorf("stderr %q has no line that the old password was refused", errOut)
+			}
 		})
 	}
 	t.Run("a run that stopped after the ALTER is repaired by the same command", func(t *testing.T) {

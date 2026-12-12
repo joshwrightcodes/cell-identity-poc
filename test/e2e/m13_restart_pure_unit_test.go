@@ -81,6 +81,9 @@ func TestM13FileReadAndPersisted(t *testing.T) {
 	if _, ok := m13Persisted(samples, "spire-server-1", m13At(17)); ok {
 		t.Error("a write after the load counted")
 	}
+	if p, ok := m13Persisted(samples, "spire-server-1", m13At(18)); !ok || !p.Written.Equal(m13At(18)) {
+		t.Errorf("a write at the load time is %+v %t, want it counted", p, ok)
+	}
 }
 
 func TestM13FileScriptRefusesOddPath(t *testing.T) {
@@ -107,6 +110,8 @@ func TestM13JudgeKept(t *testing.T) {
 		{"kept, free reasons do not count", m13Refusals(pod, 20, "subject_not_allowed", "source_busy", "subject_not_allowed", "source_limited"), persisted, nil},
 		{"kept, no persisted entry", m13Refusals(pod, 20, append(m13RepeatReason("unknown_cell", 4), "source_limited")...), nil, nil},
 		{"kept at once", m13Refusals(pod, 3, "source_limited"), persisted, nil},
+		{"kept, charges after the first source_limited do not count", m13Refusals(pod, 20,
+			append(append(m13RepeatReason("subject_not_allowed", 2), "source_limited"), m13RepeatReason("subject_not_allowed", 8)...)...), persisted, nil},
 		{"full bucket", m13Refusals(pod, 20, append(m13RepeatReason("subject_not_allowed", 10), "source_limited")...), nil, []string{"a full bucket of 10"}},
 		{"full bucket after a slow restart", m13Refusals(pod, 58, append(m13RepeatReason("subject_not_allowed", 10), "source_limited")...), persisted,
 			[]string{"a full bucket of 10", "the restart took too long"}},

@@ -192,7 +192,7 @@ if [[ -n "$old_pw" ]]; then
   rc=0
   printf '%s\n' "$old_pw" | sign_in "$ip" || rc=$?
   case "$rc" in
-    1) ;;
+    1) log "the old password no longer signs in over the address of spire-datastore-0" ;;
     0) json_fail "$name" "the old password still signs in to the datastore. $record stays" repair="$repair" ;;
     *) json_fail "$name" "the check of the old password could not reach the datastore. $record stays" repair="$repair" ;;
   esac
