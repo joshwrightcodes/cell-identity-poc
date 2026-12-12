@@ -22,6 +22,7 @@ import (
 // ports with the bundle of hydrate, object by object.
 //
 //	PORT_ONLY=<component>[,<component>]  compares only those components.
+//	PORT_CLUSTERS=<cluster>[,<cluster>]  runs only those clusters (not with PORT_REFERENCE_WRITE).
 //	PORT_REFERENCE_WRITE=1               writes config/testdata/reference: the bundles of hydrate and facts.json,
 //	                                     the facts that the stubs serve, for the fast tests of internal/render.
 
@@ -41,12 +42,6 @@ type portRender struct {
 	bundles map[string][]byte
 	build   string
 }
-
-var (
-	portOnce    = map[string]*sync.Once{}
-	portResults = map[string]portRender{}
-	portMu      sync.Mutex
-)
 
 // hydrateUnderStubs runs scripts/hydrate.sh for cluster with the stub host commands and returns its bundles.
 func hydrateUnderStubs(t *testing.T, cluster string) portRender {
@@ -83,7 +78,7 @@ func renderCUE(t *testing.T, cluster, build string) (cfgrender.Output, facts.Loc
 	t.Helper()
 	st := newStubs(t, portBinaries, "POC_BUILD_ROOT="+build)
 	rec := facts.NewRecorder(facts.Live{Root: repoRoot(t), BuildRoot: build, Env: st.env})
-	be := &cuerender.Backend{Dir: filepath.Join(repoRoot(t), "config", "cue")}
+	be := &cuerender.Backend{Dir: repoRoot(t)}
 	out, err := be.Render(context.Background(), cluster, rec)
 	if err != nil {
 		t.Fatalf("cue render of %s: %v", cluster, err)
@@ -103,7 +98,14 @@ func TestPortParity(t *testing.T) {
 	var mu sync.Mutex
 	allFacts := map[string]json.RawMessage{}
 	var wg sync.WaitGroup
-	for _, cluster := range portClusters {
+	clusters := portClusters
+	if v := os.Getenv("PORT_CLUSTERS"); v != "" {
+		if write {
+			t.Fatal("PORT_REFERENCE_WRITE needs every cluster, so it cannot go with PORT_CLUSTERS")
+		}
+		clusters = strings.Split(v, ",")
+	}
+	for _, cluster := range clusters {
 		wg.Add(1)
 		t.Run(cluster, func(t *testing.T) {
 			defer wg.Done()
@@ -178,5 +180,15 @@ func writeReference(t *testing.T, cluster string, bundles map[string][]byte) {
 		if err := os.WriteFile(filepath.Join(dir, name+".yaml"), data, 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestUpstreamCurrent checks that every components/<name>/upstream.yaml is the output of its upstream.sh.
+func TestUpstreamCurrent(t *testing.T) {
+	t.Parallel()
+	testtool.Need(t, "kustomize", "helm")
+	r := runStubbed(t, portBinaries, "", []string{repoRoot(t) + "/scripts/config-upstream.sh", "--check"})
+	if r.err != nil {
+		t.Fatalf("upstream.yaml differs from upstream.sh (run mise run config:upstream): %v\n%s%s", r.err, r.stdout, r.stderr)
 	}
 }

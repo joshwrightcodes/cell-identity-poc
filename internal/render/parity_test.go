@@ -26,7 +26,7 @@ const (
 
 func backends(t *testing.T) []render.Backend {
 	t.Helper()
-	return []render.Backend{&cuerender.Backend{Dir: root + "/config/cue"}}
+	return []render.Backend{&cuerender.Backend{Dir: root}}
 }
 
 func fixture(t *testing.T) *facts.Recorder {
@@ -71,8 +71,15 @@ func TestBundlesMatchRenderScripts(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if d := render.Diff(want, out.Bundles[component], render.ParityNormalise); len(d) > 0 {
-						t.Errorf("%d differences:\n%s", len(d), strings.Join(d, "\n"))
+					var diffs []string
+					for _, d := range render.Diff(want, out.Bundles[component], render.ParityNormalise) {
+						// Argo CD and kubectl apply order the objects of a bundle themselves.
+						if !strings.HasPrefix(d, "order differs") {
+							diffs = append(diffs, d)
+						}
+					}
+					if len(diffs) > 0 {
+						t.Errorf("%d differences:\n%s", len(diffs), strings.Join(diffs, "\n"))
 					}
 				})
 			}
@@ -296,27 +303,6 @@ func TestManagementReadsNoCellFacts(t *testing.T) {
 		}
 		if names := slices.Sorted(mapsKeys(rec.Lock().Facts)); !slices.Equal(names, []string{"cluster/management"}) {
 			t.Errorf("%s: management read %v", b.Name(), names)
-		}
-	}
-}
-
-// TestEmbeddedFilesMatchComponents: CUE embeds only files of its module and Pkl reads only below its root
-// directory, so each config holds a copy of server.conf and controller-manager.yaml. The copies must stay
-// equal to components/spire-server.
-func TestEmbeddedFilesMatchComponents(t *testing.T) {
-	for _, name := range []string{"server.conf", "controller-manager.yaml"} {
-		want, err := os.ReadFile(filepath.Join(root, "components/spire-server", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, dir := range []string{"config/cue/components/spireserver"} {
-			got, err := os.ReadFile(filepath.Join(root, dir, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(got) != string(want) {
-				t.Errorf("%s/%s differs from components/spire-server/%s: copy it again", dir, name, name)
-			}
 		}
 	}
 }

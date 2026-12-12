@@ -129,7 +129,7 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func renderBackend(f renderFlags) (cfgrender.Backend, error) {
-	return &cuerender.Backend{Dir: filepath.Join(f.root, "config", "cue")}, nil
+	return &cuerender.Backend{Dir: f.root}, nil
 }
 
 // writeRender writes the output into a fresh directory next to dir and renames it into place, so a reader sees

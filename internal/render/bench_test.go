@@ -34,7 +34,7 @@ func BenchmarkCUEWarm(b *testing.B) {
 	f := benchFacts(b)
 	for _, c := range benchClusters() {
 		b.Run(c, func(b *testing.B) {
-			be := &cuerender.Backend{Dir: root + "/config/cue"}
+			be := &cuerender.Backend{Dir: root}
 			benchRender(b, be, c, f)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -52,7 +52,7 @@ func BenchmarkCUECold(b *testing.B) {
 			b.ReportAllocs()
 			var rounds int
 			for b.Loop() {
-				be := &cuerender.Backend{Dir: root + "/config/cue"}
+				be := &cuerender.Backend{Dir: root}
 				benchRender(b, be, c, f)
 				rounds = be.Rounds
 			}

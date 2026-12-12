@@ -24,7 +24,8 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/facts"
 )
 
-// Backend evaluates the CUE module in Dir (config/cue). The first Render loads and builds package render once;
+// Backend evaluates package config/cue/render of the CUE module in Dir, the repository root. The first Render
+// loads and builds that package once;
 // each render fills target and the facts into that value, so later renders skip the load. The built value is
 // immutable, so renders of other clusters do not see each other's facts.
 type Backend struct {
@@ -41,7 +42,7 @@ type Backend struct {
 
 func (b *Backend) build() error {
 	b.once.Do(func() {
-		insts := load.Instances([]string{"./render"}, &load.Config{Dir: b.Dir})
+		insts := load.Instances([]string{"./config/cue/render"}, &load.Config{Dir: b.Dir})
 		if err := insts[0].Err; err != nil {
 			b.initErr = fmt.Errorf("load config/cue: %w", err)
 			return

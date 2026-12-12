@@ -4,8 +4,8 @@
 package bootstrap
 
 import (
-	argo "cell.poc.internal/config/crd/argoproj.io/v1alpha1"
-	"cell.poc.internal/config/schema"
+	argo "cell.poc.internal/config/cue/crd/argoproj.io/v1alpha1"
+	"cell.poc.internal/config/cue/schema"
 )
 
 // #Bootstrap is layer 1 of one cluster.

@@ -5,7 +5,7 @@ package base
 import (
 	"list"
 
-	"cell.poc.internal/config/schema"
+	"cell.poc.internal/config/cue/schema"
 )
 
 // set is the base-cell set. Layer 3 adds its own sets after it.

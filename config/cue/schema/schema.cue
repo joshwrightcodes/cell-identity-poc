@@ -176,7 +176,8 @@ import (
 	...
 }
 
-// #Render is the contract of every component of config/cue/components. The host (render/render.cue) fills
+// #Render is the contract of every component: #Component in components/<name>/<package>.cue, where <package> is
+// the name without dashes. The host (config/cue/render/render.cue) fills
 // the inputs; the component returns its objects, its fact needs and its checks.
 //
 // Inputs:
