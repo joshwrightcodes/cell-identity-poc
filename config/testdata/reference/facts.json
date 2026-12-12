@@ -1,5 +1,390 @@
 {
+  "api-resources/dev-cell-1": [
+    {
+      "group": "",
+      "kind": "ConfigMap",
+      "namespaced": true,
+      "plural": "configmaps"
+    },
+    {
+      "group": "",
+      "kind": "Event",
+      "namespaced": true,
+      "plural": "events"
+    },
+    {
+      "group": "",
+      "kind": "Namespace",
+      "namespaced": false,
+      "plural": "namespaces"
+    },
+    {
+      "group": "",
+      "kind": "Pod",
+      "namespaced": true,
+      "plural": "pods"
+    },
+    {
+      "group": "",
+      "kind": "Secret",
+      "namespaced": true,
+      "plural": "secrets"
+    },
+    {
+      "group": "",
+      "kind": "ServiceAccount",
+      "namespaced": true,
+      "plural": "serviceaccounts"
+    },
+    {
+      "group": "",
+      "kind": "Service",
+      "namespaced": true,
+      "plural": "services"
+    },
+    {
+      "group": "admissionregistration.k8s.io",
+      "kind": "ValidatingWebhookConfiguration",
+      "namespaced": false,
+      "plural": "validatingwebhookconfigurations"
+    },
+    {
+      "group": "apiextensions.k8s.io",
+      "kind": "CustomResourceDefinition",
+      "namespaced": false,
+      "plural": "customresourcedefinitions"
+    },
+    {
+      "group": "apps",
+      "kind": "Deployment",
+      "namespaced": true,
+      "plural": "deployments"
+    },
+    {
+      "group": "apps",
+      "kind": "StatefulSet",
+      "namespaced": true,
+      "plural": "statefulsets"
+    },
+    {
+      "group": "events.k8s.io",
+      "kind": "Event",
+      "namespaced": true,
+      "plural": "events"
+    },
+    {
+      "group": "rbac.authorization.k8s.io",
+      "kind": "ClusterRole",
+      "namespaced": false,
+      "plural": "clusterroles"
+    },
+    {
+      "group": "security.istio.io",
+      "kind": "AuthorizationPolicy",
+      "namespaced": true,
+      "plural": "authorizationpolicies"
+    }
+  ],
+  "api-resources/dev-cell-2": [
+    {
+      "group": "",
+      "kind": "ConfigMap",
+      "namespaced": true,
+      "plural": "configmaps"
+    },
+    {
+      "group": "",
+      "kind": "Event",
+      "namespaced": true,
+      "plural": "events"
+    },
+    {
+      "group": "",
+      "kind": "Namespace",
+      "namespaced": false,
+      "plural": "namespaces"
+    },
+    {
+      "group": "",
+      "kind": "Pod",
+      "namespaced": true,
+      "plural": "pods"
+    },
+    {
+      "group": "",
+      "kind": "Secret",
+      "namespaced": true,
+      "plural": "secrets"
+    },
+    {
+      "group": "",
+      "kind": "ServiceAccount",
+      "namespaced": true,
+      "plural": "serviceaccounts"
+    },
+    {
+      "group": "",
+      "kind": "Service",
+      "namespaced": true,
+      "plural": "services"
+    },
+    {
+      "group": "admissionregistration.k8s.io",
+      "kind": "ValidatingWebhookConfiguration",
+      "namespaced": false,
+      "plural": "validatingwebhookconfigurations"
+    },
+    {
+      "group": "apiextensions.k8s.io",
+      "kind": "CustomResourceDefinition",
+      "namespaced": false,
+      "plural": "customresourcedefinitions"
+    },
+    {
+      "group": "apps",
+      "kind": "Deployment",
+      "namespaced": true,
+      "plural": "deployments"
+    },
+    {
+      "group": "apps",
+      "kind": "StatefulSet",
+      "namespaced": true,
+      "plural": "statefulsets"
+    },
+    {
+      "group": "events.k8s.io",
+      "kind": "Event",
+      "namespaced": true,
+      "plural": "events"
+    },
+    {
+      "group": "rbac.authorization.k8s.io",
+      "kind": "ClusterRole",
+      "namespaced": false,
+      "plural": "clusterroles"
+    },
+    {
+      "group": "security.istio.io",
+      "kind": "AuthorizationPolicy",
+      "namespaced": true,
+      "plural": "authorizationpolicies"
+    }
+  ],
+  "binary-sha256/cluster-jwt-agent": "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f",
   "binary-sha256/cluster-jwt-server": "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f",
+  "bundle-objects/dev-cell-1": [
+    {
+      "apiVersion": "apps/v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Deployment",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Service",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Event",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "events.k8s.io/v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Event",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "security.istio.io/v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "AuthorizationPolicy",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "apiextensions.k8s.io/v1",
+      "bundle": "argocd",
+      "crd": {
+        "group": "argoproj.io",
+        "kind": "AppProject",
+        "plural": "appprojects",
+        "scope": "Namespaced"
+      },
+      "harness": "",
+      "kind": "CustomResourceDefinition",
+      "ns": ""
+    },
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "AppProject",
+      "ns": "argocd"
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "Secret",
+      "ns": "argocd"
+    },
+    {
+      "apiVersion": "apps/v1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "StatefulSet",
+      "ns": "argocd"
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "ClusterRole",
+      "ns": ""
+    },
+    {
+      "apiVersion": "example.invalid/v1",
+      "bundle": "argocd-agent",
+      "harness": "",
+      "kind": "NoSuchKind",
+      "ns": ""
+    },
+    {
+      "apiVersion": "apps/v1",
+      "bundle": "cell-identity",
+      "harness": "cell-identity",
+      "kind": "Deployment",
+      "ns": "cell-identity-system"
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "bundle": "istiod",
+      "harness": "",
+      "kind": "ValidatingWebhookConfiguration",
+      "ns": ""
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "istiod",
+      "harness": "",
+      "kind": "ConfigMap",
+      "ns": "istio-system"
+    }
+  ],
+  "bundle-objects/dev-cell-2": [
+    {
+      "apiVersion": "apps/v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Deployment",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Service",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Event",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "events.k8s.io/v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "Event",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "security.istio.io/v1",
+      "bundle": "apps-demo",
+      "harness": "",
+      "kind": "AuthorizationPolicy",
+      "ns": "apps-demo"
+    },
+    {
+      "apiVersion": "apiextensions.k8s.io/v1",
+      "bundle": "argocd",
+      "crd": {
+        "group": "argoproj.io",
+        "kind": "AppProject",
+        "plural": "appprojects",
+        "scope": "Namespaced"
+      },
+      "harness": "",
+      "kind": "CustomResourceDefinition",
+      "ns": ""
+    },
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "AppProject",
+      "ns": "argocd"
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "Secret",
+      "ns": "argocd"
+    },
+    {
+      "apiVersion": "apps/v1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "StatefulSet",
+      "ns": "argocd"
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "bundle": "argocd",
+      "harness": "",
+      "kind": "ClusterRole",
+      "ns": ""
+    },
+    {
+      "apiVersion": "example.invalid/v1",
+      "bundle": "argocd-agent",
+      "harness": "",
+      "kind": "NoSuchKind",
+      "ns": ""
+    },
+    {
+      "apiVersion": "apps/v1",
+      "bundle": "cell-identity",
+      "harness": "cell-identity",
+      "kind": "Deployment",
+      "ns": "cell-identity-system"
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "bundle": "istiod",
+      "harness": "",
+      "kind": "ValidatingWebhookConfiguration",
+      "ns": ""
+    },
+    {
+      "apiVersion": "v1",
+      "bundle": "istiod",
+      "harness": "",
+      "kind": "ConfigMap",
+      "ns": "istio-system"
+    }
+  ],
   "cluster/dev-cell-1": {
     "API_SERVER_IPS": "172.18.0.4",
     "API_SERVER_PORT": "6443",
@@ -36,11 +421,16 @@
     "POD_CIDR": "10.244.0.0/16",
     "SERVICE_CIDR": "10.111.0.0/16"
   },
+  "hostsvc-cluster/dev-cp": {
+    "name": "dev-cp",
+    "nodeIP": "10.9.0.9"
+  },
   "hostsvc-cluster/management": {
     "name": "management",
     "nodeIP": "10.9.0.10"
   },
   "image/cell-proxy": "localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
+  "image/cluster-jwt-agent": "localhost:5001/cluster-jwt-agent@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/cluster-jwt-server": "localhost:5001/cluster-jwt-server@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/relay": "localhost:5001/relay@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "keytest/dev-cell-1": [],
@@ -52,5 +442,7 @@
   "mgmt-signing-pub": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
   "operator-keys/dev-cp": [
     "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="
-  ]
+  ],
+  "peer-root/dev-cp/dev.env.poc.internal": "-----BEGIN CERTIFICATE-----\nMIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY\nDzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh\nUH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn\n6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB\nAf8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G\nHXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC\nIQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai\nixQZqDk7Q2wYpvBTL8TqaJiNL5l0\n-----END CERTIFICATE-----",
+  "peer-root/management/mgmt.poc.internal": "-----BEGIN CERTIFICATE-----\nMIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY\nDzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9\nQQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk\nVedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB\nAf8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG\nGnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g\nKnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41\nCFJy3CCOI77HTlSm3c+BIek=\n-----END CERTIFICATE-----"
 }

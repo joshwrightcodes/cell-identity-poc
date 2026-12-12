@@ -77,6 +77,8 @@ mgmt_approvers_pin `+arg+` "$pub" ${next:+"$next"} >&2; printf '%s' "$MGMT_APPRO
 		return l.text(ctx, "scripts/ko-image.sh", "ko_image "+arg)
 	case "binary-sha256":
 		return l.text(ctx, "scripts/ko-image.sh", `ko_binary_sha256 "$(ko_image `+arg+`)" /ko-app/`+arg)
+	case "bundle-objects":
+		return l.bundleObjects(arg)
 	case "keytest":
 		return l.lines(ctx, "scripts/gate-traces.sh", "keytest_leftover "+arg)
 	}
@@ -132,6 +134,92 @@ func (l Live) apiResources(ctx context.Context, cluster string) (json.RawMessage
 		list = append(list, resource{Plural: f[0], Group: group, Namespaced: f[len(f)-2] == "true", Kind: f[len(f)-1]})
 	}
 	return json.Marshal(list)
+}
+
+// bundleObjects summarises each object of build/<cluster>/bundles/*/manifests.yaml, as the argocd-agent render read
+// them: the bundle, apiVersion, kind, namespace and harness label of each object, and the names of a CRD. AGENT_BUNDLES
+// names another directory. A missing directory, or one with no bundle, is an error, so a render never reads it as no
+// object.
+func (l Live) bundleObjects(cluster string) (json.RawMessage, error) {
+	dir := l.env("AGENT_BUNDLES")
+	if dir == "" {
+		build := l.BuildRoot
+		if build == "" {
+			build = filepath.Join(l.Root, "build")
+		}
+		dir = filepath.Join(build, cluster, "bundles")
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "*", "manifests.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no bundles in %s. Run: CELL=%s mise run cell:hydrate", dir, cluster)
+	}
+	type crd struct {
+		Group  string `json:"group"`
+		Kind   string `json:"kind"`
+		Plural string `json:"plural"`
+		Scope  string `json:"scope"`
+	}
+	type summary struct {
+		Bundle     string `json:"bundle"`
+		APIVersion string `json:"apiVersion"`
+		Kind       string `json:"kind"`
+		NS         string `json:"ns"`
+		Harness    string `json:"harness"`
+		// A JSON null would reach the config as top, so only a CRD has the field.
+		CRD *crd `json:"crd,omitempty"`
+	}
+	list := []summary{}
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			return nil, err
+		}
+		for doc := range strings.SplitSeq("\n"+string(data), "\n---\n") {
+			var o struct {
+				APIVersion string `json:"apiVersion"`
+				Kind       string `json:"kind"`
+				Metadata   struct {
+					Namespace string            `json:"namespace"`
+					Labels    map[string]string `json:"labels"`
+				} `json:"metadata"`
+				Spec struct {
+					Group string `json:"group"`
+					Scope string `json:"scope"`
+					Names struct {
+						Kind   string `json:"kind"`
+						Plural string `json:"plural"`
+					} `json:"names"`
+				} `json:"spec"`
+			}
+			if err := yaml.Unmarshal([]byte(doc), &o); err != nil {
+				return nil, fmt.Errorf("%s: %w", f, err)
+			}
+			if o.Kind == "" {
+				continue
+			}
+			s := summary{Bundle: filepath.Base(filepath.Dir(f)), APIVersion: o.APIVersion, Kind: o.Kind, NS: o.Metadata.Namespace,
+				Harness: o.Metadata.Labels["cell.poc.internal/harness"]}
+			if o.Kind == "CustomResourceDefinition" {
+				s.CRD = &crd{Group: o.Spec.Group, Kind: o.Spec.Names.Kind, Plural: o.Spec.Names.Plural, Scope: o.Spec.Scope}
+			}
+			list = append(list, s)
+		}
+	}
+	return json.Marshal(list)
+}
+
+// env returns the value of name in Env, which overrides the environment of this process, as for a helper.
+func (l Live) env(name string) string {
+	v := os.Getenv(name)
+	for _, e := range l.Env {
+		if k, val, ok := strings.Cut(e, "="); ok && k == name {
+			v = val
+		}
+	}
+	return v
 }
 
 // clusterFacts reads build/<cluster>/facts.env, which scripts/facts.sh writes.

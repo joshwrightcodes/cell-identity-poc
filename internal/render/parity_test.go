@@ -424,3 +424,21 @@ func firstDiff(want, got string) string {
 	}
 	return ""
 }
+
+// TestEmbeddedCopiesMatch: CUE embeds only files of the package directory, so config/cue/lib holds copies of the
+// SPIRE agent configs of components/lib, which the render scripts read. The copies must stay equal.
+func TestEmbeddedCopiesMatch(t *testing.T) {
+	for _, name := range []string{"spire-agent-cluster-jwt.conf", "spire-agent-k8s-psat.conf"} {
+		want, err := os.ReadFile(filepath.Join(root, "components/lib", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, "config/cue/lib", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("config/cue/lib/%s differs from components/lib/%s", name, name)
+		}
+	}
+}

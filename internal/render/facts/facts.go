@@ -107,6 +107,8 @@ var Kinds = []Kind{
 		Doc: "a ko image of build/images.env, pinned by digest (ko_image in scripts/ko-image.sh)"},
 	{Prefix: "binary-sha256", Arg: repoArg, Class: Security, Shape: ShapeString,
 		Doc: "the SHA-256 of /ko-app/<repo> in the ko image of repo (ko_binary_sha256 in scripts/ko-image.sh)"},
+	{Prefix: "bundle-objects", Arg: clusterArg, Class: Info, Shape: ShapeJSON,
+		Doc: "a summary of each object in build/<cluster>/bundles/*/manifests.yaml, the bundles of the last hydrate: bundle, apiVersion, kind, ns, the harness label, and group, kind, plural and scope of a CRD (AGENT_BUNDLES names another directory, as in components/argocd-agent/render.sh)"},
 	{Prefix: "keytest", Arg: clusterArg, Class: Info, Shape: ShapeStrings,
 		Doc: "traces of the M2 key rotation test on the node of a cell (keytest_leftover in scripts/gate-traces.sh); a render refuses any"},
 }

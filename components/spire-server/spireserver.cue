@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"list"
 	"regexp"
-	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -25,6 +24,7 @@ import (
 	es "cell.poc.internal/config/cue/crd/external-secrets.io/v1"
 	spire "cell.poc.internal/config/cue/crd/spire.spiffe.io/v1alpha1"
 
+	"cell.poc.internal/config/cue/lib"
 	"cell.poc.internal/config/cue/schema"
 )
 
@@ -55,6 +55,7 @@ _collectorPeer: {
 	facts:  _
 	// The environment name, POC_ENV.
 	let pocEnv = common.env
+
 	// The namespace of the External Secrets Operator in this cluster, from the external-secrets set.
 	esoNamespace: *"" | string
 	if cluster.externalSecretsNamespace != _|_ {esoNamespace: cluster.externalSecretsNamespace}
@@ -66,23 +67,25 @@ _collectorPeer: {
 	let psat = len(s.localWorkloads) > 0
 
 	// Stage 1: the cluster facts, and the live cells when the catalog names any.
-	facts: need: "spire-server": list.Concat([["cluster/\(cluster.name)"], [if len(s.agentCells) > 0 {"live-cells"}]])
-	let f = facts.value["cluster/\(cluster.name)"]
+	let cf = lib.#ClusterFacts & {"cluster": cluster.name, values: facts.value}
+	let lc = lib.#LiveCells & {cells: s.agentCells, values: facts.value}
+	facts: need: "spire-server": list.Concat([cf.need, lc.need])
 
 	// Only a live cell attests, so the cluster_jwt section follows the live cells of the catalog.
-	live: [...string]
-	if len(s.agentCells) == 0 {live: []}
-	if len(s.agentCells) > 0 {live: [for c in s.agentCells if list.Contains(facts.value["live-cells"], c) {c}]}
-	let hasLive = len(live) > 0
+	live: lc.live
+	let hasLive = lc.any
 
 	// Stage 2, which needs the live cells: the signing key of mgmtd, the operator keys, the plugin image
 	// and the node of each live cell, checked for traces of the M2 key rotation test.
+	let mgmtKey = lib.#MgmtSigningKey & {values: facts.value}
+	let operatorKeys = lib.#OperatorKeys & {"cluster": cluster.name, values: facts.value}
+	let plugin = lib.#Image & {repo: "cluster-jwt-server", binary: true, values: facts.value}
 	facts: need: "spire-server/live": [if hasLive for n in list.Concat([
-		["mgmt-signing-pub", "operator-keys/\(cluster.name)", "image/cluster-jwt-server", "binary-sha256/cluster-jwt-server"],
+		mgmtKey.need, operatorKeys.need, plugin.need,
 		[for c in live {"keytest/\(c)"}],
 	]) {n}]
 	let pluginImage = [
-		if hasLive {{ref: facts.value["image/cluster-jwt-server"], sha256: facts.value["binary-sha256/cluster-jwt-server"]}},
+		if hasLive {{ref: plugin.ref, sha256: plugin.sha256}},
 		{ref: "", sha256: ""},
 	][0]
 
@@ -177,12 +180,12 @@ _collectorPeer: {
 		out: "[" + strings.Join([for k in #in {"\"\(k)\""}], ", ") + "]"
 	}
 	let conf6 = strings.TrimRight(regexp.ReplaceAll("\n{3,}", conf5, "\n\n"), "\n")
-	let conf7 = (#replace & {in: conf6, pairs: [
+	let conf7 = (lib.#Replace & {in: conf6, pairs: [
 		["@SPIRE_TRUST_DOMAIN@", td],
 		["@SPIRE_CA_TTL@", s.caTTL],
 		["@SPIRE_PLUGIN_CHECKSUM@", pluginImage.sha256],
-		["@SPIRE_RECORD_PUBLIC_KEYS@", (quoted & {#in: [if hasLive {facts.value["mgmt-signing-pub"]}]}).out],
-		["@SPIRE_OPERATOR_PUBLIC_KEYS@", (quoted & {#in: [if hasLive for k in facts.value["operator-keys/\(cluster.name)"] {k}]}).out],
+		["@SPIRE_RECORD_PUBLIC_KEYS@", (quoted & {#in: [if hasLive {mgmtKey.pub}]}).out],
+		["@SPIRE_OPERATOR_PUBLIC_KEYS@", (quoted & {#in: [if hasLive for k in operatorKeys.keys {k}]}).out],
 		["@SPIRE_PSAT_ACCOUNTS@", (quoted & {#in: accounts}).out],
 		["@SPIRE_SVID_TTL@", s.svidTTL],
 		["@POC_ENV@", pocEnv],
@@ -194,7 +197,7 @@ _collectorPeer: {
 		if hasLive && psat {conf7},
 		regexp.ReplaceAll("(?m)^ *hint_configmap = .*\n", conf7, ""),
 	][0]
-	controllerConf: strings.TrimRight((#replace & {in: _controllerConf, pairs: [
+	controllerConf: strings.TrimRight((lib.#Replace & {in: _controllerConf, pairs: [
 		["@SPIRE_TRUST_DOMAIN@", td],
 		["@CELL_NAME@", cluster.name],
 	]}).out, "\n")
@@ -535,19 +538,7 @@ _collectorPeer: {
 				spec: {
 					podSelector: matchLabels: "app.kubernetes.io/name": "spire-server"
 					policyTypes: ["Egress"]
-					egress: [
-						{to: [_collectorPeer], ports: [{protocol: "TCP", port: 4317}]},
-						{
-							to: [
-								{
-									namespaceSelector: matchLabels: "kubernetes.io/metadata.name": "kube-system"
-									podSelector: matchLabels: "k8s-app":                           "kube-dns"
-								},
-								{ipBlock: cidr: "\(f.DNS_SERVICE_IP & schema.#IPv4)/32"},
-							]
-							ports: [{protocol: "UDP", port: 53}, {protocol: "TCP", port: 53}]
-						},
-					]
+					egress:      [{to: [_collectorPeer], ports: [{protocol: "TCP", port: 4317}]}, cf.dns]
 				}
 			}
 		},
@@ -558,16 +549,7 @@ _collectorPeer: {
 				spec: {
 					podSelector: matchLabels: "app.kubernetes.io/name": "spire-server"
 					policyTypes: ["Egress"]
-					egress: [
-						{
-							to:    [for ip in strings.Fields(f.API_SERVER_IPS) {ipBlock: cidr: "\(ip & schema.#IPv4)/32"}]
-							ports: [{protocol: "TCP", port: strconv.Atoi(f.API_SERVER_PORT)}]
-						},
-						{
-							to:    [{ipBlock: cidr: "\(f.API_SERVICE_IP & schema.#IPv4)/32"}]
-							ports: [{protocol: "TCP", port: 443}]
-						},
-					]
+					egress:      cf.apiServer
 				}
 			}
 		},
@@ -589,15 +571,4 @@ _policy: netv1.#NetworkPolicy & {
 		if keep {regexp.ReplaceAll("(?m)^ *# (section|end): \(name)\n", in, "")},
 		regexp.ReplaceAll("(?ms)^ *# section: \(name)\n.*?^ *# end: \(name)\n", in, ""),
 	][0]
-}
-
-// #replace replaces every occurrence of each pair in order, as the sed of render.sh does.
-#replace: {
-	in:    string
-	pairs: [...[string, string]]
-	_steps: [for i, p in pairs {
-		let prev = [if i == 0 {in}, _steps[i-1]][0]
-		strings.Replace(prev, p[0], p[1], -1)
-	}]
-	out: [if len(pairs) == 0 {in}, _steps[len(pairs)-1]][0]
 }
