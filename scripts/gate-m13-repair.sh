@@ -6,13 +6,16 @@
 #      (the step altered, patched or restarted-<pod>), the servers can be down for that reason, so step 3 runs first and this wait follows it. A record at the step start does not stop the repair on a server that stays down: the rotation script decides;
 #   3. finishes the rotation of build/gate/m13-rotation with CELL=dev-cp mise run spire:rotate-datastore-password, which repairs a halfway run and removes the file;
 #   4. deletes the namespaces m13-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
+#   4b. for each line <cell> <run> <pod UID or -> of build/gate/m13-probes (an attestprobe run of an M13 test in cell-identity-system), deletes the Job and the
+#      NetworkPolicy with the label cell.poc.internal/attestprobe=<run> in the cell, evicts each agent of that probe pod (/spire/agent/cluster_jwt/<cell>/<pod UID>/...)
+#      through a Ready SPIRE server of dev-cp, and removes the line. With no UID in the line, it reads the UID from the probe pod first. Objects of another run stay;
 #   5. waits GATE_M13_REFILL_WAIT seconds (default 70), so each drained source refills: 10 failures at one token each 6 s refill in 60 s, and 10 s of margin;
 #   6. runs mise run harness:status until it passes.
-# A line of m13-cordon that is no node name stops the script. It is safe to run again.
+# A line of m13-cordon that is no node name, and a line of m13-probes that is not <cell> <run> <pod UID or ->, stop the script. It is safe to run again.
 #
 # Usage: gate-m13-repair.sh [--check]
-#   --check lists each trace with the repair command, and exits 1 when it finds one. A file m13-cordon or m13-rotation, a SPIRE server pod of dev-cp that is not Ready
-#   and a namespace m13-<name> are traces. It changes nothing.
+#   --check lists each trace with the repair command, and exits 1 when it finds one. A file m13-cordon, m13-rotation or m13-probes, a SPIRE server pod of dev-cp that is
+#   not Ready and a namespace m13-<name> are traces. It changes nothing.
 # GATE_M13_WAIT bounds each wait in seconds (default 300), and GATE_M13_POLL the seconds between two reads (default 5).
 export CELL=dev-cp
 source "$(dirname "$0")/lib.sh"
@@ -26,12 +29,16 @@ esac
 ((${#} <= 1)) || die "usage: gate-m13-repair.sh [--check]"
 repair="mise run gate:m13:repair"
 test_label="cell.poc.internal/e2e"
+celld_ns="cell-identity-system"
 cordon_file="$BUILD_ROOT/gate/m13-cordon"
 rotation_file="$BUILD_ROOT/gate/m13-rotation"
+probes_file="$BUILD_ROOT/gate/m13-probes"
+probe_label="cell.poc.internal/attestprobe"
 wait_seconds="${GATE_M13_WAIT:-300}"
 poll="${GATE_M13_POLL:-5}"
 refill_seconds="${GATE_M13_REFILL_WAIT:-70}"
 node_re='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+probe_re='^[a-z0-9]([-a-z0-9]*[a-z0-9])? [0-9a-f]{8} ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|-)$'
 
 existing="$(existing_clusters)" || die "could not list the clusters. Run: mise run harness:status"
 server_pods="$(spire_server_pods 2>&1)" || die "$server_pods"
@@ -45,6 +52,17 @@ cordoned_nodes() {
     [[ "$line" =~ $node_re ]] || die "${cordon_file#"$ROOT"/} holds '$line', which is no node name. Fix the file"
     printf '%s\n' "$line"
   done <"$cordon_file"
+}
+
+# probe_lines prints each line of m13-probes. A line that is not <cell> <run> <pod UID or -> stops the script.
+probe_lines() {
+  local line
+  [[ -f "$probes_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ $probe_re ]] || die "${probes_file#"$ROOT"/} holds '$line', which is not <cell> <run> <pod UID or ->. Fix the file"
+    printf '%s\n' "$line"
+  done <"$probes_file"
 }
 
 # m13_namespaces <cluster> prints the namespaces m13-<name> with the test label in the cluster.
@@ -71,6 +89,11 @@ traces() {
   if [[ -e "$rotation_file" ]]; then
     echo "build/gate/m13-rotation exists, so a rotation of the datastore password did not finish"
   fi
+  out="$(probe_lines)" || exit 1
+  while read -r c run uid; do
+    [[ -n "$c" ]] || continue
+    echo "build/gate/m13-probes names the attestprobe run $run of $c (pod $uid), whose Job, NetworkPolicy or agents a test did not remove"
+  done <<<"$out"
   if grep -qx -- dev-cp <<<"$existing"; then
     for pod in $(servers_not_ready); do
       echo "the SPIRE server $pod of dev-cp is not Ready"
@@ -159,6 +182,44 @@ no_namespaces() {
   done
 }
 wait_until "$wait_seconds" "no test namespace m13-* is left" no_namespaces || die "a test namespace m13-* is still there after ${wait_seconds}s"
+
+# Step 4b: the attestprobe runs of the M13 tests. Each line goes only after its objects and agents are gone.
+probes="$(probe_lines)" || exit 1
+probe_list=()
+while IFS= read -r line; do probe_list+=("$line"); done <<<"$probes"
+for line in "${probe_list[@]}"; do
+  [[ -n "$line" ]] || continue
+  read -r c run uid <<<"$line"
+  if grep -qx -- "$c" <<<"$existing"; then
+    if [[ "$uid" == - ]]; then
+      uid="$(kubectl --context "kind-$c" -n "$celld_ns" get pods -l "$probe_label=$run" -o 'jsonpath={.items[*].metadata.uid}')" \
+        || die "could not read the probe pod of the run $run in $c"
+      uid="${uid%% *}"
+      uid="${uid:--}"
+    fi
+    log "deleting the attestprobe Job and NetworkPolicy of the run $run in $c"
+    kubectl --context "kind-$c" -n "$celld_ns" delete jobs,networkpolicies -l "$probe_label=$run" --cascade=foreground --ignore-not-found --wait=true --timeout=180s >/dev/null \
+      || die "could not delete the attestprobe objects of the run $run in $c"
+  fi
+  if [[ "$uid" == - ]]; then
+    log "the run $run of $c has no probe pod left, so no agent of it can be found"
+  elif ((has_dev_cp)); then
+    server="$(spire_server_ready_pod dev-cp 2>&1)" || die "$server"
+    agents="$(kubectl --context kind-dev-cp -n spire-system exec "$server" -c spire-server -- \
+      /opt/spire/bin/spire-server agent list -socketPath /run/spire/sockets/api.sock -output json)" || die "could not list the agents of the SPIRE server in dev-cp"
+    ids="$(jq -r --arg p "/spire/agent/cluster_jwt/$c/$uid/" '.agents[]? | select((.id.path // "") | startswith($p)) | "spiffe://\(.id.trust_domain)\(.id.path)"' <<<"$agents")" \
+      || die "the agent list of the SPIRE server in dev-cp is no JSON"
+    n=0
+    for id in $ids; do
+      kubectl --context kind-dev-cp -n spire-system exec "$server" -c spire-server -- \
+        /opt/spire/bin/spire-server agent evict -socketPath /run/spire/sockets/api.sock -spiffeID "$id" >/dev/null || die "could not evict the probe agent $id"
+      n=$((n + 1))
+    done
+    log "evicted $n agents of the probe pod $uid of $c"
+  fi
+  { grep -vxF -- "$line" "$probes_file" || true; } >"$probes_file.new"
+  if [[ -s "$probes_file.new" ]]; then mv "$probes_file.new" "$probes_file"; else rm -f "$probes_file" "$probes_file.new"; fi
+done
 
 # Step 5: the refill of the drained sources.
 log "waiting ${refill_seconds}s, so each drained source refills"

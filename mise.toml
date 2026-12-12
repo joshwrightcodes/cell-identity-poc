@@ -377,7 +377,7 @@ description = "Run the M13 end-to-end tests: two SPIRE servers on PostgreSQL, th
 run = "scripts/gate.sh m13"
 
 [tasks."gate:m13:repair"]
-description = "Repair what a gate:m13 run left: uncordon each node of build/gate/m13-cordon, wait until every SPIRE server is Ready, finish a rotation of the datastore password that build/gate/m13-rotation shows, delete the namespaces m13-* of every cluster, wait 70 s so each drained source refills, then wait for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
+description = "Repair what a gate:m13 run left: uncordon each node of build/gate/m13-cordon, wait until every SPIRE server is Ready, finish a rotation of the datastore password that build/gate/m13-rotation shows, delete the namespaces m13-* of every cluster, delete the attestprobe Job, NetworkPolicy and agents of each run of build/gate/m13-probes, wait 70 s so each drained source refills, then wait for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
 run = "scripts/gate-m13-repair.sh"
 
 [tasks."gate:m15"]

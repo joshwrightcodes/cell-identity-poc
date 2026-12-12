@@ -192,6 +192,8 @@ esac
 //   - ns-<cluster>: the e2e namespaces of the cluster, as namespace/<name> lines. A delete removes a name of the prefix m13-.
 //   - server-down-<pod>: the pod is not Ready until the file goes. server-wait-<pod>: the number of reads that still say not Ready.
 //   - uncordon-fail: kubectl uncordon fails. ns-list-fail: the list of namespaces fails.
+//   - probe-pod-<cluster>-<run>: the UID of the attestprobe pod of the run. A delete of the objects of the run removes it. probe-delete-fail: that delete fails.
+//   - agents: the JSON of spire-server agent list (default no agent). evict-fail: spire-server agent evict fails.
 const m13Kubectl = `#!/usr/bin/env bash
 echo "kubectl $*" >>"$STUB_DIR/calls"
 d="$STUB_DIR"
@@ -211,6 +213,17 @@ case " $* " in
       mv "$d/ns-$ctx.new" "$d/ns-$ctx"
     done ;;
   *" uncordon "*) [[ ! -e "$d/uncordon-fail" ]] || { echo "error: node not found" >&2; exit 1; } ;;
+  *" -n cell-identity-system get pods -l cell.poc.internal/attestprobe="*)
+    run="$(printf '%s\n' "$*" | sed -n 's/.*cell.poc.internal\/attestprobe=\([^ ]*\).*/\1/p')"
+    cat "$d/probe-pod-$ctx-$run" 2>/dev/null; exit 0 ;;
+  *" -n cell-identity-system delete jobs,networkpolicies -l cell.poc.internal/attestprobe="*)
+    [[ ! -e "$d/probe-delete-fail" ]] || { echo "refused" >&2; exit 1; }
+    run="$(printf '%s\n' "$*" | sed -n 's/.*cell.poc.internal\/attestprobe=\([^ ]*\).*/\1/p')"
+    rm -f "$d/probe-pod-$ctx-$run" ;;
+  *" -n spire-system get pods -l app.kubernetes.io/name=spire-server -o json "*)
+    echo '{"items":[{"metadata":{"name":"spire-server-0"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
+  *"/spire-server agent list "*) cat "$d/agents" 2>/dev/null || echo '{"agents":[]}' ;;
+  *"/spire-server agent evict "*) [[ ! -e "$d/evict-fail" ]] || { echo "rpc error" >&2; exit 1; } ;;
   *" get pod spire-server-"[0-9]" -o json "*)
     pod="$(printf '%s\n' "$*" | grep -o 'spire-server-[0-9]' | head -n 1)" ready=True
     [[ ! -e "$d/server-down-$pod" ]] || ready=False
@@ -379,7 +392,10 @@ func TestGateM13RepairSteps(t *testing.T) {
 		want  string
 	}{
 		{"uncordon fails", func(r *m9Rig) { r.m13Traces("start"); r.state("uncordon-fail", "") }, "m13-cordon", "could not uncordon the node dev-cp-worker"},
-		{"a server stays down", func(r *m9Rig) { r.write("build/gate/m13-cordon", "dev-cp-worker\n"); r.state("server-down-spire-server-0", "") }, "", "is still not Ready after"},
+		{"a server stays down", func(r *m9Rig) {
+			r.write("build/gate/m13-cordon", "dev-cp-worker\n")
+			r.state("server-down-spire-server-0", "")
+		}, "", "is still not Ready after"},
 		{"the rotation fails", func(r *m9Rig) { r.m13Traces("start"); r.state("rotate-fail", "") }, "m13-rotation", "spire:rotate-datastore-password failed"},
 		{"a namespace stays", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m13-ab12cd\n") }, "", ""},
 	} {
@@ -421,7 +437,7 @@ func TestGateM13RepairSteps(t *testing.T) {
 // TestGateM13RepairCheck: --check reports each trace with the repair command, changes nothing, and passes with no trace.
 func TestGateM13RepairCheck(t *testing.T) {
 	t.Parallel()
-	mutations := []string{"uncordon", "rotate-datastore-password", "delete namespace", "sleep", "harness:status"}
+	mutations := []string{"uncordon", "rotate-datastore-password", "delete namespace", "delete jobs", "agent evict", "sleep", "harness:status"}
 	t.Run("no trace", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM13Rig(t)
@@ -441,6 +457,7 @@ func TestGateM13RepairCheck(t *testing.T) {
 		{"another prefix", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m12-ab12cd\n") }, ""},
 		{"a longer prefix", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m130-keep\n") }, ""},
 		{"a prefix inside the name", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/x-m13-keep\n") }, ""},
+		{"probes", func(r *m9Rig) { r.write("build/gate/m13-probes", m13ProbeA+"\n") }, "build/gate/m13-probes names the attestprobe run aaaa1111 of dev-cell-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -461,7 +478,7 @@ func TestGateM13RepairCheck(t *testing.T) {
 					t.Errorf("--check ran %q:\n%s", bad, r.calls())
 				}
 			}
-			for _, f := range []string{"m13-cordon", "m13-rotation"} {
+			for _, f := range []string{"m13-cordon", "m13-rotation", "m13-probes"} {
 				if strings.Contains(tc.name, strings.TrimPrefix(f, "m13-")) && !r.exists("build/gate/"+f) {
 					t.Errorf("--check removed build/gate/%s", f)
 				}
@@ -482,6 +499,147 @@ func TestGateM13RepairCheck(t *testing.T) {
 		r := newRepairM13Rig(t)
 		if _, errOut, code := r.run("gate-m13-repair.sh", nil, "--fix"); code == 0 || !strings.Contains(errOut, "usage") {
 			t.Errorf("exit %d, stderr %q; want a usage message", code, errOut)
+		}
+	})
+}
+
+const (
+	m13UIDA   = "11111111-2222-3333-4444-555555555555"
+	m13UIDB   = "66666666-7777-8888-9999-000000000000"
+	m13UIDM2  = "abababab-cdcd-efef-0101-232323232323"
+	m13ProbeA = "dev-cell-1 aaaa1111 " + m13UIDA
+	m13ProbeB = "dev-cell-1 bbbb2222 -"
+)
+
+// m13ProbeTraces writes two attestprobe runs of an M13 test to build/gate/m13-probes, one with the pod UID and one whose UID is on its live pod. The agent list
+// holds their agents, the agent of a running M2 probe (pod m13UIDM2, run label cccc3333), an agent of another cell with the UID of the first run, and a real agent.
+func (r *m9Rig) m13ProbeTraces() {
+	r.t.Helper()
+	r.write("build/gate/m13-probes", m13ProbeA+"\n"+m13ProbeB+"\n")
+	r.state("probe-pod-dev-cell-1-bbbb2222", m13UIDB)
+	r.state("probe-pod-dev-cell-1-cccc3333", m13UIDM2)
+	agent := func(path string) string {
+		return `{"id":{"trust_domain":"dev.env.poc.internal","path":"` + path + `"},"x509svid_expires_at":"1800000000"}`
+	}
+	r.state("agents", `{"agents":[`+strings.Join([]string{
+		agent("/spire/agent/cluster_jwt/dev-cell-1/" + m13UIDA + "/" + strings.Repeat("a", 32)),
+		agent("/spire/agent/cluster_jwt/dev-cell-1/" + m13UIDA + "/" + strings.Repeat("b", 32)),
+		agent("/spire/agent/cluster_jwt/dev-cell-1/" + m13UIDB + "/" + strings.Repeat("c", 32)),
+		agent("/spire/agent/cluster_jwt/dev-cell-1/" + m13UIDM2 + "/" + strings.Repeat("d", 32)),
+		agent("/spire/agent/cluster_jwt/dev-cell-2/" + m13UIDA + "/" + strings.Repeat("e", 32)),
+		agent("/spire/agent/k8s_psat/dev-cp/pod/u-envd"),
+	}, ",")+`]}`)
+}
+
+// TestGateM13RepairProbes: for each run of build/gate/m13-probes, the repair deletes the Job and the NetworkPolicy of that run label only, and evicts the agents of
+// that probe pod only, after the namespaces and before the refill wait. A run with no UID in its line takes the UID of its pod. The objects and the agent of a
+// running M2 probe stay. A failed step keeps the file, and --check reports each line.
+func TestGateM13RepairProbes(t *testing.T) {
+	t.Parallel()
+	t.Run("repair", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM13Rig(t)
+		r.m13ProbeTraces()
+		r.state("ns-dev-cell-1", "namespace/m13-ab12cd\n")
+		_, errOut, code := r.run("gate-m13-repair.sh", nil)
+		calls := r.calls()
+		if code != 0 {
+			t.Fatalf("exit %d\nstderr %s\ncalls %s", code, errOut, calls)
+		}
+		order := []int{
+			callAt(calls, "kind-dev-cell-1", "delete namespace m13-ab12cd"),
+			callAt(calls, "kind-dev-cell-1 -n cell-identity-system delete jobs,networkpolicies -l cell.poc.internal/attestprobe=aaaa1111 "),
+			callAt(calls, "spire-server agent evict", m13UIDA+"/"+strings.Repeat("a", 32)),
+			callAt(calls, "kind-dev-cell-1 -n cell-identity-system get pods -l cell.poc.internal/attestprobe=bbbb2222 "),
+			callAt(calls, "kind-dev-cell-1 -n cell-identity-system delete jobs,networkpolicies -l cell.poc.internal/attestprobe=bbbb2222 "),
+			callAt(calls, "spire-server agent evict", m13UIDB+"/"+strings.Repeat("c", 32)),
+			callAt(calls, "sleep 70"),
+			callAt(calls, "mise run harness:status"),
+		}
+		for i := range order {
+			if order[i] < 0 || (i > 0 && order[i] < order[i-1]) {
+				t.Fatalf("want the namespaces, run aaaa1111, run bbbb2222 (UID from its pod), the refill wait and harness:status in this order (%v):\n%s", order, calls)
+			}
+		}
+		evicts := 0
+		for _, l := range strings.Split(calls, "\n") {
+			if strings.Contains(l, "spire-server agent evict") {
+				evicts++
+			}
+		}
+		if evicts != 3 {
+			t.Errorf("want 3 evicts (two agents of %s, one of %s), got %d:\n%s", m13UIDA, m13UIDB, evicts, calls)
+		}
+		for _, keep := range []string{"cccc3333", m13UIDM2, "dev-cell-2/" + m13UIDA, "k8s_psat", "attestprobe -o", "attestprobe --"} {
+			if strings.Contains(calls, keep) {
+				t.Errorf("the repair touched %q, which belongs to no M13 run:\n%s", keep, calls)
+			}
+		}
+		if r.exists("build/gate/m13-probes") {
+			t.Errorf("build/gate/m13-probes is still there: %q", r.read("build/gate/m13-probes"))
+		}
+		if _, errOut, code := r.run("gate-m13-repair.sh", nil, "--check"); code != 0 {
+			t.Errorf("--check after the repair: exit %d, stderr %s", code, errOut)
+		}
+	})
+	t.Run("check", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM13Rig(t)
+		r.m13ProbeTraces()
+		_, errOut, code := r.run("gate-m13-repair.sh", nil, "--check")
+		for _, want := range []string{"the attestprobe run aaaa1111 of dev-cell-1 (pod " + m13UIDA + ")", "the attestprobe run bbbb2222 of dev-cell-1 (pod -)"} {
+			if code != 1 || !strings.Contains(errOut, want) {
+				t.Errorf("exit %d, stderr %q; want a failure that says %q", code, errOut, want)
+			}
+		}
+		if strings.Contains(r.calls(), "attestprobe") || strings.Contains(r.calls(), "agent ") || !r.exists("build/gate/m13-probes") {
+			t.Errorf("--check read or changed the probe objects:\n%s", r.calls())
+		}
+	})
+	t.Run("a run with no pod left", func(t *testing.T) {
+		t.Parallel()
+		r := newRepairM13Rig(t)
+		r.write("build/gate/m13-probes", m13ProbeB+"\n")
+		_, errOut, code := r.run("gate-m13-repair.sh", nil)
+		calls := r.calls()
+		if code != 0 || callAt(calls, "delete jobs,networkpolicies -l cell.poc.internal/attestprobe=bbbb2222 ") < 0 || strings.Contains(calls, "agent list") ||
+			!strings.Contains(errOut, "has no probe pod left") || r.exists("build/gate/m13-probes") {
+			t.Errorf("exit %d, stderr %q\ncalls %s\nwant the objects deleted, no agent read, and the line removed", code, errOut, calls)
+		}
+	})
+	for _, tc := range []struct{ name, fail, want string }{
+		{"the delete fails", "probe-delete-fail", "could not delete the attestprobe objects of the run aaaa1111 in dev-cell-1"},
+		{"an evict fails", "evict-fail", "could not evict the probe agent spiffe://dev.env.poc.internal/spire/agent/cluster_jwt/dev-cell-1/" + m13UIDA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRepairM13Rig(t)
+			r.m13ProbeTraces()
+			r.state(tc.fail, "")
+			_, errOut, code := r.run("gate-m13-repair.sh", nil)
+			if code == 0 || !strings.Contains(errOut, tc.want) || !strings.Contains(errOut, "Run: mise run gate:m13:repair again") {
+				t.Errorf("exit %d, stderr %q; want a failure that says %q and names the repair again", code, errOut, tc.want)
+			}
+			if got := r.read("build/gate/m13-probes"); !strings.Contains(got, m13ProbeA) || !strings.Contains(got, m13ProbeB) {
+				t.Errorf("build/gate/m13-probes lost a line after a failed step: %q", got)
+			}
+			if strings.Contains(r.calls(), "harness:status") || strings.Contains(r.calls(), "sleep 70") {
+				t.Errorf("the repair went on after a failed step:\n%s", r.calls())
+			}
+		})
+	}
+	t.Run("a line that is no run", func(t *testing.T) {
+		t.Parallel()
+		for _, line := range []string{"dev-cell-1 aaaa1111", "dev-cell-1 --all -", "dev-cell-1 aaaa1111 " + m13UIDA + " x", "Dev-cell-1 aaaa1111 -"} {
+			for _, args := range [][]string{nil, {"--check"}} {
+				r := newRepairM13Rig(t)
+				r.write("build/gate/m13-probes", m13ProbeA+"\n"+line+"\n")
+				_, errOut, code := r.run("gate-m13-repair.sh", nil, args...)
+				if code == 0 || !strings.Contains(errOut, "which is not <cell> <run> <pod UID or ->") || strings.Contains(r.calls(), "delete jobs") ||
+					strings.Contains(r.calls(), "agent evict") || !r.exists("build/gate/m13-probes") {
+					t.Errorf("%q %v: exit %d, stderr %q, calls:\n%s\nwant a stop that deletes nothing and keeps the file", line, args, code, errOut, r.calls())
+				}
+			}
 		}
 	})
 }

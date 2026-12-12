@@ -17,7 +17,9 @@ const (
 	// m13Prefix starts the name of every namespace that an M13 test makes. gate:m13:repair deletes those namespaces.
 	m13Prefix = "m13-"
 	// m13CordonFile is the breadcrumb of gate:m13:repair with one cordoned node of dev-cp on each line.
-	m13CordonFile    = "m13-cordon"
+	m13CordonFile = "m13-cordon"
+	// m13ProbesFile is the breadcrumb of gate:m13:repair with one attestprobe run on each line: <cell> <run> <pod UID or ->.
+	m13ProbesFile    = "m13-probes"
 	m13ServerLabel   = "app.kubernetes.io/name=spire-server"
 	m13ServerSet     = "spire-server"
 	m13ProbeTimeout  = 10 * time.Second
@@ -276,22 +278,26 @@ func m13Cordon(t *testing.T, node string) (release func()) {
 	return release
 }
 
-// m13ProbeRun is a running attestprobe --repeat pod.
+// m13ProbeRun is a running attestprobe --repeat pod. line is its current line of build/gate/m13-probes.
 type m13ProbeRun struct {
-	cell, pod, uid string
-	every          time.Duration
+	cell, run, pod, uid, line string
+	every                     time.Duration
 }
 
 // m13Probe starts attestprobe --repeat n --every every in a cell through the M2 probe Job: as celld in cell-identity-system, with the egress
 // of celld, against the node port of the SPIRE server of dev-cp. It waits until the pod runs. Each attempt has the limit m13ProbeTimeout.
-// When the test ends, the Job goes first, then every agent that the probe pod attested is evicted.
+// The run goes to build/gate/m13-probes before the Job, and its line gets the pod UID as soon as the pod exists, so gate:m13:repair finds the
+// objects and the agents of the run after a run that stopped early. When the test ends, the Job goes first, then every agent that the probe
+// pod attested is evicted, then the line.
 func m13Probe(t *testing.T, cell string, n int, every time.Duration) *m13ProbeRun {
 	t.Helper()
-	p := &m13ProbeRun{cell: cell, every: every}
-	t.Cleanup(func() { m13EvictProbeAgents(t, cell, p.uid) })
+	p := &m13ProbeRun{cell: cell, run: randomHex(t, 4), every: every}
+	p.line = cell + " " + p.run + " -"
+	m10Mark(t, m13ProbesFile, p.line)
+	t.Cleanup(func() { p.cleanup(t) })
 	job := startAttestProbe(t, probe{cell: cell, namespace: celldNamespace, account: celldAccount, variant: "good",
 		extra:    []string{"--repeat", strconv.Itoa(n), "--every", every.String(), "--timeout", m13ProbeTimeout.String()},
-		deadline: m13ProbeDeadline})
+		deadline: m13ProbeDeadline, run: p.run})
 	waitFor(t, "the pod of Job "+job.name+" in "+cell+" running", podTimeout, func() (bool, string) {
 		out, err := kubectl(t, cell, "", "-n", celldNamespace, "get", "pods", "-l", probeLabel+"="+job.run,
 			"-o", `jsonpath={range .items[*]}{.metadata.name} {.metadata.uid} {.status.phase}{"\n"}{end}`)
@@ -302,7 +308,13 @@ func m13Probe(t *testing.T, cell string, n int, every time.Duration) *m13ProbeRu
 		if len(fields) != 3 {
 			return false, fmt.Sprintf("pods %q", out)
 		}
-		p.pod, p.uid = fields[0], fields[1]
+		p.pod = fields[0]
+		if p.uid == "" {
+			line := cell + " " + p.run + " " + fields[1]
+			m10Mark(t, m13ProbesFile, line)
+			m10Unmark(t, m13ProbesFile, p.line)
+			p.uid, p.line = fields[1], line
+		}
 		switch fields[2] {
 		case "Running":
 			return true, ""
@@ -326,26 +338,39 @@ func (p *m13ProbeRun) attempts(t *testing.T) ([]m13Attempt, error) {
 	return parseM13ProbeLog(logs, p.every)
 }
 
-// m13EvictProbeAgents evicts each agent that a probe pod attested, through a Ready SPIRE server pod. Its agent IDs carry the pod UID.
-func m13EvictProbeAgents(t *testing.T, cell, uid string) {
+// cleanup runs after the cleanup of the Job. It evicts the agents of the probe pod, and removes the line of build/gate/m13-probes only when no
+// object of the run is left and every evict worked. Otherwise the line stays for gate:m13:repair.
+func (p *m13ProbeRun) cleanup(t *testing.T) {
 	t.Helper()
-	if uid == "" {
+	left, err := kubectl(t, p.cell, "", "-n", celldNamespace, "get", "jobs,networkpolicies", "-l", probeLabel+"="+p.run, "-o", "name")
+	if err != nil || strings.TrimSpace(left) != "" {
+		t.Errorf("the attestprobe objects of the run %s in %s are still there (%v): %s. Run: mise run gate:m13:repair", p.run, p.cell, err, strings.TrimSpace(left))
 		return
 	}
+	if p.uid != "" && !m13EvictProbeAgents(t, p.cell, p.uid) {
+		return
+	}
+	m10Unmark(t, m13ProbesFile, p.line)
+}
+
+// m13EvictProbeAgents evicts each agent that a probe pod attested, through a Ready SPIRE server pod. Its agent IDs carry the pod UID. It
+// reports whether every evict worked.
+func m13EvictProbeAgents(t *testing.T, cell, uid string) bool {
+	t.Helper()
 	server, err := m13ReadyServer(t)
 	if err != nil {
-		t.Errorf("evict the agents of the probe pod %s: %v", uid, err)
-		return
+		t.Errorf("evict the agents of the probe pod %s: %v. Run: mise run gate:m13:repair", uid, err)
+		return false
 	}
 	out, err := m13ServerIn(t, server, "agent", "list", "-socketPath", spireSocket, "-output", "json")
 	if err != nil {
-		t.Errorf("list the agents to evict those of the probe pod %s: %v", uid, err)
-		return
+		t.Errorf("list the agents to evict those of the probe pod %s: %v. Run: mise run gate:m13:repair", uid, err)
+		return false
 	}
 	agents, err := parseM9Agents(out)
 	if err != nil {
-		t.Errorf("list the agents to evict those of the probe pod %s: %v", uid, err)
-		return
+		t.Errorf("list the agents to evict those of the probe pod %s: %v. Run: mise run gate:m13:repair", uid, err)
+		return false
 	}
 	var ids []string
 	for _, a := range agents {
@@ -374,8 +399,9 @@ func m13EvictProbeAgents(t *testing.T, cell, uid string) {
 	close(work)
 	wg.Wait()
 	if len(failed) > 0 {
-		t.Errorf("evict %d of %d agents of the probe pod %s failed: %s", len(failed), len(ids), uid, strings.Join(m13First(failed, 5), "; "))
-		return
+		t.Errorf("evict %d of %d agents of the probe pod %s failed: %s. Run: mise run gate:m13:repair", len(failed), len(ids), uid, strings.Join(m13First(failed, 5), "; "))
+		return false
 	}
 	t.Logf("evicted the %d agents that the probe pod %s attested", len(ids), uid)
+	return true
 }

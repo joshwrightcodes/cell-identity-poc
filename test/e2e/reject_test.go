@@ -366,6 +366,8 @@ type probe struct {
 	extra []string
 	// deadline is the activeDeadlineSeconds of the Job. Zero means probeDeadlineSeconds.
 	deadline int
+	// run is the value of probeLabel on the Job, its pods and its NetworkPolicy. Empty means a new random value.
+	run string
 }
 
 type probeResult struct {
@@ -431,7 +433,10 @@ func runAttestProbe(t *testing.T, p probe) probeResult {
 func startAttestProbe(t *testing.T, p probe) attestProbeJob {
 	t.Helper()
 	needAttestprobeImage(t)
-	run := randomHex(t, 4)
+	run := p.run
+	if run == "" {
+		run = randomHex(t, 4)
+	}
 	name := "attestprobe-" + p.variant + "-" + run
 	if p.namespace == celldNamespace {
 		allowProbeEgress(t, p.cell, run)
