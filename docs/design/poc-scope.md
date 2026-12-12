@@ -29,9 +29,9 @@ It also shows three properties that the owner set:
 | Clusters | `management`, `dev-cp`, `dev-cell-1`, `dev-cell-2` and `rogue`, as kind clusters in one Colima VM | Topology |
 | Provisioning | The cell controller in `dev-cp` sends a step that the management plane signs to a host service on the Mac. The host service creates the cluster and applies the pinned bootstrap set | Cell controller |
 | Cluster keys | The host service serves each cluster's JWKS over TLS with a certificate that the management plane pins. The management plane binds the issuer with a nonce token at first start | Independent key check |
-| Identity | SPIRE server in `dev-cp`. The External Secrets Operator copies its intermediate CA from the secret manager. A root that no cluster can read signs the intermediate | SPIRE CAs |
+| Identity | Two SPIRE servers in `dev-cp` share a PostgreSQL datastore. The External Secrets Operator copies one intermediate CA for each server from the secret manager. A root that no cluster can read signs each intermediate | SPIRE CAs |
 | Management plane identities | A second SPIRE server in `management` issues `mgmt.poc.internal` identities to local workloads, through the `k8s_psat` attestor. The management plane and `dev` pin each other's root CA | Identities |
-| Attestation | `cluster_jwt` with pod-bound tokens of 15 minutes or less. Agents do not re-attest: each attestation gets a fresh agent ID, and running agents renew without a new token | Attestation |
+| Attestation | `cluster_jwt` with pod-bound tokens of 15 minutes or less. Agents do not re-attest: each attestation gets a fresh agent ID, and running agents renew without a new token. A gate before TLS caps the connections of each source. The plugin limits failed attestations and challenges in flight for each source | Attestation |
 | Specs | The management plane stand-in signs specs and cell records with one key. envd pulls them, and refuses unsigned or older ones | Signed specs and records |
 | Work | `celld` holds one stream to the cell gateway, claims operations that the management plane signs, and applies each one at most once by operation ID | Signed work and idempotency |
 | Proof to the management plane | `celld` sends status and results with a projected token whose audience names the management plane and binds the item: the body digest of a report, the TLS session of a stream, or the nonce of a bind. A result counts only for the envelope that the management plane signed | Second proof for traffic to Kiln |
@@ -64,11 +64,12 @@ These stay in the target architecture, and come in later increments:
 | EKS, ACK, the tailnet and AWS-specific network rules | The second environment target |
 | A cloud KMS, HA for the key service, narrower reads for Argo CD and Istio, and a harness identity apart from the cluster admin | The PoC proves the admission limits and envelope encryption with the Mac as the KMS. These need a cloud KMS or an Argo CD change |
 | Integration tests in GitHub CI | Hosted runners for private repositories have 2 CPUs and 8 GB. CI runs unit and component tests only |
+| A PostgreSQL replica with failover, TLS to the datastore, and a limiter before each relay listener | The PoC proves the HA of the SPIRE servers. M14 hardens the relay |
 
 ## Simplifications **[call]**
 
-- One signing key for the management plane, one environment, one SPIRE server, and no HA.
-- The queue in `dev-cp` and the SPIRE datastore use SQLite on persistent volumes.
+- One signing key for the management plane and one environment. `dev-cp` runs two SPIRE servers on one node, and `management` runs one.
+- The queue in `dev-cp` and the SPIRE datastore of `management` use SQLite on persistent volumes. The SPIRE servers of `dev-cp` share one PostgreSQL instance on a persistent volume.
 - Every cluster uses the local-path provisioner that kind ships, after the vendor review. The bundle store moves to a persistent volume.
 - `celld`, envd and their Deployments are outside every Argo CD Application, and the harness applies them. The target also keeps Argo CD outside every Application, and the PoC does not. Instead, the guard `bundles-spare-harness` and the policy of each applier keep bundles away from every harness object. The residual list says what is not in place yet.
 - The relay is a TLS passthrough that routes by port. The management plane has one listener for `dev`.
@@ -95,7 +96,7 @@ These stay in the target architecture, and come in later increments:
 | Cell controller | Turns spec steps into host service calls |
 
 Third-party components that need a review before they run: SPIRE, spire-controller-manager,
-the External Secrets Operator, Argo CD Agent, the `otel-lgtm` image, Kiali, kind's local-path provisioner, the registry image, and
+the External Secrets Operator, Argo CD Agent, the `otel-lgtm` image, Kiali, kind's local-path provisioner, the registry image, the PostgreSQL image, and
 SQLite drivers.
 
 ## Milestones
@@ -118,9 +119,10 @@ it exists.
 | M10 | Approvals in the cell | A bundle set for a cell that only the management plane signs fails with `approval_missing`. A self-approval, an approval with the wrong role, an approval of another item and a set below the signed floor fail too. A `root:current` tag that Argo CD synced outside the signed path returns to the signed root, and `celld` logs the move |
 | M11 | Key sets, recovery and restore | A cell refuses a key set with a lower version, and a set with two quorum signatures where three are needed. The root of `dev-cp` rotates while one cell is in an island, and that cell trusts the old root until it reconnects. An old backup of `mgmtd` stays refused until the quorum bumps the epoch. A restore of the cell gateway store raises the queue epoch and reapplies the local revocations |
 | M12 | Least privilege in the cell | Only the harness writes a workload that runs as an identity account, and a token of that account comes only from its own pod. `istiod`, the Argo CD controller and a probe pod with a granted Role cannot run a pod as `celld` or read its token. Node ports, the host network, host ports and host paths fail outside an exact list. A pod fails in a namespace with no default deny. A platform bundle with a new ClusterRoleBinding or webhook fails. An etcd read of Secret `spire-upstream` shows ciphertext. The store token of `dev-cp` reads only the items of `dev-cp` |
+| M13 | SPIRE high availability and attestation limits | `dev-cp` runs two SPIRE servers on one PostgreSQL datastore, with one root and an intermediate for each server. With one server stopped, every agent renews and new agents attest through the other. A gate before TLS caps the connections of each source. The plugin refuses a source over its failure limit before it checks a token, unknown cell names included, and keeps that limit across a restart. Under a flood from an unregistered pod in another cell, a new agent of a real cell attests within 30 seconds |
 | M15 | Dashboards and alert rules | Grafana in `management` provisions eight dashboards and eight alert rules from files in the `observability-store` bundle. Each panel query returns data on a fresh harness. A revoke, a cut and a key rotation each show on their dashboard within one minute. Each alert rule fires and clears in `gate:m15` |
 
-The full gate runs on the Mac. The fast tier covers M1 to M8, M10, M12 and M15, and the slow tier covers M9 and M11. Each tier has a
+The full gate runs on the Mac. The fast tier covers M1 to M8, M10, M12, M13 and M15, and the slow tier covers M9 and M11. Each tier has a
 time budget, set at M1. The Mac must stay awake for the whole gate, so a keep-awake tool must run.
 macOS still sleeps when the lid closes on battery power.
 
