@@ -2,8 +2,8 @@ package main
 
 // bundlectl render evaluates the cluster config in a config language (spike of docs/design/config-language.md).
 //
-//	bundlectl render --target <t> [--facts live|lock|<fixture.json>] [--accept <fact>,...]
-//	                 [--root <dir>] [--build <dir>] [--out <dir>]
+//	bundlectl render --target <t> [--facts live|lock|<fixture.json>] [--accept <fact>,...] [--gate=false]
+//	                 [--only <component>,...] [--root <dir>] [--build <dir>] [--out <dir>]
 //
 // It writes, under --out (default <build>/<target>/render):
 //   - bundles/<component>/manifests.yaml for each ported component,
@@ -14,6 +14,9 @@ package main
 // --facts live reads the clusters through the helpers of scripts/lib.sh; lock reads only the lock of the last
 // render, so the same config gives the same bytes without a cluster; a path reads a fixture. Before it writes,
 // render compares the security facts with the last lock, and stops when one changed, unless --accept names it.
+// --gate=false skips that comparison: scripts/hydrate.sh renders through bundlectl, and the rotations change
+// security facts on purpose. --only renders only those components of the target, as hydrate selects them; a
+// component that config/cue does not port yet renders nothing.
 // It prints one JSON object: the target, the backend, the lock digest, the bundles and the time.
 
 import (
@@ -36,7 +39,8 @@ import (
 )
 
 type renderFlags struct {
-	target, factsFrom, accept, root, build, out string
+	target, factsFrom, accept, only, root, build, out string
+	gate                                              bool
 }
 
 func cmdRender(ctx context.Context, args []string, out io.Writer) error {
@@ -46,6 +50,8 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 	fset.StringVar(&f.target, "target", "", "cluster to render")
 	fset.StringVar(&f.factsFrom, "facts", "live", "live, lock, or the path of a fixture")
 	fset.StringVar(&f.accept, "accept", "", "security facts that may change, separated by commas")
+	fset.StringVar(&f.only, "only", "", "components to render, separated by commas (default every component)")
+	fset.BoolVar(&f.gate, "gate", true, "stop when a security fact differs from the last lock")
 	fset.StringVar(&f.root, "root", ".", "repository root")
 	fset.StringVar(&f.build, "build", "build", "build directory")
 	fset.StringVar(&f.out, "out", "", "output directory (default <build>/<target>/render)")
@@ -100,7 +106,7 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	lock := rec.Lock()
-	if havePrev {
+	if havePrev && f.gate {
 		var accept []string
 		if f.accept != "" {
 			accept = strings.Split(f.accept, ",")
@@ -129,7 +135,11 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func renderBackend(f renderFlags) (cfgrender.Backend, error) {
-	return &cuerender.Backend{Dir: f.root}, nil
+	b := &cuerender.Backend{Dir: f.root}
+	if f.only != "" {
+		b.Only = strings.Split(f.only, ",")
+	}
+	return b, nil
 }
 
 // writeRender writes the output into a fresh directory next to dir and renames it into place, so a reader sees

@@ -43,8 +43,13 @@ type portRender struct {
 	build   string
 }
 
-// hydrateUnderStubs runs scripts/hydrate.sh for cluster with the stub host commands and returns its bundles.
+// hydrateUnderStubs runs scripts/hydrate.sh for cluster with the stub host commands and returns its bundles. It
+// renders every component through render.sh or kustomize (HYDRATE_ENGINE=scripts), the reference of the port.
 func hydrateUnderStubs(t *testing.T, cluster string) portRender {
+	return hydrateWith(t, cluster, "scripts")
+}
+
+func hydrateWith(t *testing.T, cluster, engine string) portRender {
 	t.Helper()
 	testtool.Need(t, "kustomize", "helm")
 	build := t.TempDir()
@@ -54,7 +59,7 @@ func hydrateUnderStubs(t *testing.T, cluster string) portRender {
 	if err := os.WriteFile(filepath.Join(build, cluster, "facts.env"), []byte(portFacts), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := runStubbed(t, portBinaries, "", []string{repoRoot(t) + "/scripts/hydrate.sh"}, "CELL="+cluster, "POC_BUILD_ROOT="+build)
+	r := runStubbed(t, portBinaries, "", []string{repoRoot(t) + "/scripts/hydrate.sh"}, "CELL="+cluster, "POC_BUILD_ROOT="+build, "HYDRATE_ENGINE="+engine)
 	if r.err != nil {
 		t.Fatalf("hydrate %s: %v\n%s", cluster, r.err, r.stderr)
 	}
@@ -190,5 +195,32 @@ func TestUpstreamCurrent(t *testing.T) {
 	r := runStubbed(t, portBinaries, "", []string{repoRoot(t) + "/scripts/config-upstream.sh", "--check"})
 	if r.err != nil {
 		t.Fatalf("upstream.yaml differs from upstream.sh (run mise run config:upstream): %v\n%s%s", r.err, r.stdout, r.stderr)
+	}
+}
+
+// TestHydrateRendersThroughCUE runs scripts/hydrate.sh with the default engine, which renders the ported components
+// through bundlectl render, and compares every bundle with the scripts engine.
+func TestHydrateRendersThroughCUE(t *testing.T) {
+	t.Parallel()
+	const cluster = "dev-cp"
+	want := hydrateWith(t, cluster, "scripts")
+	got := hydrateWith(t, cluster, "cue")
+	if _, err := os.Stat(filepath.Join(got.build, cluster, "render", "facts.lock.json")); err != nil {
+		t.Fatalf("hydrate did not render through bundlectl: %v", err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(want.bundles)) {
+		w, err := cfgrender.Docs(want.bundles[name])
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := cfgrender.Docs(got.bundles[name])
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, d := range cfgrender.Diff(w, g, cfgrender.ParityNormalise) {
+			if !strings.HasPrefix(d, "order differs") {
+				t.Errorf("%s: %s", name, d)
+			}
+		}
 	}
 }
