@@ -30,9 +30,9 @@
 // With the argument "stage" it runs as an init step in each SPIRE server pod. It copies the intermediate key and
 // certificate of that server, picked by the ordinal at the end of the pod name, and the root certificate to
 // intermediate.key, intermediate.crt and root.crt in the target directory. With --datastore it also writes a pgpass
-// file (mode 0600) from the password file of that directory:
+// file (mode 0600) from the password file of that directory. Without --datastore it removes any pgpass file in the target:
 //
-//	cluster-jwt-server stage --pod spire-server-1 --upstream dir --to dir [--datastore dir]
+//	cluster-jwt-server stage --pod spire-server-1 --upstream dir --to dir [--pod-prefix spire-server] [--datastore dir]
 //	  [--db-host h] [--db-port p] [--db-name n] [--db-user u]
 package main
 

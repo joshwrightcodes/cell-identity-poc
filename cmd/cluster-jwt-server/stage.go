@@ -24,9 +24,9 @@ const (
 )
 
 type stageConfig struct {
-	pod, upstream, datastore, to string
-	dbHost, dbName, dbUser       string
-	dbPort                       int
+	pod, podPrefix, upstream, datastore, to string
+	dbHost, dbName, dbUser                  string
+	dbPort                                  int
 }
 
 func parseStage(args []string) (stageConfig, error) {
@@ -34,6 +34,7 @@ func parseStage(args []string) (stageConfig, error) {
 	fs.SetOutput(io.Discard)
 	var c stageConfig
 	fs.StringVar(&c.pod, "pod", "", "pod name, which ends in the ordinal of the server")
+	fs.StringVar(&c.podPrefix, "pod-prefix", "spire-server", "name of the StatefulSet that owns the pod")
 	fs.StringVar(&c.upstream, "upstream", "", "directory of the upstream secret")
 	fs.StringVar(&c.datastore, "datastore", "", "directory of the datastore secret; empty writes no pgpass")
 	fs.StringVar(&c.to, "to", "", "directory that receives the staged files")
@@ -55,18 +56,15 @@ func parseStage(args []string) (stageConfig, error) {
 	return c, nil
 }
 
-// podOrdinal returns the number after the last "-" of a pod name.
-func podOrdinal(pod string) (int, error) {
-	i := strings.LastIndex(pod, "-")
-	if i < 0 || i == len(pod)-1 {
-		return 0, fmt.Errorf("pod name %q has no ordinal", pod)
+// podOrdinal returns the ordinal of a pod named prefix-<n>, where n is a canonical decimal.
+func podOrdinal(pod, prefix string) (int, error) {
+	s, ok := strings.CutPrefix(pod, prefix+"-")
+	if ok {
+		if n, err := strconv.Atoi(s); err == nil && n >= 0 && strconv.Itoa(n) == s {
+			return n, nil
+		}
 	}
-	s := pod[i+1:]
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 0 || strconv.Itoa(n) != s {
-		return 0, fmt.Errorf("pod name %q has no ordinal", pod)
-	}
-	return n, nil
+	return 0, fmt.Errorf("pod name %q is not %s-<ordinal>", pod, prefix)
 }
 
 // pgpassField escapes ":" and "\" as the PostgreSQL password file format defines.
@@ -129,7 +127,7 @@ func stage(args []string, stdout io.Writer) int {
 		cli.Fail(stdout, stageName, err)
 		return exitConfig
 	}
-	n, err := podOrdinal(c.pod)
+	n, err := podOrdinal(c.pod, c.podPrefix)
 	if err != nil {
 		cli.Fail(stdout, stageName, err)
 		return exitConfig
@@ -184,8 +182,11 @@ func runStage(c stageConfig, n int) error {
 			return err
 		}
 	}
-	if pgpass != nil {
-		return writeAtomic(c.to, stagedPgpass, pgpass, 0o600)
+	if pgpass == nil {
+		if err := os.Remove(filepath.Join(c.to, stagedPgpass)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s", filepath.Join(c.to, stagedPgpass))
+		}
+		return nil
 	}
-	return nil
+	return writeAtomic(c.to, stagedPgpass, pgpass, 0o600)
 }

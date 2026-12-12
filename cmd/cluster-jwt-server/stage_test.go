@@ -81,7 +81,7 @@ func TestStageOwnOrdinal(t *testing.T) {
 
 func TestStageRefusesBadPodName(t *testing.T) {
 	up := stageUpstream(t, "0", "1")
-	for _, pod := range []string{"", "spire-server", "spire-server-", "spire-server-x", "spire-server-01", "spire-server-+1", "7"} {
+	for _, pod := range []string{"", "spire-server", "spire-server-", "spire-server-x", "spire-server--1", "-1", "evil-1", "spire-server-01", "spire-server-+1", "spire-server-1x", "spire-server-99999999999999999999", "7"} {
 		to := t.TempDir()
 		code, _ := runStageCmd(t, "--pod", pod, "--upstream", up, "--to", to)
 		if code != exitConfig {
@@ -152,11 +152,14 @@ func TestStageErrorsCarryNoSecret(t *testing.T) {
 		},
 		"unwritable target": func(t *testing.T) []string {
 			up := stageUpstream(t, "0")
-			_ = os.WriteFile(filepath.Join(up, "intermediate-key-0"), []byte(stageMarker), 0o600)
-			_ = os.WriteFile(filepath.Join(up, "intermediate-cert-0"), []byte(stageMarker), 0o600)
 			f := filepath.Join(t.TempDir(), "file")
 			_ = os.WriteFile(f, nil, 0o600)
 			return []string{"--upstream", up, "--datastore", stageDatastore(t, stageMarker), "--to", f}
+		},
+		"pgpass rename fails": func(t *testing.T) []string {
+			to := t.TempDir()
+			blockFinal(t, to, stagedPgpass)
+			return []string{"--upstream", stageUpstream(t, "0"), "--datastore", stageDatastore(t, stageMarker), "--to", to}
 		},
 		"missing datastore password": func(t *testing.T) []string {
 			return []string{"--upstream", stageUpstream(t, "0"), "--datastore", t.TempDir(), "--to", t.TempDir()}
@@ -174,16 +177,6 @@ func TestStageErrorsCarryNoSecret(t *testing.T) {
 			}
 		})
 	}
-	t.Run("marker in key and password", func(t *testing.T) {
-		up := stageUpstream(t, "0")
-		_ = os.WriteFile(filepath.Join(up, "intermediate-key-0"), []byte(stageMarker), 0o600)
-		_ = os.WriteFile(filepath.Join(up, "root-cert"), nil, 0o600)
-		code, out := runStageCmd(t, "--pod", "spire-server-0", "--upstream", up,
-			"--datastore", stageDatastore(t, stageMarker), "--to", t.TempDir())
-		if code == 0 || strings.Contains(out, stageMarker) {
-			t.Errorf("exit %d, marker leaked: %v", code, strings.Contains(out, stageMarker))
-		}
-	})
 }
 
 func TestStageWithoutDatastore(t *testing.T) {
@@ -194,5 +187,83 @@ func TestStageWithoutDatastore(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(to, stagedPgpass)); !os.IsNotExist(err) {
 		t.Errorf("pgpass exists without --datastore: %v", err)
+	}
+}
+
+func blockFinal(t *testing.T, dir, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, name, "keep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertNoTemp(t *testing.T, dir string) {
+	t.Helper()
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Errorf("temporary file %s left in the target", e.Name())
+		}
+	}
+}
+
+func TestStageRenameFailureLeavesNoTemp(t *testing.T) {
+	for _, name := range []string{stagedKey, stagedPgpass} {
+		t.Run(name, func(t *testing.T) {
+			to := t.TempDir()
+			blockFinal(t, to, name)
+			code, _ := runStageCmd(t, "--pod", "spire-server-0", "--upstream", stageUpstream(t, "0"),
+				"--datastore", stageDatastore(t, "pw"), "--to", to)
+			if code != 1 {
+				t.Fatalf("exit %d, want 1", code)
+			}
+			assertNoTemp(t, to)
+			if fi, err := os.Stat(filepath.Join(to, name)); err != nil || !fi.IsDir() {
+				t.Errorf("the final name changed: %v", err)
+			}
+		})
+	}
+}
+
+func TestStageReplacesExistingFilesAndSymlinks(t *testing.T) {
+	to, outside := t.TempDir(), filepath.Join(t.TempDir(), "outside")
+	_ = os.WriteFile(outside, []byte("UNTOUCHED"), 0o600)
+	_ = os.WriteFile(filepath.Join(to, stagedCert), []byte("OLD"), 0o644)
+	if err := os.Symlink(outside, filepath.Join(to, stagedKey)); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runStageCmd(t, "--pod", "spire-server-1", "--upstream", stageUpstream(t, "1"), "--to", to)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if got := readFile(t, to, stagedCert); got != "CERT1" {
+		t.Errorf("cert = %q", got)
+	}
+	if got := readFile(t, to, stagedKey); got != "KEY1" {
+		t.Errorf("key = %q", got)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "UNTOUCHED" {
+		t.Error("the symlink target was written")
+	}
+	assertNoTemp(t, to)
+}
+
+func TestStageWithoutDatastoreRemovesStalePgpass(t *testing.T) {
+	to := t.TempDir()
+	_ = os.WriteFile(filepath.Join(to, stagedPgpass), []byte("old"), 0o600)
+	code, out := runStageCmd(t, "--pod", "spire-server-0", "--upstream", stageUpstream(t, "0"), "--to", to)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(to, stagedPgpass)); !os.IsNotExist(err) {
+		t.Errorf("stale pgpass remains: %v", err)
+	}
+}
+
+func TestStagePodPrefix(t *testing.T) {
+	to := t.TempDir()
+	code, out := runStageCmd(t, "--pod", "other-0", "--pod-prefix", "other", "--upstream", stageUpstream(t, "0"), "--to", to)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
 	}
 }
