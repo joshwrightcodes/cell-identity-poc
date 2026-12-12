@@ -123,8 +123,8 @@ func keyCheckAfterRotation(t *testing.T, cell, oldKID, newKID string, since time
 // key check first makes the record current and holds the periodic check back. With a record at one key, attestprobe fails with
 // unknown_kid, unless a hint from a celld status report updated the record first (the hint comes about a minute after a rotation).
 // After the update gap, a key check gives keys_updated, or unchanged with both key IDs already in the record, at a new revision.
-// Then attestprobe is issued within five minutes, with a token from the new key, and each SPIRE server pod keeps its UID. The
-// test waits up to healWait for each pod to log 'records reloaded' since the rotation, because each pod syncs the records volume on its own schedule.
+// Then attestprobe is issued within five minutes, with a token from the new key, and each SPIRE server pod keeps its UID. Each pod
+// syncs the records volume on its own schedule, so the test waits up to healWait for each to log 'records reloaded'.
 func TestM4KeyCheckFollowsRotation(t *testing.T) {
 	const cell = rejectCell
 	if res := keyCheck(t, cell); res != "unchanged" && res != "rate_limited" {
