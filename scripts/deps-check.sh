@@ -9,6 +9,8 @@
 #   opa_forbidden           a package imports, or a binary compiles, opa/v1/sdk, opa/v1/plugins, opa/v1/runtime or opa/v1/storage/disk
 #   opa_outside_appliers    a binary other than celld and envd compiles an OPA package
 #   opa_outside_bundleapply a package outside internal/bundleapply imports an OPA package
+#   config_outside_bundlectl a binary other than bundlectl compiles cuelang.org/go or github.com/apple/pkl-go
+#   config_outside_render   a package outside internal/render/cuerender and internal/render/pklrender imports one of them
 # It runs only `go list`, and it builds and runs nothing. A failed `go list` exits 2.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,6 +19,8 @@ module=github.com/joshwrightcodes/cell-identity-poc
 opa=github.com/open-policy-agent/opa
 forbidden=("$opa/v1/sdk" "$opa/v1/plugins" "$opa/v1/runtime" "$opa/v1/storage/disk")
 appliers=" celld envd "
+# The config languages run only on the Mac, in bundlectl render. No in-cluster binary may compile them.
+config_langs=(cuelang.org/go github.com/apple/pkl-go)
 ko_platforms="${KO_DEFAULTPLATFORMS:-linux/arm64}"
 platforms="${DEPS_CHECK_PLATFORMS:-${ko_platforms//,/ } darwin/arm64}"
 failures=0
@@ -57,6 +61,11 @@ for platform in $platforms; do
     if [[ "$appliers" != *" $name "* ]] && hit="$(first_match "$opa" "$pkgs")"; then
       fail "opa_outside_appliers: $name compiles $hit ($platform)"
     fi
+    for l in "${config_langs[@]}"; do
+      if [[ "$name" != bundlectl ]] && hit="$(first_match "$l" "$pkgs")"; then
+        fail "config_outside_bundlectl: $name compiles $hit ($platform)"
+      fi
+    done
   done <<<"$deps"
 
   # One line for each package of the module: its import path, then its imports, test imports and external test imports.
@@ -78,6 +87,16 @@ for platform in $platforms; do
     if [[ "$rel" != internal/bundleapply && "$rel" != internal/bundleapply/* ]] && hit="$(first_match "$opa" "$pkgs")"; then
       fail "opa_outside_bundleapply: $rel imports $hit ($platform)"
     fi
+    case "$rel" in
+      internal/render/cuerender | internal/render/pklrender) ;;
+      *)
+        for l in "${config_langs[@]}"; do
+          if hit="$(first_match "$l" "$pkgs")"; then
+            fail "config_outside_render: $rel imports $hit ($platform)"
+          fi
+        done
+        ;;
+    esac
   done <<<"$imports"
 done
 

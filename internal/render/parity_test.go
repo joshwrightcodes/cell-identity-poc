@@ -30,7 +30,9 @@ func backends(t *testing.T) []render.Backend {
 	out := []render.Backend{&cuerender.Backend{Dir: root + "/config/cue"}}
 	if p, err := pklrender.Find(); err == nil {
 		if os.Getenv("SPIKE_PKL") == "1" {
-			out = append(out, &pklrender.Backend{Dir: root + "/config/pkl", Pkl: p})
+			b := &pklrender.Backend{Dir: root + "/config/pkl", Pkl: p}
+			t.Cleanup(func() { _ = b.Close() })
+			out = append(out, b)
 		}
 	} else {
 		t.Logf("no Pkl backend: %v", err)
@@ -368,6 +370,27 @@ func TestBackendsAgree(t *testing.T) {
 			}
 			if a, b := wantLock.Digest(), rec.Lock().Digest(); a != b {
 				t.Errorf("%s: the backends read other facts: %s and %s", cluster, a, b)
+			}
+		}
+	}
+}
+
+// TestEmbeddedFilesMatchComponents: CUE embeds only files of its module and Pkl reads only below its root
+// directory, so each config holds a copy of server.conf and controller-manager.yaml. The copies must stay
+// equal to components/spire-server.
+func TestEmbeddedFilesMatchComponents(t *testing.T) {
+	for _, name := range []string{"server.conf", "controller-manager.yaml"} {
+		want, err := os.ReadFile(filepath.Join(root, "components/spire-server", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{"config/cue/layers/platform/spireserver", "config/pkl/layers/platform/spireserver"} {
+			got, err := os.ReadFile(filepath.Join(root, dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(want) {
+				t.Errorf("%s/%s differs from components/spire-server/%s: copy it again", dir, name, name)
 			}
 		}
 	}
