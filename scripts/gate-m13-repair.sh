@@ -5,6 +5,7 @@
 #   2. waits until every SPIRE server pod of dev-cp is Ready (GATE_M13_WAIT, default 300 s). When build/gate/m13-rotation shows that the role of the datastore changed
 #      (the step altered, patched or restarted-<pod>), the servers can be down for that reason, so step 3 runs first and this wait follows it. A record at the step start does not stop the repair on a server that stays down: the rotation script decides;
 #   3. finishes the rotation of build/gate/m13-rotation with CELL=dev-cp mise run spire:rotate-datastore-password, which repairs a halfway run and removes the file;
+#   4a. deletes the NetworkPolicy spire-system/m13-clusterip-source of dev-cp, which admits a namespace m13-<name> to the SPIRE server pods;
 #   4. deletes the namespaces m13-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
 #   4b. for each line <cell> <run> <pod UID or -> of build/gate/m13-probes (an attestprobe run of an M13 test in cell-identity-system), deletes the Job and the
 #      NetworkPolicy with the label cell.poc.internal/attestprobe=<run> in the cell, evicts each agent of that probe pod (/spire/agent/cluster_jwt/<cell>/<pod UID>/...)
@@ -15,7 +16,7 @@
 #
 # Usage: gate-m13-repair.sh [--check]
 #   --check lists each trace with the repair command, and exits 1 when it finds one. A file m13-cordon, m13-rotation or m13-probes, a SPIRE server pod of dev-cp that is
-#   not Ready and a namespace m13-<name> are traces. It changes nothing.
+#   not Ready, the NetworkPolicy spire-system/m13-clusterip-source of dev-cp and a namespace m13-<name> are traces. It changes nothing.
 # GATE_M13_WAIT bounds each wait in seconds (default 300), and GATE_M13_POLL the seconds between two reads (default 5).
 export CELL=dev-cp
 source "$(dirname "$0")/lib.sh"
@@ -34,6 +35,7 @@ cordon_file="$BUILD_ROOT/gate/m13-cordon"
 rotation_file="$BUILD_ROOT/gate/m13-rotation"
 probes_file="$BUILD_ROOT/gate/m13-probes"
 probe_label="cell.poc.internal/attestprobe"
+clusterip_policy="m13-clusterip-source"
 wait_seconds="${GATE_M13_WAIT:-300}"
 poll="${GATE_M13_POLL:-5}"
 refill_seconds="${GATE_M13_REFILL_WAIT:-70}"
@@ -98,6 +100,9 @@ traces() {
     for pod in $(servers_not_ready); do
       echo "the SPIRE server $pod of dev-cp is not Ready"
     done
+    out="$(kubectl --context kind-dev-cp -n spire-system get networkpolicy "$clusterip_policy" --ignore-not-found -o name)" \
+      || die "could not read the NetworkPolicies of spire-system in dev-cp"
+    [[ -z "$out" ]] || echo "dev-cp holds the NetworkPolicy spire-system/$clusterip_policy, which TestM13FailureLimit did not remove"
   fi
   for c in $existing; do
     out="$(m13_namespaces "$c")" || die "could not list the namespaces of $c"
@@ -166,6 +171,13 @@ if [[ -e "$rotation_file" ]]; then
   CELL=dev-cp mise run spire:rotate-datastore-password || die "CELL=dev-cp mise run spire:rotate-datastore-password failed"
 fi
 wait_servers
+
+# Step 4a: the ingress policy of the ClusterIP probe.
+if ((has_dev_cp)); then
+  log "deleting the NetworkPolicy spire-system/$clusterip_policy of dev-cp"
+  kubectl --context kind-dev-cp -n spire-system delete networkpolicy "$clusterip_policy" --ignore-not-found >/dev/null \
+    || die "could not delete the NetworkPolicy spire-system/$clusterip_policy of dev-cp"
+fi
 
 # Step 4: the test namespaces.
 for c in $existing; do

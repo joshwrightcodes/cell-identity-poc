@@ -194,6 +194,7 @@ esac
 //   - uncordon-fail: kubectl uncordon fails. ns-list-fail: the list of namespaces fails.
 //   - probe-pod-<cluster>-<run>: the UID of the attestprobe pod of the run. A delete of the objects of the run removes it. probe-delete-fail: that delete fails.
 //   - agents: the JSON of spire-server agent list (default no agent). evict-fail: spire-server agent evict fails.
+//   - np-clusterip: NetworkPolicy spire-system/m13-clusterip-source exists. A delete removes the file. np-delete-fail: that delete fails.
 const m13Kubectl = `#!/usr/bin/env bash
 echo "kubectl $*" >>"$STUB_DIR/calls"
 d="$STUB_DIR"
@@ -222,6 +223,11 @@ case " $* " in
     rm -f "$d/probe-pod-$ctx-$run" ;;
   *" -n spire-system get pods -l app.kubernetes.io/name=spire-server -o json "*)
     echo '{"items":[{"metadata":{"name":"spire-server-0"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
+  *" -n spire-system get networkpolicy m13-clusterip-source --ignore-not-found -o name "*)
+    [[ ! -e "$d/np-clusterip" ]] || echo "networkpolicy.networking.k8s.io/m13-clusterip-source" ;;
+  *" -n spire-system delete networkpolicy m13-clusterip-source --ignore-not-found "*)
+    [[ ! -e "$d/np-delete-fail" ]] || { echo "refused" >&2; exit 1; }
+    rm -f "$d/np-clusterip" ;;
   *"/spire-server agent list "*) cat "$d/agents" 2>/dev/null || echo '{"agents":[]}' ;;
   *"/spire-server agent evict "*) [[ ! -e "$d/evict-fail" ]] || { echo "rpc error" >&2; exit 1; } ;;
   *" get pod spire-server-"[0-9]" -o json "*)
@@ -253,6 +259,7 @@ func (r *m9Rig) m13Traces(step string) {
 	r.write("build/gate/m13-rotation", "STARTED=2026-12-12T01:02:03Z\nSTEP="+step+"\n")
 	r.state("ns-dev-cell-1", "namespace/m13-ab12cd\nnamespace/m12-keep\nnamespace/m130-keep\nnamespace/x-m13-keep\n")
 	r.state("ns-dev-cp", "namespace/m13-ef34gh\n")
+	r.state("np-clusterip", "")
 }
 
 // TestGateM13RepairOrder: gate-m13-repair.sh uncordons the nodes, waits until each server is Ready, finishes the rotation, deletes the m13- namespaces, waits 70 s and
@@ -272,13 +279,14 @@ func TestGateM13RepairOrder(t *testing.T) {
 		callAt(calls, "kind-dev-cp uncordon dev-cp-worker2"),
 		callAt(calls, "get pod spire-server-1 -o json"),
 		callAt(calls, "mise run spire:rotate-datastore-password", "cell=dev-cp"),
+		callAt(calls, "kind-dev-cp", "delete networkpolicy m13-clusterip-source"),
 		callAt(calls, "kind-dev-cell-1", "delete namespace m13-ab12cd"),
 		callAt(calls, "sleep 70"),
 		callAt(calls, "mise run harness:status"),
 	}
 	for i := range order {
 		if order[i] < 0 || (i > 0 && order[i] < order[i-1]) {
-			t.Fatalf("want uncordon, wait for the servers, rotation, delete of the namespaces, sleep 70, harness:status in this order (%v):\n%s", order, calls)
+			t.Fatalf("want uncordon, wait for the servers, rotation, delete of the ClusterIP policy, delete of the namespaces, sleep 70, harness:status in this order (%v):\n%s", order, calls)
 		}
 	}
 	if !strings.Contains(calls, "kind-dev-cp") || callAt(calls, "kind-dev-cp", "delete namespace m13-ef34gh") < 0 || strings.Contains(calls, "m12-keep") || strings.Contains(calls, "m130-keep") || strings.Contains(calls, "x-m13-keep") {
@@ -288,6 +296,9 @@ func TestGateM13RepairOrder(t *testing.T) {
 		if r.exists("build/gate/" + rel) {
 			t.Errorf("build/gate/%s is still there", rel)
 		}
+	}
+	if r.exists("stub/np-clusterip") {
+		t.Error("NetworkPolicy spire-system/m13-clusterip-source is still there")
 	}
 	if _, errOut, code := r.run("gate-m13-repair.sh", nil, "--check"); code != 0 {
 		t.Errorf("--check after the repair: exit %d, stderr %s", code, errOut)
@@ -336,8 +347,11 @@ func TestGateM13RepairWithoutDevCp(t *testing.T) {
 	r := newRepairM13Rig(t)
 	r.state("ns-dev-cell-1", "namespace/m13-ab12cd\n")
 	_, errOut, code := r.run("gate-m13-repair.sh", []string{"STUB_KIND=management dev-cell-1"})
-	if code != 0 || strings.Contains(r.calls(), "get pod spire-server") || callAt(r.calls(), "kind-dev-cell-1", "delete namespace m13-ab12cd") < 0 {
-		t.Errorf("exit %d, stderr %s\ncalls %s\nwant no server read and the namespace deleted", code, errOut, r.calls())
+	if code != 0 || strings.Contains(r.calls(), "get pod spire-server") || strings.Contains(r.calls(), "networkpolicy") || callAt(r.calls(), "kind-dev-cell-1", "delete namespace m13-ab12cd") < 0 {
+		t.Errorf("exit %d, stderr %s\ncalls %s\nwant no server read, no NetworkPolicy call and the namespace deleted", code, errOut, r.calls())
+	}
+	if _, errOut, code := r.run("gate-m13-repair.sh", []string{"STUB_KIND=management dev-cell-1"}, "--check"); code != 0 || strings.Contains(r.calls(), "networkpolicy") {
+		t.Errorf("--check: exit %d, stderr %s\ncalls %s\nwant a pass with no NetworkPolicy call", code, errOut, r.calls())
 	}
 }
 
@@ -397,6 +411,7 @@ func TestGateM13RepairSteps(t *testing.T) {
 			r.state("server-down-spire-server-0", "")
 		}, "", "is still not Ready after"},
 		{"the rotation fails", func(r *m9Rig) { r.m13Traces("start"); r.state("rotate-fail", "") }, "m13-rotation", "spire:rotate-datastore-password failed"},
+		{"the ClusterIP policy delete fails", func(r *m9Rig) { r.state("np-clusterip", ""); r.state("np-delete-fail", "") }, "", "could not delete the NetworkPolicy spire-system/m13-clusterip-source of dev-cp"},
 		{"a namespace stays", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m13-ab12cd\n") }, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -437,7 +452,7 @@ func TestGateM13RepairSteps(t *testing.T) {
 // TestGateM13RepairCheck: --check reports each trace with the repair command, changes nothing, and passes with no trace.
 func TestGateM13RepairCheck(t *testing.T) {
 	t.Parallel()
-	mutations := []string{"uncordon", "rotate-datastore-password", "delete namespace", "delete jobs", "agent evict", "sleep", "harness:status"}
+	mutations := []string{"uncordon", "rotate-datastore-password", "delete namespace", "delete networkpolicy", "delete jobs", "agent evict", "sleep", "harness:status"}
 	t.Run("no trace", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM13Rig(t)
@@ -458,6 +473,7 @@ func TestGateM13RepairCheck(t *testing.T) {
 		{"a longer prefix", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m130-keep\n") }, ""},
 		{"a prefix inside the name", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/x-m13-keep\n") }, ""},
 		{"probes", func(r *m9Rig) { r.write("build/gate/m13-probes", m13ProbeA+"\n") }, "build/gate/m13-probes names the attestprobe run aaaa1111 of dev-cell-1"},
+		{"the ClusterIP policy", func(r *m9Rig) { r.state("np-clusterip", "") }, "dev-cp holds the NetworkPolicy spire-system/m13-clusterip-source"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -642,4 +658,16 @@ func TestGateM13RepairProbes(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestGateM13ClusterIPPolicyNamed: gate-m13-repair.sh deletes the NetworkPolicy of spire-system by the name that TestM13FailureLimit gives it.
+func TestGateM13ClusterIPPolicyNamed(t *testing.T) {
+	t.Parallel()
+	const name = "m13-clusterip-source"
+	if !strings.Contains(readRepoFile(t, "scripts/gate-m13-repair.sh"), "\nclusterip_policy=\""+name+"\"\n") {
+		t.Errorf("gate-m13-repair.sh does not set clusterip_policy=%q", name)
+	}
+	if !regexp.MustCompile(`\bm13ClusterIPPolicy\s*=\s*"` + name + `"`).MatchString(readRepoFile(t, "test/e2e/m13_limits_test.go")) {
+		t.Errorf("test/e2e/m13_limits_test.go does not set m13ClusterIPPolicy = %q", name)
+	}
 }
