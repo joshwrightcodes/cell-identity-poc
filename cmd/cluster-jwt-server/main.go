@@ -26,6 +26,14 @@
 //
 // The health endpoint answers 200 while a dial of the upstream works. The argument "attest-gate-probe" asks
 // that endpoint and exits 0 or 1, for an exec probe: cluster-jwt-server attest-gate-probe [--health addr].
+//
+// With the argument "stage" it runs as an init step in each SPIRE server pod. It copies the intermediate key and
+// certificate of that server, picked by the ordinal at the end of the pod name, and the root certificate to
+// intermediate.key, intermediate.crt and root.crt in the target directory. With --datastore it also writes a pgpass
+// file (mode 0600) from the password file of that directory:
+//
+//	cluster-jwt-server stage --pod spire-server-1 --upstream dir --to dir [--datastore dir]
+//	  [--db-host h] [--db-port p] [--db-name n] [--db-user u]
 package main
 
 import (
@@ -65,6 +73,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == gateProbeMode {
 		os.Exit(gateProbe(context.Background(), os.Args[2:], os.Stdout))
+	}
+	if len(os.Args) > 1 && os.Args[1] == stageMode {
+		os.Exit(stage(os.Args[2:], os.Stdout))
 	}
 	if len(os.Args) > 1 {
 		os.Exit(install.Run(binaryName, os.Args[1:], os.Stdout, os.Executable))
