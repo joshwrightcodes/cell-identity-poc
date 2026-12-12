@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/apple/pkl-go/pkl"
 
@@ -29,39 +30,81 @@ import (
 // Find returns the path of the pkl binary.
 func Find() (string, error) { return exec.LookPath("pkl") }
 
-// Backend evaluates the Pkl project in Dir (config/pkl).
+// Backend evaluates the Pkl project in Dir (config/pkl). The first Render starts one pkl process and loads the
+// project; later renders reuse both and start only a new evaluator, with its own fact reader. Close stops the
+// process.
 type Backend struct {
 	Dir string
 	Pkl string
 	// Reads counts the fact reads of the last Render, for the benchmarks.
 	Reads int
+
+	once    sync.Once
+	initErr error
+	dir     string
+	manager pkl.EvaluatorManager
+	project *pkl.Project
 }
 
 // Name is "pkl".
 func (b *Backend) Name() string { return "pkl" }
 
+// Close stops the pkl process.
+func (b *Backend) Close() error {
+	if b.manager == nil {
+		return nil
+	}
+	return b.manager.Close()
+}
+
+// options are the settings of every evaluator: no environment, no http, and only the module and resource
+// schemes that the config needs.
+func (b *Backend) options(o *pkl.EvaluatorOptions) {
+	o.RootDir = b.dir
+	o.AllowedModules = []string{"pkl:", "file:", "projectpackage:"}
+	o.AllowedResources = []string{"prop:", "file:", "fact:"}
+	o.Env = map[string]string{}
+	o.Logger = pkl.NoopLogger
+}
+
+// start runs pkl and loads PklProject. pkl-go's EvaluatorManager.NewProjectEvaluator starts a second process
+// from the pkl on PATH, not from the manager, so the project is loaded here.
+func (b *Backend) start(ctx context.Context) error {
+	b.once.Do(func() {
+		if b.dir, b.initErr = filepath.Abs(b.Dir); b.initErr != nil {
+			return
+		}
+		b.manager = pkl.NewEvaluatorManagerWithCommand([]string{b.Pkl})
+		ev, err := b.manager.NewEvaluator(ctx, b.options)
+		if err != nil {
+			b.initErr = fmt.Errorf("start pkl: %w", err)
+			return
+		}
+		defer ev.Close()
+		b.project, err = pkl.LoadProjectFromEvaluator(ctx, ev, pkl.FileSource(b.dir, "PklProject"))
+		if err != nil {
+			b.initErr = fmt.Errorf("load config/pkl/PklProject: %w", err)
+		}
+	})
+	return b.initErr
+}
+
 // Render evaluates render/Render.pkl for cluster.
 func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorder) (render.Output, error) {
-	dir, err := filepath.Abs(b.Dir)
-	if err != nil {
+	if err := b.start(ctx); err != nil {
 		return render.Output{}, err
 	}
 	reader := &factReader{ctx: ctx, rec: rec}
-	ev, err := pkl.NewProjectEvaluatorWithCommand(ctx, &url.URL{Scheme: "file", Path: dir}, []string{b.Pkl}, func(o *pkl.EvaluatorOptions) {
+	ev, err := b.manager.NewEvaluator(ctx, pkl.WithProject(b.project), b.options, func(o *pkl.EvaluatorOptions) {
 		o.Properties = map[string]string{"target": cluster}
-		o.RootDir = dir
-		o.AllowedModules = []string{"pkl:", "file:", "projectpackage:"}
-		o.AllowedResources = []string{"prop:", "file:", "fact:"}
 		o.ResourceReaders = append(o.ResourceReaders, reader)
-		o.Env = map[string]string{}
-		o.Logger = pkl.NoopLogger
 	})
 	if err != nil {
-		return render.Output{}, fmt.Errorf("start pkl: %w", err)
+		return render.Output{}, fmt.Errorf("pkl evaluator: %w", err)
 	}
 	defer ev.Close()
 
-	text, err := ev.EvaluateOutputText(ctx, pkl.FileSource(dir, "render", "Render.pkl"))
+	text, err := ev.EvaluateOutputText(ctx, pkl.FileSource(b.dir, "render", "Render.pkl"))
 	b.Reads = reader.reads
 	if reader.err != nil {
 		return render.Output{}, reader.err

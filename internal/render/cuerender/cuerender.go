@@ -13,6 +13,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/cuecontext"
@@ -23,11 +24,32 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/facts"
 )
 
-// Backend evaluates the CUE module in Dir (config/cue).
+// Backend evaluates the CUE module in Dir (config/cue). The first Render loads and builds package render once;
+// each render fills target and the facts into that value, so later renders skip the load. The built value is
+// immutable, so renders of other clusters do not see each other's facts.
 type Backend struct {
 	Dir string
 	// Rounds counts the evaluations of the last Render, for the benchmarks.
 	Rounds int
+
+	once    sync.Once
+	initErr error
+	base    cue.Value
+}
+
+func (b *Backend) build() error {
+	b.once.Do(func() {
+		insts := load.Instances([]string{"./render"}, &load.Config{Dir: b.Dir})
+		if err := insts[0].Err; err != nil {
+			b.initErr = fmt.Errorf("load config/cue: %w", err)
+			return
+		}
+		b.base = cuecontext.New().BuildInstance(insts[0])
+		if err := b.base.Err(); err != nil {
+			b.initErr = fmt.Errorf("build config/cue: %s", details(err))
+		}
+	})
+	return b.initErr
 }
 
 // Name is "cue".
@@ -38,14 +60,12 @@ const maxRounds = 8
 
 // Render evaluates package render for cluster.
 func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorder) (render.Output, error) {
-	insts := load.Instances([]string{"./render"}, &load.Config{Dir: b.Dir, Tags: []string{"target=" + cluster}})
-	if err := insts[0].Err; err != nil {
-		return render.Output{}, fmt.Errorf("load config/cue: %w", err)
+	if err := b.build(); err != nil {
+		return render.Output{}, err
 	}
-	cctx := cuecontext.New()
-	base := cctx.BuildInstance(insts[0])
+	base := b.base.FillPath(cue.ParsePath("target"), cluster)
 	if err := base.Err(); err != nil {
-		return render.Output{}, fmt.Errorf("build config/cue: %s", details(err))
+		return render.Output{}, fmt.Errorf("target %s: %s", cluster, details(err))
 	}
 
 	values := map[string]any{}
