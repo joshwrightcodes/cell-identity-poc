@@ -1796,7 +1796,7 @@ These reasons take no token: `not_configured`, `source_missing`, `source_limited
 The lines `attested` and `attestation refused` carry the field `source_ip`.
 The plugin logs one `source_limited` line for each source in 5 minutes, and `limits loaded` with the count of sources at start.
 In kind, every pod of a cell reaches `dev-cp` with the node address of its cell, so a source is a cell.
-A flood from a pod inside a cell locks out every agent of that cell while it runs. Agents that already run lose their renewals too, because each renewal opens a new connection from the same node address.
+A flood from a pod inside a cell stops every agent of that cell from attesting while it runs. Agents that already run lose their renewals too, because each renewal opens a new connection from the same node address.
 SPIRE's own limit for each address stays disabled, because it makes a client wait and refuses nothing.
 
 The SPIRE servers, the gate and the plugin send three new series:
@@ -1917,7 +1917,7 @@ The measured values of the live runs on 2026-12-12:
 
 - With one server stopped, the longest agent gap was 31 to 33 seconds in two runs, against a bound of 40 seconds. In each 3-minute window, 89 to 90 probes attested under the other intermediate, with no failure and no agent restart. Both servers served again 4 to 10 seconds after the uncordon.
 - Under the flood, the victims attested in 0.5, 0.7 and 0.9 seconds. The flood made 3698 attempts in 360 seconds. Most refusals were `source_limited` (3006) and `source_busy` (450), and none was `too_many_pending`.
-- No agent of `dev-cell-2` attested in the 6 minutes of the flood, and three of them restarted 3 to 5 times. The flood pod shared their node address, so a flood inside a cell locks out the agents of that cell.
+- No agent of `dev-cell-2` attested in the 6 minutes of the flood, and three of them restarted 3 to 5 times. The flood pod shared their node address, so a flood inside a cell stops the agents of that cell from attesting.
 - The rule `poc-attest-gate-refusals` fired 47 seconds after the flood started, and `poc-source-limited` after 5 minutes 48 seconds.
 - Each server refused with `source_limited` after 10 charged refusals, with an empty `kid`. A probe of `dev-cell-1` attested during the limit. A good probe of `dev-cell-2` attested 5.9 seconds after the last failure.
 - After a restart, each server refused the drained source after 0 or 1 charged tries, from the persisted bucket. Each restart of a server took about 5 seconds.
