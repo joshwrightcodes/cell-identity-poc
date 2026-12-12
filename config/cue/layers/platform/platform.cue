@@ -3,7 +3,7 @@
 // the link phase, because their render reads other clusters). The waves come after the base cell.
 package platform
 
-import "cell.poc.internal/config/schema"
+import "cell.poc.internal/config/cue/schema"
 
 #Set: {
 	components: [...schema.#Component]

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"sigs.k8s.io/yaml"
@@ -15,11 +16,13 @@ import (
 //
 //   - A value of ConfigMap data that starts with YAMLPrefix holds a JSON document. Finalise prints it as YAML
 //     with sorted keys, as YAML prints the objects themselves.
-//   - The annotation ChecksumAnnotation of a pod template that starts with ChecksumPrefix names ConfigMaps of the
-//     same bundle, as namespace/name separated by commas. Finalise replaces it with the SHA-256 of the YAML
-//     stream of those ConfigMaps, after their own markers are replaced.
+//   - An annotation that starts with ChecksumPrefix, on an object or on its pod template (also the one of a
+//     CronJob), names objects of the same bundle separated by commas: namespace/name for a ConfigMap, or
+//     Kind/namespace/name for any other kind. Finalise replaces it with the SHA-256 of the YAML stream of those
+//     objects, after the YAML markers are replaced.
 //
-// Only these two places are read, so a value elsewhere that starts with a prefix passes unchanged.
+// Only these places are read, so a value elsewhere that starts with a prefix passes unchanged. Finalise then
+// refuses a bundle that still holds a hydrate token (@NAME@), as scripts/hydrate.sh does.
 const (
 	YAMLPrefix         = "$yaml:"
 	ChecksumPrefix     = "$checksum:"
@@ -31,6 +34,11 @@ func Finalise(out *Output) error {
 	for name, objs := range out.Bundles {
 		if err := finaliseBundle(objs); err != nil {
 			return fmt.Errorf("bundle %s: %w", name, err)
+		}
+		for _, o := range objs {
+			if tok := findToken(o); tok != "" {
+				return fmt.Errorf("bundle %s: %s holds the token %s, which nothing replaces", name, Key(o), tok)
+			}
 		}
 	}
 	return nil
@@ -61,28 +69,85 @@ func finaliseBundle(objs []map[string]any) error {
 			data[k] = string(b)
 		}
 	}
+	byKey := map[string]map[string]any{}
 	for _, o := range objs {
-		ann := podTemplateAnnotations(o)
-		s, ok := ann[ChecksumAnnotation].(string)
-		if !ok || !strings.HasPrefix(s, ChecksumPrefix) {
-			continue
-		}
-		var list []map[string]any
-		for ref := range strings.SplitSeq(strings.TrimPrefix(s, ChecksumPrefix), ",") {
-			cm, ok := configMaps[ref]
-			if !ok {
-				return fmt.Errorf("%s: the checksum names ConfigMap %s, which the bundle does not hold", Key(o), ref)
+		byKey[Key(o)] = o
+	}
+	for _, o := range objs {
+		for _, ann := range annotationMaps(o) {
+			for k, v := range ann {
+				s, ok := v.(string)
+				if !ok || !strings.HasPrefix(s, ChecksumPrefix) {
+					continue
+				}
+				var list []map[string]any
+				for ref := range strings.SplitSeq(strings.TrimPrefix(s, ChecksumPrefix), ",") {
+					var obj map[string]any
+					if strings.Count(ref, "/") == 1 {
+						obj = configMaps[ref]
+					} else {
+						obj = byKey[ref]
+					}
+					if obj == nil {
+						return fmt.Errorf("%s: the checksum %s names %s, which the bundle does not hold", Key(o), k, ref)
+					}
+					list = append(list, obj)
+				}
+				stream, err := YAML(list)
+				if err != nil {
+					return err
+				}
+				sum := sha256.Sum256(stream)
+				ann[k] = hex.EncodeToString(sum[:])
 			}
-			list = append(list, cm)
 		}
-		stream, err := YAML(list)
-		if err != nil {
-			return err
-		}
-		sum := sha256.Sum256(stream)
-		ann[ChecksumAnnotation] = hex.EncodeToString(sum[:])
 	}
 	return nil
+}
+
+var tokenRE = regexp.MustCompile(`@[A-Z][A-Z0-9_]*@`)
+
+// findToken returns the first hydrate token in a string of v, or "".
+func findToken(v any) string {
+	switch x := v.(type) {
+	case string:
+		return tokenRE.FindString(x)
+	case map[string]any:
+		for _, e := range x {
+			if t := findToken(e); t != "" {
+				return t
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if t := findToken(e); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
+}
+
+// annotationMaps returns the annotations of o, of its pod template and of the pod template of a CronJob.
+func annotationMaps(o map[string]any) []map[string]any {
+	var out []map[string]any
+	add := func(m map[string]any) {
+		md, _ := m["metadata"].(map[string]any)
+		if ann, ok := md["annotations"].(map[string]any); ok {
+			out = append(out, ann)
+		}
+	}
+	add(o)
+	spec, _ := o["spec"].(map[string]any)
+	if tmpl, ok := spec["template"].(map[string]any); ok {
+		add(tmpl)
+	}
+	job, _ := spec["jobTemplate"].(map[string]any)
+	js, _ := job["spec"].(map[string]any)
+	if tmpl, ok := js["template"].(map[string]any); ok {
+		add(tmpl)
+	}
+	return out
 }
 
 func podTemplateAnnotations(o map[string]any) map[string]any {

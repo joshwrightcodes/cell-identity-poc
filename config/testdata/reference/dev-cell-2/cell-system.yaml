@@ -1,0 +1,156 @@
+apiVersion: v1
+automountServiceAccountToken: false
+kind: ServiceAccount
+metadata:
+  name: bundle-store
+  namespace: cell-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: bundle-store-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: bundle-store
+  namespace: cell-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/name: bundle-store
+  name: bundle-store
+  namespace: cell-system
+spec:
+  ports:
+  - name: http
+    port: 5000
+    targetPort: http
+  selector:
+    app.kubernetes.io/name: bundle-store
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/name: bundle-store
+  name: bundle-store
+  namespace: cell-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bundle-store
+  serviceName: bundle-store
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bundle-store
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - env:
+        - name: OTEL_SERVICE_NAME
+          value: bundle-store
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel-collector.observability-system.svc.cluster.local:4318
+        - name: REGISTRY_HTTP_ADDR
+          value: 127.0.0.1:5001
+        - name: REGISTRY_HTTP_DEBUG_ADDR
+          value: ""
+        image: docker.io/library/registry:3.1.2@sha256:38907510915c3f1604c7e83d6ab602ab3020d092f73bdaed8696773693ff768c
+        name: bundle-store
+        resources:
+          limits:
+            memory: 256Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /var/lib/registry
+          name: data
+      - args:
+        - token
+        - --listen=:5000
+        - --upstream=127.0.0.1:5001
+        - --audience=bundle-store
+        - --reader=system:serviceaccount:argocd:argocd-repo-server
+        - --writer=system:serviceaccount:cell-identity-system:celld
+        - --health=:8080
+        env:
+        - name: OTEL_SERVICE_NAME
+          value: store-proxy
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel-collector.observability-system.svc.cluster.local:4317
+        image: 'localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70'
+        name: store-proxy
+        ports:
+        - containerPort: 5000
+          name: http
+        - containerPort: 8080
+          name: health
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          timeoutSeconds: 3
+        resources:
+          limits:
+            memory: 64Mi
+          requests:
+            cpu: 5m
+            memory: 16Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          name: api-token
+          readOnly: true
+      securityContext:
+        fsGroup: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: bundle-store
+      volumes:
+      - name: api-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              expirationSeconds: 3600
+              path: token
+          - configMap:
+              items:
+              - key: ca.crt
+                path: ca.crt
+              name: kube-root-ca.crt
+          - downwardAPI:
+              items:
+              - fieldRef:
+                  fieldPath: metadata.namespace
+                path: namespace
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 1Gi

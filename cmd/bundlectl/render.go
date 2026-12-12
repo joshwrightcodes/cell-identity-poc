@@ -2,8 +2,8 @@ package main
 
 // bundlectl render evaluates the cluster config in a config language (spike of docs/design/config-language.md).
 //
-//	bundlectl render --target <t> [--backend cue|pkl] [--facts live|lock|<fixture.json>] [--accept <fact>,...]
-//	                 [--root <dir>] [--build <dir>] [--out <dir>] [--pkl <path>]
+//	bundlectl render --target <t> [--facts live|lock|<fixture.json>] [--accept <fact>,...] [--gate=false]
+//	                 [--only <component>,...] [--root <dir>] [--build <dir>] [--out <dir>]
 //
 // It writes, under --out (default <build>/<target>/render):
 //   - bundles/<component>/manifests.yaml for each ported component,
@@ -14,6 +14,9 @@ package main
 // --facts live reads the clusters through the helpers of scripts/lib.sh; lock reads only the lock of the last
 // render, so the same config gives the same bytes without a cluster; a path reads a fixture. Before it writes,
 // render compares the security facts with the last lock, and stops when one changed, unless --accept names it.
+// --gate=false skips that comparison: scripts/hydrate.sh renders through bundlectl, and the rotations change
+// security facts on purpose. --only renders only those components of the target, as hydrate selects them; a
+// component that config/cue does not port yet renders nothing.
 // It prints one JSON object: the target, the backend, the lock digest, the bundles and the time.
 
 import (
@@ -33,11 +36,11 @@ import (
 	cfgrender "github.com/joshwrightcodes/cell-identity-poc/internal/render"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/cuerender"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/facts"
-	"github.com/joshwrightcodes/cell-identity-poc/internal/render/pklrender"
 )
 
 type renderFlags struct {
-	target, backend, factsFrom, accept, root, build, out, pkl string
+	target, factsFrom, accept, only, root, build, out string
+	gate                                              bool
 }
 
 func cmdRender(ctx context.Context, args []string, out io.Writer) error {
@@ -45,13 +48,13 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 	fset.SetOutput(io.Discard)
 	var f renderFlags
 	fset.StringVar(&f.target, "target", "", "cluster to render")
-	fset.StringVar(&f.backend, "backend", "cue", "config language: cue or pkl")
 	fset.StringVar(&f.factsFrom, "facts", "live", "live, lock, or the path of a fixture")
 	fset.StringVar(&f.accept, "accept", "", "security facts that may change, separated by commas")
+	fset.StringVar(&f.only, "only", "", "components to render, separated by commas (default every component)")
+	fset.BoolVar(&f.gate, "gate", true, "stop when a security fact differs from the last lock")
 	fset.StringVar(&f.root, "root", ".", "repository root")
 	fset.StringVar(&f.build, "build", "build", "build directory")
 	fset.StringVar(&f.out, "out", "", "output directory (default <build>/<target>/render)")
-	fset.StringVar(&f.pkl, "pkl", "", "pkl binary (default: pkl on PATH)")
 	if err := fset.Parse(args); err != nil {
 		return fmt.Errorf("render: %w", err)
 	}
@@ -103,7 +106,7 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	lock := rec.Lock()
-	if havePrev {
+	if havePrev && f.gate {
 		var accept []string
 		if f.accept != "" {
 			accept = strings.Split(f.accept, ",")
@@ -132,20 +135,11 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func renderBackend(f renderFlags) (cfgrender.Backend, error) {
-	switch f.backend {
-	case "cue":
-		return &cuerender.Backend{Dir: filepath.Join(f.root, "config", "cue")}, nil
-	case "pkl":
-		p := f.pkl
-		if p == "" {
-			var err error
-			if p, err = pklrender.Find(); err != nil {
-				return nil, fmt.Errorf("render: no pkl binary: %w", err)
-			}
-		}
-		return &pklrender.Backend{Dir: filepath.Join(f.root, "config", "pkl"), Pkl: p}, nil
+	b := &cuerender.Backend{Dir: f.root}
+	if f.only != "" {
+		b.Only = strings.Split(f.only, ",")
 	}
-	return nil, fmt.Errorf("render: unknown backend %q: cue or pkl", f.backend)
+	return b, nil
 }
 
 // writeRender writes the output into a fresh directory next to dir and renames it into place, so a reader sees
@@ -195,4 +189,39 @@ func writeRender(dir string, o cfgrender.Output, lock facts.Lock) error {
 		return err
 	}
 	return os.Rename(tmp, dir)
+}
+
+// cmdPolicy writes internal/bundle/allow.json from config/cue/policy. With --check it writes nothing and fails
+// when the file differs. It prints one JSON object: the path and whether the file changed or differs.
+func cmdPolicy(args []string, out io.Writer) error {
+	fset := flag.NewFlagSet("policy", flag.ContinueOnError)
+	fset.SetOutput(io.Discard)
+	root := fset.String("root", ".", "repository root")
+	check := fset.Bool("check", false, "fail when allow.json differs, and write nothing")
+	if err := fset.Parse(args); err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	if fset.NArg() != 0 {
+		return fmt.Errorf("policy takes no arguments, got %q", fset.Args())
+	}
+	want, err := cuerender.Policy(*root)
+	if err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	path := filepath.Join(*root, "internal", "bundle", "allow.json")
+	got, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("policy: %w", err)
+	}
+	same := string(got) == string(want)
+	if *check {
+		if !same {
+			return fmt.Errorf("policy: %s differs from config/cue/policy; run mise run config:policy", path)
+		}
+	} else if !same {
+		if err := os.WriteFile(path, want, 0o644); err != nil {
+			return fmt.Errorf("policy: %w", err)
+		}
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"path": path, "current": same})
 }

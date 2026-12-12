@@ -1,0 +1,553 @@
+# The management plane stand-in. render.sh fills in the @...@ values, adds the SPIRE agent sidecar
+# (components/lib/spire-sidecar.sh) and the harness label, and prints the ConfigMaps and the
+# NetworkPolicies.
+#
+# mgmtd signs the spec and the records of the environment. It serves the spec, the operations and the
+# reports to envd on the API NodePort, and reads the keys of each cell from the host service on this
+# Mac. Its SVID is spiffe://mgmt.poc.internal/api. The signing key lives on the data
+# volume only, and no Secret exists in the namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mgmt-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+    cell.poc.internal/harness: mgmt-api
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mgmtd
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+automountServiceAccountToken: false
+---
+# mgmtd publishes its public key as ConfigMap mgmt-signing-pub and the approver directory as ConfigMap approvers.
+# Create cannot name the object, and get and update name only these two.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mgmtd-publish
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [mgmt-signing-pub, approvers]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mgmtd-publish
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mgmtd-publish
+subjects:
+  - kind: ServiceAccount
+    name: mgmtd
+    namespace: mgmt-system
+---
+# Flow N26: envd in dev-cp reaches the API through the node port. The local traffic policy keeps the
+# source address, so the NetworkPolicy can admit only the dev-cp node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mgmt-api
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: mgmtd
+  ports:
+    - name: api
+      port: 8446
+      targetPort: 8446
+      nodePort: 31446
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mgmtd
+  namespace: mgmt-system
+  labels:
+    app.kubernetes.io/name: mgmtd
+    cell.poc.internal/harness: mgmt-api
+spec:
+  replicas: 1
+  serviceName: mgmtd
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mgmtd
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 64Mi
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mgmtd
+        cell.poc.internal/harness: mgmt-api
+      annotations:
+        poc.internal/peer-root-sha256: "19e43c36c61d9f89f6915cdbecd6c26125892b23cd24b5bbbf6c81ab346798b0"
+        poc.internal/hostsvc-pin-sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        poc.internal/intent-sha256: "fefd2fb00aa26f1c9963e51f9aeeaaa6b019dfa58f83a417349c52634af317a3"
+        # mgmtd reads the operator keys at start only, so a rotation restarts the pod.
+        poc.internal/operator-key-sha256: "d3dd2282a321da93c3ac9221b1df02c9c49b29d350537e2bae4143936b3f3c8c"
+        cell.poc.internal/config-checksum: 68a608671b6e7425f51eca5270c3b5036639753e7feeb226999ec3926aeeb520
+    spec:
+      serviceAccountName: mgmtd
+      # Only the mgmtd container mounts the token, as the projected volume mgmtd-api-token.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: agent-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+        - name: mgmtd
+          image: "localhost:5001/mgmtd@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - serve
+            - --intent=/etc/mgmtd/intent/intent.json
+            - --data-dir=/var/lib/mgmtd
+            - --peer-bundle=/etc/mgmtd/peer-root/root.crt
+            - --peer-trust-domain=dev.env.poc.internal
+            - --allow-id=spiffe://dev.env.poc.internal/envd
+            - --hostsvc-addr=192.168.5.2:17443
+            - --hostsvc-server-name=host.docker.internal
+            - --hostsvc-pin=/etc/mgmtd/hostsvc-pin/hostsvc.crt
+            - --public-configmap=mgmt-system/mgmt-signing-pub
+            # mgmtd publishes the approver directory only while it holds one. The cell renders pin it from this ConfigMap.
+            - --approvers-configmap=mgmt-system/approvers
+            # mgmtd publishes ConfigMap cell-registry into the namespaces of the view servers. The Role
+            # cell-registry-publish of each view component lets it write there.
+            - --registry-namespaces=central-view-system,observability-system,mesh-view-system
+            # mgmtd verifies the local revocations of envd reports with the operator keys before it adopts one.
+            - --operator-key-file=/etc/mgmtd/operator-key/keys.pub
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: mgmtd
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "15000"
+          ports:
+            - name: api
+              containerPort: 8446
+            - name: health
+              containerPort: 8080
+          # The kubelet reaches the health port from the node (flow N23). The liveness probe answers while
+          # mgmtd waits for its first SVID, and the readiness probe answers after the state is loaded.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/mgmtd
+            - name: intent
+              mountPath: /etc/mgmtd/intent
+              readOnly: true
+            - name: peer-root
+              mountPath: /etc/mgmtd/peer-root
+              readOnly: true
+            - name: hostsvc-pin
+              mountPath: /etc/mgmtd/hostsvc-pin
+              readOnly: true
+            - name: operator-key
+              mountPath: /etc/mgmtd/operator-key
+              readOnly: true
+            # The admin socket lives at /run/mgmtd/ctl/admin.sock. Only this container mounts the volume.
+            - name: admin
+              mountPath: /run/mgmtd
+            - name: mgmtd-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: intent
+          configMap:
+            name: mgmt-intent
+        # The ConfigMap exists once the dev-cp server answers. Until then mgmtd refuses the API.
+        - name: peer-root
+          configMap:
+            name: peer-root
+            optional: true
+        - name: hostsvc-pin
+          configMap:
+            name: hostsvc-pin
+        - name: operator-key
+          configMap:
+            name: operator-key
+        - name: admin
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: mgmtd-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: agent-config
+          configMap:
+            name: spire-agent-mgmtd
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-mgmtd
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: spire-agent
+                  audience: spire-server
+                  expirationSeconds: 600
+      shareProcessNamespace: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-mgmtd
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+data:
+  agent.conf: |-
+    # SPIRE agent for a plane workload. It runs as a sidecar in the mgmtd pod and attests
+    # to the SPIRE server of its own cluster with k8s_psat. spire-sidecar.sh replaces the @SPIRE_*@ tokens.
+    # The agent checks that the server presents spiffe://mgmt.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends its token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "spire-server.spire-system.svc.cluster.local"
+      server_port = 8081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "mgmt.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again, and gets a new agent ID from its pod UID.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      # The token has the audience spire-server and lives at most 10 minutes. The server checks it with
+      # TokenReview, and reads the pod and its node.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          cluster = "management"
+          token_path = "/var/run/secrets/tokens/spire-agent"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of each caller from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-mgmtd
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9
+    QQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk
+    VedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG
+    GnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g
+    KnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41
+    CFJy3CCOI77HTlSm3c+BIek=
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-intent
+  namespace: mgmt-system
+  annotations:
+    poc.internal/intent-sha256: fefd2fb00aa26f1c9963e51f9aeeaaa6b019dfa58f83a417349c52634af317a3
+  labels:
+    cell.poc.internal/harness: mgmt-api
+data:
+  intent.json: '{"env":"dev","bindSubject":{"namespace":"cell-identity-system","serviceAccount":"celld"},"cells":[{"name":"dev-cell-1","subjects":[{"namespace":"cell-identity-system","serviceAccount":"celld"},{"namespace":"argocd","serviceAccount":"argocd-agent"},{"namespace":"observability-system","serviceAccount":"otel-uplink"},{"namespace":"mesh-view-system","serviceAccount":"mesh-view"}],"cluster":{"podSubnet":"10.20.0.0/16","serviceSubnet":"10.120.0.0/16","issuer":"https://dev-cell-1.issuer.poc.internal"}},{"name":"dev-cell-2","subjects":[{"namespace":"cell-identity-system","serviceAccount":"celld"},{"namespace":"argocd","serviceAccount":"argocd-agent"},{"namespace":"observability-system","serviceAccount":"otel-uplink"},{"namespace":"mesh-view-system","serviceAccount":"mesh-view"}],"cluster":{"podSubnet":"10.21.0.0/16","serviceSubnet":"10.121.0.0/16","issuer":"https://dev-cell-2.issuer.poc.internal"}}]}'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hostsvc-pin
+  namespace: mgmt-system
+  annotations:
+    poc.internal/hostsvc-pin-sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  labels:
+    cell.poc.internal/harness: mgmt-api
+data:
+  hostsvc.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYDCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE92E+
+    9y46Y6ZzYRTY+vQMFIrrvPtZv6pC1nlSxQeO6qsEyyz6WXcOCMlG35EIr1jpeyht
+    OtqnZOebW/A6395POqNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFMR5OK7KmNg89MhFSspcSDcYojffMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2hvc3QuZG9ja2VyLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUC
+    IQCrxNJ+aFJbsLqp6yqiTtJGfGz/fXBFl+DxWjhRCGQsOgIgaUwM9fRZHX/dFcAu
+    L76kJFx9CPOWK6IY47njEsg4igY=
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: operator-key
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+data:
+  keys.pub: |
+    ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: peer-root
+  namespace: mgmt-system
+  annotations:
+    poc.internal/peer-root-sha256: 19e43c36c61d9f89f6915cdbecd6c26125892b23cd24b5bbbf6c81ab346798b0
+  labels:
+    cell.poc.internal/harness: mgmt-api
+data:
+  root.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mgmtd
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mgmtd
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.9.0.9/32
+      ports:
+        - protocol: TCP
+          port: 8446
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: spire-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-server
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - ipBlock:
+            cidr: 192.168.5.2/32
+      ports:
+        - protocol: TCP
+          port: 17443
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: 10.111.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N36: every pod of the namespace resolves names through the cluster DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: mgmt-system
+  labels:
+    cell.poc.internal/harness: mgmt-api
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: 10.111.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

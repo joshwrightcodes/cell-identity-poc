@@ -1,4 +1,4 @@
-// Package render evaluates the cluster config (config/cue or config/pkl) for one cluster and writes its
+// Package render evaluates the cluster config (config/cue) for one cluster and writes its
 // bundles. A backend returns plain data; this package writes the YAML, so both backends give the same
 // bytes for the same objects, and the bytes do not depend on the language.
 package render
@@ -30,6 +30,9 @@ type Output struct {
 	Link    []map[string]any `json:"link"`
 	// Bundles holds the objects of each ported component.
 	Bundles map[string][]map[string]any `json:"bundles"`
+	// Env and CommonEnv hold the settings of cells/<cluster>.env and cells/common.env, as the files write them.
+	Env       map[string]string `json:"env"`
+	CommonEnv map[string]string `json:"commonEnv"`
 }
 
 // Bootstrap is layer 1 of a cluster.
@@ -59,7 +62,9 @@ func YAML(objects []map[string]any) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// Docs parses a YAML stream into objects, skipping empty documents.
+// Docs parses a YAML stream into objects, skipping empty documents. The split takes the line break before each
+// separator, so each document gets it back: a block scalar that ends a document keeps its final line break, as
+// kubectl reads it.
 func Docs(stream []byte) ([]map[string]any, error) {
 	var out []map[string]any
 	for doc := range strings.SplitSeq("\n"+string(stream), "\n---\n") {
@@ -67,7 +72,7 @@ func Docs(stream []byte) ([]map[string]any, error) {
 			continue
 		}
 		var o map[string]any
-		if err := yaml.Unmarshal([]byte(doc), &o); err != nil {
+		if err := yaml.Unmarshal([]byte(doc+"\n"), &o); err != nil {
 			return nil, err
 		}
 		if o != nil {

@@ -397,7 +397,7 @@ spec:
       initContainers:
         # The plugin image copies its static binary into the shared plugin volume.
         - name: install-plugin
-          image: "localhost:5001/cluster-jwt-server@sha256:cf8a6f24fff694e2b63ee8629011c6a341b866c079cee7ebf703922dbf115636"
+          image: "localhost:5001/cluster-jwt-server@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
           args: ["install", "/run/spire/plugins"]
           securityContext:
             allowPrivilegeEscalation: false
@@ -501,7 +501,7 @@ spec:
         # the server container, so the paths in server.conf resolve the same. It sets no user, so it runs as the pod user,
         # who owns the admin socket. Its health endpoint listens on the loopback only.
         - name: agent-ban
-          image: "localhost:5001/cluster-jwt-server@sha256:cf8a6f24fff694e2b63ee8629011c6a341b866c079cee7ebf703922dbf115636"
+          image: "localhost:5001/cluster-jwt-server@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
           args: ["ban-agents", "--server-config", "/run/spire/config/server.conf", "--socket", "/run/spire/sockets/api.sock", "--every", "10s", "--health", "127.0.0.1:8086"]
           env:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

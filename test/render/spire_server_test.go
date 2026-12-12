@@ -362,6 +362,12 @@ func caPEM(t *testing.T, td string) string {
 	if v, ok := caCache.Load(td); ok {
 		return v.(string)
 	}
+	// testdata/ca holds a fixed CA for the trust domains of the harness, so a render that prints a root gives
+	// the same bytes on every run (TestPortReference).
+	if data, err := os.ReadFile(filepath.Join("testdata", "ca", td+".pem")); err == nil {
+		v, _ := caCache.LoadOrStore(td, string(data))
+		return v.(string)
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -449,6 +455,46 @@ func renderScript(t *testing.T, component, binary string, env ...string) result 
 // STUB_SLOW_YQ=<text> slows each yq call whose arguments contain the text (testtool.SlowWrapper).
 func runStubbed(t *testing.T, binary, stdin string, argv []string, env ...string) result {
 	t.Helper()
+	st := newStubs(t, binary, env...)
+	if cell := st.opts["STUB_CELL"]; cell != "" {
+		common, _ := filepath.Abs("../../cells/common.env")
+		file, _ := filepath.Abs("../../cells/" + cell + ".env")
+		var overrides []string
+		for _, e := range env {
+			if !strings.HasPrefix(e, "STUB_") {
+				overrides = append(overrides, e)
+			}
+		}
+		argv = append([]string{"bash", "-c", `set -a; source "$1"; source "$2"; set +a; shift 2
+for kv in "${@:2}"; do export "$kv"; done
+exec "$1"`, "_", common, file, argv[0]}, overrides...)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = st.env
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	logData, _ := os.ReadFile(st.log)
+	return result{stdout.String(), stderr.String(), err, string(logData), st.digest, st.bundle}
+}
+
+// stubs is the environment of the stub host commands: a directory on PATH with the stubs, the stub image,
+// and the variables that the stubs read.
+type stubs struct {
+	env    []string
+	opts   map[string]string
+	log    string
+	digest string
+	bundle string
+}
+
+// newStubs writes the stub host commands and returns their environment. The image layer holds binary, one
+// path or several separated by spaces. env is added last, so it overrides the defaults.
+func newStubs(t *testing.T, binary string, env ...string) stubs {
+	t.Helper()
 	testtool.Need(t, "yq", "jq", "tar", "bash", "go")
 	dir := t.TempDir()
 	write := func(name, content string, mode os.FileMode) string {
@@ -503,19 +549,6 @@ func runStubbed(t *testing.T, binary, stdin string, argv []string, env ...string
 	mgmtBundleFile := write("mgmt-bundle.pem", caPEM(t, "mgmt.poc.internal"), 0o644)
 	logFile := filepath.Join(dir, "mise.log")
 
-	if cell := opts["STUB_CELL"]; cell != "" {
-		common, _ := filepath.Abs("../../cells/common.env")
-		file, _ := filepath.Abs("../../cells/" + cell + ".env")
-		var overrides []string
-		for _, e := range env {
-			if !strings.HasPrefix(e, "STUB_") {
-				overrides = append(overrides, e)
-			}
-		}
-		argv = append([]string{"bash", "-c", `set -a; source "$1"; source "$2"; set +a; shift 2
-for kv in "${@:2}"; do export "$kv"; done
-exec "$1"`, "_", common, file, argv[0]}, overrides...)
-	}
 	cellKeys := cellEnvKeys(t)
 	var base []string
 	for _, e := range os.Environ() {
@@ -523,9 +556,8 @@ exec "$1"`, "_", common, file, argv[0]}, overrides...)
 			base = append(base, e)
 		}
 	}
-	cmd := exec.Command(argv[0], argv[1:]...)
 	agentBundles, _ := filepath.Abs("testdata/agent-bundles")
-	cmd.Env = append(base,
+	full := append(base,
 		"AGENT_BUNDLES="+agentBundles,
 		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"STUB_LOG="+logFile, "STUB_LAYER_FILE="+layer, "STUB_MANIFEST_FILE="+manifest,
@@ -534,15 +566,8 @@ exec "$1"`, "_", common, file, argv[0]}, overrides...)
 		"STUB_REPO="+repoRoot(t), "POC_ENV="+commonEnv(t, "POC_ENV"),
 		// An empty build root keeps the operator key lookup away from build/operator/key.env of the checkout.
 		"POC_BUILD_ROOT="+t.TempDir())
-	cmd.Env = append(cmd.Env, env...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	logData, _ := os.ReadFile(logFile)
-	return result{stdout.String(), stderr.String(), err, string(logData), digest, bundle}
+	full = append(full, env...)
+	return stubs{env: full, opts: opts, log: logFile, digest: digest, bundle: bundle}
 }
 
 // repoRoot returns the absolute path of the repository root.
@@ -563,11 +588,14 @@ func layerTarGz(t *testing.T, binary string) []byte {
 	if err := tw.WriteHeader(&tar.Header{Name: "ko-app", Typeflag: tar.TypeDir, Mode: 0o555}); err != nil {
 		t.Fatal(err)
 	}
-	if err := tw.WriteHeader(&tar.Header{Name: binary, Mode: 0o555, Size: int64(len(stubBinary))}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write([]byte(stubBinary)); err != nil {
-		t.Fatal(err)
+	// binary may name several files, separated by spaces, for a render whose images hold different binaries.
+	for _, name := range strings.Fields(binary) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o555, Size: int64(len(stubBinary))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(stubBinary)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)

@@ -1,0 +1,298 @@
+# The relay of the environment control plane. render.sh fills in the routes, the image and the
+# network peers. Each Deployment runs one relay process, which passes TCP streams of the cells to
+# the node of the management plane by port. The relay ends no TLS: cell-proxy runs SPIFFE mTLS end
+# to end, from the cell to the management plane.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relay
+  namespace: relay-system
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: "relay-view"
+  namespace: relay-system
+  labels:
+    app.kubernetes.io/name: "relay-view"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: "relay-view"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: "relay-view"
+    spec:
+      serviceAccountName: relay
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          image: "localhost:5001/relay@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - --route
+            - 8443=10.9.0.10:31443
+            - --route
+            - 8445=10.9.0.10:31445
+            - --health
+            - :8080
+          env:
+            - name: OTEL_SERVICE_NAME
+              value: "relay-view"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+          ports:
+            - name: route-8443
+              containerPort: 8443
+            - name: route-8445
+              containerPort: 8445
+            - name: health
+              containerPort: 8080
+          # The health listener has its own port, so a probe never opens a route.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+---
+# Flow N17: the cell nodes reach the relay on the node ports. The local traffic policy keeps the
+# source address, so the NetworkPolicy can admit only the cell nodes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: "relay-view"
+  namespace: relay-system
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: "relay-view"
+  ports:
+    - name: route-8443
+      port: 8443
+      targetPort: 8443
+      nodePort: 30443
+    - name: route-8445
+      port: 8445
+      targetPort: 8445
+      nodePort: 30445
+---
+# Flows N23 and N11 of the relay: the own nodes reach the health port for the kubelet probes, and the relay reaches the
+# collector. Flows N17 and N18, the cell nodes to the routes and the relay to the routed node ports of the management plane,
+# are the harness plane policies relay-system/plane-cells and relay-system/plane-upstream.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: "relay-view"
+  namespace: relay-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: "relay-view"
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: "relay-telemetry"
+  namespace: relay-system
+  labels:
+    app.kubernetes.io/name: "relay-telemetry"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: "relay-telemetry"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: "relay-telemetry"
+    spec:
+      serviceAccountName: relay
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          image: "localhost:5001/relay@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - --route
+            - 8444=10.9.0.10:31444
+            - --health
+            - :8080
+          env:
+            - name: OTEL_SERVICE_NAME
+              value: "relay-telemetry"
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+          ports:
+            - name: route-8444
+              containerPort: 8444
+            - name: health
+              containerPort: 8080
+          # The health listener has its own port, so a probe never opens a route.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+---
+# Flow N17: the cell nodes reach the relay on the node ports. The local traffic policy keeps the
+# source address, so the NetworkPolicy can admit only the cell nodes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: "relay-telemetry"
+  namespace: relay-system
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: "relay-telemetry"
+  ports:
+    - name: route-8444
+      port: 8444
+      targetPort: 8444
+      nodePort: 30444
+---
+# Flows N23 and N11 of the relay: the own nodes reach the health port for the kubelet probes, and the relay reaches the
+# collector. Flows N17 and N18, the cell nodes to the routes and the relay to the routed node ports of the management plane,
+# are the harness plane policies relay-system/plane-cells and relay-system/plane-upstream.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: "relay-telemetry"
+  namespace: relay-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: "relay-telemetry"
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: relay-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# The relay resolves the collector name, so the namespace needs DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: relay-system
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: 10.111.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

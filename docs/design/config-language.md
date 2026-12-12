@@ -1,8 +1,8 @@
 # Config language for cluster provisioning
 
-Status: spike. This note compares config languages that could replace the bash that renders the Argo CD set
-and the bundles of each cluster. It records what the spike on this branch built and measured, and recommends
-one language.
+Status: CUE chosen, and every component ported (see "The port", at the end). This note compares config languages
+that could replace the bash that renders the Argo CD set and the bundles of each cluster. It records what the
+spike built and measured, which language it recommends, and how the port to CUE works.
 
 ## Problem
 
@@ -258,3 +258,96 @@ Rules that make CUE safe here:
    description.
 
 Land the language before #32 and #33 grow `lib.sh` further, or port their additions as the first components.
+
+## The port
+
+The Pkl backend is gone. Every component renders from CUE, and `scripts/hydrate.sh` uses that render. The
+`render.sh` scripts and kustomizations stay as the parity oracle until a later change deletes them.
+
+### Layout
+
+- `cue.mod/` sits at the repository root, module `cell.poc.internal@v0`. CUE refuses `@embed` of a parent
+  directory, so each component's CUE lives next to its files: `components/<name>/<package>.cue`, where the
+  package is the name without dashes, defines `#Component: schema.#Render & {...}`.
+- `config/cue/schema` types the settings and the component contract (`#Render`). `config/cue/clusters` holds the
+  settings of `cells/*.env`. `config/cue/layers` holds layers 1 to 3. `config/cue/render` is the host: it fills
+  each component with `cluster`, `clusters`, `common` and `facts.value`, and exports the bundles, the needs and
+  the checks.
+- `config/cue/lib` ports the shared helpers of `components/lib`: the SPIRE agent sidecar, peer roots, the
+  addresses of `facts.env`, node addresses, ko images, live cells, the `mgmtd` and operator keys, the bundle
+  guard and app list, the host service pin, the registry and the harness label.
+- `config/cue/policy` is the allow-list of signed bundle sets. Its role components come from the layers and the
+  sets of the clusters of each role.
+
+### Upstream charts and kustomizations
+
+"Template, then import": `components/<name>/upstream.sh` prints the vendored chart or kustomization with fixed
+inputs, and `mise run config:upstream` writes it to `components/<name>/upstream.yaml`, which the component embeds
+as text and parses with `schema.#Upstream`. A value that differs by cluster goes in as a token (`@NAME@`) that the
+component replaces. A render runs no Helm and no kustomize. `TestUpstreamCurrent` (and
+`mise run config:upstream:check`) fails when an `upstream.yaml` is stale, for example after a chart bump.
+
+### Generated and checked files
+
+| File | Source | Check |
+| --- | --- | --- |
+| `internal/bundle/allow.json` | `config/cue/policy`, written by `mise run config:policy` | `TestPolicyMatchesAllowJSON`, `mise run config:policy:check` |
+| `cells/*.env` | `config/cue/clusters` (`env` of `config/cue/render`) | `TestSettingsMatchEnv` |
+| the arrays of `scripts/lib.sh`, `harness/topology.yaml` | `config/cue/layers` | `TestSetsMatchTopology` |
+| `components/<name>/upstream.yaml` | `components/<name>/upstream.sh` | `TestUpstreamCurrent` |
+
+The env files and the arrays keep their comments and stay hand-edited for now, because the scripts read them; the
+tests make the CUE config and the files agree.
+
+### Hydrate
+
+`hydrate.sh` renders the components that CUE ports in one `bundlectl render --facts live --gate=false --only
+<components>`, and the rest through `render.sh` or kustomize. `HYDRATE_ENGINE=scripts` renders everything the old
+way. `--gate=false` skips the lock gate, because the rotations change security facts on purpose. The freshness
+check of `scripts/bundle.sh` counts `config/cue`, `cue.mod` and `internal/render` as inputs.
+
+`render.Finalise` prints the YAML markers, fills the `$checksum:` annotations from the final objects, and refuses
+a bundle that still holds a hydrate token (`@NAME@`), as hydrate does.
+
+### Parity
+
+- `TestPortParity` (test/render) runs `hydrate.sh` with `HYDRATE_ENGINE=scripts` under the stub host commands for
+  each cluster, renders CUE with the live fact readers under the same stubs, and compares every ported bundle
+  object by object. Checksum annotations are masked, documents in ConfigMap and Secret data are compared parsed,
+  and object order is ignored. `PORT_ONLY` and `PORT_CLUSTERS` narrow it, and `PORT_REFERENCE_WRITE=1` writes
+  `config/testdata/reference`.
+- `TestBundlesMatchRenderScripts` (internal/render) compares with those references from the fixture facts,
+  without running hydrate.
+- `TestHydrateRendersThroughCUE` runs `hydrate.sh` with both engines and compares the bundles.
+
+### Measurements of the port
+
+With all 26 components, one render from the fixture facts on 4 vCPU (`BenchmarkCUEWarm`, `BenchmarkCUECold`):
+
+| Cluster | Warm | Cold | Allocated | Rounds |
+| --- | --- | --- | --- | --- |
+| management | 4.2 s | 4.8 s | 1.6 GB | 3 |
+| dev-cp | 4.5 s | 4.6 s | 1.5 GB | 3 |
+| dev-cell-1 | 2.6 s | 3.1 s | 1.0 GB | 2 |
+
+CUE unification takes about half the CPU and the YAML parse of the upstream files about a fifth. The upstream
+files of `argocd` (2 MB) and `external-secrets` (1 MB) dominate. A component that embeds a large upstream makes
+its parse wait for a fact, so the host skips it in the early rounds. A hydrate with the render scripts takes about
+as long under the stubs, and longer against the clusters, where every script reads its facts again. The next
+gains are to parse each upstream file once per build instead of once per round, and to fill `target`, `only` and
+the facts in one step.
+
+### Not done yet
+
+- Delete the `render.sh` scripts and kustomizations, and move the tests of `test/render` that drive them to the CUE
+  render.
+- Generate `cells/*.env` and the `lib.sh` arrays from the config instead of checking them.
+- Build the root of the open role from layer 1 (`publish.sh` still writes it with a heredoc), and put the digest
+  of `facts.lock.json` into the signed set.
+- `argocd` takes its AppProjects from `bundlectl projects` at `config:upstream` time; derive them in CUE from
+  `config/cue/policy`.
+- `argocd-agent` reads the bundles of the last hydrate (fact `bundle-objects/<cell>`), as `render.sh` did; take
+  them from the render itself.
+- `facts.Live` has run only under the stubs, not against the clusters. The first `cell:hydrate` on the PoC is the
+  real test; `HYDRATE_ENGINE=scripts` is the way back.
+- A few components copy small pieces (the default-deny and DNS policies) that could move to `config/cue/lib`.

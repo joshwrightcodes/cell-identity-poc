@@ -78,8 +78,8 @@ attach_sigstore() {
 # check_build_fresh stops the publish when a hydrated bundle is older than an input of its render, because bundlectl packs build/<t>/bundles as it is,
 # and a render change without a new hydrate would sign the old content. The rule is the one of ko_image for build/images.env: a file that is newer than the
 # bundle. The inputs of the bundle of a component are the files and directories of components/<component> and components/lib (a deleted file changes its
-# directory), vendor/, scripts/lib.sh, scripts/hydrate.sh, scripts/ko-image.sh, cells/common.env, cells/<t>.env, internal/bundle/allow.json,
-# build/<t>/facts.env and build/images.env (IMAGES_ENV names another file). For dev-cp, the slow-tier marker build/gate/m9-svid-ttl and the stamp
+# directory), vendor/, scripts/lib.sh, scripts/hydrate.sh, scripts/ko-image.sh, the CUE config (config/cue, cue.mod, internal/render), cells/common.env,
+# cells/<t>.env, internal/bundle/allow.json, build/<t>/facts.env and build/images.env (IMAGES_ENV names another file). For dev-cp, the slow-tier marker build/gate/m9-svid-ttl and the stamp
 # build/gate/m9-svid-ttl.restoring of svid-ttl.sh restore count too, because the render of dev-cp reads the marker, and a marker that goes
 # leaves no file. Live facts that a render reads from a cluster are not files, so a change in them still needs cell:hydrate. A find that fails stops
 # the publish.
@@ -92,6 +92,7 @@ check_build_fresh() {
     [[ -f "$file" ]] || die "no hydrated bundle $c for $CELL_NAME ($file). Run: CELL=$CELL_NAME mise run cell:hydrate"
     inputs=()
     for i in "$ROOT/components/$c" "$ROOT/components/lib" "$ROOT/vendor" "$ROOT/scripts/lib.sh" "$ROOT/scripts/hydrate.sh" "$ROOT/scripts/ko-image.sh" \
+      "$ROOT/config/cue" "$ROOT/cue.mod" "$ROOT/internal/render" \
       "$ROOT/cells/common.env" "$ROOT/cells/$CELL_NAME.env" "$ROOT/internal/bundle/allow.json" "$BUILD/facts.env" "${IMAGES_ENV:-$ROOT/build/images.env}" \
       ${slow[@]+"${slow[@]}"}; do
       [[ ! -e "$i" ]] || inputs+=("$i")

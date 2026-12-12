@@ -7,6 +7,7 @@
 package cuerender
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,11 +25,14 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/facts"
 )
 
-// Backend evaluates the CUE module in Dir (config/cue). The first Render loads and builds package render once;
+// Backend evaluates package config/cue/render of the CUE module in Dir, the repository root. The first Render
+// loads and builds that package once;
 // each render fills target and the facts into that value, so later renders skip the load. The built value is
 // immutable, so renders of other clusters do not see each other's facts.
 type Backend struct {
 	Dir string
+	// Only names the components to render. Empty renders every component of the cluster.
+	Only []string
 	// Rounds counts the evaluations of the last Render, for the benchmarks.
 	Rounds int
 
@@ -39,7 +43,7 @@ type Backend struct {
 
 func (b *Backend) build() error {
 	b.once.Do(func() {
-		insts := load.Instances([]string{"./render"}, &load.Config{Dir: b.Dir})
+		insts := load.Instances([]string{"./config/cue/render"}, &load.Config{Dir: b.Dir})
 		if err := insts[0].Err; err != nil {
 			b.initErr = fmt.Errorf("load config/cue: %w", err)
 			return
@@ -63,12 +67,14 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 	if err := b.build(); err != nil {
 		return render.Output{}, err
 	}
-	base := b.base.FillPath(cue.ParsePath("target"), cluster)
+	base := b.base.FillPath(cue.ParsePath("target"), cluster).FillPath(cue.ParsePath("only"), strings.Join(b.Only, ","))
 	if err := base.Err(); err != nil {
 		return render.Output{}, fmt.Errorf("target %s: %s", cluster, details(err))
 	}
 
-	values := map[string]any{}
+	// The facts go in as their JSON, compiled by CUE, so a number stays an integer where it is one and a null stays
+	// null. A detour through Go values would turn 5000 into a float and null into top.
+	values := map[string]json.RawMessage{}
 	v := base
 	b.Rounds = 0
 	for {
@@ -76,7 +82,15 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 		if b.Rounds > maxRounds {
 			return render.Output{}, fmt.Errorf("the fact needs of %s did not settle after %d rounds", cluster, maxRounds)
 		}
-		v = base.FillPath(cue.ParsePath("facts.value"), values)
+		obj, err := json.Marshal(values)
+		if err != nil {
+			return render.Output{}, err
+		}
+		fv := base.Context().CompileBytes(obj)
+		if err := fv.Err(); err != nil {
+			return render.Output{}, fmt.Errorf("facts of %s: %s", cluster, details(err))
+		}
+		v = base.FillPath(cue.ParsePath("facts.value"), fv)
 		names, err := needs(v)
 		if err != nil {
 			return render.Output{}, err
@@ -95,16 +109,15 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 			return render.Output{}, err
 		}
 		for n, raw := range got {
-			var x any
-			if err := json.Unmarshal(raw, &x); err != nil {
-				return render.Output{}, fmt.Errorf("fact %s: %w", n, err)
+			if !json.Valid(raw) {
+				return render.Output{}, fmt.Errorf("fact %s is not JSON", n)
 			}
-			values[n] = x
+			values[n] = raw
 		}
 	}
 
 	var out render.Output
-	for _, field := range []string{"checks", "bootstrap", "set", "harness", "link", "bundles"} {
+	for _, field := range []string{"checks", "bootstrap", "set", "harness", "link", "bundles", "env", "commonEnv"} {
 		fv := v.LookupPath(cue.ParsePath(field))
 		if err := fv.Validate(cue.Concrete(true), cue.Final()); err != nil {
 			return render.Output{}, fmt.Errorf("%s of %s: %s", field, cluster, details(err))
@@ -121,6 +134,8 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 		"harness":   v.LookupPath(cue.ParsePath("harness")),
 		"link":      v.LookupPath(cue.ParsePath("link")),
 		"bundles":   v.LookupPath(cue.ParsePath("bundles")),
+		"env":       v.LookupPath(cue.ParsePath("env")),
+		"commonEnv": v.LookupPath(cue.ParsePath("commonEnv")),
 	})
 	if err != nil {
 		return render.Output{}, fmt.Errorf("export %s: %s", cluster, details(err))
@@ -174,4 +189,31 @@ func isIncomplete(v cue.Value) bool {
 // details prints every error of err with its positions.
 func details(err error) string {
 	return cueerrors.Details(err, nil)
+}
+
+// Policy evaluates package config/cue/policy of the CUE module in root and returns its allow value as
+// internal/bundle/allow.json writes it: JSON with two-space indents and a final newline.
+func Policy(root string) ([]byte, error) {
+	insts := load.Instances([]string{"./config/cue/policy"}, &load.Config{Dir: root})
+	if err := insts[0].Err; err != nil {
+		return nil, fmt.Errorf("load config/cue/policy: %w", err)
+	}
+	v := cuecontext.New().BuildInstance(insts[0])
+	if err := v.Validate(cue.Concrete(false), cue.Hidden(true)); err != nil {
+		return nil, fmt.Errorf("config/cue/policy: %s", details(err))
+	}
+	allow := v.LookupPath(cue.ParsePath("allow"))
+	if err := allow.Validate(cue.Concrete(true), cue.Final()); err != nil {
+		return nil, fmt.Errorf("config/cue/policy allow: %s", details(err))
+	}
+	data, err := json.Marshal(allow)
+	if err != nil {
+		return nil, fmt.Errorf("export config/cue/policy: %s", details(err))
+	}
+	var b bytes.Buffer
+	if err := json.Indent(&b, data, "", "  "); err != nil {
+		return nil, err
+	}
+	b.WriteByte('\n')
+	return b.Bytes(), nil
 }

@@ -249,11 +249,18 @@ func TestLateHarnessComponentsRenderAfterTheWaves(t *testing.T) {
 		}
 		_, calls = runLinkScript(t, root, logFile, "hydrate.sh", "CELL="+cell, "HYDRATE_ONLY=late")
 		// dev-cp has four late components: the uplink, the cell controller, envd and the cell gateway, which read the live server of dev-cp.
-		want := "render otel-uplink"
+		want, only := "render otel-uplink", "otel-uplink"
 		if cell == "dev-cp" {
 			want = "render otel-uplink\nrender cell-controller\nrender envd\nrender cell-gateway"
+			only = "otel-uplink,cell-controller,envd,cell-gateway"
 		}
-		if strings.TrimSpace(calls) != want {
+		// hydrate asks bundlectl render for the same components first. The fake mise renders none, so each falls
+		// back to its render.sh.
+		first, rest, _ := strings.Cut(strings.TrimSpace(calls), "\n")
+		if !strings.HasPrefix(first, "mise run bundlectl -- render --target "+cell+" ") || !strings.Contains(first, " --only "+only+" ") {
+			t.Fatalf("%s: hydrate with HYDRATE_ONLY=late calls first:\n%s\nwant bundlectl render --only %s", cell, first, only)
+		}
+		if rest != want {
 			t.Fatalf("%s: hydrate with HYDRATE_ONLY=late calls:\n%s\nwant %q only", cell, calls, want)
 		}
 	}

@@ -1,0 +1,477 @@
+# The cell gateway of dev-cp. render.sh fills in the @...@ values, adds the SPIRE agent sidecar
+# (components/lib/spire-sidecar.sh) and the harness label, and prints the ConfigMap and the
+# NetworkPolicies.
+#
+# The data volume has the name store, because the SPIRE sidecar adds a volume named data.
+# The gateway takes the celld streams and the bind requests of the cells, keeps the operation queue and
+# the outbox in SQLite on its data volume, and syncs with envd over mTLS. Its SVID is
+# spiffe://dev.env.poc.internal/cp/gateway.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gateway-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+    cell.poc.internal/harness: cell-gateway
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cell-gateway
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+automountServiceAccountToken: false
+---
+# Flow N37: the cells reach the stream listener through this node port. The local traffic policy keeps the
+# source address, so the NetworkPolicy can admit only the cell nodes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cell-gateway-stream
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: cell-gateway
+  ports:
+    - name: stream
+      port: 8450
+      targetPort: 8450
+      nodePort: 30450
+---
+# Flow N38: the cells reach the bind listener through this node port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cell-gateway-bind
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: cell-gateway
+  ports:
+    - name: bind
+      port: 8451
+      targetPort: 8451
+      nodePort: 30451
+---
+# Flow N39: envd reaches the API of the gateway through this Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cell-gateway
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: cell-gateway
+  ports:
+    - name: envd
+      port: 8452
+      targetPort: 8452
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cell-gateway
+  namespace: gateway-system
+  labels:
+    app.kubernetes.io/name: cell-gateway
+    cell.poc.internal/harness: cell-gateway
+spec:
+  replicas: 1
+  serviceName: cell-gateway
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cell-gateway
+  volumeClaimTemplates:
+    - metadata:
+        name: store
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 256Mi
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cell-gateway
+        cell.poc.internal/harness: cell-gateway
+      annotations:
+        poc.internal/spec-key-sha256: "b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142"
+        # cellgw reads the operator keys at start only, so a rotation restarts the pod.
+        poc.internal/operator-key-sha256: "d3dd2282a321da93c3ac9221b1df02c9c49b29d350537e2bae4143936b3f3c8c"
+        cell.poc.internal/config-checksum: f0b6ba0df2fbf7f96f9b81f75510b1d0453430042daf253e58598578a00ebba6
+    spec:
+      serviceAccountName: cell-gateway
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: agent-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+        - name: cellgw
+          image: "localhost:5001/cellgw@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - serve
+            - --env=dev
+            - --envd-id=spiffe://dev.env.poc.internal/envd
+            - --spec-key-file=/etc/cellgw/spec-key/spec.pub
+            - --data-dir=/var/lib/cellgw
+            - --stream-listen=:8450
+            - --bind-listen=:8451
+            - --envd-listen=:8452
+            - --health-listen=:8080
+            - --admin-socket=/run/cellgw/admin.sock
+            - --operator-key-file=/etc/cellgw/operator-key/keys.pub
+            - --cell-node=dev-cell-1=10.9.0.1
+            - --cell-node=dev-cell-2=10.9.0.2
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: cellgw
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "15000"
+          ports:
+            - name: stream
+              containerPort: 8450
+            - name: bind
+              containerPort: 8451
+            - name: envd
+              containerPort: 8452
+            - name: health
+              containerPort: 8080
+          # The kubelet reaches the health port from the node (flow N23). /livez answers once the store is open.
+          # /healthz answers 200 only when the store takes a write and the SVID has loaded.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: store
+              mountPath: /var/lib/cellgw
+            - name: spec-key
+              mountPath: /etc/cellgw/spec-key
+              readOnly: true
+            - name: operator-key
+              mountPath: /etc/cellgw/operator-key
+              readOnly: true
+            # The admin socket lives at /run/cellgw/admin.sock. Only this container mounts the volume.
+            - name: admin
+              mountPath: /run/cellgw
+      volumes:
+        - name: spec-key
+          configMap:
+            name: mgmt-spec-key
+        - name: operator-key
+          configMap:
+            name: operator-key
+        - name: admin
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: agent-config
+          configMap:
+            name: spire-agent-cell-gateway
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-cell-gateway
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: spire-agent
+                  audience: spire-server
+                  expirationSeconds: 600
+      shareProcessNamespace: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-cell-gateway
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+data:
+  agent.conf: |-
+    # SPIRE agent for a plane workload. It runs as a sidecar in the cell-gateway pod and attests
+    # to the SPIRE server of its own cluster with k8s_psat. spire-sidecar.sh replaces the @SPIRE_*@ tokens.
+    # The agent checks that the server presents spiffe://dev.env.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends its token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "spire-server.spire-system.svc.cluster.local"
+      server_port = 8081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "dev.env.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again, and gets a new agent ID from its pod UID.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      # The token has the audience spire-server and lives at most 10 minutes. The server checks it with
+      # TokenReview, and reads the pod and its node.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          cluster = "dev-cp"
+          token_path = "/var/run/secrets/tokens/spire-agent"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of each caller from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-cell-gateway
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-spec-key
+  namespace: gateway-system
+  annotations:
+    poc.internal/spec-key-sha256: b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142
+  labels:
+    cell.poc.internal/harness: cell-gateway
+data:
+  spec.pub: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: operator-key
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+data:
+  keys.pub: |
+    ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cell-gateway
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cell-gateway
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.9.0.1/32
+        - ipBlock:
+            cidr: 10.9.0.2/32
+      ports:
+        - protocol: TCP
+          port: 8450
+    - from:
+        - ipBlock:
+            cidr: 10.9.0.1/32
+        - ipBlock:
+            cidr: 10.9.0.2/32
+      ports:
+        - protocol: TCP
+          port: 8451
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envd-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envd
+      ports:
+        - protocol: TCP
+          port: 8452
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: spire-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-server
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N40: every pod of the namespace resolves names through the cluster DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: gateway-system
+  labels:
+    cell.poc.internal/harness: cell-gateway
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: 10.111.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

@@ -1,0 +1,856 @@
+# The Argo CD Agent of a cell, a harness component in the namespace argocd. render.sh fills in the
+# @...@ values and the read rules, and components/lib/spire-sidecar.sh adds the cluster_jwt SPIRE
+# agent, which gives cell-proxy the SVID spiffe://dev.env.poc.internal/cell/<cell>/argocd-agent.
+#
+# The agent runs in autonomous mode with the namespace argocd, and sends the child Applications
+# there to the principal in management. It speaks plaintext gRPC to cell-proxy on 127.0.0.1:8443.
+# cell-proxy dials the relay of the environment control plane with SPIFFE mTLS, and accepts only the
+# exact server ID spiffe://mgmt.poc.internal/argocd/principal, chained to ConfigMap mgmt-root.
+# The pod mounts no token for this account. The agent container and the cell-proxy container each get a
+# projected API token, and no other container of the pod does. cell-proxy asks the API server for one token
+# of its own pod for each stream, which proves the pod to the principal (--proof).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-agent
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+automountServiceAccountToken: false
+---
+# The agent watches and mirrors the Applications of argocd, and reads the AppProjects and
+# ConfigMaps there. It has no write verb on Applications. The principal sends an event for each
+# change of a mirrored Application, and the agent would write the Application of the cell for each
+# one. Without the verbs, the agent logs a Forbidden and changes nothing. The policy
+# argocd-agent-read-only denies the same writes a second time. The agent also cannot start without
+# list and watch on Secrets, because it syncs a repository informer. It has no get verb, and the
+# policy argocd-secrets-allowed keeps the Secrets of argocd to a closed set. The agent sends no
+# Secret to the principal.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-agent
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [get, list, watch]
+  - apiGroups: [argoproj.io]
+    resources: [appprojects]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-agent
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-agent
+subjects:
+  - kind: ServiceAccount
+    name: argocd-agent
+    namespace: argocd
+---
+# Flow N20, on the agent pod only. The namespace policies argocd and allow-from-nodes exclude the
+# agent pod, so this policy and allow-dns hold every rule of the pod. The pod admits the collector of
+# the cluster on the metrics port (flow N15) and no other ingress, so no other pod reaches the metrics
+# port, the health port or the profiling endpoints. Its egress is the
+# relay node port and the SPIRE node port of the environment control plane, the API server, the
+# cell argocd-redis and the collector. It cannot reach the bundle store or any other argocd pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: argocd-agent
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-agent
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 8181
+  egress:
+    - to:
+        - ipBlock:
+            cidr: "10.9.0.9/32"
+      ports:
+        - protocol: TCP
+          port: 30443
+        - protocol: TCP
+          port: 30081
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: "10.111.0.1/32"
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: argocd-redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-agent
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: argocd-agent
+    cell.poc.internal/harness: argocd-agent
+spec:
+  replicas: 1
+  # The principal holds one session for each agent, so two pods would displace each other.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: argocd-agent
+        cell.poc.internal/harness: argocd-agent
+      annotations:
+        poc.internal/peer-root-sha256: "51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d"
+        cell.poc.internal/config-checksum: a2deb3d89e868416a05cbbb1c3ece7228c63ac531ebce0df6601c740e9c1806a
+    spec:
+      serviceAccountName: argocd-agent
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: plugins
+              mountPath: /run/spire/plugins
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+        # The image user is 999. gRPC compression stays off: cell-proxy reads the RefreshToken
+        # message, and refuses a compressed one.
+        - name: argocd-agent
+          image: "quay.io/argoprojlabs/argocd-agent:v0.10.0@sha256:ec9baba6e81555bfa5ce1fa6252f06c6100b56ae7f85273ba2f7e2309303800d"
+          args:
+            - agent
+            - --agent-mode=autonomous
+            - "--creds=header:"
+            - --insecure-plaintext
+            - --server-address=127.0.0.1
+            - --server-port=8443
+            - --namespace=argocd
+            - --redis-addr=argocd-redis:6379
+            - --redis-creds-dir-path=/run/argocd-agent/redis
+            - --enable-compression=false
+            - --metrics-port=8181
+            - --healthz-port=8002
+            - --log-format=json
+          ports:
+            - name: metrics
+              containerPort: 8181
+          # /healthz answers 200 only while the stream to the principal is up. The probes read the
+          # metrics port instead, so a lost stream does not take the pod out of service.
+          readinessProbe:
+            exec:
+              command: ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8181/metrics"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8181/metrics"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: agent-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: redis-auth
+              mountPath: /run/argocd-agent/redis
+              readOnly: true
+        # The argocd-agent entry selects unix:uid:65532, the user of the ko base image.
+        - name: cell-proxy
+          image: "localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - spiffe-client
+            - --listen=127.0.0.1:8443
+            - "--upstream=10.9.0.9:30443"
+            - --expect-id=spiffe://mgmt.poc.internal/argocd/principal
+            - --peer-bundle=/run/cell-proxy/mgmt-root/root.crt
+            - --peer-trust-domain=mgmt.poc.internal
+            - --proof
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: cell-proxy-agent
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: mgmt-root
+              mountPath: /run/cell-proxy/mgmt-root
+              readOnly: true
+            - name: proof-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: mgmt-root
+          configMap:
+            name: mgmt-root
+        - name: redis-auth
+          secret:
+            secretName: argocd-redis
+            items:
+              - key: auth
+                path: auth
+        - name: proof-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: agent-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: agent-config
+          configMap:
+            name: spire-agent-argocd-agent
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-argocd-agent
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: plugins
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+      shareProcessNamespace: true
+      initContainers:
+        - name: install-agent-plugin
+          image: localhost:5001/cluster-jwt-agent@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70
+          args:
+            - install
+            - /run/spire/plugins
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: plugins
+              mountPath: /run/spire/plugins
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-agent-token
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts/token
+    resourceNames:
+      - argocd-agent
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-agent-token
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-agent-token
+subjects:
+  - kind: ServiceAccount
+    name: argocd-agent
+    namespace: argocd
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-argocd-agent
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+data:
+  agent.conf: |-
+    # SPIRE agent of the environment trust domain. It runs as a sidecar in the argocd-agent pod.
+    # render.sh replaces the @SPIRE_*@ tokens, and hydrate replaces dev-cell-2.
+    # The agent checks that the server presents spiffe://dev.env.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends a token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "10.9.0.9"
+      server_port = 30081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "dev.env.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again as a new agent, with a new nonce.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      NodeAttestor "cluster_jwt" {
+        plugin_cmd = "/run/spire/plugins/cluster-jwt-agent"
+        plugin_checksum = "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f"
+        plugin_data {
+          cell = "dev-cell-2"
+          env = "dev"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of argocd-agent from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-argocd-agent
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-root
+  namespace: argocd
+  annotations:
+    poc.internal/peer-root-sha256: 51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d
+  labels:
+    cell.poc.internal/harness: argocd-agent
+data:
+  root.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9
+    QQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk
+    VedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG
+    GnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g
+    KnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41
+    CFJy3CCOI77HTlSm3c+BIek=
+    -----END CERTIFICATE-----
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argocd-agent-read
+  labels:
+    cell.poc.internal/harness: argocd-agent
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - namespaces
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingwebhookconfigurations
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apiextensions.k8s.io
+    resources:
+      - customresourcedefinitions
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argocd-agent-read
+  labels:
+    cell.poc.internal/harness: argocd-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-agent-read
+subjects:
+  - kind: ServiceAccount
+    name: argocd-agent
+    namespace: argocd
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-agent-read
+  namespace: apps-demo
+  labels:
+    cell.poc.internal/harness: argocd-agent
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - security.istio.io
+    resources:
+      - authorizationpolicies
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-agent-read
+  namespace: apps-demo
+  labels:
+    cell.poc.internal/harness: argocd-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-agent-read
+subjects:
+  - kind: ServiceAccount
+    name: argocd-agent
+    namespace: argocd
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-agent-read
+  namespace: apps-sample
+  labels:
+    cell.poc.internal/harness: argocd-agent
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+      - serviceaccounts
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-agent-read
+  namespace: apps-sample
+  labels:
+    cell.poc.internal/harness: argocd-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-agent-read
+subjects:
+  - kind: ServiceAccount
+    name: argocd-agent
+    namespace: argocd
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-agent-read
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+rules:
+  - apiGroups:
+      - apps
+    resources:
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - argoproj.io
+    resources:
+      - appprojects
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-agent-read
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: argocd-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-agent-read
+subjects:
+  - kind: ServiceAccount
+    name: argocd-agent
+    namespace: argocd
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-agent-read
+  namespace: istio-system
+  labels:
+    cell.poc.internal/harness: argocd-agent
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-agent-read
+  namespace: istio-system
+  labels:
+    cell.poc.internal/harness: argocd-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-agent-read
+subjects:
+  - kind: ServiceAccount
+    name: argocd-agent
+    namespace: argocd
+---
+# The view guard of a cell. The policy argocd-agent-read-only denies every update, delete and connect
+# request of the agent ServiceAccount that reaches admission, and every create request except one.
+# RBAC already gives the agent no write verb, so this policy is the second control: a role that
+# someone adds later does not open a write path for the central view. A grant of impersonate,
+# or of a write to the admission objects, is a grant that this policy cannot see, so the tests ask
+# RBAC that the agent holds none. render.sh replaces dev with the environment name.
+#
+# The one kind of request that the agent may create is a TokenRequest of its own pod. The request names the
+# ServiceAccount argocd-agent in argocd and one audience. The audience is spire-<env>/<nonce> for the SPIRE agent
+# sidecar, or mgmt-stream/<cell>/argocd-agent/<binding> for the proof that cell-proxy sends to the principal. It
+# binds the token to the Pod that sends it, by the name and UID that the API server puts in the user extras of the
+# request. A token for another audience, another account or another Pod is denied. hydrate replaces dev-cell-2.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: argocd-agent-read-only
+  labels:
+    cell.poc.internal/harness: argocd-agent
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE", "CONNECT"]
+        resources: ["*/*"]
+  matchConditions:
+    - name: requester-is-the-agent
+      expression: 'request.userInfo.username == "system:serviceaccount:argocd:argocd-agent"'
+  validations:
+    - expression: "!(request.operation in ['DELETE', 'CONNECT'])"
+      message: The agent ServiceAccount of the central view cannot delete an object or connect to a Pod
+      reason: Forbidden
+    - expression: "request.operation != 'UPDATE'"
+      message: The agent ServiceAccount of the central view cannot update an object
+      reason: Forbidden
+    - expression: |-
+        request.operation != 'CREATE' || (
+          request.resource.group == '' && request.resource.resource == 'serviceaccounts' &&
+          has(request.subResource) && request.subResource == 'token' && request.namespace == 'argocd' && request.name == 'argocd-agent' &&
+          has(object.spec.audiences) && object.spec.audiences.size() == 1 &&
+          (object.spec.audiences[0].matches('^spire-dev/[A-Za-z0-9_-]{1,128}$') ||
+           object.spec.audiences[0].matches('^mgmt-stream/dev-cell-2/argocd-agent/[A-Za-z0-9_-]{22}$')) &&
+          has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind) &&
+          object.spec.boundObjectRef.kind == 'Pod' &&
+          has(object.spec.boundObjectRef.name) && has(object.spec.boundObjectRef.uid) &&
+          has(request.userInfo.extra) &&
+          'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+          'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+          request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [object.spec.boundObjectRef.name] &&
+          request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [object.spec.boundObjectRef.uid])
+      message: The agent ServiceAccount of the central view creates only a bound token of its own pod, for the SPIRE agent or the stream proof
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: argocd-agent-read-only
+  labels:
+    cell.poc.internal/harness: argocd-agent
+spec:
+  policyName: argocd-agent-read-only
+  validationActions: [Deny]

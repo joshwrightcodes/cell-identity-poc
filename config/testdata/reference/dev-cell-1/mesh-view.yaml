@@ -1,0 +1,657 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mesh-view-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+    cell.poc.internal/harness: mesh-view
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N24: every pod resolves the Service names of its peers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: 10.111.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# The tunnel pod accepts no connection: the probes run inside the pod, and the tunnel is an
+# outbound connection. Flow N22: it reaches the relay and the SPIRE server of dev-cp by node
+# address, and the API server of this cell. Flow N11: it exports its own OTLP to the collector.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mesh-view
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mesh-view
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.9.0.9/32
+      ports:
+        - protocol: TCP
+          port: 30445
+        - protocol: TCP
+          port: 30081
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: 10.111.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+# The mesh-view tunnel of a cell: cell-proxy in tunnel mode with a cluster_jwt SPIRE agent sidecar.
+# render.sh fills in the @...@ values, and components/lib/spire-sidecar.sh adds the SPIRE agent. The
+# SVID of the sidecar is spiffe://dev.env.poc.internal/cell/<cell>/mesh-view.
+#
+# cell-proxy dials the relay of dev-cp with SPIFFE mTLS, and accepts only the exact server ID
+# spiffe://mgmt.poc.internal/kiali, chained to the roots in ConfigMap mgmt-root. It serves the
+# requests that arrive through the tunnel to the Kubernetes API of the cell, with the token of its
+# own pod. The allow-list of the tunnel and the ClusterRole mesh-view-read both limit those
+# requests to reads of the kinds that Kiali shows. The default token mount stays off, and the
+# cell-proxy container mounts the token as a projected volume. The SPIRE agent sidecar mounts a token of
+# the same ServiceAccount too (components/lib/spire-sidecar.sh), for its cluster_jwt plugin. The guard
+# mesh-view-read-only (guard.yaml) limits what that token can create.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mesh-view
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+automountServiceAccountToken: false
+---
+# The kinds that the tunnel allow-list of cell-proxy admits, as get, list and watch. A render test
+# compares these rules with the allow-list (cellproxy.ReadResources), so the two cannot differ. The
+# ClusterRole holds no ConfigMap and no Secret: Role mesh-view-read in istio-system grants ConfigMaps
+# there alone.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mesh-view-read
+  labels:
+    cell.poc.internal/harness: mesh-view
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, pods, replicationcontrollers, services]
+    verbs: [get, list, watch]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [daemonsets, deployments, replicasets, statefulsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
+    verbs: [get, list, watch]
+  - apiGroups: [extensions.istio.io]
+    resources: [trafficextensions, wasmplugins]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses, gateways, grpcroutes, httproutes, referencegrants, tcproutes, tlsroutes, udproutes]
+    verbs: [get, list, watch]
+  - apiGroups: [inference.networking.k8s.io]
+    resources: [inferencepools]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.istio.io]
+    resources: [destinationrules, envoyfilters, gateways, serviceentries, sidecars, virtualservices, workloadentries, workloadgroups]
+    verbs: [get, list, watch]
+  - apiGroups: [security.istio.io]
+    resources: [authorizationpolicies, peerauthentications, requestauthentications]
+    verbs: [get, list, watch]
+  - apiGroups: [telemetry.istio.io]
+    resources: [telemetries]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mesh-view-read
+  labels:
+    cell.poc.internal/harness: mesh-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mesh-view-read
+subjects:
+  - kind: ServiceAccount
+    name: mesh-view
+    namespace: mesh-view-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mesh-view-read
+  namespace: istio-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mesh-view-read
+  namespace: istio-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mesh-view-read
+subjects:
+  - kind: ServiceAccount
+    name: mesh-view
+    namespace: mesh-view-system
+---
+# The read-only guard of the mesh-view tunnel in a cell. The policy mesh-view-read-only denies every
+# update, delete and connect request of the ServiceAccount mesh-view that reaches admission, and every
+# create request except two. RBAC already gives the account only read verbs, so this policy is the
+# second control: a role that someone adds later does not open a write path, and the account cannot mint
+# a token that outlives its pod. render.sh replaces dev with the environment name.
+#
+# The first create is the SelfSubjectAccessReview that the tunnel allow-list forwards. The second is a
+# TokenRequest of the pod. It names the ServiceAccount mesh-view in mesh-view-system and one audience:
+# spire-<env>/<nonce> for the SPIRE agent sidecar, or mgmt-stream/<cell>/mesh-view/<binding> for the proof that
+# cell-proxy sends to the hub. It binds the token to the Pod that sends it, by the name and UID that the API
+# server puts in the user extras. A token for another audience, account or Pod is denied. hydrate replaces
+# dev-cell-1.
+# Code that runs inside the tunnel pod can still use the SVID of that pod: a residual of the PoC.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mesh-view-read-only
+  labels:
+    cell.poc.internal/harness: mesh-view
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE", "CONNECT"]
+        resources: ["*/*"]
+  matchConditions:
+    - name: requester-is-the-agent
+      expression: 'request.userInfo.username == "system:serviceaccount:mesh-view-system:mesh-view"'
+  validations:
+    - expression: "!(request.operation in ['DELETE', 'CONNECT'])"
+      message: The mesh-view ServiceAccount cannot delete an object or connect to a Pod
+      reason: Forbidden
+    - expression: "request.operation != 'UPDATE'"
+      message: The mesh-view ServiceAccount cannot update an object
+      reason: Forbidden
+    - expression: |-
+        request.operation != 'CREATE' ||
+          (request.resource.group == 'authorization.k8s.io' && request.resource.resource == 'selfsubjectaccessreviews') || (
+          request.resource.group == '' && request.resource.resource == 'serviceaccounts' &&
+          has(request.subResource) && request.subResource == 'token' && request.namespace == 'mesh-view-system' && request.name == 'mesh-view' &&
+          has(object.spec.audiences) && object.spec.audiences.size() == 1 &&
+          (object.spec.audiences[0].matches('^spire-dev/[A-Za-z0-9_-]{1,128}$') ||
+           object.spec.audiences[0].matches('^mgmt-stream/dev-cell-1/mesh-view/[A-Za-z0-9_-]{22}$')) &&
+          has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind) &&
+          object.spec.boundObjectRef.kind == 'Pod' &&
+          has(object.spec.boundObjectRef.name) && has(object.spec.boundObjectRef.uid) &&
+          has(request.userInfo.extra) &&
+          'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+          'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+          request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [object.spec.boundObjectRef.name] &&
+          request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [object.spec.boundObjectRef.uid])
+      message: The mesh-view ServiceAccount creates only a bound token of its own pod, for the SPIRE agent or the stream proof
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mesh-view-read-only
+  labels:
+    cell.poc.internal/harness: mesh-view
+spec:
+  policyName: mesh-view-read-only
+  validationActions: [Deny]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mesh-view
+  namespace: mesh-view-system
+  labels:
+    app.kubernetes.io/name: mesh-view
+    cell.poc.internal/harness: mesh-view
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mesh-view
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mesh-view
+        cell.poc.internal/harness: mesh-view
+      annotations:
+        poc.internal/peer-root-sha256: "51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d"
+        cell.poc.internal/config-checksum: ae46191ae74e0009a0cd7e8fcac57e525bb30c27b077bc8d74165d70317f6fd6
+    spec:
+      serviceAccountName: mesh-view
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: plugins
+              mountPath: /run/spire/plugins
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+        # The mesh-view entry selects unix:uid:65532, the user of the ko base image.
+        - name: cell-proxy
+          image: "localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - tunnel
+            - "--upstream=10.9.0.9:30445"
+            - --expect-id=spiffe://mgmt.poc.internal/kiali
+            - --peer-bundle=/run/cell-proxy/mgmt-root/root.crt
+            - --peer-trust-domain=mgmt.poc.internal
+            # A dead path ends the tunnel after 15 seconds, well inside one SVID life of 1 minute.
+            - --read-idle=10s
+            - --ping-timeout=5s
+            - --proof
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: cell-proxy-mesh-tunnel
+            # Each pod gets its own metric series, so a counter that starts again after a restart
+            # never continues the series of the pod before it.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+          # The tunnel serves its own state on 127.0.0.1:18099, and mise run mesh:status reads it with
+          # cell-proxy tunnel-status. The startup and readiness probes run whoami, which asks the Workload API for the
+          # SVIDs of the pod, so a pod whose SPIRE agent serves no identity is not Ready. The liveness probe runs
+          # tunnel-status, which answers from that local listener with or without a tunnel and reads no Workload API.
+          # So a SPIRE agent that is down in a cell island restarts no container. No probe reads the tunnel state as up
+          # or down: a cell that starts before the hub has no tunnel, and it must still become Ready.
+          startupProbe:
+            exec:
+              command: [/ko-app/cell-proxy, whoami]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: [/ko-app/cell-proxy, whoami]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: [/ko-app/cell-proxy, tunnel-status]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: mgmt-root
+              mountPath: /run/cell-proxy/mgmt-root
+              readOnly: true
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: mgmt-root
+          configMap:
+            name: mgmt-root
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: agent-config
+          configMap:
+            name: spire-agent-mesh-view
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-mesh-view
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: plugins
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+      shareProcessNamespace: true
+      initContainers:
+        - name: install-agent-plugin
+          image: localhost:5001/cluster-jwt-agent@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70
+          args:
+            - install
+            - /run/spire/plugins
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: plugins
+              mountPath: /run/spire/plugins
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mesh-view-token
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts/token
+    resourceNames:
+      - mesh-view
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mesh-view-token
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mesh-view-token
+subjects:
+  - kind: ServiceAccount
+    name: mesh-view
+    namespace: mesh-view-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-mesh-view
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+data:
+  agent.conf: |-
+    # SPIRE agent of the environment trust domain. It runs as a sidecar in the mesh-view pod.
+    # render.sh replaces the @SPIRE_*@ tokens, and hydrate replaces dev-cell-1.
+    # The agent checks that the server presents spiffe://dev.env.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends a token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "10.9.0.9"
+      server_port = 30081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "dev.env.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again as a new agent, with a new nonce.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      NodeAttestor "cluster_jwt" {
+        plugin_cmd = "/run/spire/plugins/cluster-jwt-agent"
+        plugin_checksum = "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f"
+        plugin_data {
+          cell = "dev-cell-1"
+          env = "dev"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of mesh-view from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-mesh-view
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-root
+  namespace: mesh-view-system
+  annotations:
+    poc.internal/peer-root-sha256: 51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d
+  labels:
+    cell.poc.internal/harness: mesh-view
+data:
+  root.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9
+    QQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk
+    VedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG
+    GnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g
+    KnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41
+    CFJy3CCOI77HTlSm3c+BIek=
+    -----END CERTIFICATE-----

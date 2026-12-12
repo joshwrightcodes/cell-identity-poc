@@ -1,0 +1,477 @@
+# The uplink of the collector: cell-proxy in client mode with a SPIRE agent sidecar.
+# render.sh fills in the @...@ values, and components/lib/spire-sidecar.sh adds the SPIRE agent.
+# The SVID of the sidecar is spiffe://dev.env.poc.internal/cell/<cell>/otel in a cell, and
+# spiffe://dev.env.poc.internal/cp/otel in dev-cp.
+#
+# cell-proxy listens for plaintext OTLP on :4319, where only the collector of the cluster may connect.
+# It dials the upstream with SPIFFE mTLS, and accepts only the exact server ID
+# spiffe://mgmt.poc.internal/telemetry, chained to the roots in the peer root ConfigMap. In a cell the
+# upstream is the relay of dev-cp, and in dev-cp it is the gateway in management.
+# The pod mounts no API token by default. The cluster_jwt plugin of the sidecar uses its own projected token. In a
+# cell, render.sh also gives the cell-proxy container a projected token for the proof of its pod.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-uplink
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: otel-uplink
+automountServiceAccountToken: false
+---
+# Flow N19 and N21: the collector of the cluster sends OTLP to the uplink.
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-uplink
+  namespace: observability-system
+  labels:
+    app.kubernetes.io/name: otel-uplink
+    cell.poc.internal/harness: otel-uplink
+spec:
+  selector:
+    app.kubernetes.io/name: otel-uplink
+  ports:
+    - name: grpc-uplink
+      port: 4319
+      targetPort: uplink
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-uplink
+  namespace: observability-system
+  labels:
+    app.kubernetes.io/name: otel-uplink
+    cell.poc.internal/harness: otel-uplink
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-uplink
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: otel-uplink
+        cell.poc.internal/harness: otel-uplink
+      annotations:
+        poc.internal/peer-root-sha256: "51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d"
+        cell.poc.internal/config-checksum: 1ff39c4219c365bedd7131f80dee87dea5b22f6cd187edae32cda63e5c1bcfbf
+    spec:
+      serviceAccountName: otel-uplink
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: plugins
+              mountPath: /run/spire/plugins
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+        # The otel entry selects unix:uid:65532, the user of the ko base image.
+        - name: cell-proxy
+          image: "localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - spiffe-client
+            - --listen=:4319
+            - "--upstream=10.9.0.9:30444"
+            - --expect-id=spiffe://mgmt.poc.internal/telemetry
+            - --peer-bundle=/run/cell-proxy/peer-root/root.crt
+            - --peer-trust-domain=mgmt.poc.internal
+            - --proof
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: cell-proxy-uplink
+            # Each pod gets its own metric series, so a counter that starts again after a restart
+            # never continues the series of the pod before it.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+          ports:
+            - name: uplink
+              containerPort: 4319
+          # The client listens after it holds an SVID, so an open port means a working sidecar. The
+          # kubelet reaches the port from a node address (flow N23).
+          readinessProbe:
+            tcpSocket:
+              port: uplink
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: uplink
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: peer-root
+              mountPath: /run/cell-proxy/peer-root
+              readOnly: true
+            - name: proof-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: peer-root
+          configMap:
+            name: "mgmt-root"
+        - name: proof-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: agent-config
+          configMap:
+            name: spire-agent-otel-uplink
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-otel-uplink
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: plugins
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+      shareProcessNamespace: true
+      initContainers:
+        - name: install-agent-plugin
+          image: localhost:5001/cluster-jwt-agent@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70
+          args:
+            - install
+            - /run/spire/plugins
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: plugins
+              mountPath: /run/spire/plugins
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: otel-uplink-token
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: otel-uplink
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts/token
+    resourceNames:
+      - otel-uplink
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: otel-uplink-token
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: otel-uplink
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: otel-uplink-token
+subjects:
+  - kind: ServiceAccount
+    name: otel-uplink
+    namespace: observability-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-otel-uplink
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: otel-uplink
+data:
+  agent.conf: |-
+    # SPIRE agent of the environment trust domain. It runs as a sidecar in the otel-uplink pod.
+    # render.sh replaces the @SPIRE_*@ tokens, and hydrate replaces dev-cell-1.
+    # The agent checks that the server presents spiffe://dev.env.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends a token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "10.9.0.9"
+      server_port = 30081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "dev.env.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again as a new agent, with a new nonce.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      NodeAttestor "cluster_jwt" {
+        plugin_cmd = "/run/spire/plugins/cluster-jwt-agent"
+        plugin_checksum = "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f"
+        plugin_data {
+          cell = "dev-cell-1"
+          env = "dev"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of otel-uplink from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-otel-uplink
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: otel-uplink
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-root
+  namespace: observability-system
+  annotations:
+    poc.internal/peer-root-sha256: 51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d
+  labels:
+    cell.poc.internal/harness: otel-uplink
+data:
+  root.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9
+    QQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk
+    VedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG
+    GnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g
+    KnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41
+    CFJy3CCOI77HTlSm3c+BIek=
+    -----END CERTIFICATE-----
+---
+# Flows N8, N19 and N21 for the uplink pod. The pod admits the collector of the cluster on 4319, and a
+# node address on 4319 for the kubelet probes (flow N23). Its egress is the SPIRE server, the
+# upstream, and the collector for its own telemetry. The pod has no mesh proxy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-uplink
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: otel-uplink
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: otel-uplink
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4319
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 4319
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+    - to:
+        - ipBlock:
+            cidr: 10.9.0.9/32
+      ports:
+        - protocol: TCP
+          port: 30444
+        - protocol: TCP
+          port: 30081
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: 10.111.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443

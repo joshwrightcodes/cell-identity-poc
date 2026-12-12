@@ -71,8 +71,12 @@ import (
 		svidAtLeastOneMinute:     true & svid >= 60*time.Second
 		svidAtMostCAOverSix:      true & svid*6 <= ca
 		caCoversDefaultJWTSVID:   true & 300*time.Second*6 <= ca
-		cellsAndSubjectsTogether: true & ((len(agentCells) > 0) == (len(cellSubjects) > 0))
-		someAgentCanAttest:       true & (len(agentCells) > 0 || len(localWorkloads) > 0)
+		// The two list rules are disjunctions, not len() tests: len() of an open list is 0, so a len() test
+		// would fail on #Spire itself, before a cluster gives the lists.
+		cellsAndSubjectsTogether: {cells: agentCells, subjects: cellSubjects} &
+			({cells: [], subjects: []} | {cells: [_, ...], subjects: [_, ...]})
+		someAgentCanAttest: {cells: agentCells, workloads: localWorkloads} &
+			({cells: [_, ...], ...} | {workloads: [_, ...], ...})
 		uniqueSubjectRoles:       true & list.UniqueItems([for s in cellSubjects {s.role}])
 		uniqueSubjectAccounts:    true & list.UniqueItems([for s in cellSubjects {s.namespace + "/" + s.serviceAccount}])
 		uniqueWorkloadPaths:      true & list.UniqueItems([for w in localWorkloads {strings.Replace(w.path, "/", "-", -1)}])
@@ -159,4 +163,45 @@ import (
 #Facts: {
 	need: [string]:  [...string]
 	value: [string]: _
+}
+
+// #Object is one Kubernetes object of a bundle.
+#Object: {
+	apiVersion: string
+	kind:       string
+	metadata: {
+		name: string
+		...
+	}
+	...
+}
+
+// #Render is the contract of every component: #Component in components/<name>/<package>.cue, where <package> is
+// the name without dashes. The host (config/cue/render/render.cue) fills
+// the inputs; the component returns its objects, its fact needs and its checks.
+//
+// Inputs:
+//   - cluster: the cluster that the bundle is for.
+//   - clusters: every cluster, for a component that reads the settings of a peer.
+//   - common: the settings of cells/common.env.
+//   - facts.value: the facts fetched so far (see #Facts).
+//
+// Outputs:
+//   - facts.need: the fact names to fetch, under labels of the component. A need that depends on another fact
+//     goes under a label of its own, so the host can fetch it in a later stage.
+//   - checks: every refusal of the component. The host exports checks, so a failing check stops the render.
+//     A check in a hidden field or a let that no output references never runs.
+//   - objects: the objects of the bundle, in order.
+//
+// ported is false only for a component that still renders through its render.sh.
+#Render: {
+	ported:   bool | *true
+	cluster:  #Cluster
+	clusters: [string]: #Cluster
+	common: #Common
+	facts:  #Facts
+	checks: {...}
+	objects: [...#Object]
+	// A component keeps its own working fields next to the contract.
+	...
 }

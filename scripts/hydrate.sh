@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Render every component into build/<cluster>/bundles/<component>/manifests.yaml.
-# A component with an executable render.sh renders itself. Every other component is a kustomization.
+# A component that config/cue ports renders through bundlectl render (HYDRATE_ENGINE, below). Any other component with
+# an executable render.sh renders itself, and every other component is a kustomization.
 # The renders of link components read the live roots and node addresses of other clusters, so
 # CELL_UP_SKIP_LINK=1 skips them, and HYDRATE_ONLY=link renders only them. The harness components in
 # LATE_HARNESS read the SPIRE server of their own cluster: CELL_UP_SKIP_LATE=1 skips them, and
@@ -43,6 +44,21 @@ case "${HYDRATE_ONLY:-}" in
 esac
 [[ -z "${LINK_ONLY:-}" || "${HYDRATE_ONLY:-}" == link ]] || die "LINK_ONLY applies only with HYDRATE_ONLY=link"
 
+# The components that config/cue ports render in one bundlectl render with live facts (docs/design/config-language.md),
+# the rest through render.sh or kustomize. HYDRATE_ENGINE=scripts renders every component the old way, for the parity
+# tests and as a fallback.
+cue_out=""
+case "${HYDRATE_ENGINE:-cue}" in
+  cue) if ((${#entries[@]} > 0)); then
+      only="$(printf '%s\n' "${entries[@]%%:*}" | paste -sd, -)"
+      cue_out="$BUILD/render"
+      rendered="$(cd "$ROOT" && mise run bundlectl -- render --target "$CELL_NAME" --facts live --gate=false --only "$only" \
+        --root "$ROOT" --build "$BUILD_ROOT" --out "$cue_out")" || die "bundlectl render of $CELL_NAME failed: $rendered"
+    fi ;;
+  scripts) ;;
+  *) die "HYDRATE_ENGINE '$HYDRATE_ENGINE' is not cue or scripts" ;;
+esac
+
 # The render writes into a temporary directory. A failed render leaves the last good bundle in place.
 for entry in ${entries[@]+"${entries[@]}"}; do
   c="${entry%%:*}"
@@ -51,7 +67,9 @@ for entry in ${entries[@]+"${entries[@]}"}; do
   mkdir -p "$BUNDLES"
   tmp="$(mktemp -d "$BUNDLES/.$c.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
-  if [[ -x "$dir/render.sh" ]]; then
+  if [[ -n "$cue_out" && -f "$cue_out/bundles/$c/manifests.yaml" ]]; then
+    cp "$cue_out/bundles/$c/manifests.yaml" "$tmp/raw.yaml"
+  elif [[ -x "$dir/render.sh" ]]; then
     "$dir/render.sh" >"$tmp/raw.yaml"
   else
     kustomize build --enable-helm --load-restrictor LoadRestrictionsNone "$dir" >"$tmp/raw.yaml"

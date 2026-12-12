@@ -128,6 +128,22 @@ run = "go run ./cmd/dashgen --out components/observability-store/grafana"
 description = "Print each file under components/observability-store/grafana that differs from the generated output, and exit 1 when one differs. Writes nothing"
 run = "go run ./cmd/dashgen --check components/observability-store/grafana"
 
+[tasks."config:upstream"]
+description = "Write components/<name>/upstream.yaml from components/<name>/upstream.sh: the vendored charts and kustomizations that the CUE config embeds"
+run = "scripts/config-upstream.sh"
+
+[tasks."config:upstream:check"]
+description = "List each components/<name>/upstream.yaml that differs from its upstream.sh, and exit 1 when one differs. Writes nothing"
+run = "scripts/config-upstream.sh --check"
+
+[tasks."config:policy"]
+description = "Write internal/bundle/allow.json, the allow-list of signed bundle sets, from config/cue/policy"
+run = "go run ./cmd/bundlectl policy"
+
+[tasks."config:policy:check"]
+description = "Exit 1 when internal/bundle/allow.json differs from config/cue/policy. Writes nothing"
+run = "go run ./cmd/bundlectl policy --check"
+
 [tasks."obs:uplink-status"]
 description = "Report each hop of the telemetry path of one cluster: its collector queue and failures, the uplink, the gateway counts for that sender, and the newest sample in the store. Prints one JSON object that names the first failing hop"
 usage = 'arg "<cluster>"'
