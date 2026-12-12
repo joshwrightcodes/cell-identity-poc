@@ -35,6 +35,10 @@ type Backend struct {
 	Only []string
 	// Rounds counts the evaluations of the last Render, for the benchmarks.
 	Rounds int
+	// NoApps renders each cluster without the apps of config/cue/apps, as the parity tests need.
+	NoApps bool
+	// Overlay adds or replaces files of the module: their content by absolute path, for tests.
+	Overlay map[string][]byte
 
 	once    sync.Once
 	initErr error
@@ -43,7 +47,7 @@ type Backend struct {
 
 func (b *Backend) build() error {
 	b.once.Do(func() {
-		insts := load.Instances([]string{"./config/cue/render"}, &load.Config{Dir: b.Dir})
+		insts := load.Instances([]string{"./config/cue/render"}, &load.Config{Dir: b.Dir, Overlay: sources(b.Overlay)})
 		if err := insts[0].Err; err != nil {
 			b.initErr = fmt.Errorf("load config/cue: %w", err)
 			return
@@ -67,7 +71,8 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 	if err := b.build(); err != nil {
 		return render.Output{}, err
 	}
-	base := b.base.FillPath(cue.ParsePath("target"), cluster).FillPath(cue.ParsePath("only"), strings.Join(b.Only, ","))
+	base := b.base.FillPath(cue.ParsePath("target"), cluster).FillPath(cue.ParsePath("only"), strings.Join(b.Only, ",")).
+		FillPath(cue.ParsePath("renderApps"), !b.NoApps)
 	if err := base.Err(); err != nil {
 		return render.Output{}, fmt.Errorf("target %s: %s", cluster, details(err))
 	}
@@ -193,8 +198,8 @@ func details(err error) string {
 
 // Policy evaluates package config/cue/policy of the CUE module in root and returns its allow value as
 // internal/bundle/allow.json writes it: JSON with two-space indents and a final newline.
-func Policy(root string) ([]byte, error) {
-	insts := load.Instances([]string{"./config/cue/policy"}, &load.Config{Dir: root})
+func Policy(root string, overlay map[string][]byte) ([]byte, error) {
+	insts := load.Instances([]string{"./config/cue/policy"}, &load.Config{Dir: root, Overlay: sources(overlay)})
 	if err := insts[0].Err; err != nil {
 		return nil, fmt.Errorf("load config/cue/policy: %w", err)
 	}
@@ -216,4 +221,16 @@ func Policy(root string) ([]byte, error) {
 	}
 	b.WriteByte('\n')
 	return b.Bytes(), nil
+}
+
+// sources turns an overlay of file contents into the form of cue/load.
+func sources(overlay map[string][]byte) map[string]load.Source {
+	if len(overlay) == 0 {
+		return nil
+	}
+	out := make(map[string]load.Source, len(overlay))
+	for path, data := range overlay {
+		out[path] = load.FromBytes(data)
+	}
+	return out
 }

@@ -52,8 +52,13 @@ _meshNamespaces: ["apps-demo", "apps-sample", "istio-egress"]
 	cluster: collector: _
 	common: _
 	facts:  _
+	apps:   _
 
+	// The settings of the collector, with the apps of the cluster: the collector scrapes the Envoy metrics of each
+	// app in the mesh, and takes OTLP from each app with telemetry.
 	let c = cluster.collector
+	let senders = list.Concat([cluster.collector.senders, [for a in apps if a.telemetry {a.namespace}]])
+	let meshNamespaces = list.Concat([_meshNamespaces, [for a in apps if a.mesh {a.namespace}]])
 
 	facts: need: "observability-system": ["cluster/\(cluster.name)"]
 	let f = facts.value["cluster/\(cluster.name)"]
@@ -90,7 +95,7 @@ _meshNamespaces: ["apps-demo", "apps-sample", "istio-egress"]
 
 		// Without a sender no pod could send OTLP.
 		"some namespace sends OTLP": c.senders & [_, ...]
-		for s in c.senders {
+		for s in senders {
 			"sender \(s) is a namespace name": s & =~"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
 		}
 		for j in c.jobs {
@@ -120,7 +125,7 @@ _meshNamespaces: ["apps-demo", "apps-sample", "istio-egress"]
 
 	configText: (#Config & {
 		in: {
-			scrapeJobs: (#ScrapeJobs & {"hasJob": hasJob}).out
+			scrapeJobs: (#ScrapeJobs & {"hasJob": hasJob, "meshNamespaces": meshNamespaces}).out
 			alarm:      plane == "management"
 			attributes: resource
 			endpoint:   [if hasStore {c.store}, "\(_uplinkHost):\(_uplinkPort)"][0]
@@ -328,7 +333,7 @@ _meshNamespaces: ["apps-demo", "apps-sample", "istio-egress"]
 				podSelector: matchLabels: podLabels
 				policyTypes: ["Ingress"]
 				ingress: list.Concat([
-					[{from: [nsIn & {#in: c.senders}], ports: [tcp & {#p: 4317}]}],
+					[{from: [nsIn & {#in: senders}], ports: [tcp & {#p: 4317}]}],
 					[if !hasStore {{from: [appIs & {#a: "otel-uplink"}], ports: [tcp & {#p: 4317}]}}],
 					[
 						{
@@ -354,8 +359,8 @@ _meshNamespaces: ["apps-demo", "apps-sample", "istio-egress"]
 						},
 						{to: [for ip in apiIPs {ipBlock: cidr: "\(ip)/32"}], ports: [tcp & {#p: apiServerPort}]},
 						{to: [{ipBlock: cidr: "\(apiServiceIP)/32"}], ports: [tcp & {#p: 443}]},
-						{to: [nsIn & {#in: _meshNamespaces}], ports: [tcp & {#p: 15090}]},
-						{to: [nsIn & {#in: _meshNamespaces}], ports: [tcp & {#p: 15020}]},
+						{to: [nsIn & {#in: meshNamespaces}], ports: [tcp & {#p: 15090}]},
+						{to: [nsIn & {#in: meshNamespaces}], ports: [tcp & {#p: 15020}]},
 						{
 							to:    [ns & {#n: "istio-system", podSelector: matchLabels: app: "istiod"}]
 							ports: [tcp & {#p: 15014}]

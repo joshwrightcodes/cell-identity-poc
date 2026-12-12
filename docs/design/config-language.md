@@ -295,6 +295,7 @@ component replaces. A render runs no Helm and no kustomize. `TestUpstreamCurrent
 | `cells/*.env` | `config/cue/clusters` (`env` of `config/cue/render`) | `TestSettingsMatchEnv` |
 | the arrays of `scripts/lib.sh`, `harness/topology.yaml` | `config/cue/layers` | `TestSetsMatchTopology` |
 | `components/<name>/upstream.yaml` | `components/<name>/upstream.sh` | `TestUpstreamCurrent` |
+| `config/cue/apps/registry.cue`, `harness/apps.yaml`, and `allow.json` again | `apps/*/app.cue`, written by `mise run config:apps` | `TestAppsFilesCurrent`, `mise run config:apps:check` |
 
 The env files and the arrays keep their comments and stay hand-edited for now, because the scripts read them; the
 tests make the CUE config and the files agree.
@@ -304,7 +305,7 @@ tests make the CUE config and the files agree.
 `hydrate.sh` renders the components that CUE ports in one `bundlectl render --facts live --gate=false --only
 <components>`, and the rest through `render.sh` or kustomize. `HYDRATE_ENGINE=scripts` renders everything the old
 way. `--gate=false` skips the lock gate, because the rotations change security facts on purpose. The freshness
-check of `scripts/bundle.sh` counts `config/cue`, `cue.mod` and `internal/render` as inputs.
+check of `scripts/bundle.sh` counts `config/cue`, `cue.mod`, `internal/render`, `apps/` and `harness/apps.yaml` as inputs.
 
 `render.Finalise` prints the YAML markers, fills the `$checksum:` annotations from the final objects, and refuses
 a bundle that still holds a hydrate token (`@NAME@`), as hydrate does.
@@ -337,6 +338,67 @@ as long under the stubs, and longer against the clusters, where every script rea
 gains are to parse each upstream file once per build instead of once per round, and to fill `target`, `only` and
 the facts in one step.
 
+### Apps
+
+An app is one spec, `apps/<name>/app.cue`, in the standard of `config/cue/app` (`apps/README.md` is the guide). It
+takes one of two forms, and may mix them:
+- `workloads`: our own code. An image, a port and callers per workload. The standard writes the service account,
+  a hardened Deployment, the Service and the AuthorizationPolicy.
+- `objects`: third-party software, as it comes, usually through `upstream.sh` and `schema.#Upstream`. The standard
+  puts each namespaced object in the namespace of the app.
+
+`kind` picks the class:
+- `tenant`: the app class, project `cell-app`, cells only. Workload kinds only, every pod in the mesh, no egress, no
+  telemetry. The class may not hold policies, so the `mesh-policy` component renders the AuthorizationPolicies of a
+  tenant from its callers. The app team declares who may call, and the platform writes the policy.
+- `platform`: the platform class of the role. The app holds its own policies.
+
+`placement` names the clusters: `roles`, `clusters` and `exclude`, among the clusters that run the base cell. It
+defaults to none, so a new app renders nowhere until it says where.
+
+`mise run config:apps` writes three files:
+- the registry of `config/cue/apps`, an import of each app;
+- `harness/apps.yaml`, the apps of each cluster;
+- `allow.json`.
+
+`config/cue/apps` resolves the placement: `on` gives the apps of each cluster. The render host appends them to the
+set and passes them to every component as the input `apps`. From there:
+- `namespaces` adds the namespace.
+- `network-policy` adds the default policies and a `workloads` policy. A caller in another namespace is admitted
+  on the port of the workload only.
+- `mesh-policy` adds deny-all and the policies of a tenant.
+- `observability-system` scrapes the Envoy metrics and takes the OTLP of an app with telemetry.
+- `config/cue/policy` puts each app in the class of its kind for each role that runs it, and the namespaces of a
+  tenant in the app class.
+- The AppProjects of `argocd` follow the allow-list too: `policy.#AppProjects` derives them as
+  `bundle.ExpectedAppProjectSpec` does (`TestAppProjectsMatchEngine`). So `argocd` no longer takes them from
+  `bundlectl projects` at `config:upstream` time.
+
+`apps-demo` is a platform app of the standard, listed in the base set, and keeps its parity with the oracle. The
+spec of each app runs its checks in `config/cue/apps` too, so a broken app that no cluster runs still fails
+`config:apps`.
+
+The tests run on fixture apps, which an overlay puts in place of `apps/` and the registry:
+- `TestAppsPlacement`.
+- `TestAppBundlesPassTheEngine`: the Rego checks of the bundle engine and `ComposeRoot`, with the derived
+  allow-list, and a refusal from the allow-list without the apps.
+- `TestAppPolicies`.
+- `TestAppChecks`: one broken spec for each rule.
+- `TestAppDefaultPlacementIsNone`.
+
+The parity tests render without apps (`RENDER_APPS=0`, `NoApps`, `--apps=false`), because the scripts know none.
+`HYDRATE_ENGINE=scripts` refuses a cluster that runs apps.
+
+Limits:
+- All tenants share the app class and its project, so the allow-list does not keep one tenant out of the
+  namespace of another. One class and project per tenant needs a change to `bundle.ExpectedAppProjectSpec` and to
+  the guard `argocd-cell-project`.
+- A caller outside the apps, such as a platform namespace, gets no egress rule from the standard.
+- `view.meshNamespaces` (Kiali) and `COLLECTOR_SENDERS` in `cells/*.env` do not list the apps. The components read
+  the apps directly, but the env files stay hand-edited until they are generated.
+- Adding an app changes `allow.json`. The references in `config/testdata/reference` hold the guard and the
+  Role of `envd`, which read it, so `PORT_REFERENCE_WRITE=1` brings them up to date.
+
 ### Not done yet
 
 - Delete the `render.sh` scripts and kustomizations, and move the tests of `test/render` that drive them to the CUE
@@ -344,8 +406,6 @@ the facts in one step.
 - Generate `cells/*.env` and the `lib.sh` arrays from the config instead of checking them.
 - Build the root of the open role from layer 1 (`publish.sh` still writes it with a heredoc), and put the digest
   of `facts.lock.json` into the signed set.
-- `argocd` takes its AppProjects from `bundlectl projects` at `config:upstream` time; derive them in CUE from
-  `config/cue/policy`.
 - `argocd-agent` reads the bundles of the last hydrate (fact `bundle-objects/<cell>`), as `render.sh` did; take
   them from the render itself.
 - `facts.Live` has run only under the stubs, not against the clusters. The first `cell:hydrate` on the PoC is the

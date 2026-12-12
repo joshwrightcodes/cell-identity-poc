@@ -223,6 +223,17 @@ for set_name in $set_names; do
     *) die "unknown component set '$set_name' for cell $CELL in harness/topology.yaml" ;;
   esac
 done
+# The apps of $CELL come after its sets, as <app>:<sync wave>:<namespace>. mise run config:apps writes
+# harness/apps.yaml from apps/*/app.cue. RENDER_APPS=0 leaves them out, as the parity tests do: an app renders only
+# through config/cue, and the scripts that the tests compare with know no app.
+APP_COMPONENTS=()
+if [[ "${RENDER_APPS:-1}" != 0 ]]; then
+  while read -r _app; do
+    [[ -z "$_app" ]] || APP_COMPONENTS+=("$_app")
+  done < <(yq -r ".[\"$CELL\"] // [] | .[]" "$ROOT/harness/apps.yaml")
+  unset _app
+fi
+COMPONENTS+=(${APP_COMPONENTS[@]+"${APP_COMPONENTS[@]}"})
 
 # The bootstrap set. Bootstrap applies these bundles once, before Argo CD takes over.
 BOOTSTRAP=(namespaces argocd cell-system)

@@ -46,18 +46,26 @@ esac
 
 # The components that config/cue ports render in one bundlectl render with live facts (docs/design/config-language.md),
 # the rest through render.sh or kustomize. HYDRATE_ENGINE=scripts renders every component the old way, for the parity
-# tests and as a fallback.
-cue_out=""
+# tests and as a fallback. The scripts know no app, so that engine refuses a cluster with apps unless RENDER_APPS=0:
+# the namespaces and policies of an app would be missing.
+cue_entries=()
 case "${HYDRATE_ENGINE:-cue}" in
-  cue) if ((${#entries[@]} > 0)); then
-      only="$(printf '%s\n' "${entries[@]%%:*}" | paste -sd, -)"
-      cue_out="$BUILD/render"
-      rendered="$(cd "$ROOT" && mise run bundlectl -- render --target "$CELL_NAME" --facts live --gate=false --only "$only" \
-        --root "$ROOT" --build "$BUILD_ROOT" --out "$cue_out")" || die "bundlectl render of $CELL_NAME failed: $rendered"
-    fi ;;
-  scripts) ;;
+  cue) cue_entries=(${entries[@]+"${entries[@]}"}) ;;
+  scripts) ((${#APP_COMPONENTS[@]} == 0)) ||
+    die "HYDRATE_ENGINE=scripts renders no app, and $CELL_NAME runs ${APP_COMPONENTS[*]%%:*}. Use the cue engine, or RENDER_APPS=0" ;;
   *) die "HYDRATE_ENGINE '$HYDRATE_ENGINE' is not cue or scripts" ;;
 esac
+cue_out=""
+if ((${#cue_entries[@]} > 0)); then
+  only="$(printf '%s\n' "${cue_entries[@]%%:*}" | paste -sd, -)"
+  cue_out="$BUILD/render"
+  # RENDER_APPS=0 also keeps the apps out of the components that read them, such as namespaces.
+  no_apps=()
+  [[ "${RENDER_APPS:-1}" != 0 ]] || no_apps=(--apps=false)
+  rendered="$(cd "$ROOT" && mise run bundlectl -- render --target "$CELL_NAME" --facts live --gate=false --only "$only" \
+    ${no_apps[@]+"${no_apps[@]}"} --root "$ROOT" --build "$BUILD_ROOT" --out "$cue_out")" ||
+    die "bundlectl render of $CELL_NAME failed: $rendered"
+fi
 
 # The render writes into a temporary directory. A failed render leaves the last good bundle in place.
 for entry in ${entries[@]+"${entries[@]}"}; do

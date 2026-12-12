@@ -131,9 +131,11 @@ _d: "$$"
 // #ScrapeJobs is the scrape config of the prometheus receiver, for the jobs that hasJob names.
 #ScrapeJobs: {
 	hasJob: [string]: bool
+	// The namespaces whose Envoy metrics the collector scrapes.
+	meshNamespaces: [...string]
 	out: strings.Join([
 		// Envoy of every pod with an istio-proxy container. The sidecar is an init container or a regular one.
-		(#scrapeHead & {#name: "envoy", #path: "/stats/prometheus", #namespaces: _meshNamespaces}).out,
+		(#scrapeHead & {#name: "envoy", #path: "/stats/prometheus", #namespaces: meshNamespaces}).out,
 		"""
 			            - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_number]
 			              regex: istio-proxy;15090
@@ -143,7 +145,7 @@ _d: "$$"
 		// The certificate expiry of the proxy lives on 15020 only. The port is not declared on the container, so the
 		// job starts from the declared port 15090 and rewrites the address. The keep filter leaves one series for
 		// each pod.
-		(#scrapeHead & {#name: "istio-agent", #path: "/stats/prometheus", #namespaces: _meshNamespaces}).out,
+		(#scrapeHead & {#name: "istio-agent", #path: "/stats/prometheus", #namespaces: meshNamespaces}).out,
 		"""
 			            - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_number]
 			              regex: istio-proxy;15090

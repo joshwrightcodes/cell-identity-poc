@@ -184,6 +184,7 @@ import (
 //   - cluster: the cluster that the bundle is for.
 //   - clusters: every cluster, for a component that reads the settings of a peer.
 //   - common: the settings of cells/common.env.
+//   - apps: the apps of config/cue/apps that the cluster runs (app.#App), in name order.
 //   - facts.value: the facts fetched so far (see #Facts).
 //
 // Outputs:
@@ -199,7 +200,8 @@ import (
 	cluster:  #Cluster
 	clusters: [string]: #Cluster
 	common: #Common
-	facts:  #Facts
+	apps: [...{name: #DNSLabel, kind: "tenant" | "platform", namespace: #DNSLabel, ...}]
+	facts: #Facts
 	checks: {...}
 	objects: [...#Object]
 	// A component keeps its own working fields next to the contract.

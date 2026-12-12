@@ -2,16 +2,16 @@
 
 // Package argocd is the argocd component of the base cell: the Argo CD core install of the kustomization of this
 // directory, with the AppProjects of the role of the cluster. It ports components/argocd/render.sh. upstream.yaml is
-// the output of upstream.sh (mise run config:upstream): the kustomize build, then one List appprojects-<role> for
-// roles cell and cp, which bundlectl projects prints from the allow-list.
+// the output of upstream.sh (mise run config:upstream), the kustomize build.
 //   - A cluster with role open keeps the project cell of project.yaml.
-//   - A cluster with role cell or cp gets the projects of its List instead, the spec that the applier checks.
+//   - A cluster with role cell or cp gets the projects that config/cue/policy derives from the allow-list instead, the
+//     spec that the applier checks. An app that changes the allow-list changes them with it.
 package argocd
 
 import (
 	"list"
-	"strings"
 
+	"cell.poc.internal/config/cue/policy"
 	"cell.poc.internal/config/cue/schema"
 )
 
@@ -26,19 +26,19 @@ _upstream: _ @embed(file="upstream.yaml", type=text)
 	// in the rounds before the fact arrives.
 	facts: need: argocd: ["image/cell-proxy"]
 	let up = (schema.#Upstream & {text: _upstream, tokens: "@CELL_PROXY_IMAGE@": facts.value["image/cell-proxy"]}).objects
-	let kustomize = [for o in up if o.kind != "List" {o}]
-	let projects = {for o in up if o.kind == "List" {(strings.TrimPrefix(o.metadata.name, "appprojects-")): o.items}}
+	let kustomize = up
+	let projects = [if cluster.role != "open" for p in (policy.#AppProjects & {#role: cluster.role}).out {p}]
 
 	checks: {
 		// render.sh stops when bundlectl prints no project for the role.
-		"projects of role \(cluster.role)": true & (cluster.role == "open" || list.Contains([for r, p in projects if len(p) > 0 {r}], cluster.role))
+		"projects of role \(cluster.role)": true & (cluster.role == "open" || len(projects) > 0)
 	}
 
 	objects: [
 		if cluster.role == "open" {kustomize},
 		if cluster.role != "open" {list.Concat([
 			[for o in kustomize if o.kind != "AppProject" || o.metadata.name != "cell" {o}],
-			projects[cluster.role],
+			projects,
 		])},
 	][0]
 }

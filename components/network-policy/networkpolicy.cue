@@ -19,6 +19,7 @@ import (
 	// The inputs of schema.#Render, declared so that the fields below can refer to them.
 	cluster: _
 	facts:   _
+	apps:    _
 
 	facts: need: "network-policy": ["cluster/\(cluster.name)"]
 	let f = facts.value["cluster/\(cluster.name)"]
@@ -30,7 +31,10 @@ import (
 
 	checks: {}
 
-	namespaces: ["argocd", "cell-system", "istio-system", "istio-egress", "apps-demo", "apps-sample"]
+	namespaces: list.Concat([
+		["argocd", "cell-system", "istio-system", "istio-egress", "apps-demo", "apps-sample"],
+		[for a in apps {a.namespace}],
+	])
 
 	// Private and link-local ranges. The egress gateway may reach any public address on 443, but no
 	// private address, so it cannot reach other clusters or the host network.
@@ -198,7 +202,45 @@ import (
 		},
 	]
 
-	objects: [for p in list.Concat([list.FlattenN(perNamespace, 1), flows]) {
+	// The callers of each app in other namespaces, as <namespace>/<service account> names them: for each entry of
+	// its allow, the namespaces of the callers and the ports.
+	let crossCallers = {for a in apps {
+		(a.namespace): [for _, x in a.allow
+			let nss = list.SortStrings([for n, _ in {for c in x.callers if strings.Contains(c, "/") {
+				let n = strings.Split(c, "/")[0]
+				if n != a.namespace {(n): true}
+			}} {n}])
+			if len(nss) > 0 {namespaces: nss, ports: x.ports}]
+	}}
+	let callerNamespaces = {for a in apps {(a.namespace): list.FlattenN([for e in crossCallers[a.namespace] {e.namespaces}], 1)}}
+
+	// Each app: its pods reach each other, DNS, the kubelet probes and istiod, and the collector reads their Envoy
+	// metrics, as in apps-sample. An app with egress reaches the egress gateway, an app with telemetry the
+	// collector. A caller in another namespace of an app reaches it, and that app reaches the caller.
+	let appFlows = [for a in apps {
+		metadata: {name: "workloads", namespace: a.namespace}
+		spec: {
+			podSelector: {}
+			policyTypes: ["Ingress", "Egress"]
+			ingress: list.Concat([
+				[{from: [{podSelector: {}}]}],
+				[if a.mesh for r in envoyMetrics {r}],
+				[for e in crossCallers[a.namespace] {
+					from: [for n in e.namespaces {ns & {#n: n}}]
+					if len(e.ports) > 0 {ports: [for p in e.ports {tcp & {#p: p}}]}
+				}],
+			])
+			egress: list.Concat([
+				[{to: [{podSelector: {}}]}],
+				[if a.mesh {to: [ns & {#n: "istio-system"}], ports: [tcp & {#p: 15012}]}],
+				[if a.egress {to: [ns & {#n: "istio-egress"}], ports: [tcp & {#p: 443}]}],
+				[if a.telemetry {to: [ns & {#n: "observability-system"}], ports: [tcp & {#p: 4317}, tcp & {#p: 4318}]}],
+				[for b in apps if list.Contains(callerNamespaces[b.namespace], a.namespace) {to: [ns & {#n: b.namespace}]}],
+			])
+		}
+	}]
+
+	objects: [for p in list.Concat([list.FlattenN(perNamespace, 1), flows, appFlows]) {
 		netv1.#NetworkPolicy & {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy"} & p
 	}]
 }

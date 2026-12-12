@@ -119,6 +119,23 @@ check_workloads_in_mesh() {
   ! has_proxy apps-demo plaintext || { echo "plaintext has istio-proxy"; return 1; }
 }
 
+# Each app of this cluster (APP_COMPONENTS, from harness/apps.yaml) has its namespace with the default-deny and
+# workloads NetworkPolicies, and, when the namespace is in the mesh, the AuthorizationPolicy deny-all
+# (config/cue/app, apps/README.md).
+check_app_namespaces() {
+  local entry ns
+  for entry in ${APP_COMPONENTS[@]+"${APP_COMPONENTS[@]}"}; do
+    ns="${entry##*:}"
+    k get namespace "$ns" >/dev/null 2>&1 || { echo "app ${entry%%:*}: no namespace $ns"; return 1; }
+    k -n "$ns" get networkpolicy default-deny workloads >/dev/null 2>&1 ||
+      { echo "app ${entry%%:*}: $ns lacks the NetworkPolicy default-deny or workloads"; return 1; }
+    if [[ "$(k get namespace "$ns" -o jsonpath='{.metadata.labels.istio-injection}')" == enabled ]]; then
+      k -n "$ns" get authorizationpolicies.security.istio.io deny-all >/dev/null 2>&1 ||
+        { echo "app ${entry%%:*}: $ns is in the mesh and lacks the AuthorizationPolicy deny-all"; return 1; }
+    fi
+  done
+}
+
 check_trust_domain() {
   local want="spiffe://$CELL_MESH_TRUST_DOMAIN/ns/apps-demo/sa/echo" certs
   certs="$(k -n apps-demo exec deploy/echo -c istio-proxy -- pilot-agent request GET certs)"
@@ -796,6 +813,9 @@ check "plaintext cannot reach the internet, because of NetworkPolicy" expect_no_
 check "client cannot reach the bundle store" expect_no_connection client "http://$BUNDLE_STORE_SERVICE/v2/"
 check "plaintext cannot reach the bundle store" expect_no_connection plaintext "http://$BUNDLE_STORE_SERVICE/v2/"
 check "Pod Security rejects a privileged pod in a workload namespace" check_psa_rejects_privileged
+if ((${#APP_COMPONENTS[@]} > 0)); then
+  check "Each app has its namespace, its default-deny and workloads NetworkPolicies, and deny-all in the mesh" check_app_namespaces
+fi
 if [[ -n "${COLLECTOR_STORE:-}" ]]; then
   check "lgtm runs as user 10001, and Grafana answers 401 to an anonymous read" check_lgtm_hardened
   check "ExternalSecret grafana-admin is Ready" check_grafana_secret_synced
