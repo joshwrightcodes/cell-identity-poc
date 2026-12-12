@@ -52,23 +52,24 @@ func spireServersWithout(pods []string, logs map[string]string, has func(string)
 	return out
 }
 
-// spireLatest returns the latest of the times of the pods, and the pods that have no time, in the order of pods. The latest time is zero while
-// a pod has no time.
-func spireLatest(pods []string, at map[string]time.Time) (time.Time, []string) {
-	var latest time.Time
-	var missing []string
+// spireSpan returns the earliest and the latest of the times of the pods, and the pods that have no time, in the order of pods. Both times
+// are zero while a pod has no time.
+func spireSpan(pods []string, at map[string]time.Time) (earliest, latest time.Time, missing []string) {
 	for _, pod := range pods {
 		t, ok := at[pod]
 		if !ok || t.IsZero() {
 			missing = append(missing, pod)
 			continue
 		}
+		if earliest.IsZero() || t.Before(earliest) {
+			earliest = t
+		}
 		if t.After(latest) {
 			latest = t
 		}
 	}
 	if len(missing) > 0 {
-		return time.Time{}, missing
+		return time.Time{}, time.Time{}, missing
 	}
-	return latest, nil
+	return earliest, latest, nil
 }

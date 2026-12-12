@@ -486,11 +486,10 @@ func m9GatewayRefuses(t *testing.T, cell, pod string, since time.Time, wait time
 }
 
 // m9RecordInPod waits until the plugin log "records reloaded" of each SPIRE server pod shows the revocation since a time: a changed record
-// (connected) or an overlay entry (island). Each server runs its own plugin. It returns the latest of the first such line of each pod, the
-// moment at which every server pod holds the revocation.
-func m9RecordInPod(t *testing.T, since time.Time, wait time.Duration) time.Time {
+// (connected) or an overlay entry (island). Each server runs its own plugin. It returns the earliest and the latest of the first such line
+// of each pod. The first pod that holds the revocation bans the agents, and every pod holds it at the latest time.
+func m9RecordInPod(t *testing.T, since time.Time, wait time.Duration) (earliest, latest time.Time) {
 	t.Helper()
-	var at time.Time
 	waitFor(t, "the plugin log of each SPIRE server to show a reload with a changed record or an overlay entry", wait, func() (bool, string) {
 		pods, err := spireServerPods(t)
 		if err != nil {
@@ -505,11 +504,11 @@ func m9RecordInPod(t *testing.T, since time.Time, wait time.Duration) time.Time 
 				first[pod] = lt
 			}
 		}
-		latest, missing := spireLatest(pods, first)
-		at = latest
+		var missing []string
+		earliest, latest, missing = spireSpan(pods, first)
 		return len(missing) == 0, fmt.Sprintf("reload lines %v, none yet in %v", first, missing)
 	})
-	return at
+	return earliest, latest
 }
 
 // m9PluginRefuses runs attestprobe in the cell until it prints denied with the reason revoked and the log of the plugin holds the
@@ -610,7 +609,7 @@ func m9BannedSet(t *testing.T, cell string) []string {
 	return ids
 }
 
-// m9AgentsBanned checks the ban of the cell. The record is in the pod at recordAt (m9RecordInPod). Every cluster_jwt agent of the
+// m9AgentsBanned checks the ban of the cell. The first pod holds the record at recordAt (the earliest time of m9RecordInPod). Every cluster_jwt agent of the
 // cell must be banned within m9BanBound of that time, and the log of the agent-ban container must name the source for each ban. No
 // agent of the other cell may be banned, beyond those that were banned before (otherBefore).
 func m9AgentsBanned(t *testing.T, cell, other, source string, recordAt time.Time, since time.Time, otherBefore []string) {
@@ -649,9 +648,9 @@ func m9AgentsBanned(t *testing.T, cell, other, source string, recordAt time.Time
 		t.Errorf("the agent-ban log holds no agent_banned line for %s since %s", cell, since.UTC().Format(time.RFC3339))
 	} else {
 		took := last.Sub(recordAt)
-		t.Logf("AGENT_BAN_SECONDS=%.0f from the record in the pod to the last ban of %s", took.Seconds(), cell)
+		t.Logf("AGENT_BAN_SECONDS=%.0f from the record in the first pod to the last ban of %s", took.Seconds(), cell)
 		if took > m9BanBound {
-			t.Errorf("the last ban of %s came %s after the record reached the pod, want at most %s", cell, took.Round(time.Second), m9BanBound)
+			t.Errorf("the last ban of %s came %s after the record reached the first pod, want at most %s", cell, took.Round(time.Second), m9BanBound)
 		}
 	}
 	if now := m9BannedSet(t, other); !slices.Equal(now, otherBefore) {

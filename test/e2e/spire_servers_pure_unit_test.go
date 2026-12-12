@@ -61,24 +61,25 @@ func TestSpireServersWithout(t *testing.T) {
 	}
 }
 
-func TestSpireLatest(t *testing.T) {
+func TestSpireSpan(t *testing.T) {
 	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	t5 := t0.Add(5 * time.Second)
 	pods := []string{"spire-server-0", "spire-server-1"}
-	for _, at := range []map[string]time.Time{
-		{"spire-server-0": t0.Add(5 * time.Second), "spire-server-1": t0},
-		{"spire-server-0": t0, "spire-server-1": t0.Add(5 * time.Second)},
+	for _, c := range []struct {
+		name        string
+		at          map[string]time.Time
+		early, late time.Time
+		missing     []string
+	}{
+		{"first pod later", map[string]time.Time{"spire-server-0": t5, "spire-server-1": t0}, t0, t5, nil},
+		{"second pod later", map[string]time.Time{"spire-server-0": t0, "spire-server-1": t5}, t0, t5, nil},
+		{"same time", map[string]time.Time{"spire-server-0": t0, "spire-server-1": t0}, t0, t0, nil},
+		{"zero time", map[string]time.Time{"spire-server-0": t0, "spire-server-1": {}}, time.Time{}, time.Time{}, []string{"spire-server-1"}},
+		{"missing pod", map[string]time.Time{"spire-server-1": t0, "spire-server-7": t0.Add(time.Hour)}, time.Time{}, time.Time{}, []string{"spire-server-0"}},
 	} {
-		got, missing := spireLatest(pods, at)
-		if !got.Equal(t0.Add(5*time.Second)) || len(missing) != 0 {
-			t.Errorf("spireLatest(%v) = %s, %v, want %s and no missing pod", at, got, missing, t0.Add(5*time.Second))
+		early, late, missing := spireSpan(pods, c.at)
+		if !early.Equal(c.early) || !late.Equal(c.late) || !slices.Equal(missing, c.missing) {
+			t.Errorf("%s: spireSpan(%v) = %s, %s, %v, want %s, %s, %v", c.name, c.at, early, late, missing, c.early, c.late, c.missing)
 		}
-	}
-	got, missing := spireLatest(pods, map[string]time.Time{"spire-server-0": t0, "spire-server-1": {}})
-	if !got.IsZero() || !slices.Equal(missing, []string{"spire-server-1"}) {
-		t.Errorf("spireLatest with a zero time = %s, %v, want zero and spire-server-1", got, missing)
-	}
-	got, missing = spireLatest(pods, map[string]time.Time{"spire-server-1": t0, "spire-server-7": t0.Add(time.Hour)})
-	if !got.IsZero() || !slices.Equal(missing, []string{"spire-server-0"}) {
-		t.Errorf("spireLatest with a missing pod = %s, %v, want zero and spire-server-0", got, missing)
 	}
 }
