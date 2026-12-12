@@ -1,0 +1,40 @@
+{
+  "cluster/dev-cell-1": {
+    "API_SERVER_IPS": "172.18.0.4",
+    "API_SERVER_PORT": "6443",
+    "API_SERVICE_IP": "10.111.0.1",
+    "DNS_SERVICE_IP": "10.111.0.10",
+    "NODE_IPS": "172.18.0.4"
+  },
+  "cluster/dev-cp": {
+    "API_SERVER_IPS": "172.18.0.4",
+    "API_SERVER_PORT": "6443",
+    "API_SERVICE_IP": "10.111.0.1",
+    "DNS_SERVICE_IP": "10.111.0.10",
+    "NODE_IPS": "172.18.0.4"
+  },
+  "cluster/management": {
+    "API_SERVER_IPS": "172.18.0.4",
+    "API_SERVER_PORT": "6443",
+    "API_SERVICE_IP": "10.111.0.1",
+    "DNS_SERVICE_IP": "10.111.0.10",
+    "NODE_IPS": "172.18.0.4"
+  },
+  "image/cluster-jwt-server": {
+    "ref": "localhost:5001/cluster-jwt-server@sha256:cf8a6f24fff694e2b63ee8629011c6a341b866c079cee7ebf703922dbf115636",
+    "sha256": "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f"
+  },
+  "keytest/dev-cell-1": [],
+  "keytest/dev-cell-2": [],
+  "live-cells": [
+    "management",
+    "dev-cp",
+    "dev-cell-1",
+    "dev-cell-2",
+    "rogue"
+  ],
+  "mgmt-signing-pub": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+  "operator-keys/dev-cp": [
+    "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="
+  ]
+}
