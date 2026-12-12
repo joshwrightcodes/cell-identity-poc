@@ -396,6 +396,9 @@ Limits:
 - A caller outside the apps, such as a platform namespace, gets no egress rule from the standard.
 - `view.meshNamespaces` (Kiali) and `COLLECTOR_SENDERS` in `cells/*.env` do not list the apps. The components read
   the apps directly, but the env files stay hand-edited until they are generated.
+- The standard costs about 0.6 s and 0.3 GB per render, with no app placed. On the same machine, the warm render of
+  `dev-cell-1` went from 3.0 s and 1.0 GB to 3.6 s and 1.3 GB. Each component pays a share, so it is a fixed cost of
+  the larger config, not one hot spot.
 - Adding an app changes `allow.json`. The references in `config/testdata/reference` hold the guard and the
   Role of `envd`, which read it, so `PORT_REFERENCE_WRITE=1` brings them up to date.
 
