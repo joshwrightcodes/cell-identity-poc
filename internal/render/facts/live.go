@@ -54,9 +54,15 @@ func (l Live) Fetch(ctx context.Context, name string) (json.RawMessage, error) {
 	case "mgmt-signing-next-pub":
 		return l.text(ctx, "components/lib/mgmt-key.sh", "mgmt_signing_next_pub")
 	case "approvers-pin":
-		// The pin is checked with the live key of mgmtd and the staged one, as the cell-identity render did.
-		return l.text(ctx, "components/lib/mgmt-key.sh", `pub="$(mgmt_signing_pub)"; next="$(mgmt_signing_next_pub)"
+		// The pin is checked with the live key of mgmtd and the staged one, as the cell-identity render did. The value
+		// is the exact bytes of directory.json: celld pins them and the pod carries their SHA-256, so trailing
+		// newlines stay.
+		out, err := l.helper(ctx, "components/lib/mgmt-key.sh", `pub="$(mgmt_signing_pub)"; next="$(mgmt_signing_next_pub)"
 mgmt_approvers_pin `+arg+` "$pub" ${next:+"$next"} >&2; printf '%s' "$MGMT_APPROVERS_PIN"`)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(out)
 	case "operator-keys":
 		return l.lines(ctx, "components/lib/operator-key.sh", "operator_pub_keys "+arg)
 	case "operator-keys-mgmtd":

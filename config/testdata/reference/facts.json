@@ -171,6 +171,7 @@
       "plural": "authorizationpolicies"
     }
   ],
+  "approvers-pin/dev": "",
   "binary-sha256/cluster-jwt-agent": "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f",
   "binary-sha256/cluster-jwt-server": "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f",
   "bundle-objects/dev-cell-1": [
@@ -421,6 +422,14 @@
     "POD_CIDR": "10.244.0.0/16",
     "SERVICE_CIDR": "10.111.0.0/16"
   },
+  "hostsvc-cluster/dev-cell-1": {
+    "name": "dev-cell-1",
+    "nodeIP": "10.9.0.1"
+  },
+  "hostsvc-cluster/dev-cell-2": {
+    "name": "dev-cell-2",
+    "nodeIP": "10.9.0.2"
+  },
   "hostsvc-cluster/dev-cp": {
     "name": "dev-cp",
     "nodeIP": "10.9.0.9"
@@ -430,8 +439,10 @@
     "nodeIP": "10.9.0.10"
   },
   "image/cell-proxy": "localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
+  "image/celld": "localhost:5001/celld@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/cluster-jwt-agent": "localhost:5001/cluster-jwt-agent@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/cluster-jwt-server": "localhost:5001/cluster-jwt-server@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
+  "image/envd": "localhost:5001/envd@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/relay": "localhost:5001/relay@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/viewkeys": "localhost:5001/viewkeys@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "keytest/dev-cell-1": [],
@@ -440,10 +451,17 @@
     "dev-cell-1",
     "dev-cell-2"
   ],
+  "mgmt-signing-next-pub": "",
   "mgmt-signing-pub": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
   "operator-keys/dev-cp": [
     "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="
   ],
   "peer-root/dev-cp/dev.env.poc.internal": "-----BEGIN CERTIFICATE-----\nMIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY\nDzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh\nUH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn\n6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB\nAf8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G\nHXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC\nIQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai\nixQZqDk7Q2wYpvBTL8TqaJiNL5l0\n-----END CERTIFICATE-----",
-  "peer-root/management/mgmt.poc.internal": "-----BEGIN CERTIFICATE-----\nMIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY\nDzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9\nQQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk\nVedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB\nAf8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG\nGnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g\nKnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41\nCFJy3CCOI77HTlSm3c+BIek=\n-----END CERTIFICATE-----"
+  "peer-root/management/mgmt.poc.internal": "-----BEGIN CERTIFICATE-----\nMIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY\nDzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9\nQQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk\nVedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB\nAf8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG\nGnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g\nKnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41\nCFJy3CCOI77HTlSm3c+BIek=\n-----END CERTIFICATE-----",
+  "registry": {
+    "address": "172.18.0.7",
+    "host": "127.0.0.1:5001",
+    "name": "registry-mirror",
+    "port": 5000
+  }
 }
