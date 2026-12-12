@@ -455,6 +455,10 @@
         },
         {
           "namespace": "spire-system",
+          "prefix": "spire-datastore-"
+        },
+        {
+          "namespace": "spire-system",
           "prefix": "spire-server-"
         }
       ],
@@ -654,6 +658,14 @@
             "kind": "Secret",
             "name": "poc-secrets-token",
             "users": []
+          },
+          {
+            "namespace": "spire-system",
+            "kind": "Secret",
+            "name": "spire-datastore",
+            "users": [
+              "system:serviceaccount:external-secrets:external-secrets"
+            ]
           },
           {
             "namespace": "spire-system",

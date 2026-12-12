@@ -192,6 +192,7 @@ func TestWritersCoverSecrets(t *testing.T) {
 		writeCase{"cp", "argocd", "Secret", "argocd-redis", []string{"system:serviceaccount:argocd:argocd-redis"}},
 		writeCase{"open", "observability-system", "Secret", "grafana-admin", []string{extSecrets}},
 		writeCase{"cp", "spire-system", "Secret", "spire-upstream", []string{extSecrets}},
+		writeCase{"cp", "spire-system", "Secret", "spire-datastore", []string{extSecrets}},
 		writeCase{"cp", "spire-system", "Secret", "poc-secrets-token", nil},
 	)
 	for _, c := range cases {
@@ -454,6 +455,7 @@ func TestWritersDeleteNamesFromOldObject(t *testing.T) {
 		{"cell", "kube-system", "ConfigMap", "poc-provisioned"},
 		{"cp", "spire-system", "ConfigMap", "attest-hints"},
 		{"cp", "spire-system", "Secret", "spire-upstream"},
+		{"cp", "spire-system", "Secret", "spire-datastore"},
 		{"open", "observability-system", "Secret", "grafana-admin"},
 		{"open", "observability-system", "ConfigMap", "registry-signer"},
 	} {

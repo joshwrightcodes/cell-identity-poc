@@ -37,8 +37,10 @@
 # SPIRE_UPSTREAM=disk signs the server CA with the intermediate CA from Secret spire-upstream, and
 # the CA keys stay in memory. Without it, the CA is a self-signed root, and its key lives on the
 # data volume, so a restart keeps the root.
+# SPIRE_DATASTORE=postgres adds datastore.yaml, the PostgreSQL StatefulSet that the servers share, with
+# its Service, settings, password generator and the policies of flow N55. The default sqlite3 adds none.
 # Inputs come from cells/<cluster>.env: SPIRE_TRUST_DOMAIN, SPIRE_SVID_TTL, SPIRE_CA_TTL (default
-# 24h), SPIRE_UPSTREAM, SPIRE_AGENT_CELLS, SPIRE_CELL_SUBJECTS and SPIRE_LOCAL_WORKLOADS. POC_ENV
+# 24h), SPIRE_UPSTREAM, SPIRE_DATASTORE, SPIRE_AGENT_CELLS, SPIRE_CELL_SUBJECTS and SPIRE_LOCAL_WORKLOADS. POC_ENV
 # comes from cells/common.env, CELL_NAME names the cluster whose bundle role decides the workload policy, and the API server facts from build/<cluster>/facts.env. The
 # external-secrets bundle holds Namespace spire-system when it is the namespace of the operator,
 # EXTERNAL_SECRETS_NAMESPACE or SECRET_STORE_NAMESPACES. hydrate replaces @CELL_NAME@, the cluster
@@ -88,6 +90,8 @@ ca_seconds="$(seconds "$ca_ttl")"
 (($(seconds "$SPIRE_SVID_TTL") * 6 <= ca_seconds)) || die "SPIRE_SVID_TTL $SPIRE_SVID_TTL is above ca_ttl / 6 for ca_ttl $ca_ttl"
 ((300 * 6 <= ca_seconds)) || die "ca_ttl $ca_ttl is below 30m, the floor for the default JWT SVID lifetime of 5m"
 
+datastore="${SPIRE_DATASTORE:-sqlite3}"
+[[ "$datastore" == sqlite3 || "$datastore" == postgres ]] || die "SPIRE_DATASTORE '$datastore' is not sqlite3 or postgres"
 upstream="${SPIRE_UPSTREAM:-}"
 [[ -z "$upstream" || "$upstream" == disk ]] || die "SPIRE_UPSTREAM '$upstream' is not disk, and not unset"
 read -r -a cells <<<"${SPIRE_AGENT_CELLS:-}"
@@ -275,14 +279,24 @@ for o in ${drop_objects[@]+"${drop_objects[@]}"}; do
   keep_objects+=" | select(.kind != \"${o%%/*}\" or .metadata.name != \"${o#*/}\")"
 done
 
+sources=("$here/manifests.yaml")
+datastore_checksum=""
+if [[ "$datastore" == postgres ]]; then
+  : "${DNS_SERVICE_IP:?}"
+  [[ "$DNS_SERVICE_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "DNS_SERVICE_IP '$DNS_SERVICE_IP' is not an IPv4 address"
+  datastore_checksum="$(sha256 <"$here/datastore.yaml")"
+  sources+=("$here/datastore.yaml")
+fi
+combined="$(for f in "${sources[@]}"; do cat "$f"; printf '\n---\n'; done)"
+
 # Each entry becomes one YAML file in the ConfigMap, as spire-controller-manager expects.
 ENTRIES="$entries" WORKLOAD_PEERS="$workload_peers" API_PEERS="$api_peers" API_PORT="${API_SERVER_PORT:-0}" yq "
   (select(.kind == \"NetworkPolicy\" and .metadata.name == \"spire-server-workloads\") | .spec.ingress[0].from) = (env(WORKLOAD_PEERS) | ... style=\"\")
   | (select(.kind == \"NetworkPolicy\" and .metadata.name == \"spire-server-api\") | .spec.egress[0]) |= (.to = (env(API_PEERS) | ... style=\"\") | .ports[0].port = env(API_PORT))
   | (select(.kind == \"ConfigMap\" and .metadata.name == \"spire-entries\") | .data) = (env(ENTRIES) | ... style=\"\" | map_values(to_yaml) | .[] style=\"literal\")
   $edits
-" "$here/manifests.yaml" \
+" - <<<"$combined" \
   | yq "$keep_objects" \
-  | sed -e "s|@SPIRE_PLUGIN_IMAGE@|$plugin_image|" -e "s|@SPIRE_CONFIG_CHECKSUM@|$config_checksum|" -e "s|@API_SERVICE_IP@|${API_SERVICE_IP:-}|" -e "s|@DNS_SERVICE_IP@|${DNS_SERVICE_IP:-}|"
+  | sed -e "s|@SPIRE_PLUGIN_IMAGE@|$plugin_image|" -e "s|@SPIRE_CONFIG_CHECKSUM@|$config_checksum|" -e "s|@SPIRE_DATASTORE_CHECKSUM@|$datastore_checksum|" -e "s|@API_SERVICE_IP@|${API_SERVICE_IP:-}|" -e "s|@DNS_SERVICE_IP@|${DNS_SERVICE_IP:-}|"
 echo "---"
 echo "$config_maps"
