@@ -58,13 +58,13 @@ clusters:
     trust_domain: dev.env.poc.internal
     components:
       - spire-server: two servers, spire-server-0 and spire-server-1, in one StatefulSet on one node. Node attestors cluster_jwt (cells) and k8s_psat (plane workloads in dev-cp). Each server binds 127.0.0.1:8081 and trusts PROXY headers from 127.0.0.1/32 only. An init container stage copies only the intermediate of its own ordinal and the datastore password into a memory volume. spire-controller-manager and agent-ban run in each pod. (README "SPIRE high availability")
-      - attest-gate: a container beside each SPIRE server, a mode of the cluster-jwt-server binary, on port 8082. Service spire-server and node port 30081 target it. It caps the open and new connections of each source, closes a connection with no TLS record after 5 seconds, and sends a PROXY v2 header with the source address to the server on the loopback. (README "SPIRE high availability")
-      - spire-datastore: PostgreSQL 18 StatefulSet spire-datastore-0 in spire-system, with a 1Gi volume and no replica. Both SPIRE servers share it. A Password generator of the External Secrets Operator makes its password in the cluster. (README "SPIRE high availability")
+      - attest-gate: a container beside each SPIRE server, a mode of the cluster-jwt-server binary, on port 8082. Service spire-server and node port 30081 target it. It caps the open and new connections of each source. It closes a connection whose first byte does not arrive within 5 seconds or does not start a TLS handshake. It sends a PROXY v2 header with the source address to the server on the loopback. (README "SPIRE high availability")
+      - spire-datastore: PostgreSQL 18 StatefulSet spire-datastore (pod spire-datastore-0) in spire-system, with a 1Gi volume and no replica. Both SPIRE servers share it. A Password generator of the External Secrets Operator makes its password in the cluster. (README "SPIRE high availability")
       - envd: pulls signed specs and work from mgmtd, writes records, steps and overlays to ConfigMaps.
       - cell-gateway (cellgw): SQLite queue, outbox and bind inbox for cell work.
       - cell-controller: verifies signed steps and sends them to the host service.
       - relay-view and relay-telemetry: TLS passthrough relays to management.
-      - external-secrets: syncs the intermediate CA of each SPIRE server and the root certificate from the secret manager into spire-system only, and runs the Password generator of the datastore.
+      - external-secrets: syncs the intermediate CA of each SPIRE server and the root certificate from the secret manager into spire-system only. It also runs the Password generator of the datastore.
       - otel-uplink: telemetry of dev-cp to the telemetry gateway.
       - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects. A harness component, applied last by cell:up. (README "Least privilege")
       - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
@@ -132,7 +132,7 @@ connections:
     to: dev-cp SPIRE server
     port: 30081, then the attest gate on 8082 of either server pod
     transport: SPIRE agent protocol
-    purpose: node attestation, then SVID renewal. The gate caps 16 open and 5 new connections each second (burst 20) for each source; the plugin gives each source 10 failure tokens and 2 challenges in flight on each server
+    purpose: node attestation, then SVID renewal. The gate caps 16 open and 5 new connections each second (burst 20) for each source. The plugin gives each source 10 failure tokens and 2 challenges in flight on each server
     authentication: pod-bound projected token with a server nonce in the audience, verified against the cluster keys in the signed cell record; server ID checked first
   - id: 2
     from: celld
@@ -238,7 +238,7 @@ connections:
     purpose: signed registry of cells for every cell-proxy server
   - id: 18
     from: agent-ban container of each SPIRE server pod
-    to: SPIRE server admin socket of the same pod
+    to: the admin socket of the SPIRE server of the same pod
     transport: BanAgent
     purpose: ban the agents of a revoked cell
   - id: 19

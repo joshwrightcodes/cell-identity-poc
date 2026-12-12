@@ -644,7 +644,7 @@ A live fact that a render reads from a cluster is not a file, so a change in it 
 | A node container restarts | `mise run harness:readdress -- --check`. When it reports a move, run `mise run harness:readdress` | The NetworkPolicies of N51 and N52, and the collector egress to the API server, hold node /32 addresses. N50 holds the Docker DNS ports of the node, which change at each start of the node container |
 | The `management` node moves or is created again | `mise run kms:serve -- restart` | The port-forward N54 of `kmsd` targets the collector Service of `management`, and a restart opens it again |
 | The Mac restarts | `mise run kms:serve -- start`, then `mise run hostsvc:serve -- start` | `kmsd` holds the KEKs in memory only |
-| `SPIRE_SERVER_REPLICAS` changes | The owner runs `CELL=dev-cp mise run pki:rotate-intermediate -- --all`. Then run `CELL=dev-cp mise run cell:up`. For the first move to more servers, follow [Move a live harness to two servers](#move-a-live-harness-to-two-servers) | Each ordinal needs its own intermediate pair, and the render reads the pairs |
+| `SPIRE_SERVER_REPLICAS` changes | For a higher count, the owner runs `CELL=dev-cp mise run pki:rotate-intermediate -- --all`, then `CELL=dev-cp mise run cell:up`, then the rotation again. [Move a live harness to two servers](#move-a-live-harness-to-two-servers) shows the order. For a lower count, run `CELL=dev-cp mise run cell:up` | Each ordinal needs its own intermediate pair, and the render reads the pairs |
 | The SPIRE datastore is new or lost | Nothing by hand | The datastore holds the attested agents and the entries. spire-controller-manager writes the entries again, and each agent attests again as a new agent |
 | A limit of the `cluster_jwt` plugin or the attest gate changes in the render | `CELL=dev-cp mise run cell:up` | The plugin reads its config at start, and the gate reads its flags at start |
 
@@ -1023,7 +1023,7 @@ Before each slow-tier run, the owner unlocks the secret CLI.
 The overlay of the gateway and `envd` counts a hold of more than 10 minutes from `issuedAt`, because `envd` records no admit time.
 `mgmtd` keeps a mirror of revocation events with no bound. Only an admin action or a signed entry adds an event.
 The container `agent-ban` has no probe. A configuration error makes it exit before any ban, and it shows as restarts.
-With no live cell, the server pod of `dev-cp` has no `agent-ban` container, and `cell:verify` and `harness:status` do not require it.
+With no live cell, the server pod of `dev-cp` has no `agent-ban` or `attest-gate` container, and `cell:verify` and `harness:status` do not require them.
 `cell:up` with `HARNESS_ONLY=cell-identity` waits for a log line of the SPIRE server. A pod of the SPIRE server in `dev-cp` that has run for a long time no longer holds it. In that case run a full `cell:up`.
 
 ### Gate of M9
@@ -1046,7 +1046,7 @@ The gate runs in phases:
 A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
 `mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10`, `gate:m12`, `gate:m15` and `gate:m13`, and stops at the first failure.
-`GATE_FAST_BUDGET_MINUTES` is 515. This is 1.5 times one clean run, 20525 s on 2026-12-09, rounded up to 5 minutes.
+`GATE_FAST_BUDGET_MINUTES` is 515. This is 1.5 times one clean run, 20525 s on 2026-12-09, rounded up to 5 minutes. That run had no `gate:m13`, so the value is an estimate for a fast tier with M13.
 `mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11` with `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` set to 1. The slow tier skips the root rotation test, because each run leaves one more retired root in `dev-cp`. `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. A run of both tiers takes about 11 hours, as of 2026-12-08. The fast tier took 5 h 49 min on 2026-12-01. The slow tier took 5 h 7 min: `gate:m9` took 4 h 18 min and `gate:m11` took 49 min, in two runs. The budget of `gate:m11` is `GATE_M11_BUDGET_MINUTES`, 30 minutes as of 2026-12-08. For each flag that is set, `gate.sh` adds the minutes of that test to its budget and its timeout.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
 
@@ -1746,6 +1746,7 @@ Each server pod of `dev-cp` holds these containers:
 
 | Container | What it does |
 | --- | --- |
+| `install-plugin` (init) | Copies the `cluster_jwt` plugin binary into the plugin volume |
 | `stage` (init) | Copies the pair of its own ordinal and the root into a memory volume. The pair is `intermediate-key-<n>` and `intermediate-cert-<n>` of Secret `spire-upstream`. It also writes the datastore password as a `pgpass` file with mode 0600 |
 | `spire-server` | Binds `127.0.0.1:8081`, and trusts a PROXY header only from `127.0.0.1/32`. It reads the staged intermediate and `pgpass`, and never mounts the pair of the other server |
 | `attest-gate` | Listens on port 8082. Service `spire-server` and node port 30081 target it. It sends each connection to the loopback with a PROXY v2 header that carries the source address |
@@ -1756,8 +1757,8 @@ The datastore is StatefulSet `spire-datastore`, with the image `postgres:18.7-al
 Service `spire-datastore` serves TCP 5432. The database and the role are both named `spire`, and the role signs in with SCRAM.
 Only the server pods reach the datastore (flow N55), and the datastore pod has no egress. The connection has no TLS.
 ExternalSecret `spire-datastore` takes the password from the Password generator `spire-datastore`, 32 letters and digits, at its first sync.
-It uses `refreshPolicy: CreatedOnce` and `creationPolicy: Orphan`, so it does not write an old password back after a rotation.
-The password stays in the cluster, and no step reads it on the Mac.
+It uses `refreshPolicy: CreatedOnce` and `creationPolicy: Orphan`, so it does not restore an old password after a rotation.
+`spire:rotate-datastore-password` reads the old password into memory on the Mac, and makes the new one there. The values move only through pipes, and no step writes them to disk or prints them.
 `vendor/README.md` records the review of the PostgreSQL image.
 
 The liveness probe of each server allows a datastore outage of 360 seconds. The readiness probe keeps the full health check, so a server without its datastore leaves the endpoints of the Service.
@@ -1772,21 +1773,21 @@ Each attest gate has these limits for each source address:
 | Open connections of one source | 16 (`--source-conns`) |
 | New connections of one source | 5 each second, with a burst of 20 (`--source-rate`, `--source-burst`) |
 | Open connections of all sources | 256 (`--max-conns`). At this cap, the gate waits for a free slot |
-| Time to the first TLS record | 5 seconds (`--first-record`) |
+| Time to the first byte, which starts a TLS handshake | 5 seconds (`--first-record`) |
 
 The gate logs `connection refused` with the reason and the source, at most one line for each reason in 10 seconds.
 TLS hides the result of an attestation from the gate. Because of this, the `cluster_jwt` plugin counts failed attestations itself.
 It refuses a source over its limit in its first step, before it reads the payload, sends a challenge or checks a token.
 The plugin settings in `server.conf` are:
 
-| Setting | Value | What it does |
+| Key | Value | What it does |
 | --- | --- | --- |
 | `per_source_failures` | 10 | The failure tokens of one source on each server |
-| `per_source_refill` | `6s` | One token comes back in each period, so an empty source is full again after 60 seconds |
+| `per_source_refill` | `6s` | The source regains one token in each period, so an empty source is full again after 60 seconds |
 | `per_source_inflight` | 2 | The challenges in flight for one source on each server |
 | `require_source` | `true` | Refuses an attestation with no source address or with a loopback address |
 | `limits_file` | `/run/spire/data/cluster_jwt-limits.json` | The failure tokens of each source below a full bucket. A restart loads them |
-| `max_sources` | 4096 | The most sources that the file keeps |
+| `max_sources` | 4096 | The most sources that the plugin holds in memory and in the file |
 | `per_cell_inflight`, `per_cell_rate`, `per_cell_burst` | 4, 1.0 and 5 | The share of each server of 8 in flight, 2 each second and a burst of 10 for each cell |
 
 The render divides each per-cell budget by `SPIRE_SERVER_REPLICAS`. While one server is down, each cell has half its budget.
@@ -1795,8 +1796,8 @@ These reasons take no token: `not_configured`, `source_missing`, `source_limited
 The lines `attested` and `attestation refused` carry the field `source_ip`.
 The plugin logs one `source_limited` line for each source in 5 minutes, and `limits loaded` with the count of sources at start.
 In kind, every pod of a cell reaches `dev-cp` with the node address of its cell, so a source is a cell.
-A flood from a pod inside a cell therefore also delays the new agents of that cell.
-SPIRE's own limit for each address stays off, because it makes a client wait and refuses nothing.
+A flood from a pod inside a cell locks out every agent of that cell while it runs. Agents that already run lose their renewals too, because each renewal opens a new connection from the same node address.
+SPIRE's own limit for each address stays disabled, because it makes a client wait and refuses nothing.
 
 The SPIRE servers, the gate and the plugin send three new series:
 
@@ -1805,7 +1806,7 @@ The SPIRE servers, the gate and the plugin send three new series:
 - `cluster_jwt.sources.limited` reports the sources with no failure tokens on each server.
 
 `cluster_jwt.attestations` gets the reasons `source_missing`, `source_busy` and `source_limited`.
-Each container of a server pod sets `service.instance.id` to its pod name, so the two servers write separate series.
+The containers `spire-server`, `agent-ban` and `attest-gate` set `service.instance.id` to the pod name, so the two servers write separate series.
 
 ### Rotate the keys of the SPIRE servers
 
@@ -1831,7 +1832,7 @@ No password reaches an argument list, a file, a log line or the output.
 The task writes `build/gate/m13-rotation` before it changes the role, and removes it at the end.
 A run that stops after the change keeps the file. Run the same command again to finish it.
 `spire:rotate-datastore-password -- --check` changes nothing and reports the state.
-When Secret `spire-datastore` is lost and the generator cannot run, `spire:rotate-datastore-password -- --init` makes a new Secret.
+When the cluster loses Secret `spire-datastore` and the generator cannot run, `spire:rotate-datastore-password -- --init` makes a new Secret.
 Then run `mise run spire:rotate-datastore-password` again.
 
 ### Move a live harness to two servers
@@ -1839,7 +1840,7 @@ Then run `mise run spire:rotate-datastore-password` again.
 A harness from before M13 runs one SPIRE server on SQLite, and Secret `spire-upstream` has no pair for each ordinal.
 The render needs the pairs first, so the move runs `pki:rotate-intermediate -- --all` twice:
 
-1. Run `CELL=dev-cp mise run pki:rotate-intermediate -- --all`. It writes the pair of each ordinal and stops at its Secret check, because the live ExternalSecret reads no pair of an ordinal yet. The marker stays.
+1. Run `CELL=dev-cp mise run pki:rotate-intermediate -- --all`. It writes the pair of each ordinal and stops at its Secret check, because the live ExternalSecret reads no pair of an ordinal yet. The marker stays. The task exits with an error that names `secrets:connect`. Do not follow that advice. Go to step 2.
 2. Run `CELL=dev-cp mise run cell:up`. It renders the new ExternalSecret, the datastore and both servers.
 3. Run `CELL=dev-cp mise run pki:rotate-intermediate -- --all` again. It signs new pairs, finishes on both live servers and removes the marker.
 4. Run `CELL=<cell> mise run cell:up` for each cell. Then run `mise run hostsvc:serve -- restart`.
@@ -1849,7 +1850,7 @@ The render needs the pairs first, so the move runs `pki:rotate-intermediate -- -
 
 No data moves from SQLite, so every agent attests again once.
 The old pair `dev-cp/spire-server/intermediate-key` and `intermediate-cert` stays in the secret manager for the owner to delete.
-The move of 2026-12-12 took these times: the two runs of step 1 and step 3 took 176 and 154 seconds.
+The move of 2026-12-12 took these times. Step 1 took 176 seconds, and step 3 took 154 seconds.
 The first `cell:up` of `dev-cp` took 208 seconds, the cells 109 and 115 seconds, and the restart of the host service 62 seconds.
 The second `cell:up` of `dev-cp` took 60 seconds, and the `cell:up` of `management` 189 seconds.
 The last agent attested 9 minutes 16 seconds after the datastore started, and no agent restarted.
@@ -1877,8 +1878,8 @@ The `cluster_jwt` plugin logs these reasons with `attestation refused`:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| The rule `poc-spire-server-down` fires, or `spire.servers` of `harness:status` shows fewer Ready servers than `want` | A server pod is down. The agents renew through the other server. The rule also fires when one restart takes more than about 2 minutes, and when the collector of `dev-cp` no longer scrapes the servers | Read `mise x -- kubectl --context kind-dev-cp -n spire-system describe pod spire-server-<n>`. Run `CELL=dev-cp mise run cell:verify`. When the servers are up, check the collector with `mise run obs:uplink-status dev-cp` |
-| Both servers are not Ready, `spire.datastore` of `harness:status` is `false`, and no agent renews | `spire-datastore-0` is down | It restarts by itself. The servers were Ready 5 seconds after the datastore on 2026-12-12. After 360 seconds the server liveness probe restarts the servers. Read `mise x -- kubectl --context kind-dev-cp -n spire-system describe pod spire-datastore-0` |
+| The rule `poc-spire-server-down` fires, or `spire.servers` of `harness:status` shows fewer Ready servers than `want` | A server pod is down. The agents renew through the other server. The rule also fires when one restart takes more than about 2 minutes, and when the collector of `dev-cp` no longer scrapes the servers | Read `mise x -- kubectl --context kind-dev-cp -n spire-system describe pod spire-server-<n>`. Run `CELL=dev-cp mise run cell:verify`. When both servers are Ready, check the collector with `mise run obs:uplink-status dev-cp` |
+| Neither server is Ready, `spire.datastore` of `harness:status` is `false`, and no agent renews | `spire-datastore-0` is down | It restarts by itself. The servers were Ready 5 seconds after the datastore on 2026-12-12. After 360 seconds the server liveness probe restarts the servers. Read `mise x -- kubectl --context kind-dev-cp -n spire-system describe pod spire-datastore-0` |
 | `cell:verify` reports that a password rotation of the datastore did not finish | A run of `spire:rotate-datastore-password` stopped after it changed the role | Run `mise run spire:rotate-datastore-password` |
 | The rule `poc-source-limited` fires | A source had no failure tokens for 5 minutes | Read the `source_limited` lines of the plugin for the `source_ip`. Stop the pod that fails behind that node address |
 | The rule `poc-attest-gate-refusals` fires | The gates refused more than 50 connections in 5 minutes | Read the panel "Gate refusals by reason" and the `connection refused` lines of `attest-gate` |
@@ -1898,7 +1899,7 @@ It needs `POC_APPROVER` in `.envrc.local`, and it exits with status 3 without it
 It runs the repair checks of M6 to M13 and the image check of M8. Then it runs the tests whose names start with `TestM13`.
 Afterwards it scans the logs for a token.
 `GATE_M13_BUDGET_MINUTES` is 70, and `GATE_M13_TEST_TIMEOUT_MINUTES` is 140. Both are estimates until two clean runs set them.
-`GATE_M13_FLOOD_BOUND_SECONDS` is 30, the bound for a new agent of the victim cell under the flood.
+`GATE_M13_FLOOD_BOUND_SECONDS` is 30, the bound for a new agent of the victim cell under the flood. This value is also an estimate.
 A Go timeout skips every cleanup, so run `gate:m13:repair` after a timeout.
 
 The gate makes these checks:
@@ -1914,9 +1915,9 @@ The gate makes these checks:
 
 The measured values of the live runs on 2026-12-12:
 
-- In two runs with one server stopped, the longest agent gap with no new SVID was 31 to 33 seconds, against a bound of 40 seconds. In each 3-minute window, 89 to 90 probes attested under the other intermediate, with no failure and no agent restart. Both servers served again 4 to 12 seconds after the uncordon.
+- With one server stopped, the longest agent gap was 31 to 33 seconds in two runs, against a bound of 40 seconds. In each 3-minute window, 89 to 90 probes attested under the other intermediate, with no failure and no agent restart. Both servers served again 4 to 10 seconds after the uncordon.
 - Under the flood, the victims attested in 0.5, 0.7 and 0.9 seconds. The flood made 3698 attempts in 360 seconds. Most refusals were `source_limited` (3006) and `source_busy` (450), and none was `too_many_pending`.
-- No agent of `dev-cell-2` attested during the flood, and three of them restarted 3 to 5 times. The flood pod shared their node address, so a flood inside a cell delays that cell.
+- No agent of `dev-cell-2` attested in the 6 minutes of the flood, and three of them restarted 3 to 5 times. The flood pod shared their node address, so a flood inside a cell locks out the agents of that cell.
 - The rule `poc-attest-gate-refusals` fired 47 seconds after the flood started, and `poc-source-limited` after 5 minutes 48 seconds.
 - Each server refused with `source_limited` after 10 charged refusals, with an empty `kid`. A probe of `dev-cell-1` attested during the limit. A good probe of `dev-cell-2` attested 5.9 seconds after the last failure.
 - After a restart, each server refused the drained source after 0 or 1 charged tries, from the persisted bucket. Each restart of a server took about 5 seconds.
@@ -2405,7 +2406,7 @@ The panel "Agents per cell" takes the largest value of the two `agent-ban` conta
 
 A rollback that stops at the floor ends as `rolled_back` with the detail `floor`. It also fires the rule "Set not applied, or a rollback".
 
-The export interval of the SPIRE server, `agent-ban`, the cell gateway and `mgmtd` is 15 seconds.
+The export interval of the SPIRE server, `agent-ban`, `attest-gate`, the cell gateway and `mgmtd` is 15 seconds.
 The collector adds the scrape job `istio-agent`. It reads the certificate expiry of each `istio-proxy` on port 15020.
 The measured export of the `dev-cp` collector rose from about 11.0 MB per hour to about 12.1 MB per hour (measured 2026-11-26).
 That is about 26 MB more in 24 hours, against a margin of about 123 MB.

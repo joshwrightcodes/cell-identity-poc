@@ -23,7 +23,7 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 
 1. Clone the repository. Change to its directory.
 2. Run `mise trust`. Then run `mise install`.
-3. Create the root CA, one intermediate CA for each SPIRE server of `dev-cp`, and the root certificate in your secret manager.
+3. Create the root CA, one intermediate CA for each `dev-cp` SPIRE server and the root certificate in your secret manager.
    `dev-cp` runs two SPIRE servers, so it needs two intermediates.
    Follow steps 1 to 3 of [Keys](../README.md#keys).
    Keep the root CA bundle where the cluster access token cannot read it.
