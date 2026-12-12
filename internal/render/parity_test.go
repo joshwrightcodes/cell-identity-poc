@@ -335,3 +335,40 @@ func TestManagementReadsNoCellFacts(t *testing.T) {
 		}
 	}
 }
+
+// TestBackendsAgree renders every cluster with each backend and compares the whole output byte for byte, and the
+// facts that each read. The writer prints embedded YAML and the config checksum, so nothing may differ.
+func TestBackendsAgree(t *testing.T) {
+	bs := backends(t)
+	if len(bs) < 2 {
+		t.Skip("needs both backends (SPIKE_PKL=1)")
+	}
+	for _, cluster := range []string{"management", "dev-cp", "dev-cell-1", "dev-cell-2", "rogue"} {
+		var want []byte
+		var wantLock facts.Lock
+		for i, b := range bs {
+			rec := fixture(t)
+			out, err := b.Render(context.Background(), cluster, rec)
+			if err != nil {
+				t.Fatalf("%s %s: %v", b.Name(), cluster, err)
+			}
+			got, err := json.Marshal(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				want, wantLock = got, rec.Lock()
+				continue
+			}
+			if string(got) != string(want) {
+				var w, g map[string]any
+				_ = json.Unmarshal(want, &w)
+				_ = json.Unmarshal(got, &g)
+				t.Errorf("%s: %s and %s differ:\n%s", cluster, bs[0].Name(), b.Name(), render.Diff([]map[string]any{w}, []map[string]any{g}, func(m map[string]any) map[string]any { return m }))
+			}
+			if a, b := wantLock.Digest(), rec.Lock().Digest(); a != b {
+				t.Errorf("%s: the backends read other facts: %s and %s", cluster, a, b)
+			}
+		}
+	}
+}

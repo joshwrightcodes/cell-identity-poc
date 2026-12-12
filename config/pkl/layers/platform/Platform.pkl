@@ -1,0 +1,39 @@
+/// Layer 3: what a cluster runs on top of the base cell, by set name. A set adds Argo CD components (in the root
+/// bundle), harness components (applied by cell:up) or link components (applied in the link phase, because their
+/// render reads other clusters). The waves come after the base cell.
+module cell.layers.platform.Platform
+
+import "../../schema/Schema.pkl"
+
+class Set {
+  components: Listing<Schema.Component> = new {}
+  harness: Listing<Schema.HarnessComponent> = new {}
+  link: Listing<Schema.LinkComponent> = new {}
+}
+
+local otelUplink: Set = new { harness { new { name = "otel-uplink"; namespace = "observability-system"; late = true } } }
+
+sets: Mapping<Schema.SetName, Set> = new {
+  // The External Secrets Operator. It must be healthy, with its CRDs, before a later wave applies an ExternalSecret.
+  ["external-secrets"] { components { new { name = "external-secrets"; wave = 6; namespace = "external-secrets" } } }
+  // The SPIRE server of the environment trust domain. It comes last, after the base cell is healthy.
+  ["spire-server"] { components { new { name = "spire-server"; wave = 7; namespace = "spire-system" } } }
+  // The relay of the environment control plane.
+  ["relay-system"] { components { new { name = "relay-system"; wave = 8; namespace = "relay-system" } } }
+  // The telemetry store of management. It needs the operator of external-secrets, so it comes after wave 6.
+  ["observability-store"] { components { new { name = "observability-store"; wave = 8; namespace = "observability-system" } } }
+
+  ["cell-identity"] { harness { new { name = "cell-identity"; namespace = "cell-identity-system" } } }
+  ["argocd-agent"] { harness { new { name = "argocd-agent"; namespace = "argocd" } } }
+  ["mesh-view"] { harness { new { name = "mesh-view"; namespace = "mesh-view-system" } } }
+  ["otel-uplink"] = otelUplink
+  ["telemetry-uplink"] = otelUplink
+  ["cell-controller"] { harness { new { name = "cell-controller"; namespace = "cell-controller-system"; late = true } } }
+  ["envd"] { harness { new { name = "envd"; namespace = "envd-system"; late = true } } }
+  ["cell-gateway"] { harness { new { name = "cell-gateway"; namespace = "gateway-system"; late = true } } }
+
+  ["mgmt-plane"] { link { new { name = "mgmt-api"; namespace = "mgmt-system" } } }
+  ["central-view"] { link { new { name = "central-view"; namespace = "central-view-system" } } }
+  ["telemetry-gateway"] { link { new { name = "telemetry-gateway"; namespace = "observability-system" } } }
+  ["mesh-view-hub"] { link { new { name = "mesh-view-hub"; namespace = "mesh-view-system" } } }
+}

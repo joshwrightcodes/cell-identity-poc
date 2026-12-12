@@ -1,0 +1,65 @@
+/// The entry point that internal/render/pklrender evaluates for one cluster. The host sets the property target,
+/// serves the fact: scheme, and reads the JSON output:
+///   - bootstrap: layer 1 (the kind cluster, the directly applied components and the root Application),
+///   - set: the Argo CD components of layers 2 and 3, the input of bundle.ComposeRoot,
+///   - harness and link: the components that the harness applies itself,
+///   - bundles: the objects of each component that this spike ports,
+///   - checks: the refusals of each ported component, rendered so that they run.
+module cell.render.Render
+
+import "@k8s/api/core/v1/PersistentVolumeClaim.pkl"
+import "../clusters/Clusters.pkl"
+import "../layers/bootstrap/Bootstrap.pkl"
+import "../layers/base/Base.pkl"
+import "../layers/base/NetworkPolicy.pkl"
+import "../layers/platform/Platform.pkl"
+import "../layers/platform/spireserver/SpireServer.pkl"
+
+target: String = read("prop:target")
+cluster = Clusters.clusters[target]
+
+/// Layer 1.
+bootstrap = (Bootstrap) { cluster = module.cluster }
+
+local layer3: List<Platform.Set> = cluster.sets.toList().filter((it) -> it != "base-cell").map((it) -> Platform.sets[it])
+
+/// Layers 2 and 3, in the order of the sets of the cluster, as scripts/lib.sh reads them.
+set: Listing = new {
+  when (cluster.sets.contains("base-cell")) { ...Base.set }
+  for (s in layer3) { ...s.components }
+}
+harness: Listing = new { for (s in layer3) { ...s.harness } }
+link: Listing = new { for (s in layer3) { ...s.link } }
+
+local names: List<String> = set.toList().map((it) -> it.name)
+local networkPolicy = (NetworkPolicy) { cluster = module.cluster }
+local spireServer = (SpireServer) { cluster = module.cluster; env = Clusters.common.env }
+
+/// The components that this spike ports. Every other component still renders through render.sh.
+bundles: Mapping = new {
+  when (names.contains("network-policy")) { ["network-policy"] = networkPolicy.objects }
+  when (names.contains("spire-server")) { ["spire-server"] = spireServer.objects }
+}
+checks: Mapping = new {
+  when (names.contains("spire-server")) { ["spire-server"] = spireServer.checks }
+  ["settings"] = Clusters.crossChecks
+}
+
+output {
+  renderer = new JsonRenderer {
+    // pkl-k8s fixes apiVersion and kind on every PersistentVolumeClaim, also inside volumeClaimTemplates of a
+    // StatefulSet, where render.sh leaves them out and the API server does not keep them: Argo CD would then
+    // show the StatefulSet out of sync. A bundle holds no other PersistentVolumeClaim.
+    converters {
+      [PersistentVolumeClaim.getClass()] = (it) -> it.toMap().remove("apiVersion").remove("kind")
+    }
+  }
+  value = new Dynamic {
+    bootstrap { kind = module.bootstrap.kind; apply = module.bootstrap.apply; root = module.bootstrap.root }
+    set = module.set
+    harness = module.harness
+    link = module.link
+    bundles = module.bundles
+    checks = module.checks
+  }
+}

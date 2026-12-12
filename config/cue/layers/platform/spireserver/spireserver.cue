@@ -12,9 +12,7 @@
 package spireserver
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/yaml"
+	"encoding/json"
 	"list"
 	"regexp"
 	"strconv"
@@ -211,8 +209,9 @@ _collectorPeer: {
 		},
 	]
 
-	// SPIRE reads its configuration only at start, so a change of either ConfigMap restarts the pod.
-	let configChecksum = hex.Encode(sha256.Sum256(yaml.MarshalStream(configMaps)))
+	// SPIRE reads its configuration only at start, so a change of either ConfigMap restarts the pod. The writer
+	// (render.Finalise) puts the SHA-256 of the two ConfigMaps here, so the sum does not depend on the language.
+	let configChecksum = "$checksum:\(_namespace)/spire-server,\(_namespace)/spire-controller-manager"
 
 	// The volumes that this cluster leaves out, with their mounts.
 	let dropped = list.Concat([
@@ -326,7 +325,7 @@ _collectorPeer: {
 			apiVersion: "v1"
 			kind:       "ConfigMap"
 			metadata:   {name: "spire-entries", namespace: _namespace}
-			data:       {for name, e in entries {"\(name).yaml": yaml.Marshal(e)}}
+			data:       {for name, e in entries {"\(name).yaml": "$yaml:" + json.Marshal(e)}}
 		},
 		appsv1.#StatefulSet & {
 			apiVersion: "apps/v1"
