@@ -3,10 +3,10 @@
 # namespaces m13-<name>. A test writes each change to build/gate/m13-* before it makes it. The script
 #   1. uncordons each node of build/gate/m13-cordon (one node name of dev-cp on each line) and removes the file;
 #   2. waits until every SPIRE server pod of dev-cp is Ready (GATE_M13_WAIT, default 300 s). When build/gate/m13-rotation shows that the role of the datastore changed
-#      (the step altered, patched or restarted-<pod>), the servers can be down for that reason, so step 3 runs first and this wait follows it;
+#      (the step altered, patched or restarted-<pod>), the servers can be down for that reason, so step 3 runs first and this wait follows it. A record at the step start does not stop the repair on a server that stays down: the rotation script decides;
 #   3. finishes the rotation of build/gate/m13-rotation with CELL=dev-cp mise run spire:rotate-datastore-password, which repairs a halfway run and removes the file;
 #   4. deletes the namespaces m13-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
-#   5. waits GATE_M13_REFILL_WAIT seconds (default 70), so each drained source refills;
+#   5. waits GATE_M13_REFILL_WAIT seconds (default 70), so each drained source refills: 10 failures at one token each 6 s refill in 60 s, and 10 s of margin;
 #   6. runs mise run harness:status until it passes.
 # A line of m13-cordon that is no node name stops the script. It is safe to run again.
 #
@@ -42,7 +42,7 @@ cordoned_nodes() {
   [[ -f "$cordon_file" ]] || return 0
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -n "$line" ]] || continue
-    [[ "$line" =~ $node_re ]] || die "${cordon_file#"$ROOT"/} holds '$line', which is no node name. Fix the file, then run: $repair"
+    [[ "$line" =~ $node_re ]] || die "${cordon_file#"$ROOT"/} holds '$line', which is no node name. Fix the file"
     printf '%s\n' "$line"
   done <"$cordon_file"
 }
@@ -107,14 +107,19 @@ wait_until() {
 }
 
 servers_ready() { [[ -z "$(servers_not_ready)" ]]; }
-wait_servers() { wait_until "$wait_seconds" "every SPIRE server of dev-cp is Ready" servers_ready || die "a SPIRE server of dev-cp is still not Ready after ${wait_seconds}s. Read: mise run cell:verify with CELL=dev-cp"; }
+has_dev_cp=0
+! grep -qx -- dev-cp <<<"$existing" || has_dev_cp=1
+wait_servers() {
+  ((has_dev_cp)) || return 0
+  wait_until "$wait_seconds" "every SPIRE server of dev-cp is Ready" servers_ready || die "a SPIRE server of dev-cp is still not Ready after ${wait_seconds}s. Read: CELL=dev-cp mise run cell:verify"
+}
 
 # Step 1: the cordoned nodes.
 nodes="$(cordoned_nodes)" || exit 1
 if [[ -n "$nodes" ]]; then
   for node in $nodes; do
     log "uncordoning the node $node"
-    kubectl --context kind-dev-cp uncordon "$node" >/dev/null || die "could not uncordon the node $node"
+    kubectl --context kind-dev-cp uncordon "$node" >/dev/null || die "could not uncordon the node $node. Check it with: mise x -- kubectl --context kind-dev-cp get node $node, or remove its line from build/gate/m13-cordon"
   done
   rm -f "$cordon_file"
 fi
@@ -125,12 +130,19 @@ if [[ -e "$rotation_file" ]]; then
   last_step="$(sed -n 's/^STEP=//p' "$rotation_file" | tail -n 1)"
   case "$last_step" in altered | patched | restarted-*) rotation_first=1 ;; esac
 fi
-((rotation_first)) || wait_servers
+if ((rotation_first)); then
+  :
+elif [[ -e "$rotation_file" ]]; then
+  ((!has_dev_cp)) || wait_until "$wait_seconds" "every SPIRE server of dev-cp is Ready" servers_ready \
+    || log "a SPIRE server of dev-cp is not Ready, so the rotation script decides"
+else
+  wait_servers
+fi
 if [[ -e "$rotation_file" ]]; then
   log "build/gate/m13-rotation exists, so the rotation of the datastore password finishes"
   CELL=dev-cp mise run spire:rotate-datastore-password || die "CELL=dev-cp mise run spire:rotate-datastore-password failed"
 fi
-((!rotation_first)) || wait_servers
+wait_servers
 
 # Step 4: the test namespaces.
 for c in $existing; do

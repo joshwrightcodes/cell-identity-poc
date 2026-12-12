@@ -2,6 +2,8 @@ package scripts
 
 import (
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -231,12 +233,12 @@ func newRepairM13Rig(t *testing.T) *m9Rig {
 }
 
 // m13Traces writes every file trace that a stopped run can leave: two cordoned nodes, a rotation that stopped at the step, and a namespace m13- in dev-cell-1 and in
-// dev-cp (and m12-keep, which stays).
+// dev-cp (and m12-keep, m130-keep and x-m13-keep, which stay).
 func (r *m9Rig) m13Traces(step string) {
 	r.t.Helper()
 	r.write("build/gate/m13-cordon", "dev-cp-worker\ndev-cp-worker2\n")
 	r.write("build/gate/m13-rotation", "STARTED=2026-12-12T01:02:03Z\nSTEP="+step+"\n")
-	r.state("ns-dev-cell-1", "namespace/m13-ab12cd\nnamespace/m12-keep\n")
+	r.state("ns-dev-cell-1", "namespace/m13-ab12cd\nnamespace/m12-keep\nnamespace/m130-keep\nnamespace/x-m13-keep\n")
 	r.state("ns-dev-cp", "namespace/m13-ef34gh\n")
 }
 
@@ -266,7 +268,7 @@ func TestGateM13RepairOrder(t *testing.T) {
 			t.Fatalf("want uncordon, wait for the servers, rotation, delete of the namespaces, sleep 70, harness:status in this order (%v):\n%s", order, calls)
 		}
 	}
-	if !strings.Contains(calls, "kind-dev-cp") || callAt(calls, "kind-dev-cp", "delete namespace m13-ef34gh") < 0 || strings.Contains(calls, "m12-keep") {
+	if !strings.Contains(calls, "kind-dev-cp") || callAt(calls, "kind-dev-cp", "delete namespace m13-ef34gh") < 0 || strings.Contains(calls, "m12-keep") || strings.Contains(calls, "m130-keep") || strings.Contains(calls, "x-m13-keep") {
 		t.Errorf("the repair did not delete m13-ef34gh of dev-cp, or it touched another prefix:\n%s", calls)
 	}
 	for _, rel := range []string{"m13-cordon", "m13-rotation"} {
@@ -298,6 +300,52 @@ func TestGateM13RepairRotationFirst(t *testing.T) {
 	}
 }
 
+// TestGateM13RepairRotationAtStart: a record at the step start with a server that stays down does not stop the repair at the wait. The rotation script decides.
+func TestGateM13RepairRotationAtStart(t *testing.T) {
+	t.Parallel()
+	r := newRepairM13Rig(t)
+	r.write("build/gate/m13-rotation", "STARTED=2026-12-12T01:02:03Z\nSTEP=start\n")
+	r.state("server-down-spire-server-0", "")
+	_, errOut, code := r.run("gate-m13-repair.sh", []string{"GATE_M13_WAIT=10"})
+	if code != 0 || callAt(r.calls(), "mise run spire:rotate-datastore-password") < 0 || r.exists("build/gate/m13-rotation") {
+		t.Fatalf("exit %d, stderr %s\ncalls %s\nwant the rotation to run and finish", code, errOut, r.calls())
+	}
+	r = newRepairM13Rig(t)
+	r.state("server-down-spire-server-0", "")
+	if _, errOut, code := r.run("gate-m13-repair.sh", []string{"GATE_M13_WAIT=10"}); code == 0 || !strings.Contains(errOut, "is still not Ready after 10s") {
+		t.Errorf("with no record: exit %d, stderr %q; want a stop at the wait", code, errOut)
+	}
+}
+
+// TestGateM13RepairWithoutDevCp: with no cluster dev-cp, the repair reads no server pod and does not wait for one.
+func TestGateM13RepairWithoutDevCp(t *testing.T) {
+	t.Parallel()
+	r := newRepairM13Rig(t)
+	r.state("ns-dev-cell-1", "namespace/m13-ab12cd\n")
+	_, errOut, code := r.run("gate-m13-repair.sh", []string{"STUB_KIND=management dev-cell-1"})
+	if code != 0 || strings.Contains(r.calls(), "get pod spire-server") || callAt(r.calls(), "kind-dev-cell-1", "delete namespace m13-ab12cd") < 0 {
+		t.Errorf("exit %d, stderr %s\ncalls %s\nwant no server read and the namespace deleted", code, errOut, r.calls())
+	}
+}
+
+// TestGateM13RefillWaitCoversTheSourceBucket: the default of GATE_M13_REFILL_WAIT is at least per_source_failures x per_source_refill of server.conf plus 10 s.
+func TestGateM13RefillWaitCoversTheSourceBucket(t *testing.T) {
+	t.Parallel()
+	conf := readRepoFile(t, "components/spire-server/server.conf")
+	failures := regexp.MustCompile(`per_source_failures\s*=\s*(\d+)`).FindStringSubmatch(conf)
+	refill := regexp.MustCompile(`per_source_refill\s*=\s*"(\d+)s"`).FindStringSubmatch(conf)
+	def := regexp.MustCompile(`GATE_M13_REFILL_WAIT:-(\d+)`).FindStringSubmatch(readRepoFile(t, "scripts/gate-m13-repair.sh"))
+	if failures == nil || refill == nil || def == nil {
+		t.Fatalf("a value is missing: failures %v, refill %v, default %v", failures, refill, def)
+	}
+	f, _ := strconv.Atoi(failures[1])
+	rf, _ := strconv.Atoi(refill[1])
+	d, _ := strconv.Atoi(def[1])
+	if d < f*rf+10 {
+		t.Errorf("the default wait is %d s, want at least %d x %d + 10 s", d, f, rf)
+	}
+}
+
 // TestGateM13RepairSteps: each step runs only for its own trace, and a failed step keeps its file and names the repair again.
 func TestGateM13RepairSteps(t *testing.T) {
 	t.Parallel()
@@ -320,8 +368,8 @@ func TestGateM13RepairSteps(t *testing.T) {
 	t.Run("the refill wait", func(t *testing.T) {
 		t.Parallel()
 		r := newRepairM13Rig(t)
-		if _, errOut, code := r.run("gate-m13-repair.sh", []string{"GATE_M13_REFILL_WAIT=5"}); code != 0 || !strings.Contains(r.calls(), "sleep 5\n") || strings.Contains(r.calls(), "sleep 70") {
-			t.Errorf("exit %d, stderr %s; want a wait of 5 s\n%s", code, errOut, r.calls())
+		if _, errOut, code := r.run("gate-m13-repair.sh", []string{"GATE_M13_REFILL_WAIT=7"}); code != 0 || !strings.Contains(r.calls(), "sleep 7\n") || strings.Contains(r.calls(), "sleep 70") {
+			t.Errorf("exit %d, stderr %s; want a wait of 7 s\n%s", code, errOut, r.calls())
 		}
 	})
 	for _, tc := range []struct {
@@ -391,6 +439,8 @@ func TestGateM13RepairCheck(t *testing.T) {
 		{"a server not Ready", func(r *m9Rig) { r.state("server-down-spire-server-1", "") }, "the SPIRE server spire-server-1 of dev-cp is not Ready"},
 		{"namespace", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m13-ab12cd\n") }, "dev-cell-1 holds the test namespace m13-ab12cd"},
 		{"another prefix", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m12-ab12cd\n") }, ""},
+		{"a longer prefix", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/m130-keep\n") }, ""},
+		{"a prefix inside the name", func(r *m9Rig) { r.state("ns-dev-cell-1", "namespace/x-m13-keep\n") }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -409,6 +459,11 @@ func TestGateM13RepairCheck(t *testing.T) {
 			for _, bad := range mutations {
 				if strings.Contains(r.calls(), bad) {
 					t.Errorf("--check ran %q:\n%s", bad, r.calls())
+				}
+			}
+			for _, f := range []string{"m13-cordon", "m13-rotation"} {
+				if strings.Contains(tc.name, strings.TrimPrefix(f, "m13-")) && !r.exists("build/gate/"+f) {
+					t.Errorf("--check removed build/gate/%s", f)
 				}
 			}
 		})
