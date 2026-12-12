@@ -6,12 +6,18 @@
 //   - harness and link: the components that the harness applies itself,
 //   - bundles: the objects of each component,
 //   - checks: the refusals of each component and of the cluster settings.
+//
+// The apps of config/cue/apps that the cluster runs come after the sets, and every component gets them as the
+// input apps. renderApps false leaves them out, for the parity tests: the scripts that the tests compare with know
+// no app.
 package render
 
 import (
 	"list"
 	"strings"
 
+	"cell.poc.internal/config/cue/app"
+	"cell.poc.internal/config/cue/apps"
 	"cell.poc.internal/config/cue/clusters"
 	"cell.poc.internal/config/cue/layers/base"
 	layer1 "cell.poc.internal/config/cue/layers/bootstrap"
@@ -54,6 +60,10 @@ facts:   schema.#Facts
 // as hydrate does; the harness renders the link and late components in their own phases.
 only: *"" | string
 
+// renderApps false renders the cluster without its apps.
+renderApps: *true | bool
+let appsHere = [if renderApps for a in apps.on[target] {a}]
+
 // Layer 1.
 bootstrap: (layer1.#Bootstrap & {"cluster": cluster})
 
@@ -63,6 +73,7 @@ let layer3 = [for name in cluster.sets if name != "base-cell" {platform.sets[nam
 set: [...schema.#Component] & list.Concat([
 	[if list.Contains(cluster.sets, "base-cell") for c in base.set {c}],
 	list.Concat([for s in layer3 {s.components}]),
+	[for a in appsHere {a.component}],
 ])
 harness: list.Concat([for s in layer3 {s.harness}])
 link:    list.Concat([for s in layer3 {s.link}])
@@ -101,14 +112,21 @@ let names = list.Concat([[for c in set {c.name}], [for c in harness {c.name}], [
 let wanted = [if only == "" for n in names {n}, if only != "" for n in strings.Split(only, ",") {n}]
 // A name of only that the cluster does not render is an error, so a typo does not render nothing.
 _onlyKnown: [for n in wanted {true & list.Contains(names, n)}]
-let present = [for n in wanted if #components[n].ported {n}]
+// Each app renders through the standard of config/cue/app.
+let appComponents = {for a in appsHere {(a.name): app.#Bundle & {#app: a}}}
+let byName = {
+	for n, c in #components {(n): c}
+	appComponents
+}
+let present = [for n in wanted if byName[n].ported {n}]
 
 let rendered = {
 	for n in present {
-		(n): #components[n] & {
+		(n): byName[n] & {
 			"cluster":  cluster
 			"clusters": clusters.clusters
 			"common":   clusters.common
+			"apps":     appsHere
 			"facts": value: facts.value
 		}
 	}
@@ -123,4 +141,6 @@ checks: {
 	for n, r in rendered {(n): r.checks}
 	settings: cluster
 	onlyKnown: _onlyKnown
+	"apps": apps.checks
+	appNames: {for n, _ in apps.registry {"app \(n) does not take the name of a component": true & (#components[n] == _|_)}}
 }

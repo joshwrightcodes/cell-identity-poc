@@ -615,7 +615,7 @@ The tests use it. An operator uses `bundle -- publish`.
 `bundle -- publish` refuses a set with more than 64 MiB of layers.
 `bundle -- publish` also refuses a stale build, before it takes a lock or signs anything.
 A hydrated bundle is stale when an input of its render is newer than `build/<target>/bundles/<component>/manifests.yaml`.
-The inputs are the files of `components/<component>` and `components/lib`, `vendor/`, `scripts/lib.sh`, `scripts/hydrate.sh`, `scripts/ko-image.sh`, the CUE config (`config/cue`, `cue.mod`, `internal/render`), `cells/common.env`, `cells/<target>.env`, `internal/bundle/allow.json`, `build/<target>/facts.env` and `build/images.env`.
+The inputs are the files of `components/<component>` and `components/lib`, `vendor/`, `scripts/lib.sh`, `scripts/hydrate.sh`, `scripts/ko-image.sh`, the CUE config (`config/cue`, `cue.mod`, `internal/render`), the apps (`apps/`, `harness/apps.yaml`), `cells/common.env`, `cells/<target>.env`, `internal/bundle/allow.json`, `build/<target>/facts.env` and `build/images.env`.
 The error names the file and says to run `CELL=<target> mise run cell:hydrate`.
 A live fact that a render reads from a cluster is not a file, so a change in it also needs `cell:hydrate`.
 

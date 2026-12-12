@@ -16,7 +16,13 @@ package main
 // render compares the security facts with the last lock, and stops when one changed, unless --accept names it.
 // --gate=false skips that comparison: scripts/hydrate.sh renders through bundlectl, and the rotations change
 // security facts on purpose. --only renders only those components of the target, as hydrate selects them; a
-// component that config/cue does not port yet renders nothing.
+// component that config/cue does not port yet renders nothing. --apps=false leaves out the apps of the target, as
+// RENDER_APPS=0 does in hydrate.
+//
+//	bundlectl apps [--check] [--root <dir>]
+//
+// apps writes config/cue/apps/registry.cue, harness/apps.yaml and internal/bundle/allow.json from the directories
+// under apps/, or with --check fails when one of them differs.
 // It prints one JSON object: the target, the backend, the lock digest, the bundles and the time.
 
 import (
@@ -27,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,7 +47,7 @@ import (
 
 type renderFlags struct {
 	target, factsFrom, accept, only, root, build, out string
-	gate                                              bool
+	gate, apps                                        bool
 }
 
 func cmdRender(ctx context.Context, args []string, out io.Writer) error {
@@ -52,6 +59,7 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 	fset.StringVar(&f.accept, "accept", "", "security facts that may change, separated by commas")
 	fset.StringVar(&f.only, "only", "", "components to render, separated by commas (default every component)")
 	fset.BoolVar(&f.gate, "gate", true, "stop when a security fact differs from the last lock")
+	fset.BoolVar(&f.apps, "apps", true, "render the apps of the target (apps/*/app.cue)")
 	fset.StringVar(&f.root, "root", ".", "repository root")
 	fset.StringVar(&f.build, "build", "build", "build directory")
 	fset.StringVar(&f.out, "out", "", "output directory (default <build>/<target>/render)")
@@ -135,7 +143,7 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func renderBackend(f renderFlags) (cfgrender.Backend, error) {
-	b := &cuerender.Backend{Dir: f.root}
+	b := &cuerender.Backend{Dir: f.root, NoApps: !f.apps}
 	if f.only != "" {
 		b.Only = strings.Split(f.only, ",")
 	}
@@ -204,7 +212,7 @@ func cmdPolicy(args []string, out io.Writer) error {
 	if fset.NArg() != 0 {
 		return fmt.Errorf("policy takes no arguments, got %q", fset.Args())
 	}
-	want, err := cuerender.Policy(*root)
+	want, err := cuerender.Policy(*root, nil)
 	if err != nil {
 		return fmt.Errorf("policy: %w", err)
 	}
@@ -224,4 +232,46 @@ func cmdPolicy(args []string, out io.Writer) error {
 		}
 	}
 	return json.NewEncoder(out).Encode(map[string]any{"path": path, "current": same})
+}
+
+// cmdApps writes, or with --check compares, the files that follow from the apps under apps/: the registry of
+// config/cue/apps, harness/apps.yaml and internal/bundle/allow.json. It prints {"files": {path: current}}.
+func cmdApps(args []string, out io.Writer) error {
+	fset := flag.NewFlagSet("apps", flag.ContinueOnError)
+	fset.SetOutput(io.Discard)
+	root := fset.String("root", ".", "repository root")
+	check := fset.Bool("check", false, "fail when a file differs, and write nothing")
+	if err := fset.Parse(args); err != nil {
+		return fmt.Errorf("apps: %w", err)
+	}
+	if fset.NArg() != 0 {
+		return fmt.Errorf("apps takes no arguments, got %q", fset.Args())
+	}
+	files, err := cuerender.AppsFiles(*root)
+	if err != nil {
+		return fmt.Errorf("apps: %w", err)
+	}
+	current := map[string]bool{}
+	var stale []string
+	for _, rel := range slices.Sorted(maps.Keys(files)) {
+		path := filepath.Join(*root, rel)
+		got, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("apps: %w", err)
+		}
+		current[rel] = string(got) == string(files[rel])
+		if current[rel] {
+			continue
+		}
+		stale = append(stale, rel)
+		if !*check {
+			if err := os.WriteFile(path, files[rel], 0o644); err != nil {
+				return fmt.Errorf("apps: %w", err)
+			}
+		}
+	}
+	if *check && len(stale) > 0 {
+		return fmt.Errorf("apps: %s differ from apps/; run mise run config:apps", strings.Join(stale, ", "))
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"files": current})
 }

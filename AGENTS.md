@@ -38,6 +38,7 @@
 | Hydrate with render.sh and kustomize only, without the CUE render | `HYDRATE_ENGINE=scripts CELL=<cluster> mise run cell:hydrate` |
 | Write each `components/<name>/upstream.yaml` from its `upstream.sh` (`:check` only lists stale files) | `mise run config:upstream`, `mise run config:upstream:check` |
 | Write `internal/bundle/allow.json` from `config/cue/policy` (`:check` only compares) | `mise run config:policy`, `mise run config:policy:check` |
+| Write the app registry, `harness/apps.yaml` and `allow.json` from `apps/*/app.cue` (`:check` only compares; see `apps/README.md`) | `mise run config:apps`, `mise run config:apps:check` |
 | Compare the CUE render of every component with `hydrate.sh` under stubs | `PORT_ONLY=<component> mise x -- go test ./test/render -run TestPortParity -count=1` |
 | Push bundles after a change to a cell or `dev-cp`, which take only signed sets | `CELL=<cluster> mise run cell:hydrate && mise run bundle -- publish --target <cluster> --wait` |
 | Push bundles to `management`, or break glass in a cluster with a signed state (name the cluster in `CELL`) | `CELL=management mise run cell:publish`, or `CELL=<cluster> BUNDLE_PUBLISH_UNSIGNED=1 mise run cell:publish` |
@@ -100,6 +101,7 @@
 | Need | File |
 | --- | --- |
 | Base cell design and rules | `docs/design/base-cell.md` |
+| Onboard an app: the spec, its kinds and its placement | `apps/README.md` |
 | CUE config: layout, facts and lock, upstream imports, generated files, parity tests | `docs/design/config-language.md` |
 | Layout and workflow | `README.md` |
 | Upstream files and their review | `vendor/README.md` |
@@ -116,6 +118,9 @@
   `#Component: schema.#Render & {...}` and is registered in `config/cue/render/render.cue`. Its `render.sh` or
   kustomization stays as the parity oracle: keep both in step until the scripts are deleted, and keep
   `TestPortParity` green. A vendored chart or kustomization goes in through `upstream.sh` and `upstream.yaml`.
+- Add an app as `apps/<name>/app.cue` in the standard of `config/cue/app` (see `apps/README.md`), then run
+  `mise run config:apps`. Its placement defaults to no cluster. Do not edit `config/cue/apps/registry.cue` or
+  `harness/apps.yaml` by hand.
 - Edit `config/cue/policy`, then run `mise run config:policy`; do not edit `internal/bundle/allow.json` by hand.
   A setting changes in both `config/cue/clusters` and `cells/<cluster>.env` (`TestSettingsMatchEnv`).
 - A component is a kustomization, or an executable `render.sh` that prints YAML.

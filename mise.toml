@@ -144,6 +144,14 @@ run = "go run ./cmd/bundlectl policy"
 description = "Exit 1 when internal/bundle/allow.json differs from config/cue/policy. Writes nothing"
 run = "go run ./cmd/bundlectl policy --check"
 
+[tasks."config:apps"]
+description = "Write config/cue/apps/registry.cue, harness/apps.yaml and internal/bundle/allow.json from the apps under apps/"
+run = "go run ./cmd/bundlectl apps"
+
+[tasks."config:apps:check"]
+description = "Exit 1 when the registry, harness/apps.yaml or allow.json differs from the apps under apps/. Writes nothing"
+run = "go run ./cmd/bundlectl apps --check"
+
 [tasks."obs:uplink-status"]
 description = "Report each hop of the telemetry path of one cluster: its collector queue and failures, the uplink, the gateway counts for that sender, and the newest sample in the store. Prints one JSON object that names the first failing hop"
 usage = 'arg "<cluster>"'

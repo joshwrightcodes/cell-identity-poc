@@ -59,7 +59,7 @@ func hydrateWith(t *testing.T, cluster, engine string) portRender {
 	if err := os.WriteFile(filepath.Join(build, cluster, "facts.env"), []byte(portFacts), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r := runStubbed(t, portBinaries, "", []string{repoRoot(t) + "/scripts/hydrate.sh"}, "CELL="+cluster, "POC_BUILD_ROOT="+build, "HYDRATE_ENGINE="+engine)
+	r := runStubbed(t, portBinaries, "", []string{repoRoot(t) + "/scripts/hydrate.sh"}, "CELL="+cluster, "POC_BUILD_ROOT="+build, "HYDRATE_ENGINE="+engine, "RENDER_APPS=0")
 	if r.err != nil {
 		t.Fatalf("hydrate %s: %v\n%s", cluster, r.err, r.stderr)
 	}
@@ -83,7 +83,8 @@ func renderCUE(t *testing.T, cluster, build string) (cfgrender.Output, facts.Loc
 	t.Helper()
 	st := newStubs(t, portBinaries, "POC_BUILD_ROOT="+build)
 	rec := facts.NewRecorder(facts.Live{Root: repoRoot(t), BuildRoot: build, Env: st.env})
-	be := &cuerender.Backend{Dir: repoRoot(t)}
+	// The scripts know no app, so the CUE side renders without the apps too.
+	be := &cuerender.Backend{Dir: repoRoot(t), NoApps: true}
 	out, err := be.Render(context.Background(), cluster, rec)
 	if err != nil {
 		t.Fatalf("cue render of %s: %v", cluster, err)

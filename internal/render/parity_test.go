@@ -27,7 +27,11 @@ const (
 )
 
 // sharedCUE builds config/cue once for the tests of this package; each render fills its own facts.
-var sharedCUE = &cuerender.Backend{Dir: root}
+// sharedCUE renders without the apps of apps/, as the references of the scripts hold no app. appsCUE renders them.
+var (
+	sharedCUE = &cuerender.Backend{Dir: root, NoApps: true}
+	appsCUE   = &cuerender.Backend{Dir: root}
+)
 
 // fixtureRenders keeps the render of each cluster from the fixture facts, which several tests read. A test that
 // changes the facts or reads the lock renders on its own.
@@ -40,7 +44,7 @@ type fixtureResult struct {
 
 func fixtureRender(t *testing.T, b render.Backend, cluster string) (render.Output, error) {
 	t.Helper()
-	key := b.Name() + "/" + cluster
+	key := fmt.Sprintf("%p/%s", b, cluster)
 	if r, ok := fixtureRenders.Load(key); ok {
 		return r.(fixtureResult).out, r.(fixtureResult).err
 	}
@@ -178,8 +182,9 @@ func TestSetsMatchTopology(t *testing.T) {
 		t.Fatal(err)
 	}
 	libComponents, libHarness, libLink := libSets(t)
+	placed := appsPlacement(t)
 	policy := bundle.DefaultPolicy()
-	for _, b := range backends(t) {
+	for _, b := range []render.Backend{appsCUE} {
 		for _, c := range topo.Clusters {
 			t.Run(b.Name()+"/"+c.Name, func(t *testing.T) {
 				out, err := fixtureRender(t, b, c.Name)
@@ -196,8 +201,13 @@ func TestSetsMatchTopology(t *testing.T) {
 					wantH = append(wantH, libHarness[s]...)
 					wantL = append(wantL, libLink[s]...)
 				}
+				// lib.sh adds the apps of harness/apps.yaml after the sets.
+				want = append(want, placed[c.Name]...)
 				for _, comp := range out.Set {
 					gotSet = append(gotSet, fmt.Sprintf("%s:%d:%s", comp.Name, comp.Wave, comp.Namespace))
+					if slices.ContainsFunc(placed[c.Name], func(e string) bool { return strings.HasPrefix(e, comp.Name+":") }) {
+						continue
+					}
 					extra := extras(t, comp.Name)
 					var got any
 					if len(comp.IgnoreDifferences) > 0 {
@@ -250,6 +260,20 @@ func roleOf(sets []string) string {
 }
 
 // extras returns the ignoreDifferences of components/<name>/application.yaml, or nil.
+// appsPlacement reads harness/apps.yaml: the apps of each cluster as <name>:<wave>:<namespace>.
+func appsPlacement(t *testing.T) map[string][]string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, "harness", "apps.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var placed map[string][]string
+	if err := yaml.Unmarshal(data, &placed); err != nil {
+		t.Fatal(err)
+	}
+	return placed
+}
+
 func extras(t *testing.T, name string) any {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(root, "components", name, "application.yaml"))
@@ -415,7 +439,7 @@ func readEnv(t *testing.T, path string) map[string]string {
 // TestPolicyMatchesAllowJSON checks that internal/bundle/allow.json is the allow value of config/cue/policy
 // (mise run config:policy writes it).
 func TestPolicyMatchesAllowJSON(t *testing.T) {
-	got, err := cuerender.Policy(root)
+	got, err := cuerender.Policy(root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

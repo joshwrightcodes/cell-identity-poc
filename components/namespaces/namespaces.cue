@@ -10,6 +10,9 @@ import (
 )
 
 #Component: schema.#Render & {
+	// The inputs of schema.#Render, declared so that the fields below can refer to them.
+	apps: _
+
 	checks: {}
 
 	// Each namespace: whether the mesh injects a sidecar, its Pod Security level and any extra label.
@@ -31,6 +34,16 @@ import (
 			labels: "cell.poc.internal/workloads": "true"
 		}
 		"apps-sample": mesh: true
+
+		// The namespace of each app of the cluster. An app with egress carries the label that lets its pods reach
+		// the egress gateway.
+		for a in apps {
+			(a.namespace): {
+				// A concrete value, so the default of the app does not meet the default of the schema here.
+				mesh: [if a.mesh {true}, false][0]
+				if a.egress {labels: "cell.poc.internal/workloads": "true"}
+			}
+		}
 	}
 
 	objects: [for ns, n in namespaces {

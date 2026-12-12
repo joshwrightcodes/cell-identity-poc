@@ -10,6 +10,7 @@
 //	bundlectl pubkey-pem
 //	bundlectl render --target <t> [--facts live|lock|<fixture>] (see render.go)
 //	bundlectl policy [--check] [--root <dir>] (see render.go)
+//	bundlectl apps [--check] [--root <dir>] (see render.go)
 //
 // Each entry names a hydrated bundle in <build>/<target>/bundles/<component>/manifests.yaml, as in
 // COMPONENTS of scripts/lib.sh. The command parses the render, writes it in the canonical form of
@@ -57,7 +58,7 @@ import (
 )
 
 const (
-	usage = "usage: bundlectl render|policy|set|push|bootstrap|push-root|compose|attach|projects|pubkey-pem (see the package comment of cmd/bundlectl)"
+	usage = "usage: bundlectl render|policy|apps|set|push|bootstrap|push-root|compose|attach|projects|pubkey-pem (see the package comment of cmd/bundlectl)"
 
 	appProjectFile  = "components/argocd/project.yaml"
 	allowAnnotation = "poc.internal/allow-sha256"
@@ -92,6 +93,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 		return cmdRender(ctx, rest, out)
 	case "policy":
 		return cmdPolicy(rest, out)
+	case "apps":
+		return cmdApps(rest, out)
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
