@@ -3,12 +3,19 @@
 // as a Job in a cell.
 //
 //	attestprobe --variant <name> --server <ip>:<port> --cell <cell> --env <env> [--token-file <path>] [--source <ip>]
+//	attestprobe --repeat <n> [--every <d>] --variant <name> ...
+//	attestprobe --flood --duration <d> [--workers 16] [--mix unknown,hold,badtoken] ...
 //
 // The probe sends the cell name, waits for the nonce, and answers with a token. It makes the token
 // through TokenRequest for the service account of its own pod. With --token-file it sends the token
 // from the file instead. A denial is a result, not a failure: on success the probe prints one line,
 // issued:<agent SPIFFE ID> or denied:<message>, and exits 0. Any other failure prints one JSON error
 // line on stdout and exits 1.
+//
+// With --repeat the probe attests n times and prints issued:<agent ID> ski:<hex> for each issued
+// identity, where ski is the subject key ID of the intermediate in the returned chain, then one
+// summary line. With --flood it attests in parallel with a mix of bad attempts and prints one JSON
+// summary line each 10 s. See flood.go.
 //
 // With --target gw-bind the probe sends a bind request to the cell gateway instead, and polls the
 // result:
@@ -140,56 +147,62 @@ type attestStream interface {
 // attest runs one attestation and returns the outcome line. A PermissionDenied status is the
 // outcome denied:<message>. Every other error fails the attestation.
 func attest(ctx context.Context, stream attestStream, cell string, mint func(context.Context, string) (string, error)) (string, error) {
+	line, _, err := attestChain(ctx, stream, cell, mint)
+	return line, err
+}
+
+// attestChain is attest that also returns the certificate chain of an issued SVID, leaf first.
+func attestChain(ctx context.Context, stream attestStream, cell string, mint func(context.Context, string) (string, error)) (string, [][]byte, error) {
 	csr, err := throwawayCSR()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	payload, err := json.Marshal(clusterjwt.Payload{Cell: cell})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	params := &agentv1.AttestAgentRequest{Step: &agentv1.AttestAgentRequest_Params_{Params: &agentv1.AttestAgentRequest_Params{
 		Data:   &types.AttestationData{Type: clusterjwt.PluginName, Payload: payload},
 		Params: &agentv1.AgentX509SVIDParams{Csr: csr},
 	}}}
 	if err := send(stream, params); err != nil {
-		return outcome(err)
+		return outcomeChain(err)
 	}
 	challenged := false
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
-			return outcome(err)
+			return outcomeChain(err)
 		}
 		switch step := resp.GetStep().(type) {
 		case *agentv1.AttestAgentResponse_Result_:
 			id := step.Result.GetSvid().GetId()
 			if id.GetTrustDomain() == "" {
-				return "", errors.New("the result holds no SPIFFE ID")
+				return "", nil, errors.New("the result holds no SPIFFE ID")
 			}
-			return "issued:spiffe://" + id.GetTrustDomain() + id.GetPath(), nil
+			return "issued:spiffe://" + id.GetTrustDomain() + id.GetPath(), step.Result.GetSvid().GetCertChain(), nil
 		case *agentv1.AttestAgentResponse_Challenge:
 			if challenged {
-				return "", errors.New("the server sent a second challenge")
+				return "", nil, errors.New("the server sent a second challenge")
 			}
 			challenged = true
 			nonce := string(step.Challenge)
 			if !clusterjwt.ValidNonce(nonce) {
-				return "", errors.New("the server sent a malformed nonce")
+				return "", nil, errors.New("the server sent a malformed nonce")
 			}
 			token, err := mint(ctx, nonce)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
 			body, err := json.Marshal(clusterjwt.Response{Token: token})
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
 			if err := send(stream, &agentv1.AttestAgentRequest{Step: &agentv1.AttestAgentRequest_ChallengeResponse{ChallengeResponse: body}}); err != nil {
-				return outcome(err)
+				return outcomeChain(err)
 			}
 		default:
-			return "", errors.New("the server sent an empty response")
+			return "", nil, errors.New("the server sent an empty response")
 		}
 	}
 }
@@ -201,6 +214,11 @@ func send(stream attestStream, req *agentv1.AttestAgentRequest) error {
 		return err
 	}
 	return nil
+}
+
+func outcomeChain(err error) (string, [][]byte, error) {
+	line, err := outcome(err)
+	return line, nil, err
 }
 
 func outcome(err error) (string, error) {
@@ -236,6 +254,9 @@ type config struct {
 	source      net.IP
 	timeout     time.Duration
 	pod         podIdentity
+	flood       floodConfig
+	repeat      int
+	every       time.Duration
 }
 
 type deps struct {
@@ -243,6 +264,8 @@ type deps struct {
 	readFile    func(string) ([]byte, error)
 	tokenClient func() (corev1client.ServiceAccountsGetter, error)
 	dial        func(context.Context, config) (attestStream, func(), error)
+	// summaryEvery is the pause between flood summary lines. Zero means 10 s.
+	summaryEvery time.Duration
 }
 
 func main() {
@@ -251,10 +274,29 @@ func main() {
 	}))
 }
 
-// execute runs the probe. It prints the outcome line, or one compact JSON error line, to w.
+// execute runs the probe. It prints the outcome line, or one compact JSON error line, to w. The
+// flood and repeat modes print each line as it happens.
 func execute(ctx context.Context, args []string, w io.Writer, d deps) int {
+	cfg, err := parse(args, d.lookupEnv)
+	if err != nil {
+		cli.Fail(w, "attestprobe", err)
+		return 1
+	}
+	if cfg.flood.on || cfg.repeat > 0 {
+		var err error
+		if cfg.flood.on {
+			err = runFlood(ctx, cfg, d, w)
+		} else {
+			err = runRepeat(ctx, cfg, d, w)
+		}
+		if err != nil {
+			cli.Fail(w, "attestprobe", err)
+			return 1
+		}
+		return 0
+	}
 	return cli.Run(w, "attestprobe", func(out io.Writer) error {
-		line, err := run(ctx, args, d)
+		line, err := run(ctx, cfg, d)
 		if err != nil {
 			return err
 		}
@@ -263,36 +305,37 @@ func execute(ctx context.Context, args []string, w io.Writer, d deps) int {
 	})
 }
 
-func run(ctx context.Context, args []string, d deps) (string, error) {
-	cfg, err := parse(args, d.lookupEnv)
-	if err != nil {
-		return "", err
+// newMint returns the function that makes the token of the probe: the file token, or a token of
+// the variant for the service account of the pod.
+func newMint(cfg config, d deps) (func(context.Context, string) (string, error), error) {
+	if cfg.tokenFile != "" {
+		raw, err := d.readFile(cfg.tokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("read --token-file: %w", err)
+		}
+		token := strings.TrimSpace(string(raw))
+		if token == "" {
+			return nil, errors.New("--token-file is empty")
+		}
+		return func(context.Context, string) (string, error) { return token, nil }, nil
 	}
+	client, err := d.tokenClient()
+	if err != nil {
+		return nil, err
+	}
+	return minter{client: client, pod: cfg.pod, env: cfg.env, variant: variants[cfg.variant]}.mint, nil
+}
+
+func run(ctx context.Context, cfg config, d deps) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
 	if cfg.target == targetGWBind {
 		return runBind(ctx, cfg, d)
 	}
-
-	var mint func(context.Context, string) (string, error)
-	if cfg.tokenFile != "" {
-		raw, err := d.readFile(cfg.tokenFile)
-		if err != nil {
-			return "", fmt.Errorf("read --token-file: %w", err)
-		}
-		token := strings.TrimSpace(string(raw))
-		if token == "" {
-			return "", errors.New("--token-file is empty")
-		}
-		mint = func(context.Context, string) (string, error) { return token, nil }
-	} else {
-		client, err := d.tokenClient()
-		if err != nil {
-			return "", err
-		}
-		mint = minter{client: client, pod: cfg.pod, env: cfg.env, variant: variants[cfg.variant]}.mint
+	mint, err := newMint(cfg, d)
+	if err != nil {
+		return "", err
 	}
-
 	stream, closeConn, err := d.dial(ctx, cfg)
 	if err != nil {
 		return "", fmt.Errorf("open the AttestAgent stream to %s: %w", cfg.server, err)
@@ -325,12 +368,21 @@ func parse(args []string, lookupEnv func(string) (string, bool)) (config, error)
 		}
 		return nil
 	})
-	fs.DurationVar(&cfg.timeout, "timeout", defaultTimeout, "time limit of the whole attestation")
+	fs.DurationVar(&cfg.timeout, "timeout", defaultTimeout, "time limit of the whole attestation; with --flood or --repeat, of each attestation")
+	fs.BoolVar(&cfg.flood.on, "flood", false, "attest many times in parallel with the --mix of bad attempts until --duration ends")
+	fs.IntVar(&cfg.flood.workers, "workers", defaultFloodWorkers, "flood: number of parallel workers")
+	fs.DurationVar(&cfg.flood.duration, "duration", 0, "flood: how long to run")
+	fs.StringVar(&cfg.flood.mix, "mix", defaultFloodMix, "flood: bad attempts that the workers share, from "+strings.Join(floodKinds, ", "))
+	fs.IntVar(&cfg.repeat, "repeat", 0, "attest this many times and print the SKI of the issuing intermediate for each")
+	fs.DurationVar(&cfg.every, "every", 0, "repeat: pause between attestations")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
 	if fs.NArg() > 0 {
 		return config{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if err := checkModes(fs, cfg); err != nil {
+		return config{}, err
 	}
 	switch cfg.target {
 	case targetSpire:
@@ -342,6 +394,9 @@ func parse(args []string, lookupEnv func(string) (string, bool)) (config, error)
 	if cfg.bind != (bindConfig{}) {
 		return config{}, errors.New("--upstream, --expect-id, --trust-bundle, --reuse-nonce, --nonce-only and --nonce need --target gw-bind")
 	}
+	if cfg.flood.on && cfg.variant == "" {
+		cfg.variant = "good"
+	}
 	if _, ok := variants[cfg.variant]; !ok {
 		return config{}, fmt.Errorf("--variant must be one of %s, got %q", strings.Join(variantNames(), ", "), cfg.variant)
 	}
@@ -352,6 +407,8 @@ func parse(args []string, lookupEnv func(string) (string, bool)) (config, error)
 		return config{}, errors.New("--cell is required")
 	case cfg.env == "":
 		return config{}, errors.New("--env is required")
+	case cfg.flood.on && (cfg.variant != "good" || cfg.tokenFile != ""):
+		return config{}, errors.New("--flood needs --variant good and no --token-file")
 	case cfg.tokenFile != "" && cfg.variant != "good":
 		return config{}, errors.New("--token-file needs --variant good")
 	case cfg.timeout <= 0:
