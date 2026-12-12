@@ -615,7 +615,7 @@ The tests use it. An operator uses `bundle -- publish`.
 `bundle -- publish` refuses a set with more than 64 MiB of layers.
 `bundle -- publish` also refuses a stale build, before it takes a lock or signs anything.
 A hydrated bundle is stale when an input of its render is newer than `build/<target>/bundles/<component>/manifests.yaml`.
-The inputs are the files of `components/<component>` and `components/lib`, `vendor/`, `scripts/lib.sh`, `scripts/hydrate.sh`, `scripts/ko-image.sh`, `cells/common.env`, `cells/<target>.env`, `internal/bundle/allow.json`, `build/<target>/facts.env` and `build/images.env`.
+The inputs are the files of `components/<component>` and `components/lib`, `vendor/`, `scripts/lib.sh`, `scripts/hydrate.sh`, `scripts/ko-image.sh`, the CUE config (`config/cue`, `cue.mod`, `internal/render`), `cells/common.env`, `cells/<target>.env`, `internal/bundle/allow.json`, `build/<target>/facts.env` and `build/images.env`.
 The error names the file and says to run `CELL=<target> mise run cell:hydrate`.
 A live fact that a render reads from a cluster is not a file, so a change in it also needs `cell:hydrate`.
 
@@ -1750,7 +1750,7 @@ It prints one JSON object that names the first failing hop, and it exits with st
 mise run obs:uplink-status dev-cell-1
 ```
 
-The queue of a collector is a file on its volume of 2 GiB. `QUEUE_MAX_BYTES` in `components/observability-system/render.sh` bounds each of the three queues at 384 MiB, and `local-path` enforces no size on the claim.
+The queue of a collector is a file on its volume of 2 GiB. `QUEUE_MAX_BYTES` in `components/observability-system/render.sh` (and `config.cue` beside it) bounds each of the three queues at 384 MiB, and `local-path` enforces no size on the claim.
 The task reports `queue_file_peak_kib`, the largest size that the queue file reached.
 The file shrinks at the start of the collector, and when it is over 100 MiB and its live data falls below 10 MiB.
 The value is not the current queue size.
@@ -2338,9 +2338,11 @@ A run of `CELL=dev-cp mise run cell:up` alone does not repair the policies of `m
 
 ## How a change reaches the cell
 
-1. Change a component under `components/`. After a change under `cmd/` or `internal/`, run `mise run images` first.
-   Renders fail when the last image build is older than the Go sources.
-2. Run `mise run cell:hydrate` to render every component into `build/<cluster>/bundles/`.
+1. Change a component under `components/`: its CUE file `components/<name>/<package>.cue`, and its `render.sh` or
+   kustomization, which stays as the parity oracle (see `docs/design/config-language.md`). After a change under `cmd/`
+   or `internal/`, run `mise run images` first. Renders fail when the last image build is older than the Go sources.
+2. Run `mise run cell:hydrate` to render every component into `build/<cluster>/bundles/`. The render comes from the CUE
+   config through `bundlectl render`; `HYDRATE_ENGINE=scripts` uses the render scripts instead.
 3. Run `CELL=<cluster> mise run cell:up` to publish the bundles. In a cluster with a signed state, this publishes a signed set, as [Signed bundle sets](#signed-bundle-sets) describes.
    Run `mise run cell:publish` only for `management`, or for a cluster with no signed state.
 4. Argo CD syncs the changed bundles. Each Application pins its bundle by digest.

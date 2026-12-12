@@ -34,7 +34,11 @@
 | List each generated dashboard file that differs from the generator output, and exit 1 when one differs | `mise run obs:dashboards:check` |
 | Report each hop of the telemetry path of one cluster, and the first failing hop (see README "Collectors and uplinks") | `mise run obs:uplink-status dev-cell-1` |
 | Render bundles only | `mise run cell:hydrate` |
-| Render a cluster with the config language spike (see `docs/design/config-language.md`) | `mise x -- go run ./cmd/bundlectl render --target dev-cp --facts config/testdata/reference/facts.json` |
+| Render a cluster from the CUE config with fixture facts (see `docs/design/config-language.md`) | `mise x -- go run ./cmd/bundlectl render --target dev-cp --facts config/testdata/reference/facts.json` |
+| Hydrate with render.sh and kustomize only, without the CUE render | `HYDRATE_ENGINE=scripts CELL=<cluster> mise run cell:hydrate` |
+| Write each `components/<name>/upstream.yaml` from its `upstream.sh` (`:check` only lists stale files) | `mise run config:upstream`, `mise run config:upstream:check` |
+| Write `internal/bundle/allow.json` from `config/cue/policy` (`:check` only compares) | `mise run config:policy`, `mise run config:policy:check` |
+| Compare the CUE render of every component with `hydrate.sh` under stubs | `PORT_ONLY=<component> mise x -- go test ./test/render -run TestPortParity -count=1` |
 | Push bundles after a change to a cell or `dev-cp`, which take only signed sets | `CELL=<cluster> mise run cell:hydrate && mise run bundle -- publish --target <cluster> --wait` |
 | Push bundles to `management`, or break glass in a cluster with a signed state (name the cluster in `CELL`) | `CELL=management mise run cell:publish`, or `CELL=<cluster> BUNDLE_PUBLISH_UNSIGNED=1 mise run cell:publish` |
 | Argo CD UI on localhost:8080 | `mise run cell:ui` |
@@ -96,7 +100,7 @@
 | Need | File |
 | --- | --- |
 | Base cell design and rules | `docs/design/base-cell.md` |
-| Config language spike: CUE and Pkl backends, facts and lock | `docs/design/config-language.md` |
+| CUE config: layout, facts and lock, upstream imports, generated files, parity tests | `docs/design/config-language.md` |
 | Layout and workflow | `README.md` |
 | Upstream files and their review | `vendor/README.md` |
 
@@ -108,6 +112,12 @@
   A link component reads live facts of other clusters, goes in a set that `LINK_COMPONENTS` takes, and
   renders and applies in the link phase (`scripts/link.sh`). `CELL_UP_SKIP_LINK=1` skips that phase.
 - Every harness and link object carries the label `cell.poc.internal/harness=<component>`.
+- A component renders from `components/<name>/<package>.cue` (the name without dashes), which defines
+  `#Component: schema.#Render & {...}` and is registered in `config/cue/render/render.cue`. Its `render.sh` or
+  kustomization stays as the parity oracle: keep both in step until the scripts are deleted, and keep
+  `TestPortParity` green. A vendored chart or kustomization goes in through `upstream.sh` and `upstream.yaml`.
+- Edit `config/cue/policy`, then run `mise run config:policy`; do not edit `internal/bundle/allow.json` by hand.
+  A setting changes in both `config/cue/clusters` and `cells/<cluster>.env` (`TestSettingsMatchEnv`).
 - A component is a kustomization, or an executable `render.sh` that prints YAML.
 - `@CELL_NAME@` and `@CELL_MESH_TRUST_DOMAIN@` in rendered output are replaced by `scripts/hydrate.sh`.
 - Extra Application fields for a component go in `components/<name>/application.yaml`.
