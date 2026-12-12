@@ -76,8 +76,8 @@ echo '{"digest":"sha256:1","manifest":"Ym9vdA==","components":{}}' >"$BUILD/root
 	write("bin/mise", "#!/usr/bin/env bash\necho \"mise $*\" >>\"$STUB_LOG\"\n")
 	write("bin/kubectl", `#!/usr/bin/env bash
 echo "kubectl $*" >>"$STUB_LOG"
-if [[ " $* " == *" get pod spire-server-0 "* ]]; then
-  [[ -n "${STUB_NO_SPIRE:-}" ]] || echo Running
+if [[ " $* " == *" get pods -l app.kubernetes.io/name=spire-server "* ]]; then
+  [[ -n "${STUB_NO_SPIRE:-}" ]] || echo '{"items":[{"metadata":{"name":"spire-server-0"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'
   exit 0
 fi
 if [[ " $* " == *" get applications -o json "* ]]; then
@@ -171,7 +171,7 @@ func TestLinkPhaseNeedsTheOtherClusters(t *testing.T) {
 			out, err := cmd.CombinedOutput()
 			calls, _ := os.ReadFile(logFile)
 			_ = os.Remove(logFile)
-			if err == nil || !strings.Contains(string(out), "the SPIRE server of dev-cp does not run. Run: CELL=dev-cp mise run cell:up") {
+			if err == nil || !strings.Contains(string(out), "no SPIRE server of dev-cp is Ready. Run: CELL=dev-cp mise run cell:up") {
 				t.Fatalf("err %v, output %s; want a stop that names dev-cp", err, out)
 			}
 			if script == "up.sh" && !strings.Contains(string(out), "CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up") {

@@ -1089,7 +1089,7 @@ func TestRenderFailsClosed(t *testing.T) {
 // goldenSpireDevCP holds the dev-cp render of M2 at commit 2d8cb64 and the changes that M4 made on purpose:
 // the records volume, record_public_keys, reload_interval and marks_file in server.conf, and two ConfigMaps
 // less. M13 changed it on purpose by hand: two replicas, the init container stage, container attest-gate, the volumes
-// upstream-all, datastore and staged, the faster readiness, the per-ordinal keys of ExternalSecret spire-upstream, the
+// upstream-all, datastore and staged, the faster readiness, the liveness that waits out a datastore outage, the per-ordinal keys of ExternalSecret spire-upstream, the
 // Service target gate, and in server.conf the loopback bind, the PROXY trust, the postgres datastore, the staged paths
 // and the plugin budgets. Review the diff of the file by hand before each commit. The stub image digest is replaced by
 // stubDigest. The tests compare the parts that matter.
@@ -2338,6 +2338,33 @@ func TestServerReadiness(t *testing.T) {
 	}
 	if _, ok := gate["livenessProbe"]; ok {
 		t.Error("attest-gate has a liveness probe, which would restart it while the server starts")
+	}
+}
+
+// TestServerLivenessToleratesDatastoreOutage: SPIRE v1.15.5 ignores healthcheck -shallow, so the liveness probe of spire-server reads the
+// datastore too. A PostgreSQL outage must then not restart the servers for at least 5 minutes, or both servers go into CrashLoopBackOff
+// while the datastore restarts. The readiness probe keeps its datastore check, so the Service drops a server that cannot reach it.
+func TestServerLivenessToleratesDatastoreOutage(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []string{"dev-cp", "management"} {
+		_, objs := serverObjects(t, cluster)
+		probe := get[map[string]any](t, containerNamed(serverPod(t, objs), "spire-server"), "livenessProbe")
+		period, _ := probe["periodSeconds"].(float64)
+		if period == 0 {
+			period = 10
+		}
+		failures, _ := probe["failureThreshold"].(float64)
+		if failures == 0 {
+			failures = 3
+		}
+		if tolerated := time.Duration(period*failures) * time.Second; tolerated < 5*time.Minute {
+			t.Errorf("%s: the liveness probe restarts spire-server after %s of failed checks (%v s x %v), want at least 5m", cluster, tolerated, period, failures)
+		}
+	}
+	_, objs := serverObjects(t, "dev-cp")
+	ready := get[map[string]any](t, containerNamed(serverPod(t, objs), "spire-server"), "readinessProbe")
+	if cmd := fmt.Sprint(lookupOr(ready, "exec", "command")); strings.Contains(cmd, "-shallow") || !strings.Contains(cmd, "healthcheck") {
+		t.Errorf("the readiness probe runs %s, want the full healthcheck that reads the datastore", cmd)
 	}
 }
 

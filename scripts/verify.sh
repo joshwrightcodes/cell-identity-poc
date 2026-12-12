@@ -366,32 +366,6 @@ check_secret_store() {
   fi
 }
 
-# The intermediate CA in Secret spire-upstream must stay valid for more than 7 days. The check reads
-# only the certificate of the Secret.
-check_intermediate_expiry() {
-  local cert info left want got
-  cert="$(k -n spire-system get secret spire-upstream -o jsonpath='{.data.intermediate-cert}' | base64 -d)" \
-    || { echo "could not read the intermediate certificate from Secret spire-system/spire-upstream"; return 1; }
-  info="$(cd "$ROOT" && printf '%s\n' "$cert" | mise run pki -- info 2>/dev/null)" || { echo "pkigen could not read the intermediate certificate: $info"; return 1; }
-  left="$(jq -r '((.not_after | fromdateiso8601) - now) / 86400 | floor' <<<"$info")"
-  if ((left <= 7)); then
-    echo "the intermediate CA expires at $(jq -r .not_after <<<"$info"), in $left days."
-    echo "The owner runs: CELL=$CELL_NAME mise run pki:rotate-intermediate. It reads the root CA key, so no unattended step runs it."
-    return 1
-  fi
-  # The server reads the files only when it signs a CA, so its active CA can still chain to an
-  # older intermediate than the Secret holds.
-  want="$(jq -r .subject_key_id <<<"$info")"
-  got="$(k -n spire-system exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server localauthority x509 show \
-    -socketPath /run/spire/sockets/api.sock -output json | jq -r '.active.upstream_authority_subject_key_id // ""')" \
-    || { echo "could not read the active X.509 authority of spire-server-0"; return 1; }
-  if [[ "$got" != "$want" ]]; then
-    echo "the active X.509 authority of the server has the upstream authority '$got', and Secret spire-upstream holds the intermediate $want."
-    echo "Run: CELL=$CELL_NAME mise run cell:restart"
-    return 1
-  fi
-}
-
 # The operator must not list Secrets in every namespace, and no copy of the access token may lie
 # outside the store namespaces.
 check_operator_scope() {
@@ -409,7 +383,7 @@ check_operator_scope() {
 check_server_endpoint() {
   k -n spire-system get endpointslices -l kubernetes.io/service-name=spire-server -o json \
     | jq -e --arg node "$CELL_NAME-control-plane" 'any(.items[].endpoints[]?; .nodeName == $node and .conditions.ready == true)' >/dev/null \
-    || { echo "the spire-server Service has no ready endpoint on $CELL_NAME-control-plane. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pod spire-server-0"; return 1; }
+    || { echo "the spire-server Service has no ready endpoint on $CELL_NAME-control-plane. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pods -l app.kubernetes.io/name=spire-server"; return 1; }
 }
 
 # expect_rogue_blocked <ip:port> requires the ready local endpoint first, and then a blocked dial
@@ -429,10 +403,11 @@ expect_rogue_closed() {
 # alias cell/<cell>/agents/<role> and the role entry under it, with the parents and selectors that
 # the render declares.
 check_agent_entries() {
-  local entries cell subject sa role missing=()
-  entries="$(k -n spire-system exec spire-server-0 -c spire-server -- \
+  local entries cell subject sa role missing=() server
+  server="$(spire_server_ready_pod 2>&1)" || { echo "$server"; return 1; }
+  entries="$(k -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server entry show -socketPath /run/spire/sockets/api.sock -output json)" \
-    || { echo "could not read the entries from spire-server-0"; return 1; }
+    || { echo "could not read the entries from $server"; return 1; }
   for cell in $SPIRE_AGENT_CELLS; do
     for subject in $SPIRE_CELL_SUBJECTS; do
       sa="${subject%%=*}"
@@ -455,24 +430,31 @@ check_agent_entries() {
   fi
 }
 
-# The SPIRE server must be Ready at its current revision, and healthy on its admin socket.
+# The SPIRE server StatefulSet must be Ready at its current revision, and each server pod healthy on its admin socket.
 check_server_healthy() {
-  local out
+  local out pods pod bad=()
+  pods="$(spire_server_pods 2>&1)" || { echo "$pods"; return 1; }
   k -n spire-system get statefulset spire-server -o json | jq -e '(.spec.replicas // 1) as $want
     | (.status.readyReplicas // 0) == $want and (.status.updatedReplicas // 0) == $want
       and .status.currentRevision == .status.updateRevision' >/dev/null \
-    || { echo "statefulset/spire-server in spire-system is not Ready at its current revision. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pod spire-server-0"; return 1; }
-  out="$(k -n spire-system exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server healthcheck -socketPath /run/spire/sockets/api.sock 2>&1)"
-  [[ "$out" == "Server is healthy." ]] || { echo "spire-server healthcheck: ${out:-no output}"; return 1; }
+    || { echo "statefulset/spire-server in spire-system is not Ready at its current revision. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pods -l app.kubernetes.io/name=spire-server"; return 1; }
+  for pod in $pods; do
+    out="$(k -n spire-system exec "$pod" -c spire-server -- /opt/spire/bin/spire-server healthcheck -socketPath /run/spire/sockets/api.sock 2>&1)"
+    [[ "$out" == "Server is healthy." ]] || bad+=("spire-server healthcheck of $pod: ${out:-no output}")
+  done
+  ((${#bad[@]} > 0)) || return 0
+  printf '%s\n' "${bad[@]}"
+  return 1
 }
 
 # The SPIRE server must hold the node alias and the entry of each local workload in
 # SPIRE_LOCAL_WORKLOADS, with the parents and selectors that the render declares.
 check_local_entries() {
-  local entries w path sub ns sa missing=()
-  entries="$(k -n spire-system exec spire-server-0 -c spire-server -- \
+  local entries w path sub ns sa missing=() server
+  server="$(spire_server_ready_pod 2>&1)" || { echo "$server"; return 1; }
+  entries="$(k -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server entry show -socketPath /run/spire/sockets/api.sock -output json)" \
-    || { echo "could not read the entries from spire-server-0"; return 1; }
+    || { echo "could not read the entries from $server"; return 1; }
   for w in $SPIRE_LOCAL_WORKLOADS; do
     path="${w%%=*}" sub="${w#*=}"
     ns="${sub%%/*}" sa="${sub#*/}"
@@ -495,10 +477,11 @@ check_local_entries() {
 
 # The SPIRE server trusts only its own trust domain, so it holds no federated bundle.
 check_no_federation() {
-  local out
-  out="$(k -n spire-system exec spire-server-0 -c spire-server -- \
+  local out server
+  server="$(spire_server_ready_pod 2>&1)" || { echo "$server"; return 1; }
+  out="$(k -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server bundle list -socketPath /run/spire/sockets/api.sock -output json)" \
-    || { echo "could not list the federated bundles of spire-server-0"; return 1; }
+    || { echo "could not list the federated bundles of $server"; return 1; }
   jq -e '(.bundles // []) | length == 0' <<<"$out" >/dev/null || { echo "the server holds federated bundles: $(jq -c '[.bundles[].trust_domain]' <<<"$out")"; return 1; }
 }
 
@@ -968,7 +951,7 @@ if has_harness envd; then
   check "ConfigMap spire-system/attest-hints exists, and the SPIRE server config sets hint_configmap to it" check_attest_hints_exists
   check "Every operator key pin of dev-cp and management holds the keys of operator-pub" check_operator_pins
   check "ConfigMap envd-system/local-revocations holds only entries that verify against the operator keys of envd" check_overlay_inputs
-  check "The container agent-ban in spire-server-0 is Ready and has not restarted, or is absent because no cell is live" check_agent_ban
+  check "The container agent-ban in each SPIRE server pod is Ready and has not restarted, or is absent because no cell is live" check_agent_ban
 fi
 if has_harness cell-controller; then
   check "The cell-controller objects match the bundle" check_harness_drift cell-controller
@@ -1020,7 +1003,7 @@ if [[ -n "${SPIRE_AGENT_CELLS:-}" ]]; then
   check "The bundle store and the SPIRE server hold no test bundle or test entry of gate:m2" check_no_gate_bundles
   check "The SPIRE server runs the plugin image that build/images.env records" \
     check_live_images spire-system statefulset/spire-server "CELL=$CELL_NAME mise run cell:up"
-  check "The intermediate CA in Secret spire-upstream is valid for more than 7 days, and the active CA of the server chains to it" check_intermediate_expiry
+  check "The attest gate matches the live cells: the server binds the loopback behind it, trusts only its PROXY headers, and the Service targets it" check_attest_gate
   # rogue is outside the admitted node addresses, so the server NetworkPolicy must drop it.
   probe_targets+=("rogue/default")
   own_ip="$(node_ip "$CELL_NAME" 2>/dev/null || true)"
@@ -1036,6 +1019,8 @@ if [[ -n "${SPIRE_AGENT_CELLS:-}" ]]; then
 fi
 if [[ -n "${SPIRE_AGENT_CELLS:-}${SPIRE_LOCAL_WORKLOADS:-}" ]]; then
   check "The SPIRE server is Ready and healthy" check_server_healthy
+  check "Each SPIRE server pod is Ready, all serve one trust bundle, and each signs through its own intermediate CA that is valid for more than 7 days" check_spire_servers
+  check "The SPIRE datastore is Ready, its volume is Bound, its Secret holds a password, and no password rotation is left halfway" check_spire_datastore
   check "The SPIRE server sets the SVID lifetimes of SPIRE_SVID_TTL ($SPIRE_SVID_TTL)" check_svid_ttl
   check "The SPIRE server of $SPIRE_TRUST_DOMAIN holds no federated bundle" check_no_federation
 fi
@@ -1059,11 +1044,15 @@ if [[ -n "${SPIRE_LOCAL_WORKLOADS:-}" ]]; then
   check "spire-system holds no ServiceAccount token Secret" check_no_token_secrets
   # Only the local plane workloads reach the server pod, and no pod reaches the metrics port.
   probe_targets+=("$CELL_NAME/default")
-  server_pod_ip="$(k -n spire-system get pod spire-server-0 -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
-  check "A probe pod in default of $CELL_NAME cannot open TCP to the SPIRE server API on its pod address (steady state)" \
-    expect_dial_blocked "$CELL_NAME" default "${server_pod_ip:-unknown}:8081"
-  check "A probe pod in default of $CELL_NAME cannot open TCP to the SPIRE server metrics port (steady state)" \
-    expect_dial_blocked "$CELL_NAME" default "${server_pod_ip:-unknown}:9988"
+  for server_pod in $(spire_server_pods 2>/dev/null); do
+    server_pod_ip="$(k -n spire-system get pod "$server_pod" -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
+    for port in 8081 8082; do
+      check "A probe pod in default of $CELL_NAME cannot open TCP to port $port of $server_pod on its pod address (steady state)" \
+        expect_dial_blocked "$CELL_NAME" default "${server_pod_ip:-unknown}:$port"
+    done
+    check "A probe pod in default of $CELL_NAME cannot open TCP to the metrics port of $server_pod (steady state)" \
+      expect_dial_blocked "$CELL_NAME" default "${server_pod_ip:-unknown}:9988"
+  done
 fi
 if [[ -n "${EXTERNAL_SECRETS_NAMESPACE:-}" && -z "${SECRET_STORE_NAMESPACES:-}" ]]; then
   check "$CELL_NAME has no SecretStore, no ClusterSecretStore and no store token, and the operator cannot list Secrets in every namespace" check_no_secret_store
@@ -1089,8 +1078,9 @@ check_view_env_address() {
 }
 
 check_view_peer_root() {
-  local live got
-  live="$(kubectl --context "kind-$VIEW_CONTROL_PLANE" -n spire-system exec spire-server-0 -c spire-server -- \
+  local live got server
+  server="$(spire_server_ready_pod "$VIEW_CONTROL_PLANE" 2>&1)" || { echo "$server"; return 1; }
+  live="$(kubectl --context "kind-$VIEW_CONTROL_PLANE" -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server bundle show -socketPath /run/spire/sockets/api.sock -format pem 2>/dev/null | pem_lines)" \
     || { echo "could not read the trust bundle of $VIEW_CONTROL_PLANE"; return 1; }
   got="$(k -n central-view-system get configmap peer-root -o jsonpath='{.data.root\.crt}' | pem_lines)"
@@ -1181,8 +1171,9 @@ check_gateway_env_address() {
 }
 
 check_gateway_peer_root() {
-  local live got
-  live="$(kubectl --context "kind-$VIEW_CONTROL_PLANE" -n spire-system exec spire-server-0 -c spire-server -- \
+  local live got server
+  server="$(spire_server_ready_pod "$VIEW_CONTROL_PLANE" 2>&1)" || { echo "$server"; return 1; }
+  live="$(kubectl --context "kind-$VIEW_CONTROL_PLANE" -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server bundle show -socketPath /run/spire/sockets/api.sock -format pem 2>/dev/null | pem_lines)" \
     || { echo "could not read the trust bundle of $VIEW_CONTROL_PLANE"; return 1; }
   got="$(k -n observability-system get configmap peer-root -o jsonpath='{.data.root\.crt}' | pem_lines)"
@@ -1210,8 +1201,9 @@ check_hub_env_address() {
 }
 
 check_hub_peer_root() {
-  local live got
-  live="$(kubectl --context "kind-$VIEW_CONTROL_PLANE" -n spire-system exec spire-server-0 -c spire-server -- \
+  local live got server
+  server="$(spire_server_ready_pod "$VIEW_CONTROL_PLANE" 2>&1)" || { echo "$server"; return 1; }
+  live="$(kubectl --context "kind-$VIEW_CONTROL_PLANE" -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server bundle show -socketPath /run/spire/sockets/api.sock -format pem 2>/dev/null | pem_lines)" \
     || { echo "could not read the trust bundle of $VIEW_CONTROL_PLANE"; return 1; }
   got="$(k -n mesh-view-system get configmap peer-root -o jsonpath='{.data.root\.crt}' | pem_lines)"

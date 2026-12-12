@@ -923,9 +923,8 @@ link_preflight() {
     fi
     if ! (cd "$ROOT" && mise run hostsvc -- facts --cluster "$c" >/dev/null 2>&1); then
       echo "cluster $c does not exist. Create it: CELL=$c mise run cell:up"
-    elif [[ "$c" == "${VIEW_CONTROL_PLANE:-}" ]] \
-      && ! kubectl --context "kind-$c" -n spire-system get pod spire-server-0 -o jsonpath='{.status.phase}' 2>/dev/null | grep -qx Running; then
-      echo "the SPIRE server of $c does not run. Run: CELL=$c mise run cell:up"
+    elif [[ "$c" == "${VIEW_CONTROL_PLANE:-}" ]] && ! spire_server_ready_pod "$c" >/dev/null 2>&1; then
+      echo "no SPIRE server of $c is Ready. Run: CELL=$c mise run cell:up"
     fi
   done
 }
@@ -1024,6 +1023,59 @@ cluster_harness() {
     for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
       if [[ -z "${2:-}" || " ${LATE_HARNESS[*]} " == *" ${entry%%:*} "* ]]; then echo "${entry%%:*}"; fi
     done )
+}
+
+# spire_server_pods [cluster] prints the name of each SPIRE server pod of the cluster (default CELL_NAME), one a line: spire-server-0 to
+# spire-server-<n-1> for the server count n of SPIRE_SERVER_REPLICAS (default 1) in cells/<cluster>.env. The names come from the settings,
+# so a pod that does not exist still has a line.
+spire_server_pods() {
+  local cluster="${1:-$CELL_NAME}" n i
+  if [[ "$cluster" == "$CELL_NAME" ]]; then
+    n="${SPIRE_SERVER_REPLICAS:-1}"
+  else
+    n="$(sed -n 's/^SPIRE_SERVER_REPLICAS=//p' "$ROOT/cells/$cluster.env" 2>/dev/null | tail -n 1)"
+    n="${n:-1}"
+  fi
+  [[ "$n" =~ ^[1-9]$ ]] || { echo "SPIRE_SERVER_REPLICAS '$n' of $cluster is not a server count from 1 to 9" >&2; return 1; }
+  for ((i = 0; i < n; i++)); do echo "spire-server-$i"; done
+}
+
+# spire_server_ready_pod [cluster] prints the name of one Ready SPIRE server pod of the cluster (default CELL_NAME), the first by name. A
+# pod that is not Ready or that terminates does not count. The servers of a cluster share one datastore, so any Ready pod answers a read of
+# entries, agents or the bundle. It fails with the reason on standard error when no pod is Ready.
+spire_server_ready_pod() {
+  local cluster="${1:-$CELL_NAME}" pods name
+  pods="$(kubectl --context "kind-$cluster" -n spire-system get pods -l app.kubernetes.io/name=spire-server -o json 2>/dev/null)" \
+    || { echo "could not list the SPIRE server pods of $cluster. Run: mise run harness:status" >&2; return 1; }
+  name="$(jq -r '[.items[]? | select(.metadata.deletionTimestamp == null)
+    | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name] | sort | .[0] // empty' <<<"$pods" 2>/dev/null)" || name=""
+  [[ -n "$name" ]] || { echo "no SPIRE server pod of $cluster is Ready. Run: CELL=$cluster mise run cell:verify" >&2; return 1; }
+  printf '%s\n' "$name"
+}
+
+# spire_server_pod_ready <pod> [old UID] succeeds when the SPIRE server pod of the cluster is Ready, does not terminate, and has another UID
+# than the old one.
+spire_server_pod_ready() {
+  k -n spire-system get pod "$1" -o json 2>/dev/null | jq -e --arg old "${2:-}" '.metadata.uid != $old and .metadata.deletionTimestamp == null
+    and any(.status.conditions[]?; .type == "Ready" and .status == "True")' >/dev/null 2>&1
+}
+
+# spire_server_restart_pod <pod> deletes one SPIRE server pod of the cluster, and waits until the StatefulSet replaces it with a new Ready pod
+# of the same name. The other server pods keep serving. SPIRE_RESTART_WAIT (default 300) bounds the wait in seconds, and SPIRE_POLL
+# (default 2) sets the poll interval. It fails with the reason on standard error.
+spire_server_restart_pod() {
+  local pod="$1" old end wait="${SPIRE_RESTART_WAIT:-300}"
+  old="$(k -n spire-system get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null)" || old=""
+  k -n spire-system delete pod "$pod" --ignore-not-found --wait=true --timeout=120s >/dev/null \
+    || { echo "could not delete pod spire-system/$pod of $CELL_NAME" >&2; return 1; }
+  end=$((SECONDS + wait))
+  until spire_server_pod_ready "$pod" "$old"; do
+    if ((SECONDS >= end)); then
+      echo "pod spire-system/$pod of $CELL_NAME is not Ready again after ${wait}s. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pod $pod" >&2
+      return 1
+    fi
+    sleep "${SPIRE_POLL:-2}"
+  done
 }
 
 # new_ready_pods <namespace> <selector> <old UIDs> prints the UIDs of the Ready pods that are not old.
@@ -1782,9 +1834,10 @@ svid_ttl_json() {
 # entries of one pod only the live one with the least time left counts. A pod whose entries all expired holds an agent that is down, and
 # the check fails. The present comes from the node dev-cp-control-plane. The check prints the reason on standard error when it fails.
 svid_ttl_settled() {
-  local ttl="${1:-}" want agents now clusters cells c pods uids='{}' verdict
+  local ttl="${1:-}" want agents now clusters cells c pods uids='{}' verdict server
   want="$(ttl_seconds "$ttl")" || { echo "'$ttl' is not a lifetime such as 1h" >&2; return 1; }
-  agents="$(kubectl --context kind-dev-cp -n spire-system exec spire-server-0 -c spire-server -- \
+  server="$(spire_server_ready_pod dev-cp)" || return 1
+  agents="$(kubectl --context kind-dev-cp -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server agent list -socketPath /run/spire/sockets/api.sock -output json)" \
     || { echo "could not list the agents of the SPIRE server in dev-cp" >&2; return 1; }
   if ! now="$(node_now)" || [[ ! "$now" =~ ^[0-9]+$ ]]; then

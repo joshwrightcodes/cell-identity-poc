@@ -9,8 +9,11 @@ import (
 	"time"
 )
 
+// wroteIntermediate reports whether a run copied a staged pair to the active intermediate keys of any server pod.
 func (r *rrRig) wroteIntermediate() bool {
-	return slices.Contains(r.events(), "write dev-cp/spire-server/intermediate-key") || slices.Contains(r.events(), "write dev-cp/spire-server/intermediate-cert")
+	return slices.ContainsFunc(r.events(), func(e string) bool {
+		return strings.HasPrefix(e, "write dev-cp/spire-server-") && (strings.HasSuffix(e, "/intermediate-key") || strings.HasSuffix(e, "/intermediate-cert"))
+	})
 }
 
 // TestRotateRootSwitchRequiresAckedSet: switch refuses before the marker and any write when the held set lacks the new root, and, unless

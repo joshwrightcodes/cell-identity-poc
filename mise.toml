@@ -159,9 +159,14 @@ env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
 run = "scripts/eso-migrate.sh"
 
 [tasks."pki:rotate-intermediate"]
-description = "Owner only, because it reads the root CA key: sign a new intermediate CA, write it to the secret manager, sync it with secrets:connect, restart the SPIRE server of CELL (default dev-cp) and check its CA"
+description = "Owner only, because it reads the root CA key: sign a new intermediate CA for each SPIRE server of CELL (default dev-cp), or for one with --server <n>, write each to the secret manager, sync them with secrets:connect, restart those servers one at a time and check the CA of each (--all is the default)"
 env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
 run = "scripts/pki-rotate-intermediate.sh"
+
+[tasks."spire:rotate-datastore-password"]
+description = "Rotate the password of the SPIRE datastore of CELL (default dev-cp): set it in PostgreSQL, patch Secret spire-datastore, restart the SPIRE servers one at a time and check that the old password fails. --check reports only, and --init makes a missing Secret"
+env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
+run = "scripts/spire-datastore-rotate.sh"
 
 [tasks."pki:rotate-root"]
 description = "Owner only: add a new dev-cp root CA to the env-roots set with the recovery quorum, check that the cells trust it, sign the intermediate from it, and retire the old root, with --step add|switch|retire and --emergency"

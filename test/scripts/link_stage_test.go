@@ -71,8 +71,7 @@ case "$args" in
   *" logs "*) echo "logs" >>"$STUB_LOG"; printf '%s\n' "${STUB_HUB_LOG:-}" ;;
   *" exec "*) [[ -n "${STUB_STATUS:-}" ]] || exit 1; printf '%s\n' "$STUB_STATUS" ;;
   *" get configmap cell-registry "*) echo '{"metadata":{"labels":{"poc.internal/made-by":"mgmtd"}},"data":{"signers.pub":"k\n","dev-cell-1.dsse.json":"{}","dev-cell-2.dsse.json":"{}"}}' ;;
-  *" get pod spire-server-0 "*) echo Running ;;
-  *" get -f "*) echo '{"kind":"List","items":[]}' ;;
+`+spireServerPodsCase+`  *" get -f "*) echo '{"kind":"List","items":[]}' ;;
   *" get deployments,statefulsets "*) printf 'deployment.apps/kiali\ndeployment.apps/mesh-view-hub\n' ;;
   *" get job "*) ;;
   *" get "*" -o json "*) echo '{"metadata":{}}' ;;

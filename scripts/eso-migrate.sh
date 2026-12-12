@@ -3,7 +3,7 @@
 # poc-secrets, to the operator that works only in the store namespace, with SecretStore poc-secrets.
 # The script is safe to run again. A run on a migrated cluster only checks and cleans up.
 #   1. Preflight: the settings of secrets:connect, and the UIDs of the store namespace and of the
-#      SPIRE datastore volume.
+#      data volume of each SPIRE server pod.
 #   2. Guard the namespace: Prune=false,Delete=false through kubectl annotate, its own field
 #      manager, read back before any other change. Without it, the spire-server Application can
 #      prune the namespace, which it no longer holds, with the SPIRE server and its datastore.
@@ -17,7 +17,7 @@
 source "$(dirname "$0")/lib.sh"
 
 scripts="${ESO_MIGRATE_SCRIPTS:-$ROOT/scripts}"
-pvc=data-spire-server-0
+server_pods="$(spire_server_pods)" || exit 1
 annotation_key=argocd.argoproj.io/sync-options
 annotation_value=Prune=false,Delete=false
 read -r store_ns _ <<<"${SECRET_STORE_NAMESPACES:-}"
@@ -57,9 +57,14 @@ load_local_settings POC_SECRET_TOKEN_CMD POC_SECRET_STORE_PROVIDER
   || die "POC_SECRET_TOKEN_CMD and POC_SECRET_STORE_PROVIDER must be set, because the migration runs secrets:connect. Copy .envrc.local.example to .envrc.local and complete it. direnv loads .envrc.local after you run direnv allow, and this script reads it when a setting is unset"
 ns_uid="$(k get namespace "$store_ns" -o jsonpath='{.metadata.uid}')" && [[ -n "$ns_uid" ]] \
   || die "the cluster has no Namespace $store_ns. A new cluster needs no migration. Run: CELL=$CELL_NAME mise run cell:up"
-pvc_uid="$(k -n "$store_ns" get pvc "$pvc" -o jsonpath='{.metadata.uid}')" && [[ -n "$pvc_uid" ]] \
-  || die "Namespace $store_ns has no PersistentVolumeClaim $pvc"
-log "Namespace $store_ns has the UID $ns_uid, and PersistentVolumeClaim $pvc has the UID $pvc_uid"
+# pvc_uids holds "<claim>=<UID>" for the data volume of each server pod.
+pvc_uids=()
+for pod in $server_pods; do
+  uid="$(k -n "$store_ns" get pvc "data-$pod" -o jsonpath='{.metadata.uid}')" && [[ -n "$uid" ]] \
+    || die "Namespace $store_ns has no PersistentVolumeClaim data-$pod"
+  pvc_uids+=("data-$pod=$uid")
+done
+log "Namespace $store_ns has the UID $ns_uid, and the server volumes have the UIDs ${pvc_uids[*]}"
 
 # migrated succeeds when the ExternalSecret uses the namespaced store and is Ready, and the scoped
 # controller runs.
@@ -74,8 +79,10 @@ post_checks() {
   local got tracking roles
   got="$(k get namespace "$store_ns" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
   [[ "$got" == "$ns_uid" ]] || echo "Namespace $store_ns has the UID '$got', not $ns_uid: it was deleted and created again"
-  got="$(k -n "$store_ns" get pvc "$pvc" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
-  [[ "$got" == "$pvc_uid" ]] || echo "PersistentVolumeClaim $pvc has the UID '$got', not $pvc_uid: the SPIRE datastore is new"
+  for entry in "${pvc_uids[@]}"; do
+    got="$(k -n "$store_ns" get pvc "${entry%%=*}" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
+    [[ "$got" == "${entry#*=}" ]] || echo "PersistentVolumeClaim ${entry%%=*} has the UID '$got', not ${entry#*=}: the volume of the SPIRE server is new"
+  done
   tracking="$(k get namespace "$store_ns" -o jsonpath='{.metadata.annotations.argocd\.argoproj\.io/tracking-id}' 2>/dev/null)"
   [[ "$tracking" == external-secrets:* ]] || echo "the tracking ID of Namespace $store_ns is '$tracking', not one of the Application external-secrets"
   k -n "$store_ns" get externalsecret spire-upstream -o json 2>/dev/null | jq -e '
@@ -87,8 +94,10 @@ post_checks() {
     || echo "the operator service account can still list Secrets in every namespace"
   [[ "$(k auth can-i get secrets -n "$store_ns" --as=system:serviceaccount:external-secrets:external-secrets 2>/dev/null)" == yes ]] \
     || echo "the operator service account cannot read Secrets in $store_ns"
-  got="$(k -n "$store_ns" get pod spire-server-0 -o jsonpath='{.status.phase}' 2>/dev/null)"
-  [[ "$got" == Running ]] || echo "pod $store_ns/spire-server-0 is '${got:-missing}', not Running"
+  for pod in $server_pods; do
+    got="$(k -n "$store_ns" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null)"
+    [[ "$got" == Running ]] || echo "pod $store_ns/$pod is '${got:-missing}', not Running"
+  done
 }
 
 # wait_until <seconds> <what> <command...>

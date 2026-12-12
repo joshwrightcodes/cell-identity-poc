@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -62,25 +63,25 @@ shift 3
 exec "$STUB_PKIGEN" "$@"
 `
 
-// rotateKubectl plays the cluster for secrets:connect, cell:restart and the authority check. The
-// active authority names the subject key ID of the intermediate certificate that the write command
-// stored, unless STUB_OLD_AUTHORITY is set. Secret spire-upstream holds that certificate, unless
-// STUB_SECRET_STALE keeps the root certificate there. STUB_RESTART_FAIL makes the restart of the server fail.
+// rotateKubectl plays the cluster for secrets:connect, cell:restart and the authority check of each server pod spire-server-<n>. A
+// restart of a server pod makes its active authority name the subject key ID of the intermediate certificate that the write command
+// stored for its ordinal, unless STUB_OLD_AUTHORITY is set. A pod that did not restart keeps the authority "old". Key
+// intermediate-cert-<n> of Secret spire-upstream holds the stored certificate of ordinal n, unless STUB_SECRET_STALE keeps the root
+// certificate there. STUB_RESTART_FAIL makes the restart of a server fail.
 const rotateKubectl = `#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >>"$STUB_DIR/kubectl.log"
 case " $* " in
   *" config get-contexts "*) echo kind-dev-cp ;;
   *" localauthority x509 show "*)
-    echo "ski-check" >>"$STUB_DIR/order.log"
-    ski=old
-    if [[ -z "${STUB_OLD_AUTHORITY:-}" ]]; then
-      ski="$("$STUB_PKIGEN" info <"$STUB_DIR/written-dev-cp_spire-server_intermediate-cert" | jq -r .subject_key_id)"
-    fi
+    pod="$(printf '%s\n' "$*" | sed -n 's/.* exec \(spire-server-[0-9]\) .*/\1/p')"
+    echo "ski-check $pod" >>"$STUB_DIR/order.log"
+    ski="$(cat "$STUB_DIR/active-$pod" 2>/dev/null || echo old)"
     echo "{\"active\":{\"authority_id\":\"x\",\"upstream_authority_subject_key_id\":\"$ski\"}}" ;;
-  *" get secret spire-upstream -o jsonpath={.data.intermediate-cert} "*)
+  *" get secret spire-upstream -o jsonpath={.data.intermediate-cert-"*)
+    n="$(printf '%s\n' "$*" | sed -n 's/.*{\.data\.intermediate-cert-\([0-9]\)}.*/\1/p')"
     if [[ -n "${STUB_SECRET_STALE:-}" ]]; then sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' "$STUB_DIR/root-bundle" | base64
-    else base64 <"$STUB_DIR/written-dev-cp_spire-server_intermediate-cert"; fi ;;
+    else base64 <"$STUB_DIR/written-dev-cp_spire-server-${n}_intermediate-cert"; fi ;;
   *" apply "*) cat >/dev/null; echo applied ;;
   *" wait "*) echo "condition met" ;;
   *" -n external-secrets get deployment external-secrets -o json "*)
@@ -90,16 +91,21 @@ case " $* " in
   *" annotate "*) echo annotated ;;
   *" get externalsecret spire-upstream -o json "*)
     echo "{\"status\":{\"refreshTime\":\"$(date -u -v+5S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '+5 seconds' +%Y-%m-%dT%H:%M:%SZ)\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}" ;;
-  *" get pods -l app.kubernetes.io/name=spire-server -o jsonpath="*) echo old-uid ;;
+  *" get pod spire-server-"*" -o jsonpath={.metadata.uid} "*) echo old-uid ;;
+  *" get pod spire-server-"*" -o json "*)
+    echo '{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}' ;;
+  *" delete pod spire-server-"*)
+    [[ -z "${STUB_RESTART_FAIL:-}" ]] || exit 1
+    pod="$(printf '%s\n' "$*" | sed -n 's/.* delete pod \(spire-server-[0-9]\) .*/\1/p')"
+    echo "server-restart $pod" >>"$STUB_DIR/order.log"
+    if [[ -z "${STUB_OLD_AUTHORITY:-}" && -f "$STUB_DIR/written-dev-cp_${pod}_intermediate-cert" ]]; then
+      "$STUB_PKIGEN" info <"$STUB_DIR/written-dev-cp_${pod}_intermediate-cert" | jq -r .subject_key_id >"$STUB_DIR/active-$pod"
+    fi
+    echo deleted ;;
   *" delete pods "*)
     [[ -z "${STUB_RESTART_FAIL:-}" ]] || exit 1
-    case " $* " in
-      *" app.kubernetes.io/name=spire-server "*) echo "server-restart" >>"$STUB_DIR/order.log" ;;
-      *) echo "harness-restart marker=$([[ -e "$STUB_DIR/build/pki/intermediate-rotating" ]] && echo yes || echo no)" >>"$STUB_DIR/order.log" ;;
-    esac
+    echo "harness-restart marker=$([[ -e "$STUB_DIR/build/pki/intermediate-rotating" ]] && echo yes || echo no)" >>"$STUB_DIR/order.log"
     echo deleted ;;
-  *" get pods -l app.kubernetes.io/name=spire-server -o json "*)
-    echo '{"items":[{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
   *" get deployments,statefulsets -l cell.poc.internal/harness=cell-controller -o name "*) echo deployment.apps/cell-controller ;;
   *" get deployment.apps/cell-controller -o json "*) echo '{"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"cell-controller"}}}}' ;;
   *" get pods -l app.kubernetes.io/name=cell-controller -o jsonpath="*) echo old-uid ;;
@@ -144,6 +150,12 @@ func runRotate(t *testing.T, env ...string) rotateResult {
 // dev-cp/spire-server/root-cert holds the file STUB_TRUSTED (default trusted). Any other name fails. The write command logs each name
 // and whether the marker existed in writes.log.
 func runRotateWith(t *testing.T, setup func(dir string), env ...string) rotateResult {
+	t.Helper()
+	return runRotateArgs(t, setup, nil, env...)
+}
+
+// runRotateArgs runs the script with the arguments args in a rig, as runRotateWith does.
+func runRotateArgs(t *testing.T, setup func(dir string), args []string, env ...string) rotateResult {
 	t.Helper()
 	testtool.Need(t, "yq", "jq", "bash", "go")
 	dir := t.TempDir()
@@ -229,9 +241,10 @@ func runRotateWith(t *testing.T, setup func(dir string), env ...string) rotateRe
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command(script)
+	cmd := exec.Command(script, args...)
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"SPIRE_POLL=0.05",
 		"HOME=" + os.Getenv("HOME"),
 		"STUB_DIR=" + dir,
 		"STUB_PKIGEN=" + pkigen(t),
@@ -283,50 +296,62 @@ func TestRotateIntermediate(t *testing.T) {
 	if !strings.Contains(r.out, "chains to the new intermediate") {
 		t.Fatalf("the output does not report the check:\n%s", r.out)
 	}
-	key, err := x509.ParseECPrivateKey(readPEM(t, filepath.Join(r.dir, "written-dev-cp_spire-server_intermediate-key"), "EC PRIVATE KEY"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(readPEM(t, filepath.Join(r.dir, "written-dev-cp_spire-server_intermediate-cert"), "CERTIFICATE"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !key.PublicKey.Equal(cert.PublicKey.(*ecdsa.PublicKey)) {
-		t.Fatal("the written key does not match the written certificate")
-	}
 	rootBlock, _ := pem.Decode([]byte(r.rootPEM[strings.Index(r.rootPEM, "-----BEGIN CERTIFICATE-----"):]))
 	root, err := x509.ParseCertificate(rootBlock.Bytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cert.CheckSignatureFrom(root); err != nil {
-		t.Fatalf("the new intermediate is not signed by the root from the read command: %v", err)
+	// dev-cp runs two servers, and the default --all gives each its own pair under <cluster>/spire-server-<n>.
+	var serials []string
+	for _, pod := range []string{"spire-server-0", "spire-server-1"} {
+		key, err := x509.ParseECPrivateKey(readPEM(t, filepath.Join(r.dir, "written-dev-cp_"+pod+"_intermediate-key"), "EC PRIVATE KEY"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(readPEM(t, filepath.Join(r.dir, "written-dev-cp_"+pod+"_intermediate-cert"), "CERTIFICATE"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !key.PublicKey.Equal(cert.PublicKey.(*ecdsa.PublicKey)) {
+			t.Fatalf("the written key of %s does not match its written certificate", pod)
+		}
+		if err := cert.CheckSignatureFrom(root); err != nil {
+			t.Fatalf("the new intermediate of %s is not signed by the root from the read command: %v", pod, err)
+		}
+		serials = append(serials, string(cert.SubjectKeyId))
+	}
+	if serials[0] == serials[1] {
+		t.Fatal("both servers got the same intermediate key")
 	}
 	writes, err := os.ReadFile(filepath.Join(r.dir, "writes.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "dev-cp/spire-server/intermediate-key marker=yes\ndev-cp/spire-server/intermediate-cert marker=yes\n"; string(writes) != want {
+	if want := "dev-cp/spire-server-0/intermediate-key marker=yes\ndev-cp/spire-server-0/intermediate-cert marker=yes\n" +
+		"dev-cp/spire-server-1/intermediate-key marker=yes\ndev-cp/spire-server-1/intermediate-cert marker=yes\n"; string(writes) != want {
 		t.Fatalf("writes %q, want %q", writes, want)
 	}
 	reads, err := os.ReadFile(filepath.Join(r.dir, "reads.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "dev-cp/spire-server/root-cert\nvault/root-ca/cert\nvault/root-ca/key\nvault/root-ca/cert\n"; string(reads) != want {
+	if want := "dev-cp/spire-server/root-cert\nvault/root-ca/cert\nvault/root-ca/key\nvault/root-ca/cert\nvault/root-ca/key\nvault/root-ca/cert\n"; string(reads) != want {
 		t.Fatalf("reads %q, want %q", reads, want)
 	}
 	log, err := os.ReadFile(filepath.Join(r.dir, "kubectl.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"annotate externalsecret spire-upstream force-sync=", "delete pods -l app.kubernetes.io/name=spire-server", "localauthority x509 show"} {
+	for _, want := range []string{"annotate externalsecret spire-upstream force-sync=", "delete pod spire-server-0", "delete pod spire-server-1", "localauthority x509 show"} {
 		if !strings.Contains(string(log), want) {
 			t.Fatalf("kubectl calls lack %q:\n%s", want, log)
 		}
 	}
-	if i, j := strings.Index(string(log), "force-sync="), strings.Index(string(log), "delete pods"); i > j {
-		t.Fatal("the server restarted before secrets:connect synced the Secret")
+	if strings.Contains(string(log), "delete pods -l app.kubernetes.io/name=spire-server") {
+		t.Fatal("the rotation deleted every server pod at once")
+	}
+	if i, j := strings.Index(string(log), "force-sync="), strings.Index(string(log), "delete pod spire-server"); i > j {
+		t.Fatal("a server restarted before secrets:connect synced the Secret")
 	}
 }
 
@@ -618,8 +643,9 @@ func TestRotateIntermediateChecksBeforeHarnessRestart(t *testing.T) {
 	order := func(t *testing.T, r rotateResult) []string {
 		t.Helper()
 		b, _ := os.ReadFile(filepath.Join(r.dir, "order.log"))
-		return strings.Fields(strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", " "))
+		return strings.Split(strings.TrimSpace(string(b)), "\n")
 	}
+	servers := []string{"server-restart spire-server-0", "ski-check spire-server-0", "server-restart spire-server-1", "ski-check spire-server-1"}
 	t.Run("order", func(t *testing.T) {
 		t.Parallel()
 		r := runRotate(t)
@@ -627,19 +653,13 @@ func TestRotateIntermediateChecksBeforeHarnessRestart(t *testing.T) {
 			t.Fatalf("rotation failed: %v\n%s", r.err, r.out)
 		}
 		got := order(t, r)
-		if len(got) < 4 || got[0] != "server-restart" || got[1] != "ski-check" {
-			t.Fatalf("order %v, want the server restart, then the check", got)
+		if len(got) < len(servers)+1 || !slices.Equal(got[:len(servers)], servers) {
+			t.Fatalf("order %v, want each server restart followed by its check, one server at a time", got)
 		}
-		for _, e := range got[2:] {
-			if e != "harness-restart" && e != "marker=no" && e != "ski-check" {
-				t.Errorf("unexpected entry %q in %v", e, got)
+		for _, e := range got[len(servers):] {
+			if e != "harness-restart marker=no" {
+				t.Errorf("unexpected entry %q in %v, want only harness restarts after the marker went", e, got)
 			}
-			if e == "marker=yes" {
-				t.Errorf("a harness Deployment restarted while the marker existed: %v", got)
-			}
-		}
-		if !strings.Contains(strings.Join(got, " "), "harness-restart marker=no") {
-			t.Errorf("order %v, want a harness restart after the marker went", got)
 		}
 	})
 	t.Run("harness restart fails", func(t *testing.T) {
@@ -660,8 +680,8 @@ func TestRotateIntermediateChecksBeforeHarnessRestart(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating")); err == nil {
 			t.Error("the marker stays although the check passed")
 		}
-		if got := order(t, r); len(got) != 2 || got[0] != "server-restart" || got[1] != "ski-check" {
-			t.Errorf("order %v, want the server restart and the check only", got)
+		if got := order(t, r); !slices.Equal(got, servers) {
+			t.Errorf("order %v, want the server restarts and the checks only", got)
 		}
 	})
 	t.Run("old authority", func(t *testing.T) {
@@ -671,8 +691,8 @@ func TestRotateIntermediateChecksBeforeHarnessRestart(t *testing.T) {
 			t.Fatalf("error %v:\n%s", r.err, r.out)
 		}
 		for _, e := range order(t, r) {
-			if e == "harness-restart" {
-				t.Errorf("a harness Deployment restarted after a failed check")
+			if strings.HasPrefix(e, "harness-restart") || e == "server-restart spire-server-1" {
+				t.Errorf("a harness Deployment or the next server restarted after a failed check: %q", e)
 			}
 		}
 		if _, err := os.Stat(filepath.Join(r.dir, "build", "pki", "intermediate-rotating")); err != nil {

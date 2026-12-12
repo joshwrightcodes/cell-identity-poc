@@ -4,6 +4,7 @@
 # The operator checks need scripts/lib.sh. This file sources components/lib/operator-key.sh itself.
 source "$ROOT/components/lib/operator-key.sh"
 source "$ROOT/components/lib/keysets.sh"
+source "$ROOT/components/lib/spire-api-port.sh"
 
 # pem_lines prints each PEM certificate on standard input as one line, sorted.
 pem_lines() {
@@ -1250,23 +1251,199 @@ check_root_guard() {
   return 1
 }
 
-# check_agent_ban fails unless the container agent-ban in pod spire-server-0 of dev-cp is Ready and has restart count 0. The
+# check_agent_ban fails unless the container agent-ban in each SPIRE server pod of dev-cp is Ready and has restart count 0. The
 # container has no probe of its own, so a stopped ban loop shows only here. With no live cell the render leaves the container out,
 # so an absent container passes then, and a present container must still be Ready.
 check_agent_ban() {
-  local pod state cells
+  local pods pod json state cells bad=()
   cells="$(live_cells)" || { echo "$cells"; return 1; }
-  pod="$(kubectl --context kind-dev-cp -n spire-system get pod spire-server-0 -o json)" \
-    || { echo "could not read pod spire-server-0 in dev-cp. Run: mise run harness:status"; return 1; }
-  state="$(jq -r '[.status.containerStatuses[]? | select(.name == "agent-ban")][0] | if . == null then "absent" else "\(.ready) \(.restartCount)" end' <<<"$pod")" \
-    || { echo "pod spire-server-0 in dev-cp is no JSON object"; return 1; }
-  case "$state" in
-    "true 0") return 0 ;;
-    absent) [[ -n "$cells" ]] || return 0
-      echo "pod spire-server-0 in dev-cp has no container agent-ban, so nothing bans the agents of a revoked cell. Run: CELL=dev-cp mise run cell:up" ;;
-    *) echo "container agent-ban in spire-server-0 of dev-cp reports ready=${state% *} and restart count ${state#* }, and it has no probe of its own. Read its log: mise x -- kubectl --context kind-dev-cp -n spire-system logs spire-server-0 -c agent-ban. Then run: CELL=dev-cp mise run cell:restart" ;;
-  esac
+  pods="$(spire_server_pods dev-cp 2>&1)" || { echo "$pods"; return 1; }
+  for pod in $pods; do
+    if ! json="$(kubectl --context kind-dev-cp -n spire-system get pod "$pod" -o json)"; then
+      bad+=("could not read pod $pod in dev-cp. Run: mise run harness:status")
+      continue
+    fi
+    if ! state="$(jq -r '[.status.containerStatuses[]? | select(.name == "agent-ban")][0] | if . == null then "absent" else "\(.ready) \(.restartCount)" end' <<<"$json")"; then
+      bad+=("pod $pod in dev-cp is no JSON object")
+      continue
+    fi
+    case "$state" in
+      "true 0") ;;
+      absent) [[ -z "$cells" ]] \
+        || bad+=("pod $pod in dev-cp has no container agent-ban, so nothing bans the agents of a revoked cell. Run: CELL=dev-cp mise run cell:up") ;;
+      *) bad+=("container agent-ban in $pod of dev-cp reports ready=${state% *} and restart count ${state#* }, and it has no probe of its own. Read its log: mise x -- kubectl --context kind-dev-cp -n spire-system logs $pod -c agent-ban. Then run: CELL=dev-cp mise run cell:restart") ;;
+    esac
+  done
+  ((${#bad[@]} > 0)) || return 0
+  printf '%s\n' "${bad[@]}"
   return 1
+}
+
+# spire_pod_state <pods JSON> <pod> prints ready, not-ready, terminating or absent for the pod of the list.
+spire_pod_state() {
+  jq -r --arg p "$2" '[.items[]? | select(.metadata.name == $p)][0] | if . == null then "absent"
+    elif .metadata.deletionTimestamp != null then "terminating"
+    elif any(.status.conditions[]?; .type == "Ready" and .status == "True") then "ready" else "not-ready" end' <<<"$1"
+}
+
+# check_spire_servers fails unless each SPIRE server pod of SPIRE_SERVER_REPLICAS is Ready, every pod serves the same trust bundle, and,
+# with SPIRE_UPSTREAM=disk, each pod signs through an intermediate CA of its own. For each ordinal n, Secret spire-upstream must then hold
+# intermediate-cert-<n>, valid for more than 7 days, and the active X.509 authority of spire-server-<n> must chain to it. A missing key
+# names the owner step that makes the pair of each ordinal. The check reads only the certificates of the Secret.
+check_spire_servers() {
+  local pods pod n list state bundle first="" ski seen=" " certs='{}' cert info left want bad=() owner
+  owner="The owner runs: CELL=$CELL_NAME mise run pki:rotate-intermediate -- --all. It reads the root CA key, so no unattended step runs it."
+  pods="$(spire_server_pods 2>&1)" || { echo "$pods"; return 1; }
+  list="$(k -n spire-system get pods -l app.kubernetes.io/name=spire-server -o json 2>/dev/null)" \
+    || { echo "could not list the SPIRE server pods of $CELL_NAME. Run: mise run harness:status"; return 1; }
+  if [[ "${SPIRE_UPSTREAM:-}" == disk ]]; then
+    certs="$(k -n spire-system get secret spire-upstream -o json 2>/dev/null | jq -c '.data // {} | with_entries(select(.key | startswith("intermediate-cert-")))')" \
+      || { echo "could not read Secret spire-system/spire-upstream. Run: CELL=$CELL_NAME mise run secrets:connect"; return 1; }
+  fi
+  for pod in $pods; do
+    n="${pod#spire-server-}"
+    state="$(spire_pod_state "$list" "$pod")"
+    if [[ "$state" != ready ]]; then
+      bad+=("pod $pod of $CELL_NAME is $state. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pod $pod")
+      continue
+    fi
+    bundle="$(k -n spire-system exec "$pod" -c spire-server -- /opt/spire/bin/spire-server bundle show -socketPath /run/spire/sockets/api.sock -format pem 2>/dev/null | pem_lines)"
+    if [[ -z "$bundle" ]]; then
+      bad+=("could not read the trust bundle of $pod")
+      continue
+    fi
+    if [[ -z "$first" ]]; then
+      first="$bundle"
+    elif [[ "$bundle" != "$first" ]]; then
+      bad+=("$pod serves another trust bundle than the first Ready server, so an agent sees another root set on each server. Run: CELL=$CELL_NAME mise run cell:restart")
+    fi
+    [[ "${SPIRE_UPSTREAM:-}" == disk ]] || continue
+    ski="$(k -n spire-system exec "$pod" -c spire-server -- /opt/spire/bin/spire-server localauthority x509 show -socketPath /run/spire/sockets/api.sock -output json 2>/dev/null \
+      | jq -r '.active.upstream_authority_subject_key_id // ""' 2>/dev/null)" || ski=""
+    if [[ -z "$ski" ]]; then
+      bad+=("could not read the active X.509 authority of $pod")
+      continue
+    fi
+    [[ "$seen" != *" $ski "* ]] || bad+=("$pod signs through the intermediate $ski of another server, so one key serves two servers. $owner")
+    seen+="$ski "
+    cert="$(jq -r --arg k "intermediate-cert-$n" '.[$k] // empty' <<<"$certs")"
+    if [[ -z "$cert" ]]; then
+      bad+=("Secret spire-system/spire-upstream holds no intermediate-cert-$n, so $pod has no intermediate CA of its own. $owner")
+      continue
+    fi
+    if ! info="$(printf '%s' "$cert" | base64 -d | (cd "$ROOT" && mise run pki -- info) 2>/dev/null)"; then
+      bad+=("pkigen could not read intermediate-cert-$n of Secret spire-system/spire-upstream")
+      continue
+    fi
+    left="$(jq -r '((.not_after | fromdateiso8601) - now) / 86400 | floor' <<<"$info")"
+    want="$(jq -r .subject_key_id <<<"$info")"
+    ((left > 7)) || bad+=("the intermediate CA of $pod expires at $(jq -r .not_after <<<"$info"), in $left days. The owner runs: CELL=$CELL_NAME mise run pki:rotate-intermediate -- --server $n. It reads the root CA key, so no unattended step runs it.")
+    # The server reads its files only when it signs a CA, so its active CA can still chain to an older intermediate than the Secret holds.
+    [[ "$ski" == "$want" ]] || bad+=("the active X.509 authority of $pod has the upstream authority '$ski', and intermediate-cert-$n holds $want. Run: CELL=$CELL_NAME mise run cell:restart")
+  done
+  ((${#bad[@]} > 0)) || return 0
+  printf '%s\n' "${bad[@]}"
+  return 1
+}
+
+# check_spire_datastore fails unless, with SPIRE_DATASTORE=postgres, StatefulSet spire-datastore is Ready at its current revision, its
+# volume claim is Bound, Secret spire-datastore holds the key password, and no password rotation stopped halfway (build/gate/m13-rotation).
+# The check reads only the names of the keys of the Secret. With SQLite it passes.
+check_spire_datastore() {
+  local sts phase keys bad=()
+  [[ "${SPIRE_DATASTORE:-sqlite3}" == postgres ]] || return 0
+  sts="$(k -n spire-system get statefulset spire-datastore -o json 2>/dev/null)" \
+    || { echo "StatefulSet spire-system/spire-datastore of $CELL_NAME cannot be read. Run: CELL=$CELL_NAME mise run cell:up"; return 1; }
+  jq -e '(.status.readyReplicas // 0) == 1 and .status.currentRevision == .status.updateRevision' >/dev/null 2>&1 <<<"$sts" \
+    || bad+=("statefulset/spire-datastore of $CELL_NAME is not Ready at its current revision. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pod spire-datastore-0")
+  phase="$(k -n spire-system get pvc data-spire-datastore-0 -o json 2>/dev/null | jq -r '.status.phase // ""' 2>/dev/null)" || phase=""
+  [[ "$phase" == Bound ]] || bad+=("PersistentVolumeClaim spire-system/data-spire-datastore-0 is '${phase:-missing}', not Bound. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system describe pvc data-spire-datastore-0")
+  keys="$(k -n spire-system get secret spire-datastore -o json 2>/dev/null | jq -r '.data // {} | keys | join(" ")' 2>/dev/null)" || keys=""
+  [[ " $keys " == *" password "* ]] \
+    || bad+=("Secret spire-system/spire-datastore holds no key password, so no server can sign in. Wait for ExternalSecret spire-datastore, or run: mise run spire:rotate-datastore-password -- --init. Then run: mise run spire:rotate-datastore-password")
+  [[ ! -e "$BUILD_ROOT/gate/m13-rotation" ]] \
+    || bad+=("a password rotation of the datastore did not finish, because build/gate/m13-rotation exists. Run: mise run spire:rotate-datastore-password")
+  ((${#bad[@]} > 0)) || return 0
+  printf '%s\n' "${bad[@]}"
+  return 1
+}
+
+# check_attest_gate compares the live gate with the rule of the render. While a cell of SPIRE_AGENT_CELLS is live, the server config must
+# bind 127.0.0.1 and trust PROXY headers from 127.0.0.1/32 alone, Service spire-server must send its one port 8081 to the container port
+# gate, and the container attest-gate of each server pod must be Ready. With no live cell, the server binds 0.0.0.0 with no trusted CIDR,
+# and the Service targets grpc.
+check_attest_gate() {
+  local port conf ports list pods pod state bad=() fix="Run: CELL=$CELL_NAME mise run cell:up"
+  port="$(spire_api_port 2>&1)" || { echo "$port"; return 1; }
+  conf="$(k -n spire-system get configmap spire-server -o jsonpath='{.data.server\.conf}' 2>/dev/null)" \
+    || { echo "could not read ConfigMap spire-system/spire-server of $CELL_NAME"; return 1; }
+  ports="$(k -n spire-system get service spire-server -o json 2>/dev/null | jq -c '[.spec.ports[]? | {port, targetPort}]' 2>/dev/null)" \
+    || { echo "could not read Service spire-system/spire-server of $CELL_NAME"; return 1; }
+  if [[ "$port" != 8082 ]]; then
+    grep -qE '^[[:space:]]*bind_address = "0\.0\.0\.0"$' <<<"$conf" || bad+=("no cell is live, and the server config of $CELL_NAME does not bind 0.0.0.0. $fix")
+    ! grep -q 'proxy_protocol_trusted_cidrs' <<<"$conf" || bad+=("no cell is live, and the server config of $CELL_NAME still trusts PROXY headers. $fix")
+    jq -e '. == [{"port": 8081, "targetPort": "grpc"}]' >/dev/null <<<"$ports" || bad+=("no cell is live, and Service spire-server sends $ports, not port 8081 to grpc. $fix")
+  else
+    grep -qE '^[[:space:]]*bind_address = "127\.0\.0\.1"$' <<<"$conf" \
+      || bad+=("a cell is live, and the server config of $CELL_NAME does not bind 127.0.0.1, so a client can skip the attest gate. $fix")
+    [[ "$(grep -E '^[[:space:]]*proxy_protocol_trusted_cidrs' <<<"$conf" | tr -d '[:space:]')" == 'proxy_protocol_trusted_cidrs=["127.0.0.1/32"]' ]] \
+      || bad+=("a cell is live, and the server config of $CELL_NAME does not trust PROXY headers from 127.0.0.1/32 alone. $fix")
+    jq -e '. == [{"port": 8081, "targetPort": "gate"}]' >/dev/null <<<"$ports" \
+      || bad+=("a cell is live, and Service spire-server sends $ports, not its one port 8081 to the container port gate. $fix")
+    pods="$(spire_server_pods 2>&1)" || { echo "$pods"; return 1; }
+    list="$(k -n spire-system get pods -l app.kubernetes.io/name=spire-server -o json 2>/dev/null)" \
+      || { echo "could not list the SPIRE server pods of $CELL_NAME"; return 1; }
+    for pod in $pods; do
+      state="$(jq -r --arg p "$pod" '[.items[]? | select(.metadata.name == $p)][0] as $i | if $i == null then "absent"
+        else ([$i.status.containerStatuses[]? | select(.name == "attest-gate")][0] | if . == null then "no-gate" elif .ready then "ready" else "not-ready" end) end' <<<"$list")"
+      case "$state" in
+        ready) ;;
+        absent) bad+=("pod $pod of $CELL_NAME does not exist, so its attest gate does not run") ;;
+        no-gate) bad+=("pod $pod of $CELL_NAME has no container attest-gate. $fix") ;;
+        *) bad+=("the container attest-gate of $pod is not Ready, so its loopback dial to the server fails. Read: mise x -- kubectl --context kind-$CELL_NAME -n spire-system logs $pod -c attest-gate") ;;
+      esac
+    done
+  fi
+  ((${#bad[@]} > 0)) || return 0
+  printf '%s\n' "${bad[@]}"
+  return 1
+}
+
+# spire_status <cluster> prints the field spire of the status of the cluster as one JSON object: servers {ready, want} (the Ready pods of
+# SPIRE_SERVER_REPLICAS in cells/<cluster>.env), datastore (true when spire-datastore-0 is Ready, null without SPIRE_DATASTORE=postgres),
+# gate (for each pod: true when its container attest-gate is Ready, false when it is not, null when the pod has none), limitedSources (for
+# each pod: the last value of cluster_jwt.sources.limited in the Prometheus of lgtm, null when it cannot be read) and problems. A source
+# with an empty failure bucket is a refusal by design, so limitedSources only reports.
+spire_status() {
+  local cluster="$1" pods list='' datastore_on=false ds='' limited='' query problems=()
+  pods="$(spire_server_pods "$cluster" 2>&1)" || { jq -nc --arg e "$pods" '{servers: null, datastore: null, gate: {}, limitedSources: null, problems: [$e]}'; return 0; }
+  [[ "$(sed -n 's/^SPIRE_DATASTORE=//p' "$ROOT/cells/$cluster.env" 2>/dev/null | tail -n 1)" != postgres ]] || datastore_on=true
+  list="$(kubectl --context "kind-$cluster" -n spire-system get pods -l app.kubernetes.io/name=spire-server -o json 2>/dev/null)" \
+    || { problems+=("could not list the SPIRE server pods of $cluster. Run: CELL=$cluster mise run cell:verify"); list=''; }
+  if [[ "$datastore_on" == true ]]; then
+    ds="$(kubectl --context "kind-$cluster" -n spire-system get pod spire-datastore-0 -o json 2>/dev/null)" || ds=''
+  fi
+  query="max by (service_instance_id) (last_over_time(cluster_jwt_sources_limited{k8s_cluster_name=\"$cluster\"}[2m]))"
+  limited="$(kubectl --context kind-management -n observability-system exec lgtm-0 -c lgtm -- curl -s --max-time 20 \
+    --data-urlencode "query=$query" http://127.0.0.1:9090/api/v1/query 2>/dev/null \
+    | jq -c '[.data.result[]? | select(.metric.service_instance_id != null) | {key: .metric.service_instance_id, value: (.value[1] | tonumber)}] | from_entries' 2>/dev/null)" || limited=''
+  jq -nc --arg cluster "$cluster" --arg pods "$pods" --arg list "$list" --argjson dson "$datastore_on" --arg ds "$ds" --arg limited "$limited" \
+    --argjson problems "$(printf '%s\n' "${problems[@]+"${problems[@]}"}" | jq -Rsc 'split("\n") | map(select(length > 0))')" '
+    def ready: .metadata.deletionTimestamp == null and any(.status.conditions[]?; .type == "Ready" and .status == "True");
+    ($pods | split("\n") | map(select(length > 0))) as $want
+    | (try ($list | fromjson | .items) catch null) as $items
+    | (if $items == null then null else [$items[] | select(.metadata.name as $n | $want | index($n)) | select(ready)] | length end) as $ready
+    | (if $dson | not then null elif $ds == "" then false else (try ($ds | fromjson | ready) catch false) end) as $datastore
+    | (if $items == null then {} else reduce $want[] as $p ({}; .[$p] = ([$items[] | select(.metadata.name == $p)][0]
+        | if . == null then null else ([.status.containerStatuses[]? | select(.name == "attest-gate")][0] | if . == null then null else .ready end) end)) end) as $gate
+    | {servers: (if $ready == null then null else {ready: $ready, want: ($want | length)} end),
+       datastore: $datastore,
+       gate: $gate,
+       limitedSources: (if $limited == "" then null else (try ($limited | fromjson) catch null) end),
+       problems: ($problems
+         + (if $ready != null and $ready < ($want | length) then ["\($ready) of \($want | length) SPIRE servers of \($cluster) are Ready, so the agents lose their spare server. Run: CELL=\($cluster) mise run cell:verify"] else [] end)
+         + (if $datastore == false then ["the datastore spire-datastore-0 of \($cluster) is not Ready, so no SPIRE server can read or write entries and agents. Read: mise x -- kubectl --context kind-\($cluster) -n spire-system describe pod spire-datastore-0"] else [] end)
+         + [$gate | to_entries[] | select(.value == false) | "the container attest-gate of \(.key) in \($cluster) is not Ready. Read: mise x -- kubectl --context kind-\($cluster) -n spire-system logs \(.key) -c attest-gate"])}'
 }
 
 # The checks of the least privilege policies (admission_bound to store_settings_legacy) read the render of the component admission in

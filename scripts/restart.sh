@@ -4,8 +4,9 @@
 # count, because a harness component can share its namespace with Argo CD objects. They must be
 # exactly the workloads that the bundle of the component renders. A restarted celld pod gets a
 # new pod UID, so its SPIRE agent attests again.
-# In a cluster with the spire-server component set, restart the SPIRE server pod. It keeps its
-# datastore. With an upstream authority (dev-cp), the new server signs a new CA through it. Without
+# In a cluster with the spire-server component set, restart the SPIRE server pods one at a time, in ordinal order. Each pod is Ready
+# again before the next one stops, so with two servers (dev-cp) one always serves. The servers keep their
+# datastore. With an upstream authority (dev-cp), each new server signs a new CA through it. Without
 # one (management), the server loads its CA key from the data volume, so the root stays the same
 # and every peer copy of it stays valid.
 # The script deletes the pods and lets the controller replace them. It does not change the
@@ -44,19 +45,15 @@ rollout_hint() {
 }
 
 if ((runs_spire_server)); then
-  selector=app.kubernetes.io/name=spire-server
-  old="$(k -n spire-system get pods -l "$selector" -o jsonpath='{.items[*].metadata.uid}')"
-  stopped=$SECONDS
-  k -n spire-system delete pods -l "$selector" --wait=true --timeout=120s >/dev/null || die "could not delete the SPIRE server pod in spire-system"
-  end=$((SECONDS + 300))
-  until uids="$(new_ready_pods spire-system "$selector" "$old")" && [[ -n "$uids" ]]; do
-    if ((SECONDS >= end)); then
-      rollout_hint spire-system statefulset/spire-server >&2
-      die "statefulset/spire-server in spire-system has no new Ready pod after 300s"
+  server_pods="$(spire_server_pods)" || exit 1
+  for pod in $server_pods; do
+    stopped=$SECONDS
+    if ! err="$(spire_server_restart_pod "$pod" 2>&1)"; then
+      rollout_hint spire-system "pod/$pod" >&2
+      die "$err"
     fi
-    sleep 2
+    log "restarted the SPIRE server $pod in spire-system in $((SECONDS - stopped))s"
   done
-  log "restarted the SPIRE server in spire-system. It answered no agent for $((SECONDS - stopped))s"
 fi
 
 # restart_workload <namespace> <workload> deletes the pods of a Deployment or StatefulSet, waits for new Ready pods and for

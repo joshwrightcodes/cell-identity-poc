@@ -128,7 +128,7 @@ case " $* " in
       x509svid_serial_number: "1",
       x509svid_expires_at: (if .[2] == "expired" then $now - 10 else $now + ((.[1] | tonumber) * 3 / 4 | floor) end | tostring),
       banned: (.[2] == "banned"), can_reattest: false}]}' "$d/agents" ;;
-  *" get pods -A -o json "*)
+` + spireServerPodsCase + `  *" get pods -A -o json "*)
     touch "$d/agents"
     jq -Rn --arg c "$ctx" '{items: [inputs | split(" ") | select(length == 3 and .[2] != "gone")
       | (.[0] | capture("^/spire/agent/(cluster_jwt/(?<cell>[^/]+)/(?<uid>[^/]+)/|k8s_psat/(?<pcell>[^/]+)/pod/(?<puid>[^/]+)$)"))

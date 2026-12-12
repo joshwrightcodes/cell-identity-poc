@@ -49,10 +49,12 @@ case "$task" in
 esac
 `
 
-// rrKubectl plays the cluster dev-cp for secrets:connect, the restarts and the SPIRE server. The Secret spire-upstream shows the files that
-// the write command stored. A restart of the server makes the active upstream authority the intermediate of the store and adds each root
-// of root-cert that its bundle lacks, as the disk upstream authority and SPIRE do, and it keeps every root already in the bundle. With
-// STUB_DISK_STALE the restart changes nothing, as a disk plugin that failed to reload keeps its cached CA with no log.
+// rrKubectl plays the cluster dev-cp for secrets:connect, the restarts and the SPIRE server pods spire-server-<n>. Key
+// intermediate-cert-<n> of Secret spire-upstream shows the file that the write command stored for ordinal n. A restart of pod
+// spire-server-<n> makes its active upstream authority the intermediate of ordinal n in the store, and adds each root of root-cert that the
+// shared bundle lacks, as the disk upstream authority and SPIRE do. It keeps every root already in the bundle. With STUB_DISK_STALE the
+// restart changes nothing, as a disk plugin that failed to reload keeps its cached CA with no log. STUB_DISK_STALE_POD does the same for
+// one pod.
 const rrKubectl = `#!/usr/bin/env bash
 set -euo pipefail
 echo "kubectl $*" >>"$STUB_DIR/kubectl.log"
@@ -64,16 +66,23 @@ case " $* " in
     [[ -z "${STUB_LIVE_FAIL:-}" && -n "${STUB_LIVE_TTL:-}" ]] || exit 1
     printf 'server {\n  agent_ttl = "%s"\n}\n' "$STUB_LIVE_TTL" ;;
   *" localauthority x509 show "*)
-    echo "spire-ski-check" >>"$STUB_DIR/calls"
-    echo "{\"active\":{\"authority_id\":\"x\",\"upstream_authority_subject_key_id\":\"$(cat "$st/active-ski")\"}}" ;;
+    pod="$(printf '%s\n' "$*" | sed -n 's/.* exec \(spire-server-[0-9]\) .*/\1/p')"
+    echo "spire-ski-check $pod" >>"$STUB_DIR/calls"
+    echo "{\"active\":{\"authority_id\":\"x\",\"upstream_authority_subject_key_id\":\"$(cat "$st/active-ski-$pod")\"}}" ;;
   *" bundle show -format pem "*) cat "$st/bundle.pem" ;;
   *" upstreamauthority "*) echo "spire-upstreamauthority" >>"$STUB_DIR/calls" ;;
-  *" get secret spire-upstream -o jsonpath={.data.intermediate-cert} "*) base64 <"$store/dev-cp_spire-server_intermediate-cert" ;;
+  *" get secret spire-upstream -o jsonpath={.data.intermediate-cert-"*)
+    n="$(printf '%s\n' "$*" | sed -n 's/.*{\.data\.intermediate-cert-\([0-9]\)}.*/\1/p')"
+    base64 <"$store/dev-cp_spire-server-${n}_intermediate-cert" ;;
   *" get secret spire-upstream -o jsonpath={.data.root-cert} "*) base64 <"$store/dev-cp_spire-server_root-cert" ;;
-  *" delete pods -l app.kubernetes.io/name=spire-server "*)
-    echo "spire-restart" >>"$STUB_DIR/calls"
-    if [[ -z "${STUB_DISK_STALE:-}" ]]; then
-      "$STUB_PKIGEN" info <"$store/dev-cp_spire-server_intermediate-cert" | jq -r .subject_key_id >"$st/active-ski"
+  *" get pod spire-server-"*" -o jsonpath={.metadata.uid} "*) echo old-uid ;;
+  *" get pod spire-server-"*" -o json "*)
+    echo '{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}' ;;
+  *" delete pod spire-server-"*)
+    pod="$(printf '%s\n' "$*" | sed -n 's/.* delete pod \(spire-server-[0-9]\) .*/\1/p')"
+    echo "spire-restart $pod" >>"$STUB_DIR/calls"
+    if [[ -z "${STUB_DISK_STALE:-}" && "${STUB_DISK_STALE_POD:-}" != "$pod" ]]; then
+      "$STUB_PKIGEN" info <"$store/dev-cp_${pod}_intermediate-cert" | jq -r .subject_key_id >"$st/active-ski-$pod"
       awk '/BEGIN/ { b = ""; next } /END/ { print b; next } { b = b $0 }' "$st/bundle.pem" >"$st/bodies"
       awk 'NR == FNR { seen[$0] = 1; next }
         /BEGIN/ { blk = $0 "\n"; body = ""; next } /END/ { blk = blk $0 "\n"; if (!(body in seen)) printf "%s", blk; next } { blk = blk $0 "\n"; body = body $0 }' \
@@ -126,6 +135,9 @@ fi
 cat >"$STUB_DIR/secrets/$(printf '%s' "$1" | tr / _)"
 `
 
+// rrServers are the SPIRE server pods of dev-cp, one for each ordinal of SPIRE_SERVER_REPLICAS.
+var rrServers = []string{"spire-server-0", "spire-server-1"}
+
 // rrRig holds the secret store, the key sets and the SPIRE server of a dev-cp whose root is the old root.
 type rrRig struct {
 	*ksRig
@@ -168,13 +180,16 @@ func newRRRig(t *testing.T) *rrRig {
 	r.oldDER = certDER(t, r.oldPEM)
 	sum := sha256.Sum256(r.oldDER)
 	r.sha = hex.EncodeToString(sum[:])
-	inter := rrPkigen(t, bundle, "intermediate", "--days", "30")
 	secrets := map[string][]byte{
-		"vault_root-ca_key":                     r.oldKeyPEM,
-		"vault_root-ca_cert":                    r.oldPEM,
-		"dev-cp_spire-server_root-cert":         r.oldPEM,
-		"dev-cp_spire-server_intermediate-key":  rrPkigen(t, inter, "key"),
-		"dev-cp_spire-server_intermediate-cert": rrPkigen(t, inter, "cert"),
+		"vault_root-ca_key":             r.oldKeyPEM,
+		"vault_root-ca_cert":            r.oldPEM,
+		"dev-cp_spire-server_root-cert": r.oldPEM,
+	}
+	// Each server pod of dev-cp has an intermediate of its own under dev-cp/spire-server-<n>.
+	for _, pod := range rrServers {
+		inter := rrPkigen(t, bundle, "intermediate", "--days", "30")
+		secrets["dev-cp_"+pod+"_intermediate-key"] = rrPkigen(t, inter, "key")
+		secrets["dev-cp_"+pod+"_intermediate-cert"] = rrPkigen(t, inter, "cert")
 	}
 	for name, b := range secrets {
 		if err := os.WriteFile(filepath.Join(r.stub, "secrets", name), b, 0o600); err != nil {
@@ -186,14 +201,18 @@ func newRRRig(t *testing.T) *rrRig {
 	if err := os.MkdirAll(spire, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ski := rrPkigen(t, secrets["dev-cp_spire-server_intermediate-cert"], "info")
-	var info struct {
-		SKI string `json:"subject_key_id"`
+	files := map[string][]byte{"bundle.pem": r.oldPEM}
+	for _, pod := range rrServers {
+		ski := rrPkigen(t, secrets["dev-cp_"+pod+"_intermediate-cert"], "info")
+		var info struct {
+			SKI string `json:"subject_key_id"`
+		}
+		if err := json.Unmarshal(ski, &info); err != nil {
+			t.Fatal(err)
+		}
+		files["active-ski-"+pod] = []byte(info.SKI + "\n")
 	}
-	if err := json.Unmarshal(ski, &info); err != nil {
-		t.Fatal(err)
-	}
-	for name, b := range map[string][]byte{"bundle.pem": r.oldPEM, "active-ski": []byte(info.SKI + "\n")} {
+	for name, b := range files {
 		if err := os.WriteFile(filepath.Join(spire, name), b, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -348,7 +367,7 @@ func (r *rrRig) events() []string {
 			out = append(out, "sign")
 		case c == "mise run mgmt -- keysets get":
 			out = append(out, "get")
-		case strings.HasPrefix(c, "render "), c == "spire-restart", c == "spire-ski-check", c == "spire-upstreamauthority", c == "harness-restart":
+		case strings.HasPrefix(c, "render "), strings.HasPrefix(c, "spire-restart "), strings.HasPrefix(c, "spire-ski-check "), c == "spire-upstreamauthority", c == "harness-restart":
 			out = append(out, c)
 		}
 	}
@@ -430,8 +449,12 @@ func TestRotateRootStepOrder(t *testing.T) {
 		}
 	}
 	// Each milestone must come after the one before it.
-	milestones := []string{"propose", "sign", "write dev-cp/spire-server/root-cert", "spire-restart", "render dev-cp cell:up", "render management cell:link",
-		"write dev-cp/spire-server/intermediate-key", "write dev-cp/spire-server/intermediate-cert", "spire-restart", "spire-ski-check", "harness-restart",
+	// The switch copies the staged pair of each ordinal, then restarts and checks one server pod at a time.
+	milestones := []string{"propose", "sign", "write dev-cp/spire-server/root-cert", "spire-restart spire-server-0", "spire-restart spire-server-1",
+		"render dev-cp cell:up", "render management cell:link",
+		"write dev-cp/spire-server-0/intermediate-key", "write dev-cp/spire-server-0/intermediate-cert",
+		"write dev-cp/spire-server-1/intermediate-key", "write dev-cp/spire-server-1/intermediate-cert",
+		"spire-restart spire-server-0", "spire-ski-check spire-server-0", "spire-restart spire-server-1", "spire-ski-check spire-server-1", "harness-restart",
 		"propose", "sign", "write dev-cp/spire-server/root-cert", "render dev-cp cell:up", "render management cell:link"}
 	at := 0
 	for _, m := range milestones {
@@ -444,7 +467,7 @@ func TestRotateRootStepOrder(t *testing.T) {
 	if n := strings.Count(strings.Join(ev, "\n"), "\nsign"); n != 6 {
 		t.Errorf("%d signatures, want three for each of the two sets: %v", n, ev)
 	}
-	// The four writes of the new root and the staged intermediate come before the first proposal.
+	// The six writes of the new root and the staged intermediate of each server come before the first proposal.
 	first := slices.Index(ev, "propose")
 	var early []string
 	for _, e := range ev[:first] {
@@ -452,8 +475,8 @@ func TestRotateRootStepOrder(t *testing.T) {
 			early = append(early, e)
 		}
 	}
-	if len(early) != 4 {
-		t.Errorf("writes before the first proposal: %v, want four", early)
+	if len(early) != 6 {
+		t.Errorf("writes before the first proposal: %v, want six", early)
 	}
 	if got := r.heldRoots(); len(got) != 1 || got[0] == b64(r.oldDER) {
 		t.Errorf("the held set holds %d roots, want the new root alone", len(got))
@@ -516,10 +539,10 @@ func TestRotateRootWaitsForAck(t *testing.T) {
 		if want := []string{"mise run pki:rotate-root -- --step add", "mise run pki:rotate-root -- --step switch", "mise run pki:rotate-root -- --step retire"}; !slices.Equal(line.Remaining, want) {
 			t.Errorf("remaining %v, want %v", line.Remaining, want)
 		}
-		if slices.Contains(r.events(), "write dev-cp/spire-server/intermediate-key") {
+		if slices.Contains(r.events(), "write dev-cp/spire-server-0/intermediate-key") {
 			t.Error("the switch started before the cells acknowledged the set")
 		}
-		if slices.Contains(r.events(), "spire-ski-check") {
+		if slices.Contains(r.events(), "spire-ski-check spire-server-0") {
 			t.Error("a later step ran")
 		}
 	})
@@ -600,27 +623,32 @@ func TestRotateRootResumesAfterSwitch(t *testing.T) {
 }
 
 // TestRotateRootReadsNoRootKey: no read names a field under POC_ROOT_CA or POC_ROOT_CA_ITEM, and no name ends in /key. The reads are the
-// seeds of the signers and the fields under dev-cp/spire-server.
+// seeds of the signers, the fields under dev-cp/spire-server and the fields under dev-cp/spire-server-<n> of each server pod.
 func TestRotateRootReadsNoRootKey(t *testing.T) {
 	t.Parallel()
 	r := newRRRig(t)
 	r.runOK(nil)
+	perServer := regexp.MustCompile(`^dev-cp/spire-server-[01]/`)
 	for _, name := range r.seedReads() {
 		if strings.HasSuffix(name, "/key") || strings.HasPrefix(name, "vault/") {
 			t.Errorf("the run read %s", name)
 		}
-		if !strings.HasPrefix(name, "poc-recovery/recovery-") && !strings.HasPrefix(name, "dev-cp/spire-server/") {
+		if !strings.HasPrefix(name, "poc-recovery/recovery-") && !strings.HasPrefix(name, "dev-cp/spire-server/") && !perServer.MatchString(name) {
 			t.Errorf("the run read the unexpected name %s", name)
 		}
 	}
 }
 
-// TestRotateRootStagesIntermediate: add writes the root and the staged intermediate from one root, the staged certificate chains to the
-// new root, the key matches its certificate, and intermediate-key and intermediate-cert stay as they were.
+// TestRotateRootStagesIntermediate: add writes the root and a staged intermediate for each server pod from one root, each staged
+// certificate chains to the new root, each key matches its certificate, the pods get distinct keys, and the active intermediate-key
+// and intermediate-cert of each pod stay as they were.
 func TestRotateRootStagesIntermediate(t *testing.T) {
 	t.Parallel()
 	r := newRRRig(t)
-	oldKey, oldCert := r.secret("dev-cp/spire-server/intermediate-key"), r.secret("dev-cp/spire-server/intermediate-cert")
+	oldKeys, oldCerts := map[string][]byte{}, map[string][]byte{}
+	for _, pod := range rrServers {
+		oldKeys[pod], oldCerts[pod] = r.secret("dev-cp/"+pod+"/intermediate-key"), r.secret("dev-cp/"+pod+"/intermediate-cert")
+	}
 	r.runOK(nil, "--step", "add")
 	next := r.pkiFile("root-next.env")
 	rootCA := envValue(next, "ROOT_CA")
@@ -642,22 +670,32 @@ func TestRotateRootStagesIntermediate(t *testing.T) {
 	if envValue(next, "ROOT_SHA256") != hex.EncodeToString(sum[:]) || envValue(next, "OLD_ROOT_SHA256") != r.sha {
 		t.Errorf("root-next.env is %q, want the digests of the new and the old root", next)
 	}
-	staged, err := x509.ParseCertificate(certDER(t, r.secret("dev-cp/spire-server/next-intermediate-cert")))
-	if err != nil {
-		t.Fatal(err)
+	var skis []string
+	for _, pod := range rrServers {
+		staged, err := x509.ParseCertificate(certDER(t, r.secret("dev-cp/"+pod+"/next-intermediate-cert")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := staged.CheckSignatureFrom(rootCert); err != nil {
+			t.Errorf("the staged intermediate of %s is not signed by the new root: %v", pod, err)
+		}
+		stagedKey, err := x509.ParseECPrivateKey(certDER(t, r.secret("dev-cp/"+pod+"/next-intermediate-key")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stagedKey.PublicKey.Equal(staged.PublicKey.(*ecdsa.PublicKey)) {
+			t.Errorf("the staged key of %s does not match its staged certificate", pod)
+		}
+		if !bytes.Equal(r.secret("dev-cp/"+pod+"/intermediate-key"), oldKeys[pod]) || !bytes.Equal(r.secret("dev-cp/"+pod+"/intermediate-cert"), oldCerts[pod]) {
+			t.Errorf("add changed intermediate-key or intermediate-cert of %s", pod)
+		}
+		if got := envValue(next, "NEXT_INTERMEDIATE_SKI_"+strings.TrimPrefix(pod, "spire-server-")); got != hex.EncodeToString(staged.SubjectKeyId) {
+			t.Errorf("root-next.env names the staged key ID %q for %s, want %x", got, pod, staged.SubjectKeyId)
+		}
+		skis = append(skis, string(staged.SubjectKeyId))
 	}
-	if err := staged.CheckSignatureFrom(rootCert); err != nil {
-		t.Errorf("the staged intermediate is not signed by the new root: %v", err)
-	}
-	stagedKey, err := x509.ParseECPrivateKey(certDER(t, r.secret("dev-cp/spire-server/next-intermediate-key")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !stagedKey.PublicKey.Equal(staged.PublicKey.(*ecdsa.PublicKey)) {
-		t.Error("the staged key does not match the staged certificate")
-	}
-	if !bytes.Equal(r.secret("dev-cp/spire-server/intermediate-key"), oldKey) || !bytes.Equal(r.secret("dev-cp/spire-server/intermediate-cert"), oldCert) {
-		t.Error("add changed intermediate-key or intermediate-cert")
+	if skis[0] == skis[1] {
+		t.Error("both server pods got the same staged intermediate")
 	}
 	both := sortedCopy([]string{b64(r.oldDER), b64(rootCert.Raw)})
 	if got := sortedCopy(r.heldRoots()); !slices.Equal(got, both) {
@@ -676,19 +714,19 @@ func TestRotateRootStagesIntermediate(t *testing.T) {
 func TestRotateRootAddFailureNamesWrittenKeys(t *testing.T) {
 	t.Parallel()
 	r := newRRRig(t)
-	out, errOut, code := r.runRoot([]string{"STUB_WRITE_FAIL_FOR=dev-cp/spire-server/next-intermediate-cert"}, "--step", "add")
+	out, errOut, code := r.runRoot([]string{"STUB_WRITE_FAIL_FOR=dev-cp/spire-server-1/next-intermediate-cert"}, "--step", "add")
 	var line struct {
 		Error string `json:"error"`
 	}
 	if code != 1 || json.Unmarshal([]byte(out), &line) != nil {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
-	for _, want := range []string{"the owner can delete them", "dev-cp/spire-server/next-intermediate-key", "/key"} {
+	for _, want := range []string{"the owner can delete them", "dev-cp/spire-server-1/next-intermediate-key", "dev-cp/spire-server-0/next-intermediate-cert", "/key"} {
 		if !strings.Contains(line.Error, want) {
 			t.Errorf("error %q lacks %q", line.Error, want)
 		}
 	}
-	if strings.Contains(line.Error, "next-intermediate-cert ") || strings.Contains(line.Error, "next-intermediate-cert,") {
+	if strings.Contains(line.Error, "spire-server-1/next-intermediate-cert") {
 		t.Errorf("error %q names the failed write as written", line.Error)
 	}
 	if r.pkiFile("root-next.env") != "" {
@@ -725,7 +763,7 @@ func TestRotateRootAddBranchFailureDoesNotHang(t *testing.T) {
 	if res.code != 1 || json.Unmarshal([]byte(res.out), &line) != nil {
 		t.Fatalf("exit %d, stdout %q, stderr %q", res.code, res.out, res.errOut)
 	}
-	for _, want := range []string{"the owner can delete them", "/cert", "dev-cp/spire-server/next-intermediate-cert"} {
+	for _, want := range []string{"the owner can delete them", "/cert", "dev-cp/spire-server-0/next-intermediate-cert", "dev-cp/spire-server-1/next-intermediate-cert"} {
 		if !strings.Contains(line.Error, want) {
 			t.Errorf("error %q lacks %q", line.Error, want)
 		}
@@ -741,14 +779,15 @@ func TestRotateRootAddBranchFailureDoesNotHang(t *testing.T) {
 	}
 }
 
-// TestRotateRootAddWritesOneAtATime: a store that refuses a write while another is in progress still takes the four writes of add, and
+// TestRotateRootAddWritesOneAtATime: a store that refuses a write while another is in progress still takes the six writes of add, and
 // each value arrives complete with one final newline.
 func TestRotateRootAddWritesOneAtATime(t *testing.T) {
 	t.Parallel()
 	r := newRRRig(t)
 	r.runOK([]string{"STUB_WRITE_EXCLUSIVE=1"}, "--step", "add")
 	rootCA := envValue(r.pkiFile("root-next.env"), "ROOT_CA")
-	for _, name := range []string{rootCA + "/key", rootCA + "/cert", "dev-cp/spire-server/next-intermediate-key", "dev-cp/spire-server/next-intermediate-cert"} {
+	for _, name := range []string{rootCA + "/key", rootCA + "/cert", "dev-cp/spire-server-0/next-intermediate-key", "dev-cp/spire-server-0/next-intermediate-cert",
+		"dev-cp/spire-server-1/next-intermediate-key", "dev-cp/spire-server-1/next-intermediate-cert"} {
 		got := r.secret(name)
 		if !bytes.HasPrefix(got, []byte("-----BEGIN ")) || !bytes.HasSuffix(got, []byte("-----\n")) || bytes.HasSuffix(got, []byte("\n\n")) {
 			t.Errorf("%s is not one complete PEM block that ends in one newline", name)
@@ -759,14 +798,15 @@ func TestRotateRootAddWritesOneAtATime(t *testing.T) {
 	}
 }
 
-// TestRotateRootSwitchChecksStagedChain: a staged certificate of another root stops switch before any write and before the marker.
+// TestRotateRootSwitchChecksStagedChain: a staged certificate of another root for the second server pod stops switch before any write,
+// also the copy of the first pod, and before the marker.
 func TestRotateRootSwitchChecksStagedChain(t *testing.T) {
 	t.Parallel()
 	r := newRRRig(t)
 	r.runOK(nil, "--step", "add")
 	other := rrPkigen(t, nil, "root")
 	foreign := rrPkigen(t, rrPkigen(t, other, "intermediate", "--days", "30"), "cert")
-	if err := os.WriteFile(filepath.Join(r.stub, "secrets", "dev-cp_spire-server_next-intermediate-cert"), foreign, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(r.stub, "secrets", "dev-cp_spire-server-1_next-intermediate-cert"), foreign, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	writes := len(callsWith(r.calls(), "secret-write "))
@@ -819,19 +859,21 @@ func TestRotateRootSwitchChecksActiveSKI(t *testing.T) {
 			t.Errorf("root.env is %q after the switch, want the new root of %q", root, next)
 		}
 		ev := r.events()
-		if i, j := slices.Index(ev, "spire-ski-check"), slices.Index(ev, "harness-restart"); i < 0 || j < i {
-			t.Errorf("events %v, want the check before the harness restart", ev)
+		if i, j := slices.Index(ev, "spire-ski-check spire-server-1"), slices.Index(ev, "harness-restart"); i < 0 || j < i {
+			t.Errorf("events %v, want the check of each server before the harness restart", ev)
 		}
 		if _, err := os.Stat(filepath.Join(r.build, "pki", "intermediate-rotating")); err == nil {
 			t.Error("the marker stays after the check")
 		}
-		if !bytes.Equal(r.secret("dev-cp/spire-server/intermediate-cert"), r.secret("dev-cp/spire-server/next-intermediate-cert")) ||
-			!bytes.Equal(r.secret("dev-cp/spire-server/intermediate-key"), r.secret("dev-cp/spire-server/next-intermediate-key")) {
-			t.Error("the intermediate is not the staged one")
-		}
-		w := callsWith(r.calls(), "secret-write dev-cp/spire-server/intermediate-")
-		if len(w) != 2 || !strings.HasSuffix(w[0], "intermediate-key") || !strings.HasSuffix(w[1], "intermediate-cert") {
-			t.Errorf("copies %v, want the key and then the certificate", w)
+		for _, pod := range rrServers {
+			if !bytes.Equal(r.secret("dev-cp/"+pod+"/intermediate-cert"), r.secret("dev-cp/"+pod+"/next-intermediate-cert")) ||
+				!bytes.Equal(r.secret("dev-cp/"+pod+"/intermediate-key"), r.secret("dev-cp/"+pod+"/next-intermediate-key")) {
+				t.Errorf("the intermediate of %s is not its staged one", pod)
+			}
+			w := callsWith(r.calls(), "secret-write dev-cp/"+pod+"/intermediate-")
+			if len(w) != 2 || !strings.HasSuffix(w[0], "intermediate-key") || !strings.HasSuffix(w[1], "intermediate-cert") {
+				t.Errorf("copies %v of %s, want the key and then the certificate", w, pod)
+			}
 		}
 	})
 	t.Run("harness restart fails", func(t *testing.T) {
