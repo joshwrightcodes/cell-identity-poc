@@ -21,10 +21,12 @@ const (
 	// against these values, not against the live config, so a changed live budget fails.
 	m13Failures = 10
 	m13Refill   = 6 * time.Second
-	// m13FailureSlack is the number of charged tries over m13Failures that one server may take before it refuses with source_limited.
+	// m13FailureSlack is the number of charged tries, net of refill, over m13Failures that one server may take before it refuses with
+	// source_limited.
 	m13FailureSlack = 2
 	// m13LimitTail is the number of source_limited tries after the last charged refusal that show a server limited when lograte held its line
-	// back. The tries spread at random over two servers, so one server misses all of them once in 2^11 runs.
+	// back. The tries spread at random over two servers, so one server misses all of them once in 2^11 at one evaluation. The upper bound of
+	// the drain fails a server that keeps charging.
 	m13LimitTail = 12
 	// m13LimitLogWindow is repeatWindow of internal/clusterjwt/server.go: one source_limited line for each source in each window.
 	m13LimitLogWindow   = 5 * time.Minute
@@ -185,14 +187,31 @@ func m13SourceReadyAt(p *m13PodLog, source string, refillWait, quiet time.Durati
 }
 
 // m13ServerDrain is the drain of one server: the charged refusals of the source before its first source_limited line, and that line. ByTail
-// marks a server without the line that took at least the budget, while the probe got the source_limited tail.
+// marks a server without the line that took at least the budget, while the probe got the source_limited tail. Abandoned counts the
+// challenge_abandoned lines, which are free when the stream context ended, apart from Charged.
 type m13ServerDrain struct {
-	Charged []m13PodLine
-	Limited *m13PodLine
-	ByTail  bool
+	Charged   []m13PodLine
+	Limited   *m13PodLine
+	ByTail    bool
+	Abandoned int
 }
 
 func (s *m13ServerDrain) limited() bool { return s.Limited != nil || s.ByTail }
+
+// net returns the charged refusals less the whole tokens that refill gave back from the first charge to the source_limited line, or to the
+// last charge without that line, and that span.
+func (s *m13ServerDrain) net(refill time.Duration) (int, time.Duration) {
+	n := len(s.Charged)
+	if n == 0 || refill <= 0 {
+		return n, 0
+	}
+	end := s.Charged[n-1].At
+	if s.Limited != nil {
+		end = s.Limited.At
+	}
+	span := end.Sub(s.Charged[0].At)
+	return n - int(span/refill), span
+}
 
 // m13DrainState is the drain of a source over the servers. Tail counts the last tries of the probe, after the last charged refusal of the
 // source on any server, that each got source_limited.
@@ -223,6 +242,12 @@ func m13DrainOf(p *m13PodLog, attempts []m13Attempt, source string, from time.Ti
 			continue
 		}
 		r := l.str("reason")
+		if r == string(clusterjwt.Abandoned) {
+			if s.Limited == nil {
+				s.Abandoned++
+			}
+			continue
+		}
 		if m13Charges(r) && l.At.After(d.LastCharge) {
 			d.LastCharge = l.At
 		}
@@ -249,7 +274,7 @@ func m13DrainOf(p *m13PodLog, attempts []m13Attempt, source string, from time.Ti
 }
 
 // describe writes the drain of each server for the log.
-func (d m13DrainState) describe(pods []string) []string {
+func (d m13DrainState) describe(pods []string, refill time.Duration) []string {
 	var out []string
 	for _, pod := range pods {
 		s := d.Servers[pod]
@@ -269,16 +294,22 @@ func (d m13DrainState) describe(pods []string) []string {
 		}
 		span := ""
 		if n := len(s.Charged); n > 0 {
-			span = fmt.Sprintf(" from %s to %s", s.Charged[0].At.UTC().Format("15:04:05.000"), s.Charged[n-1].At.UTC().Format("15:04:05.000"))
+			net, d := s.net(refill)
+			span = fmt.Sprintf(" from %s to %s, net %d over a span of %s", s.Charged[0].At.UTC().Format("15:04:05.000"),
+				s.Charged[n-1].At.UTC().Format("15:04:05.000"), net, d.Round(time.Millisecond))
 		}
-		out = append(out, fmt.Sprintf("%s: %d charged refusals (%s)%s, then %s", pod, len(s.Charged), m13Counts(reasons), span, how))
+		abandoned := ""
+		if s.Abandoned > 0 {
+			abandoned = fmt.Sprintf(", %d challenge_abandoned not counted", s.Abandoned)
+		}
+		out = append(out, fmt.Sprintf("%s: %d charged refusals (%s)%s%s, then %s", pod, len(s.Charged), m13Counts(reasons), span, abandoned, how))
 	}
 	return out
 }
 
 // m13JudgeDrain returns the problems of a drain: each server refuses the source with source_limited after failures to failures+slack
-// charged refusals, and want, when set, accepts each of those refusals.
-func m13JudgeDrain(d m13DrainState, pods []string, failures, slack int, want func(m13PodLine) bool) []string {
+// charged refusals net of refill, and want, when set, accepts each of those refusals.
+func m13JudgeDrain(d m13DrainState, pods []string, failures, slack int, refill time.Duration, want func(m13PodLine) bool) []string {
 	var bad []string
 	for _, pod := range pods {
 		s := d.Servers[pod]
@@ -291,8 +322,10 @@ func m13JudgeDrain(d m13DrainState, pods []string, failures, slack int, want fun
 			bad = append(bad, fmt.Sprintf("%s did not refuse the source with source_limited: %d charged refusals, and the probe ended with %d source_limited tries after the last charge (%d needed when lograte holds the line back)",
 				pod, n, d.Tail, m13LimitTail))
 			continue
-		case len(s.Charged) < failures || len(s.Charged) > failures+slack:
-			bad = append(bad, fmt.Sprintf("%s refused the source with source_limited after %d charged refusals, want %d to %d", pod, len(s.Charged), failures, failures+slack))
+		}
+		if net, span := s.net(refill); net < failures || net > failures+slack {
+			bad = append(bad, fmt.Sprintf("%s refused the source with source_limited after %d charged refusals over %s, net %d of refill, want %d to %d",
+				pod, len(s.Charged), span.Round(time.Millisecond), net, failures, failures+slack))
 		}
 		if want == nil {
 			continue
@@ -417,7 +450,7 @@ func m13OwnRefusal(cell, unknown string) func(m13PodLine) bool {
 }
 
 // m13JudgeSourceLogged returns the problems of source_logged: from from to to, each server logged a refusal of the probes, every such
-// line names the source as source_ip, and no line has source_missing. A source_limited line names no cell, so limit_reached reads those.
+// line names the source as source_ip, and no line has source_missing.
 func m13JudgeSourceLogged(p *m13PodLog, from, to time.Time, source string, pods []string, own func(m13PodLine) bool) []string {
 	var bad, wrong []string
 	byPod := map[string]int{}
@@ -479,7 +512,7 @@ func m13GateLine(p *m13PodLog, reason, source string, from, to time.Time) (m13Po
 }
 
 // m13SpireLinesFor returns the spire-server lines from from to to that a raw connection of the source could cause: each line that names the
-// source or a handshake, PROXY header or preface error, apart from the log lines of a finished API call (method or caller_addr) and the plugin
+// source, such as a handshake error, or a PROXY header or preface error, apart from the log lines of a finished API call (method or caller_addr) and the plugin
 // lines of an attestation.
 func m13SpireLinesFor(p *m13PodLog, source string, from, to time.Time) []string {
 	var out []string
@@ -490,7 +523,7 @@ func m13SpireLinesFor(p *m13PodLog, source string, from, to time.Time) []string 
 			continue
 		}
 		low := strings.ToLower(l.Raw)
-		if strings.Contains(l.Raw, source) || strings.Contains(low, "handshake") || strings.Contains(low, "proxy") || strings.Contains(low, "preface") {
+		if strings.Contains(l.Raw, source) || strings.Contains(low, "proxy") || strings.Contains(low, "preface") {
 			out = append(out, l.String())
 		}
 	}

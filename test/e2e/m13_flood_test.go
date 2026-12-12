@@ -62,6 +62,7 @@ func TestM13FloodBound(t *testing.T) {
 		t.Fatalf("the flood source %s (node of %s) must differ from the node address %s of %s", source, m13FloodCell, victimIP, m13VictimCell)
 	}
 	m13ViewReady(t)
+	t.Cleanup(func() { m13ViewRecover(t) })
 	victimBase := m13ListAgentPods(t, []string{m13VictimCell})
 	ownBase := m13ListAgentPods(t, []string{m13FloodCell})
 
@@ -80,11 +81,15 @@ func TestM13FloodBound(t *testing.T) {
 		m13FloodCell, ns, floodPod, start.UTC().Format(time.RFC3339), source, m13VictimCell, end.UTC().Format(time.RFC3339), m13VictimCell, victimIP)
 	alerts := m13WatchAlerts(t, creds, credErr, end)
 
-	t.Cleanup(func() { m13ViewRecover(t) })
 	var victims []m13Victim
 	for i := range m13Victims {
 		scan.until(t, m13VictimAt(start, i))
-		v := m13ReplaceView(t, scan)
+		v, stop := m13ReplaceView(t, scan)
+		if stop {
+			t.Logf("victim %d: %s; the remaining deletes are skipped", i+1, v.Missing)
+			victims = append(victims, v)
+			break
+		}
 		t.Logf("victim %d, deleted at flood +%s: %s", i+1, v.Deleted.Sub(start).Round(time.Second), v)
 		victims = append(victims, v)
 	}
@@ -182,8 +187,10 @@ func TestM13FloodBound(t *testing.T) {
 		}
 		t.Logf("%d reads of the alert list, %d failed (last error: %s); at the first read: %s %q, %s %q", seen.Polls, seen.Failed, seen.LastErr,
 			m13GateAlert, alerts.initial[m13GateAlert], m13LimitedAlert, alerts.initial[m13LimitedAlert])
-		t.Logf("poc-attest-gate-refusals (%s): %s", m13GateAlert, seen.states(m13GateAlert, start))
-		t.Logf("poc-source-limited (%s, hold 5m): %s", m13LimitedAlert, seen.states(m13LimitedAlert, start))
+		t.Logf("poc-attest-gate-refusals (%s): %s; %s", m13GateAlert, seen.states(m13GateAlert, start),
+			seen.attribution(m13GateAlert, alerts.initial[m13GateAlert], start))
+		t.Logf("poc-source-limited (%s, hold 5m): %s; %s", m13LimitedAlert, seen.states(m13LimitedAlert, start),
+			seen.attribution(m13LimitedAlert, alerts.initial[m13LimitedAlert], start))
 		if _, ok := seen.First[m13GateAlert]["alerting"]; !ok {
 			t.Errorf("poc-attest-gate-refusals (%s) did not fire for %s by %s after the end of the flood", m13GateAlert, spireCluster, m13AlertGrace)
 		}
@@ -257,34 +264,82 @@ subjects:
 	return ns
 }
 
-// m13WaitSourceFull waits until the SPIRE servers of dev-cp have logged no refusal of the source for m13RefillWait, so that its failure
-// bucket is full when the flood starts and the first burst of the flood reaches the in-flight cap.
+// m13WaitSourceFull waits until each spire-server container of dev-cp has run for m13RefillWait and the servers have logged no refusal of
+// the source for m13RefillWait, so that its failure bucket is full when the flood starts and the first burst of the flood reaches the
+// in-flight cap.
 func m13WaitSourceFull(t *testing.T, source string) {
 	t.Helper()
 	deadline := time.Now().Add(m13RefillMax)
 	for {
 		s := &m13Scanner{log: newM13FloodLog(), next: time.Now().Add(-m13RefillWait)}
 		s.read(t)
-		var last time.Time
-		for _, l := range s.log.Refused {
-			if l.str("source_ip") == source && l.At.After(last) {
-				last = l.At
-			}
+		last := m13LastRefusal(s.log.Refused, source)
+		started, startErr := m13ServerStarted(t)
+		if startErr != nil {
+			t.Logf("read the start of the spire-server containers: %v", startErr)
 		}
-		if s.failed == 0 && (last.IsZero() || time.Since(last) >= m13RefillWait) {
+		if started.After(last) && time.Since(started) < m13RefillWait {
+			last = started
+		}
+		if s.failed == 0 && startErr == nil && (last.IsZero() || time.Since(last) >= m13RefillWait) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the SPIRE servers refused the source %s within %s of each read for %s (last at %s), so its failure bucket is not full. Run: mise run gate:m13:repair",
+			t.Fatalf("the SPIRE servers refused the source %s, or a spire-server container started, within %s of each read for %s (last at %s), so its failure bucket may not be full. Run: mise run gate:m13:repair",
 				source, m13RefillWait, m13RefillMax, last.UTC().Format(time.RFC3339))
 		}
 		wait := 5 * time.Second
 		if !last.IsZero() {
 			wait = max(time.Until(last.Add(m13RefillWait)), time.Second)
-			t.Logf("the SPIRE servers refused the source %s at %s; waiting %s until its failure bucket is full", source, last.UTC().Format(time.RFC3339), wait.Round(time.Second))
+			t.Logf("the last refusal of the source %s or spire-server start was at %s; waiting %s until its failure bucket is full", source, last.UTC().Format(time.RFC3339), wait.Round(time.Second))
 		}
 		time.Sleep(wait)
 	}
+}
+
+// m13ServerStarted returns the latest start of the running spire-server containers of dev-cp. A container that does not run counts as
+// started now.
+func m13ServerStarted(t *testing.T) (time.Time, error) {
+	t.Helper()
+	out, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "get", "pods", "-l", m13ServerLabel, "-o", "json")
+	if err != nil {
+		return time.Time{}, err
+	}
+	var list struct {
+		Items []struct {
+			Status struct {
+				ContainerStatuses []struct {
+					Name  string `json:"name"`
+					State struct {
+						Running *struct {
+							StartedAt string `json:"startedAt"`
+						} `json:"running"`
+					} `json:"state"`
+				} `json:"containerStatuses"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return time.Time{}, fmt.Errorf("decode the SPIRE server pods of %s: %w", spireCluster, err)
+	}
+	var latest time.Time
+	for _, it := range list.Items {
+		for _, c := range it.Status.ContainerStatuses {
+			if c.Name != m13ServerContainer {
+				continue
+			}
+			at := time.Now()
+			if c.State.Running != nil {
+				if at, err = time.Parse(time.RFC3339, c.State.Running.StartedAt); err != nil {
+					return time.Time{}, fmt.Errorf("the spire-server container has the startedAt %q: %w", c.State.Running.StartedAt, err)
+				}
+			}
+			if at.After(latest) {
+				latest = at
+			}
+		}
+	}
+	return latest, nil
 }
 
 // m13WaitFloodPod waits until the pod of the flood Job runs, and returns its name and the start of its container.
@@ -441,8 +496,8 @@ func m13ViewRecover(t *testing.T) {
 
 // m13ReplaceView deletes the mesh-view pod of dev-cell-1, and measures the pod that the Deployment makes in its place, from the first start
 // of its spire-agent container to the plugin line attested with its pod UID. It waits up to m13VictimWait after the delete, and returns a
-// victim with Missing set when the wait ends first.
-func m13ReplaceView(t *testing.T, scan *m13Scanner) m13Victim {
+// victim with Missing set when the wait ends first. It returns stop when the cell holds no single live mesh-view pod to delete.
+func m13ReplaceView(t *testing.T, scan *m13Scanner) (m13Victim, bool) {
 	t.Helper()
 	before, err := m13AgentStatesOf(t, m13VictimCell, "-n", m13ViewNamespace, "-l", m13ViewLabel)
 	if err != nil {
@@ -457,7 +512,8 @@ func m13ReplaceView(t *testing.T, scan *m13Scanner) m13Victim {
 		}
 	}
 	if len(live) != 1 {
-		t.Fatalf("%s/%s holds the mesh-view pods %v that do not terminate, want one", m13VictimCell, m13ViewNamespace, live)
+		return m13Victim{Deleted: time.Now(), Missing: fmt.Sprintf("%s/%s holds the mesh-view pods %v that do not terminate, want one",
+			m13VictimCell, m13ViewNamespace, live)}, true
 	}
 	v := m13Victim{Deleted: time.Now()}
 	if _, err := kubectl(t, m13VictimCell, "", "-n", m13ViewNamespace, "delete", "pod", live[0], "--wait=false"); err != nil {
@@ -482,7 +538,7 @@ func m13ReplaceView(t *testing.T, scan *m13Scanner) m13Victim {
 			scan.read(t)
 			if at, ok := scan.log.attestedAt(m13VictimCell, v.UID); ok && !v.Start.IsZero() {
 				v.Attested = at
-				return v
+				return v, false
 			}
 		}
 		if time.Now().After(deadline) {
@@ -499,7 +555,7 @@ func m13ReplaceView(t *testing.T, scan *m13Scanner) m13Victim {
 		v.Missing = fmt.Sprintf("no plugin line attested with its pod UID within %s of the delete (spire-agent started %s, %d restarts)",
 			m13VictimWait, v.Start.UTC().Format("15:04:05"), v.Restarts)
 	}
-	return v
+	return v, false
 }
 
 // m13ExpiredAgents returns each pod whose agent has no live SVID in the agent list of a Ready SPIRE server pod of dev-cp. A failed read is
@@ -555,7 +611,7 @@ func m13GrafanaCreds(t *testing.T) (string, error) {
 }
 
 // m13AlertWatch reads the alert list of Grafana each m13AlertEvery in the background, as TestM15AlertRulesFireAndClear reads it. It stops
-// m13AlertGrace after the end of the flood, or at the end of the flood once poc-attest-gate-refusals fires. initial holds the state of each
+// m13AlertGrace after the end of the flood, or after the end once both rules fire. initial holds the state of each
 // rule at the first good read.
 type m13AlertWatch struct {
 	seen       *m13AlertSeen
@@ -595,8 +651,9 @@ func m13WatchAlerts(t *testing.T, creds string, credErr error, end time.Time) *m
 				}
 				w.seen.note(now, alerts, spireCluster, m13GateAlert, m13LimitedAlert)
 			}
-			_, fired := w.seen.First[m13GateAlert]["alerting"]
-			if now.After(end.Add(m13AlertGrace)) || (fired && now.After(end)) {
+			_, gate := w.seen.First[m13GateAlert]["alerting"]
+			_, limited := w.seen.First[m13LimitedAlert]["alerting"]
+			if now.After(end.Add(m13AlertGrace)) || (gate && limited && now.After(end)) {
 				return
 			}
 			select {

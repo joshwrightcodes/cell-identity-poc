@@ -61,6 +61,7 @@ func TestM13FloodLogDedupes(t *testing.T) {
 	f := newM13FloodLog()
 	uid := "0f0e0d0c-1111-2222-3333-444455556666"
 	id := "spiffe://dev.env.poc.internal/spire/agent/cluster_jwt/dev-cell-1/" + uid + "/" + strings.Repeat("a", 32)
+	f.add("spire-server-2/spire-server", m13Line(7, map[string]any{"msg": m13AttestedMsg, "cell": "dev-cell-1", "agent_id": id, "source_ip": "172.18.0.6"}))
 	first := strings.Join([]string{
 		m13Line(1, map[string]any{"msg": m13RefusedMsg, "reason": "source_busy", "source_ip": "172.18.0.4"}),
 		m13Line(2, map[string]any{"msg": m13AttestedMsg, "cell": "dev-cell-1", "agent_id": id, "source_ip": "172.18.0.6"}),
@@ -72,12 +73,18 @@ func TestM13FloodLogDedupes(t *testing.T) {
 	f.add("spire-server-0/spire-server", first+"\n"+m13Line(5, map[string]any{"msg": m13RefusedMsg, "reason": "source_limited", "source_ip": "172.18.0.4"}))
 	f.add("spire-server-1/spire-server", m13Line(1, map[string]any{"msg": m13RefusedMsg, "reason": "source_busy", "source_ip": "172.18.0.4"}))
 	f.add("spire-server-1/attest-gate", m13Line(6, map[string]any{"msg": m13GateRefusedMsg, "reason": "source_rate", "source": "172.18.0.4"}))
-	if len(f.Refused) != 3 || len(f.Attested) != 1 || len(f.Gate) != 1 {
+	if len(f.Refused) != 3 || len(f.Attested) != 2 || len(f.Gate) != 1 {
 		t.Fatalf("got %d refused, %d attested, %d gate lines", len(f.Refused), len(f.Attested), len(f.Gate))
 	}
 	at, ok := f.attestedAt("dev-cell-1", uid)
 	if !ok || !at.Equal(m13At(2)) {
 		t.Errorf("attestedAt: %s %t", at, ok)
+	}
+	if last := m13LastRefusal(f.Refused, "172.18.0.4"); !last.Equal(m13At(5)) {
+		t.Errorf("last refusal: %s", last)
+	}
+	if last := m13LastRefusal(f.Refused, "172.18.0.9"); !last.IsZero() {
+		t.Errorf("another source has the last refusal %s", last)
 	}
 	if _, ok := f.attestedAt("dev-cell-2", uid); ok {
 		t.Error("attestedAt matched another cell")
@@ -218,8 +225,8 @@ func TestM13ParseFloodSummary(t *testing.T) {
 
 func TestM13AlertState(t *testing.T) {
 	body := []byte(`{"data":{"alerts":[
- {"labels":{"alertname":"Source limited","k8s_cluster_name":"dev-cp"},"state":"Pending"},
- {"labels":{"alertname":"Attest gate refusals over 50 in 5 minutes","k8s_cluster_name":"dev-cp","synthetic":"true"},"state":"Alerting"},
+ {"labels":{"alertname":"Source limited","k8s_cluster_name":"dev-cp"},"state":"Pending","activeAt":"2026-12-12T09:59:30Z"},
+ {"labels":{"alertname":"Attest gate refusals over 50 in 5 minutes","k8s_cluster_name":"dev-cp","synthetic":"true"},"state":"Alerting","activeAt":"2026-12-12T09:00:00Z"},
  {"labels":{"alertname":"Attest gate refusals over 50 in 5 minutes","k8s_cluster_name":"management"},"state":"Alerting"}]}}`)
 	alerts, err := parseM13Alerts(body)
 	if err != nil {
@@ -232,7 +239,11 @@ func TestM13AlertState(t *testing.T) {
 	if got := m13AlertState(alerts, limited, "dev-cp"); got != "pending" {
 		t.Errorf("source limited: %q", got)
 	}
-	alerts = append(alerts, m13Alert{Labels: map[string]string{"alertname": gate, "k8s_cluster_name": "dev-cp"}, State: "firing"})
+	if alerts[0].ActiveAt == nil || alerts[2].ActiveAt != nil {
+		t.Fatalf("activeAt: %v %v", alerts[0].ActiveAt, alerts[2].ActiveAt)
+	}
+	early := m13T0.Add(-3 * time.Minute)
+	alerts = append(alerts, m13Alert{Labels: map[string]string{"alertname": gate, "k8s_cluster_name": "dev-cp"}, State: "firing", ActiveAt: &early})
 	if got := m13AlertState(alerts, gate, "dev-cp"); got != "alerting" {
 		t.Errorf("a firing alert: %q", got)
 	}
@@ -244,6 +255,27 @@ func TestM13AlertState(t *testing.T) {
 	}
 	if got := seen.states(limited, m13T0); got != "pending at flood +30s" {
 		t.Errorf("limited states: %q", got)
+	}
+	if got := seen.attribution(gate, "alerting", m13T0); !strings.Contains(got, "flood -3m0s") || !strings.Contains(got, "not that this flood fired") {
+		t.Errorf("gate attribution: %q", got)
+	}
+	if got := seen.attribution(gate, "", m13T0); strings.Contains(got, "not that this flood fired") {
+		t.Errorf("an alert not alerting at the first read: %q", got)
+	}
+	later := m13T0.Add(-5 * time.Minute)
+	seen.note(m13At(90), append(alerts[:3:3], m13Alert{Labels: alerts[3].Labels, State: "firing", ActiveAt: &later}), "dev-cp", gate)
+	if got := seen.ActiveAt[gate]; !got.Equal(later) {
+		t.Errorf("the earliest activeAt: %s", got)
+	}
+	seen.note(m13At(95), alerts, "dev-cp", gate)
+	if got := seen.ActiveAt[gate]; !got.Equal(later) {
+		t.Errorf("a later activeAt replaced the earliest: %s", got)
+	}
+	if got := seen.attribution(limited, "pending", m13T0); got != "active since flood -30s" {
+		t.Errorf("limited attribution: %q", got)
+	}
+	if got := seen.attribution("other", "", m13T0); got != "no read gave an activeAt" {
+		t.Errorf("other attribution: %q", got)
 	}
 	if got := seen.states("other", m13T0); got != "never listed" {
 		t.Errorf("other: %q", got)

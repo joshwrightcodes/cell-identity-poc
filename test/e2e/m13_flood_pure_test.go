@@ -201,6 +201,33 @@ func m13Counts(c map[string]int) string {
 	return strings.Join(parts, ", ")
 }
 
+// attribution says whether the alert of the rule title started in the flood that began at start, given its state at the first read.
+func (s *m13AlertSeen) attribution(title, initial string, start time.Time) string {
+	at, ok := s.ActiveAt[title]
+	switch {
+	case !ok:
+		return "no read gave an activeAt"
+	case initial == "alerting" && at.Before(start):
+		return fmt.Sprintf("active since flood -%s and alerting at the first read: this run shows the wiring through real refusals, "+
+			"but not that this flood fired the alert", start.Sub(at).Round(time.Second))
+	case at.Before(start):
+		return fmt.Sprintf("active since flood -%s", start.Sub(at).Round(time.Second))
+	default:
+		return fmt.Sprintf("active since flood +%s", at.Sub(start).Round(time.Second))
+	}
+}
+
+// m13LastRefusal returns the time of the last refused line of the source, or the zero time.
+func m13LastRefusal(refused []m13LogLine, source string) time.Time {
+	var last time.Time
+	for _, l := range refused {
+		if l.str("source_ip") == source && l.At.After(last) {
+			last = l.At
+		}
+	}
+	return last
+}
+
 // m13Victim is one new mesh-view pod of the victim cell. Start is the first start of its spire-agent container, and Attested the time of
 // the plugin line attested with its pod UID.
 type m13Victim struct {
@@ -416,8 +443,9 @@ func parseM13FloodSummary(logs string) (last m13FloodSummary, found bool, probeE
 
 // m13Alert is one alert of /api/prometheus/grafana/api/v1/alerts.
 type m13Alert struct {
-	Labels map[string]string `json:"labels"`
-	State  string            `json:"state"`
+	Labels   map[string]string `json:"labels"`
+	State    string            `json:"state"`
+	ActiveAt *time.Time        `json:"activeAt"`
 }
 
 func parseM13Alerts(body []byte) ([]m13Alert, error) {
@@ -432,12 +460,17 @@ func parseM13Alerts(body []byte) ([]m13Alert, error) {
 	return r.Data.Alerts, nil
 }
 
+// m13Real reports whether a is a real (not synthetic) alert of the rule title for the cluster.
+func m13Real(a m13Alert, title, cluster string) bool {
+	return a.Labels["alertname"] == title && a.Labels["k8s_cluster_name"] == cluster && a.Labels["synthetic"] != "true"
+}
+
 // m13AlertState returns the state of the real alert of the rule title for the cluster: alerting, pending, another state in lower case, or
 // "" when Grafana lists none. An alert with the label synthetic=true does not count.
 func m13AlertState(alerts []m13Alert, title, cluster string) string {
 	state := ""
 	for _, a := range alerts {
-		if a.Labels["alertname"] != title || a.Labels["k8s_cluster_name"] != cluster || a.Labels["synthetic"] == "true" {
+		if !m13Real(a, title, cluster) {
 			continue
 		}
 		s := strings.ToLower(a.State)
@@ -453,18 +486,28 @@ func m13AlertState(alerts []m13Alert, title, cluster string) string {
 	return state
 }
 
-// m13AlertSeen records, for each rule title, the first time of each state that the polls saw.
+// m13AlertSeen records, for each rule title, the first time of each state that the polls saw, and the earliest activeAt of a real instance.
 type m13AlertSeen struct {
 	First         map[string]map[string]time.Time
+	ActiveAt      map[string]time.Time
 	Polls, Failed int
 	LastErr       string
 }
 
-func newM13AlertSeen() *m13AlertSeen { return &m13AlertSeen{First: map[string]map[string]time.Time{}} }
+func newM13AlertSeen() *m13AlertSeen {
+	return &m13AlertSeen{First: map[string]map[string]time.Time{}, ActiveAt: map[string]time.Time{}}
+}
 
 func (s *m13AlertSeen) note(at time.Time, alerts []m13Alert, cluster string, titles ...string) {
 	s.Polls++
 	for _, title := range titles {
+		for _, a := range alerts {
+			if m13Real(a, title, cluster) && a.ActiveAt != nil && !a.ActiveAt.IsZero() {
+				if old, ok := s.ActiveAt[title]; !ok || a.ActiveAt.Before(old) {
+					s.ActiveAt[title] = *a.ActiveAt
+				}
+			}
+		}
 		state := m13AlertState(alerts, title, cluster)
 		if state == "" {
 			continue

@@ -35,10 +35,32 @@ const (
 	m13ClusterIPJob = 3 * time.Minute
 )
 
+// TestM13ClusterIPSource runs attestprobe in dev-cp through the ClusterIP of the spire-server Service, and checks that the plugin logs the
+// pod address as the source on that path (verify row 1).
+func TestM13ClusterIPSource(t *testing.T) {
+	needAttestprobeImage(t)
+	m13WaitServersReady(t, m13ServerWait, m13ServerPair...)
+	nodes := []string{clusterFacts(t, m13FloodCell).NodeIP, clusterFacts(t, m13VictimCell).NodeIP, clusterFacts(t, spireCluster).NodeIP}
+	scan := &m13PodScanner{log: newM13PodLog(), next: time.Now().Add(-logMargin)}
+	cip := m13ClusterIPSource(t)
+	if cip.err != "" {
+		t.Fatal(cip.err)
+	}
+	t.Logf("the probe in %s/%s (pod address %s) attested to %s and printed: %s", spireCluster, cip.ns, cip.podIP, cip.target, cip.out)
+	var bad []string
+	for range m13GateTries {
+		scan.read(t)
+		if bad = m13JudgeClusterIP(scan.log, cip.from, cip.cell, cip.podIP, cip.out, nodes); len(bad) == 0 {
+			return
+		}
+		time.Sleep(m13LogSettle)
+	}
+	t.Error(strings.Join(bad, "\n"))
+}
+
 // TestM13FailureLimit drains the failure budget of the dev-cell-2 source on both SPIRE servers of dev-cp from an unregistered pod in
 // dev-cell-2, and checks the refusals that follow: the source address in each line, the limit within the budget, the refusal before a
-// nonce (gate check 3), a source of another cell that still attests, the refill, and unknown cell names that also drain the budget. A pod in
-// dev-cp first attests through the ClusterIP of the spire-server Service, for the source address on that path (verify row 1).
+// nonce (gate check 3), a source of another cell that still attests, the refill, and unknown cell names that also drain the budget.
 func TestM13FailureLimit(t *testing.T) {
 	needAttestprobeImage(t)
 	if n := m13ServerReplicas(t); n != len(m13ServerPair) {
@@ -56,8 +78,6 @@ func TestM13FailureLimit(t *testing.T) {
 	t.Logf("the test judges per_source_failures = %d and per_source_refill = %s; the live config of %s has %s", m13Failures, m13Refill, spireCluster, live)
 	t.Cleanup(func() { m13LeaveRefilled(t, source) })
 	scan := &m13PodScanner{log: newM13PodLog(), next: time.Now().Add(-m13LimitLogWindow - time.Minute)}
-
-	cip := m13ClusterIPSource(t)
 	scan.read(t)
 
 	ns := m13FloodNamespace(t, cpIP)
@@ -67,6 +87,7 @@ func TestM13FailureLimit(t *testing.T) {
 	m13WaitSourceReady(t, scan, source, m13LimitLogWindow+10*time.Second)
 
 	// Phase A: the keeper drains the source with subject_not_allowed and keeps it drained while the next probes run.
+	ownBase := m13ListAgentPods(t, []string{m13FloodCell})
 	fromA := time.Now().Add(-logMargin)
 	keeper := startAttestProbe(t, probe{cell: m13FloodCell, namespace: ns, account: m13FloodAccount, variant: "good",
 		extra:    []string{"--repeat", strconv.Itoa(m13KeepTries), "--every", m13KeepEvery.String(), "--timeout", m13LimitAttempt.String()},
@@ -111,19 +132,12 @@ func TestM13FailureLimit(t *testing.T) {
 	time.Sleep(m13LogSettle)
 	scan.read(t)
 	endB := time.Now().Add(logMargin)
+	ownPods, ownErr := m9ListPods(t, m13FloodCell)
+	ownEnd := m13AgentPods(ownPods)
 	if scan.failed > 0 {
 		t.Logf("%d log reads of the SPIRE server pods failed; a later read covered each gap from its last good read", scan.failed)
 	}
 
-	t.Run("clusterip_source", func(t *testing.T) {
-		if cip.err != "" {
-			t.Fatal(cip.err)
-		}
-		t.Logf("the probe in %s/%s (pod address %s) attested to %s and printed: %s", spireCluster, cip.ns, cip.podIP, cip.target, cip.out)
-		if bad := m13JudgeClusterIP(scan.log, cip.from, cip.cell, cip.podIP, cip.out, []string{source, otherIP, cpIP}); len(bad) > 0 {
-			t.Error(strings.Join(bad, "\n"))
-		}
-	})
 	t.Run("source_logged", func(t *testing.T) {
 		own := m13OwnRefusal(m13FloodCell, unknown)
 		n := len(scan.log.pick(fromA, endB, func(l m13PodLine) bool {
@@ -135,10 +149,10 @@ func TestM13FailureLimit(t *testing.T) {
 		}
 	})
 	t.Run("limit_reached", func(t *testing.T) {
-		for _, l := range drainA.describe(m13ServerPair) {
+		for _, l := range drainA.describe(m13ServerPair, m13Refill) {
 			t.Log(l)
 		}
-		if bad := m13JudgeDrain(drainA, m13ServerPair, m13Failures, m13FailureSlack, nil); len(bad) > 0 {
+		if bad := m13JudgeDrain(drainA, m13ServerPair, m13Failures, m13FailureSlack, m13Refill, nil); len(bad) > 0 {
 			t.Errorf("the live config has %s:\n%s", live, strings.Join(bad, "\n"))
 		}
 	})
@@ -156,11 +170,11 @@ func TestM13FailureLimit(t *testing.T) {
 		}
 	})
 	t.Run("unknown_cells_count", func(t *testing.T) {
-		for _, l := range drainB.describe(m13ServerPair) {
+		for _, l := range drainB.describe(m13ServerPair, m13Refill) {
 			t.Log(l)
 		}
 		alone := func(l m13PodLine) bool { return l.str("reason") == "unknown_cell" && l.str("cell") == unknown }
-		if bad := m13JudgeDrain(drainB, m13ServerPair, m13Failures, m13FailureSlack, alone); len(bad) > 0 {
+		if bad := m13JudgeDrain(drainB, m13ServerPair, m13Failures, m13FailureSlack, m13Refill, alone); len(bad) > 0 {
 			t.Errorf("the live config has %s:\n%s", live, strings.Join(bad, "\n"))
 		}
 	})
@@ -178,6 +192,17 @@ func TestM13FailureLimit(t *testing.T) {
 		t.Logf("the good probe of %s: %s; first issued %s after the last failure (bound %s)", m13FloodCell, m13Counts(m13TryReasons(refillTries)), took.Round(100*time.Millisecond), m13RefillBound)
 		if len(bad) > 0 {
 			t.Error(strings.Join(bad, "\n"))
+		}
+	})
+	t.Run("own_cell_recorded", func(t *testing.T) {
+		if ownErr != nil {
+			t.Logf("read the pods of %s at the end of phase B: %v", m13FloodCell, ownErr)
+			return
+		}
+		bad, notes := m13AgentRestarts(ownBase, ownEnd)
+		t.Logf("spire-agent restarts of %s from %s to %s: %d", m13FloodCell, fromA.UTC().Format("15:04:05"), endB.UTC().Format("15:04:05"), len(bad))
+		for _, l := range append(bad, notes...) {
+			t.Logf("%s", l)
 		}
 	})
 }
@@ -305,14 +330,23 @@ func m13LiveBudget(t *testing.T) string {
 	return fmt.Sprintf("per_source_failures = %d and per_source_refill = %s", n, d)
 }
 
-// m13WaitSourceReady waits until the SPIRE servers have logged no refusal of the source for m13RefillWait, so its failure bucket is full,
-// and, when quiet is positive, no source_limited line of the source for quiet, so each server logs the next one.
+// m13WaitSourceReady waits until each spire-server container has run and the SPIRE servers have logged no refusal of the source for
+// m13RefillWait, so its failure bucket is full, and, when quiet is positive, no source_limited line of the source for quiet, so each server
+// logs the next one.
 func m13WaitSourceReady(t *testing.T, scan *m13PodScanner, source string, quiet time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(m13ReadyMax)
 	for {
 		ok := scan.read(t)
 		at := m13SourceReadyAt(scan.log, source, m13RefillWait, quiet)
+		started, err := m13ServerStarted(t)
+		if err != nil {
+			ok = false
+			t.Logf("read the start of the spire-server containers: %v", err)
+		}
+		if full := started.Add(m13RefillWait); full.After(at) {
+			at = full
+		}
 		if ok && !time.Now().Before(at) {
 			return
 		}
@@ -352,10 +386,11 @@ func m13LeaveRefilled(t *testing.T, source string) {
 // m13JobPod is the pod of an attestprobe Job.
 type m13JobPod struct{ Name, Phase, IP string }
 
-// m13WaitJobPod waits until the pod of the Job of run runs, or with done until it ended.
+// m13WaitJobPod waits until the pod of the Job of run runs, or with done until it ended. IP is the last pod address that a read showed.
 func m13WaitJobPod(t *testing.T, cluster, ns, run string, done bool) m13JobPod {
 	t.Helper()
 	var p m13JobPod
+	var ip string
 	wait := podTimeout
 	if done {
 		wait = podTimeout + m13NoMintWait
@@ -370,10 +405,13 @@ func m13WaitJobPod(t *testing.T, cluster, ns, run string, done bool) m13JobPod {
 		if len(f) < 2 || len(f) > 3 {
 			return false, fmt.Sprintf("pods %q", out)
 		}
-		p = m13JobPod{Name: f[0], Phase: f[1]}
-		if len(f) == 3 {
-			p.IP = f[2]
+		switch {
+		case len(f) == 3:
+			ip = f[2]
+		case f[0] != p.Name:
+			ip = ""
 		}
+		p = m13JobPod{Name: f[0], Phase: f[1], IP: ip}
 		ended := p.Phase == "Succeeded" || p.Phase == "Failed"
 		if done {
 			return ended, "phase " + p.Phase
@@ -487,14 +525,14 @@ func m13ClusterIPSource(t *testing.T) m13ClusterIPRun {
 	if err := drop(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := kubectl(t, spireCluster, string(policy), "create", "-f", "-"); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		if err := drop(); err != nil {
 			t.Errorf("delete NetworkPolicy %s of %s/%s: %v", m13ClusterIPPolicy, spireCluster, spireNamespace, err)
 		}
 	})
+	if _, err := kubectl(t, spireCluster, string(policy), "create", "-f", "-"); err != nil {
+		t.Fatal(err)
+	}
 	allowEgress(t, spireCluster, r.ns, m13ClusterIPPolicy, m13ClusterIPEgress(f[0], port, gatePort)...)
 	if _, err := kubectl(t, spireCluster, "", "-n", r.ns, "create", "serviceaccount", m13ClusterIPAccount); err != nil {
 		t.Fatal(err)
@@ -527,10 +565,6 @@ func m13ClusterIPSource(t *testing.T) m13ClusterIPRun {
 		r.err = fmt.Sprintf("read the log of the ClusterIP probe %s: %v", pod.Name, err)
 	}
 	r.out = strings.TrimSpace(out)
-	if r.podIP == "" {
-		ip, _ := kubectl(t, spireCluster, "", "-n", r.ns, "get", "pod", pod.Name, "-o", "jsonpath={.status.podIP}")
-		r.podIP = strings.TrimSpace(ip)
-	}
 	time.Sleep(m13LogSettle)
 	return r
 }

@@ -3,6 +3,7 @@ package e2e
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -39,6 +40,13 @@ func TestM13LimitsPinned(t *testing.T) {
 		if !regexp.MustCompile(re).Match(src) {
 			t.Errorf("%s does not match %s, which m13LimitLogWindow or m13GateLogWindow pins", file, re)
 		}
+	}
+	src, err := os.ReadFile("../../internal/clusterjwt/server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free := "case NotConfigured, SourceMissing, SourceLimited, SourceBusy, TooManyPending, RateLimited, Internal:"; !strings.Contains(string(src), free) || len(m13FreeReasons) != 7 {
+		t.Errorf("chargesSource of internal/clusterjwt/server.go no longer holds %q, which m13FreeReasons copies (%d reasons)", free, len(m13FreeReasons))
 	}
 	if half, need := m13BurstConns/2, 2*(m13GateBurst+int(m13GateRate*m13BurstWithin.Seconds())); half < need {
 		t.Errorf("the burst gives each gate about %d connections, want at least %d", half, need)
@@ -99,7 +107,7 @@ func m13Tries(at float64, every float64, lines ...string) []m13Attempt {
 	return out
 }
 
-func m13Repeat(n int, line string) []string {
+func m13LineTimes(n int, line string) []string {
 	out := make([]string, n)
 	for i := range out {
 		out[i] = line
@@ -147,52 +155,79 @@ func m13DrainLog(s0, s1 int, s0Line bool) *m13PodLog {
 func TestM13DrainOf(t *testing.T) {
 	pods := []string{"spire-server-0", "spire-server-1"}
 	p := m13DrainLog(10, 11, true)
-	tail := m13Tries(8, 0.2, m13Repeat(12, m13LimitedLine)...)
+	tail := m13Tries(8, 0.2, m13LineTimes(12, m13LimitedLine)...)
 	d := m13DrainOf(p, tail, "172.18.0.6", m13At(0), pods, 10, 12)
 	if !d.reached() || d.Tail != 12 || d.Servers["spire-server-0"].Limited == nil || !d.Servers["spire-server-1"].ByTail {
-		t.Fatalf("drain: reached %t, tail %d, %v", d.reached(), d.Tail, d.describe(pods))
+		t.Fatalf("drain: reached %t, tail %d, %v", d.reached(), d.Tail, d.describe(pods, 6*time.Second))
 	}
 	if n := len(d.Servers["spire-server-1"].Charged); n != 11 {
 		t.Errorf("spire-server-1 has %d charged lines, want 11 (the other source does not count)", n)
 	}
-	if bad := m13JudgeDrain(d, pods, 10, 2, nil); len(bad) > 0 {
+	if bad := m13JudgeDrain(d, pods, 10, 2, 6*time.Second, nil); len(bad) > 0 {
 		t.Errorf("judge: %v", bad)
 	}
 	short := m13DrainOf(p, tail[1:], "172.18.0.6", m13At(0), pods, 10, 12)
 	if short.reached() {
 		t.Error("11 tail tries reached the limit")
 	}
-	broken := append(m13Tries(8, 0.2, m13Repeat(12, m13LimitedLine)...), m13Attempt{Start: m13At(11), Line: "denied:nodeattestor(cluster_jwt): subject_not_allowed"})
+	broken := append(m13Tries(8, 0.2, m13LineTimes(12, m13LimitedLine)...), m13Attempt{Start: m13At(11), Line: "denied:nodeattestor(cluster_jwt): subject_not_allowed"})
 	if m13DrainOf(p, broken, "172.18.0.6", m13At(0), pods, 10, 12).reached() {
 		t.Error("a tail that ends with another refusal reached the limit")
 	}
+	if got := strings.Join(d.describe(pods, 6*time.Second), "\n"); !strings.Contains(got, "net 10 over a span of 5s") || !strings.Contains(got, "net 11 over a span of 5s") {
+		t.Errorf("describe: %s", got)
+	}
+	ab := m13DrainLog(10, 11, true)
+	ab.add("spire-server-0", m13ServerContainer, m13Refused(5.2, "challenge_abandoned", "172.18.0.6", "cell", "dev-cell-2"))
+	abd := m13DrainOf(ab, tail, "172.18.0.6", m13At(0), pods, 10, 12)
+	if s := abd.Servers["spire-server-0"]; len(s.Charged) != 10 || s.Abandoned != 1 || !strings.Contains(strings.Join(abd.describe(pods, 6*time.Second), "\n"), "1 challenge_abandoned not counted") {
+		t.Errorf("challenge_abandoned: %d charged, %d abandoned", len(s.Charged), s.Abandoned)
+	}
 	few := m13DrainOf(m13DrainLog(10, 9, true), tail, "172.18.0.6", m13At(0), pods, 10, 12)
-	if few.reached() || len(m13JudgeDrain(few, pods, 10, 2, nil)) != 1 {
-		t.Errorf("9 charged lines without a line: reached %t, %v", few.reached(), m13JudgeDrain(few, pods, 10, 2, nil))
+	if few.reached() || len(m13JudgeDrain(few, pods, 10, 2, 6*time.Second, nil)) != 1 {
+		t.Errorf("9 charged lines without a line: reached %t, %v", few.reached(), m13JudgeDrain(few, pods, 10, 2, 6*time.Second, nil))
 	}
 }
 
 func TestM13JudgeDrain(t *testing.T) {
 	pods := []string{"spire-server-0", "spire-server-1"}
-	tail := m13Tries(20, 0.2, m13Repeat(12, m13LimitedLine)...)
-	over := m13DrainOf(m13DrainLog(13, 10, true), tail, "172.18.0.6", m13At(0), pods, 10, 12)
-	if bad := m13JudgeDrain(over, pods, 10, 2, nil); len(bad) != 1 || !strings.Contains(bad[0], "after 13 charged refusals") {
-		t.Errorf("13 charged: %v", bad)
+	tail := m13Tries(20, 0.2, m13LineTimes(12, m13LimitedLine)...)
+	over := m13DrainOf(m13DrainLog(15, 10, true), tail, "172.18.0.6", m13At(0), pods, 10, 12)
+	if bad := m13JudgeDrain(over, pods, 10, 2, 6*time.Second, nil); len(bad) != 1 || !strings.Contains(bad[0], "after 15 charged refusals over 7.5s, net 14") {
+		t.Errorf("15 charged in 7.5 s: %v", bad)
+	}
+	one := []string{"spire-server-0"}
+	for _, c := range []struct {
+		n    int
+		span float64
+		ok   bool
+	}{{12, 13, true}, {14, 13, true}, {16, 13, false}, {10, 1, true}, {11, 13, false}, {13, 2, false}} {
+		var lines []string
+		for i := range c.n {
+			lines = append(lines, m13Refused(1+float64(i)*c.span/float64(c.n), "subject_not_allowed", "172.18.0.6", "cell", "dev-cell-2"))
+		}
+		lines = append(lines, m13Refused(1+c.span, "source_limited", "172.18.0.6"))
+		p := newM13PodLog()
+		p.add("spire-server-0", m13ServerContainer, strings.Join(lines, "\n"))
+		d := m13DrainOf(p, nil, "172.18.0.6", m13At(0), one, 10, 12)
+		if bad := m13JudgeDrain(d, one, 10, 2, 6*time.Second, nil); (len(bad) == 0) != c.ok {
+			t.Errorf("%d charged over %.0f s: %v, want ok %t", c.n, c.span, bad, c.ok)
+		}
 	}
 	under := m13DrainOf(m13DrainLog(9, 10, true), tail, "172.18.0.6", m13At(0), pods, 10, 12)
-	if bad := m13JudgeDrain(under, pods, 10, 2, nil); len(bad) != 1 {
+	if bad := m13JudgeDrain(under, pods, 10, 2, 6*time.Second, nil); len(bad) != 1 {
 		t.Errorf("9 charged before the line: %v", bad)
 	}
 	ok := m13DrainOf(m13DrainLog(12, 10, true), tail, "172.18.0.6", m13At(0), pods, 10, 12)
-	if bad := m13JudgeDrain(ok, pods, 10, 2, nil); len(bad) != 0 {
+	if bad := m13JudgeDrain(ok, pods, 10, 2, 6*time.Second, nil); len(bad) != 0 {
 		t.Errorf("12 charged: %v", bad)
 	}
 	unknownOnly := func(l m13PodLine) bool { return l.str("reason") == "unknown_cell" }
-	if bad := m13JudgeDrain(ok, pods, 10, 2, unknownOnly); len(bad) != 2 {
+	if bad := m13JudgeDrain(ok, pods, 10, 2, 6*time.Second, unknownOnly); len(bad) != 2 {
 		t.Errorf("subject_not_allowed under an unknown_cell filter: %v", bad)
 	}
 	none := m13DrainOf(newM13PodLog(), nil, "172.18.0.6", m13At(0), pods, 10, 12)
-	if bad := m13JudgeDrain(none, pods, 10, 2, nil); len(bad) != 2 {
+	if bad := m13JudgeDrain(none, pods, 10, 2, 6*time.Second, nil); len(bad) != 2 {
 		t.Errorf("no drain: %v", bad)
 	}
 }
@@ -206,7 +241,7 @@ func TestM13JudgeBeforeValidation(t *testing.T) {
 	}, "\n"))
 	lines := p.refusals("172.18.0.6", m13At(0), time.Time{})
 	nonce := "error:token request: serviceaccounts \"m13-nomint\" is forbidden"
-	good := m13Tries(10, 1, append(m13Repeat(10, m13LimitedLine), nonce, nonce)...)
+	good := m13Tries(10, 1, append(m13LineTimes(10, m13LimitedLine), nonce, nonce)...)
 	if bad := m13JudgeBeforeValidation(lines[:1], good, 12, 9); len(bad) != 0 {
 		t.Errorf("clean: %v", bad)
 	}
@@ -216,11 +251,11 @@ func TestM13JudgeBeforeValidation(t *testing.T) {
 	if bad := m13JudgeBeforeValidation(nil, good, 12, 9); len(bad) != 1 {
 		t.Errorf("no line: %v", bad)
 	}
-	nonces := m13Tries(10, 1, append(m13Repeat(8, m13LimitedLine), nonce, nonce, nonce, nonce)...)
+	nonces := m13Tries(10, 1, append(m13LineTimes(8, m13LimitedLine), nonce, nonce, nonce, nonce)...)
 	if bad := m13JudgeBeforeValidation(lines[:1], nonces, 12, 9); len(bad) != 1 {
 		t.Errorf("4 nonces: %v", bad)
 	}
-	other := m13Tries(10, 1, append(m13Repeat(11, m13LimitedLine), "denied:nodeattestor(cluster_jwt): subject_not_allowed")...)
+	other := m13Tries(10, 1, append(m13LineTimes(11, m13LimitedLine), "denied:nodeattestor(cluster_jwt): subject_not_allowed")...)
 	if bad := m13JudgeBeforeValidation(lines[:1], other, 12, 9); len(bad) != 1 {
 		t.Errorf("a validated try: %v", bad)
 	}
@@ -231,11 +266,11 @@ func TestM13JudgeBeforeValidation(t *testing.T) {
 
 func TestM13JudgeOtherSource(t *testing.T) {
 	probe := m13Tries(10, 2, "issued:spiffe://a ski:1", "issued:spiffe://b ski:2")
-	keeper := m13Tries(9, 0.5, m13Repeat(10, m13LimitedLine)...)
+	keeper := m13Tries(9, 0.5, m13LineTimes(10, m13LimitedLine)...)
 	if bad := m13JudgeOtherSource(probe, keeper, true); len(bad) != 0 {
 		t.Errorf("clean: %v", bad)
 	}
-	if bad := m13JudgeOtherSource(probe, m13Tries(9, 0.5, m13Repeat(10, "denied:nodeattestor(cluster_jwt): subject_not_allowed")...), true); len(bad) != 1 {
+	if bad := m13JudgeOtherSource(probe, m13Tries(9, 0.5, m13LineTimes(10, "denied:nodeattestor(cluster_jwt): subject_not_allowed")...), true); len(bad) != 1 {
 		t.Errorf("keeper not limited: %v", bad)
 	}
 	if bad := m13JudgeOtherSource(probe, nil, false); len(bad) != 0 {
@@ -324,6 +359,7 @@ func TestM13SpireLinesFor(t *testing.T) {
 		m13Line(3, map[string]any{"msg": "Datastore read"}),
 		m13At(4).Format(time.RFC3339Nano) + " grpc: Server.Serve failed to complete security handshake from \"172.18.0.6:5000\"",
 		m13Line(5, map[string]any{"msg": "proxyproto: bad header"}),
+		m13At(6).Format(time.RFC3339Nano) + " grpc: Server.Serve failed to complete security handshake from \"127.0.0.1:5001\"",
 	}, "\n"))
 	if got := m13SpireLinesFor(p, "172.18.0.6", m13At(0), m13At(10)); len(got) != 2 {
 		t.Errorf("got %v, want the handshake and the PROXY lines", got)
@@ -347,6 +383,11 @@ func TestM13GateScripts(t *testing.T) {
 		}
 		if strings.Contains(s, "%!") {
 			t.Errorf("%s script has a format error:\n%s", step, s)
+		}
+		cmd := exec.Command("bash", "-n")
+		cmd.Stdin = strings.NewReader(s)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("bash -n of the %s script: %v: %s\n%s", step, err, out, s)
 		}
 	}
 	if _, err := m13GateScript("other", "x", 1, 1); err == nil {
