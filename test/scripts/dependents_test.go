@@ -194,6 +194,7 @@ echo "mise $* | CELL=${CELL:-} LINK_ONLY=${LINK_ONLY:-} SKIP=${CELL_UP_SKIP_LINK
 [[ -z "${STUB_FAIL_ARGS:-}" || "$*" != "$STUB_FAIL_ARGS"* ]] || exit 1
 `)
 	write("bin/hostsvc-serve", "#!/usr/bin/env bash\necho \"hostsvc-serve $*\" >>\"$STUB_LOG\"\n")
+	write("bin/kms-serve", kmsServeStub)
 	return root, calls
 }
 
@@ -201,7 +202,7 @@ func runHarness(t *testing.T, root, calls, verb string, env ...string) (string, 
 	t.Helper()
 	cmd := exec.Command(filepath.Join(root, "scripts", "harness.sh"), verb)
 	cmd.Env = append([]string{"PATH=" + filepath.Join(root, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
-		"CELL=dev-cell-1", "POC_BUILD_ROOT=" + filepath.Join(root, "build"), "STUB_LOG=" + calls, "HOSTSVC_SERVE=" + filepath.Join(root, "bin", "hostsvc-serve")}, env...)
+		"CELL=dev-cell-1", "POC_BUILD_ROOT=" + filepath.Join(root, "build"), "STUB_LOG=" + calls, "HOSTSVC_SERVE=" + filepath.Join(root, "bin", "hostsvc-serve"), "KMS_SERVE=" + filepath.Join(root, "bin", "kms-serve")}, env...)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	err := cmd.Run()
@@ -513,7 +514,7 @@ func TestImagesNamed(t *testing.T) {
 	envFile := filepath.Join(root, "build", "images.env")
 	before, _ := os.ReadFile(envFile)
 	log, _ := os.ReadFile(logFile)
-	for _, name := range []string{"netprobe", "celld", "relay", "mgmtd", "envd", "cell-controller", "cellgw"} {
+	for _, name := range []string{"netprobe", "celld", "relay", "mgmtd", "envd", "cell-controller", "cellgw", "kms-plugin"} {
 		if !strings.Contains(string(log), "./cmd/"+name) || !strings.Contains(string(before), "IMAGE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"=localhost:5001/"+name+"@sha256:") {
 			t.Fatalf("a full build lacks %s\ncalls: %s\nimages.env:\n%s", name, log, before)
 		}
@@ -551,7 +552,7 @@ func TestImagesNamed(t *testing.T) {
 	if got, _ := os.ReadFile(envFile); !strings.HasPrefix(string(got), "# commit abc123\n") {
 		t.Fatalf("a partial build rewrote the commit line:\n%s", got)
 	}
-	allNames := strings.Fields("netprobe cluster-jwt-server cluster-jwt-agent celld attestprobe cell-proxy viewkeys relay mgmtd envd cell-controller cellgw")
+	allNames := strings.Fields("netprobe cluster-jwt-server cluster-jwt-agent celld attestprobe cell-proxy viewkeys relay mgmtd envd cell-controller cellgw kms-plugin")
 	if out, err := run("6", allNames...); err != nil {
 		t.Fatalf("images.sh with every name failed: %v\n%s", err, out)
 	}
@@ -1002,3 +1003,10 @@ func TestCheckHarnessObjectsAcceptsOperatorObjects(t *testing.T) {
 		})
 	}
 }
+
+// kmsServeStub stands in for scripts/kms.sh. serve status prints STUB_KMS_STATUS, or a running kmsd that holds an active KEK for each cluster with admission.
+const kmsServeStub = `#!/usr/bin/env bash
+[[ "$*" == "serve status" ]] || { echo "unexpected kms.sh call: $*" >&2; exit 2; }
+if [[ -n "${STUB_KMS_STATUS:-}" ]]; then printf '%s\n' "$STUB_KMS_STATUS"; exit 0; fi
+echo '{"running":true,"pid":1,"kmsd":{"ok":true,"clusters":{"management":{"state":"active"},"dev-cp":{"state":"active"},"dev-cell-1":{"state":"active"},"dev-cell-2":{"state":"active"}}},"last_log":""}'
+`

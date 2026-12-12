@@ -615,7 +615,7 @@ func (a *Applier) prepare(ctx context.Context, r *run) (Outcome, error) {
 	r.liveCluster, r.liveNamespaced = a.liveScopes()
 	r.checkedBy, err = checkInputs(checkIn{
 		role: cfg.Role, policy: cfg.Policy, module: policySource, harness: r.harness,
-		cluster: r.liveCluster, namespaced: r.liveNamespaced, opa: opaversion.Version,
+		cluster: r.liveCluster, namespaced: r.liveNamespaced, opa: opaversion.Version, set: setKeys(r.set.Components),
 	})
 	if err != nil {
 		return Outcome{}, err
@@ -628,15 +628,6 @@ func (a *Applier) prepare(ctx context.Context, r *run) (Outcome, error) {
 	}
 	fctx, end := a.tel.step(ctx, spanFetch)
 	out, err := a.fetch(fctx, r, checked)
-	if err == nil && out == (Outcome{}) && len(checked) > 0 && a.setScopesDiffer(r) {
-		// A custom resource definition of the set gives a kind another scope than the live API, so
-		// the components that an earlier set checked are checked again under the scopes of this set.
-		done := map[string]bool{}
-		for _, f := range r.fetched {
-			done[checkedKey(f.comp.Name, f.comp.Digest)] = true
-		}
-		out, err = a.fetch(fctx, r, done)
-	}
 	end(err)
 	if err != nil || out != (Outcome{}) {
 		return out, err
@@ -707,7 +698,7 @@ func (a *Applier) harnessRefs(ctx context.Context) (HarnessRefs, error) {
 // checkRevision names the rules of the Go checks: the decoder of internal/bundle
 // (bundle.DecodeManifests, bundle.DecodeCanonical) and the checks of this package outside Rego. Raise
 // it when one of them changes, so that the components that an older build checked are checked again.
-const checkRevision = 1
+const checkRevision = 2
 
 // checkIn holds every input of the check that is not the component itself.
 type checkIn struct {
@@ -717,13 +708,14 @@ type checkIn struct {
 	harness             HarnessRefs
 	cluster, namespaced []string
 	opa                 string
+	set                 []string
 }
 
 // checkInputs returns the fingerprint of the check inputs: the check revision, the role, the allow
-// data, the Rego module, the live harness policies, the scopes that the live API serves and the OPA
-// version. A component in State.Checked skips the check only while the state holds the same
-// fingerprint. The custom resource definitions of the set are not known before the fetch, so prepare
-// checks every component again when one of them gives a kind another scope than the live API.
+// data, the Rego module, the live harness policies, the scopes that the live API serves, the OPA
+// version and the components of the set, because the default deny rule and the scopes of the custom
+// resource definitions read the whole set. A component in State.Checked skips the check only while the
+// state holds the same fingerprint.
 func checkInputs(in checkIn) (string, error) {
 	sorted := func(v []string) []string { return slices.Sorted(slices.Values(v)) }
 	body, err := json.Marshal(struct {
@@ -734,12 +726,22 @@ func checkInputs(in checkIn) (string, error) {
 		Harness             []ObjectRef
 		Cluster, Namespaced []string
 		OPA                 string
-	}{checkRevision, in.role, in.policy, in.module, in.harness.NetworkPolicies, sorted(in.cluster), sorted(in.namespaced), in.opa})
+		Set                 []string
+	}{checkRevision, in.role, in.policy, in.module, in.harness.NetworkPolicies, sorted(in.cluster), sorted(in.namespaced), in.opa, sorted(in.set)})
 	if err != nil {
 		return "", fmt.Errorf("encode the check inputs: %w", err)
 	}
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// setKeys returns the checkedKey of each component of the set.
+func setKeys(comps []bundle.Component) []string {
+	out := make([]string, 0, len(comps))
+	for _, c := range comps {
+		out = append(out, checkedKey(c.Name, c.Digest))
+	}
+	return out
 }
 
 // checkedKey is the entry of State.Checked for a component: its name and digest. The class of a
@@ -758,6 +760,7 @@ func (a *Applier) check(ctx context.Context, r *run) (Outcome, error) {
 	}
 	crdCluster, crdNamespaced := crdKinds(r.fetchedObjects())
 	checker.AddScopes(append(slices.Clone(r.liveCluster), crdCluster...), append(slices.Clone(r.liveNamespaced), crdNamespaced...))
+	checker.AddDefaultDenies(DefaultDenyNamespaces(r.fetchedObjects()))
 	for _, f := range r.fetched {
 		err := checker.Check(ctx, f.comp.Name, f.objs)
 		if err == nil {
@@ -783,23 +786,6 @@ func (r *run) fetchedObjects() []Object {
 		all = append(all, f.objs...)
 	}
 	return all
-}
-
-// setScopesDiffer reports whether a custom resource definition that the fetch read gives a kind a
-// scope that the live API does not serve it with.
-func (a *Applier) setScopesDiffer(r *run) bool {
-	crdCluster, crdNamespaced := crdKinds(r.fetchedObjects())
-	for _, k := range crdCluster {
-		if !slices.Contains(r.liveCluster, k) {
-			return true
-		}
-	}
-	for _, k := range crdNamespaced {
-		if !slices.Contains(r.liveNamespaced, k) {
-			return true
-		}
-	}
-	return false
 }
 
 // liveScopes lists the group/Kind of every resource that the API server serves, by scope. An error

@@ -1,0 +1,8 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata: {name: new-webhook}
+webhooks:
+  - name: new.example.invalid
+    clientConfig: {service: {name: istiod, namespace: istio-system, path: /inject}}
+    admissionReviewVersions: [v1]
+    sideEffects: None

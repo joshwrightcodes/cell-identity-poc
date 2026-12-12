@@ -84,6 +84,7 @@ func newM5GateRoot(t *testing.T, stale string) string {
 	write("scripts/gate-token-scan.sh", "#!/usr/bin/env bash\nexit 0\n")
 	write("bin/docker", "#!/usr/bin/env bash\n[[ \"$1\" == inspect ]] && { echo 172.18.0.9; exit 0; }\n[[ \"$*\" == \"exec dev-cp-control-plane date -u +%Y-%m-%dT%H:%M:%SZ\" ]] || exit 2\necho 2026-11-16T01:02:03Z\n")
 	write("bin/kind", stubKind)
+	write("bin/mise", "#!/usr/bin/env bash\n[[ \"$*\" == \"run kms:serve -- status\" ]] || { echo \"unexpected mise call: $*\" >&2; exit 2; }\necho '{\"running\":true,\"kmsd\":{\"clusters\":{}}}'\n")
 	write("bin/go", "#!/usr/bin/env bash\necho \"go $*\" >>\"$STUB_LOG\"\n")
 	// The fake answers "get <workload> -o json". Each workload runs the images that build/images.env records, except
 	// the one that STUB_STALE names, as <image>@<namespace> or <image>@<cluster>.

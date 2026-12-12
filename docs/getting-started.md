@@ -34,8 +34,9 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 
 | Value | Purpose |
 | --- | --- |
-| `POC_SECRET_TOKEN_CMD` | Prints the read-only access token that the cluster uses |
-| `POC_SECRET_STORE_PROVIDER` | The provider block of SecretStore `poc-secrets`, as JSON |
+| `POC_SECRET_TOKEN_CMD` | Prints the read-only access token of one cluster. The command gets the cluster name as `$1` |
+| `POC_SECRET_STORE_PROVIDER` | The provider blocks of SecretStore `poc-secrets`, as one JSON object with a key for each cluster that has a store |
+| `POC_KMS_ITEM` | The item that holds the KEK of each cluster and the TLS key of `kmsd`, as one word with no slash |
 | `POC_SECRET_READ_CMD`, `POC_SECRET_WRITE_CMD` | Read and write one remote key on the Mac. Give them a write identity, not the cluster access token |
 | `POC_OPERATOR_KEY` | The prefix of the remote keys that hold the operator key |
 | `POC_ROOT_CA` | The `<item>/<section>` of the root CA, with the fields `key` and `cert`. Only the owner reads the key, through `pki:rotate-intermediate` |
@@ -46,6 +47,23 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 | `POC_ROTATE_APPROVERS` | Two platform approver IDs that sign a planned rotation of the signing key of `mgmtd` |
 | `POC_ROOT_CA_ITEM` | The item that takes the new root CAs of a root rotation |
 | `POC_AUTHOR` | The author name in each set. The default is `harness`. The author never approves its own set |
+
+## Start the key service
+
+Each cluster with the component `admission` encrypts its Secrets in etcd. `rogue` stays plain.
+`kmsd` runs on the Mac and holds each KEK in memory. The secret manager stores a copy.
+Start `kmsd`. Then make one KEK for each cluster:
+
+```sh
+mise run kms:serve -- start
+mise run kms:create-kek -- --all
+```
+
+`kms:create-kek` stores each KEK in the secret manager through `POC_SECRET_WRITE_CMD`.
+Run both commands once on a new Mac, before `harness:up`.
+After a Mac restart, run only `mise run kms:serve -- start`.
+Run it before `harness:up` or `hostsvc:serve`.
+[Encryption at rest](../README.md#encryption-at-rest) gives the details.
 
 ## Start the PoC
 
@@ -69,8 +87,11 @@ Then it runs these eight steps in order:
 | 8 | `mise run bundle -- publish --target dev-cp --target dev-cell-1 --target dev-cell-2 --wait` | Publishes a signed bundle set to each cluster |
 
 Step 3 connects the secret store of `dev-cp` with `POC_SECRET_TOKEN_CMD`.
+Only `dev-cp` has a store. The other clusters hold no token.
 Without that value, step 3 prints `CELL=dev-cp mise run secrets:connect` once a minute.
 Run that command in a second shell.
+If a second cluster gets a store, add its block to `POC_SECRET_STORE_PROVIDER`.
+Make `POC_SECRET_TOKEN_CMD` print the token of that cluster.
 
 ### The operator key
 
@@ -301,6 +322,9 @@ Keep the Mac awake while you use the PoC. [SVID lifetimes and sleep](../README.m
 | `build/operator/key.env exists, so an operator key exists` | This Mac created a key before. Run `mise run operator:restore-key` |
 | `build/operator/key.env is absent, so no earlier operator key is known` | This Mac has no key yet. Run `mise run operator:create-key` |
 | `Run in a second shell: CELL=dev-cp mise run secrets:connect` | `POC_SECRET_TOKEN_CMD` is not set. Run the command in a second shell |
+| `kmsd does not run, or its control socket does not answer. Run: mise run kms:serve -- start` | The key service is down. Run the command in the message |
+| `kmsd holds no KEK for <cluster>. Run: mise run kms:create-kek -- --all` | A cluster has no KEK yet. Run the command in the message |
+| `no params found for policy binding` from `kubectl` | The namespace has no NetworkPolicy `default-deny`. Add it. [Runbook: least privilege](../README.md#runbook-least-privilege) gives the steps |
 | `mgmtd holds no approver directory, and build/approvers/directory.json does not exist` | The owner makes the directory once. See [The approver keys](#the-approver-keys) |
 | `sign needs --as <id>, or POC_APPROVER in .envrc.local`, or `bundle -- publish` exits with status 3 | `POC_APPROVER` is not set. Set it in `.envrc.local`. The set stays pending until an approver signs it |
 | `approval_missing` with the detail `self` | The approver is the author of the set. Use another approver, or change `POC_AUTHOR` |

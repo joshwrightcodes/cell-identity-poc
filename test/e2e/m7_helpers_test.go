@@ -47,6 +47,15 @@ func m7Namespace(t *testing.T, cluster string, privileged bool) string {
 	return ns
 }
 
+// m7NamespaceDenied is m7Namespace with the NetworkPolicy default-deny alone, so a test adds the policies that it proves.
+func m7NamespaceDenied(t *testing.T, cluster string) string {
+	t.Helper()
+	ns := m7Prefix + randomHex(t, 4)
+	t.Logf("made the namespace %s in %s with Pod Security restricted and default deny", ns, cluster)
+	createNamespaceWith(t, cluster, ns, "restricted", false)
+	return ns
+}
+
 // m7PodName returns a pod name that no other pod of this run has.
 func m7PodName(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, m7PodCounter.Add(1))

@@ -18,7 +18,7 @@ out_file="$root/build/images.env"
 stamp_file="$root/build/images.stamp"
 full=1
 : "${KO_DOCKER_REPO:?}"
-all=(netprobe cluster-jwt-server cluster-jwt-agent celld attestprobe cell-proxy viewkeys relay mgmtd envd cell-controller cellgw)
+all=(netprobe cluster-jwt-server cluster-jwt-agent celld attestprobe cell-proxy viewkeys relay mgmtd envd cell-controller cellgw kms-plugin)
 
 die() { printf 'error: images: %s\n' "$*" >&2; exit 1; }
 

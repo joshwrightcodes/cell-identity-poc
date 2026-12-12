@@ -45,6 +45,8 @@ readdress_record() {
 }
 
 # readdress_scan prints one JSON object:
+#   dns      [{cluster, from, to}]: the egress rule of the live NetworkPolicy kube-system/coredns (label cell.poc.internal/harness=admission) to 127.0.0.11/32 holds
+#            other ports than the node DNS ports (node_dns_ports), each pair as "<udp>/<tcp>" and "none" for an absent port. A cluster with no such policy is skipped.
 #   moved    [{cluster, from, to}]: the node address of a cluster differs from NODE_IPS in build/<cluster>/facts.env
 #   stale    [{cluster, role, namespace, policy, address, reason, holder}]: an ipBlock /32 of a cluster with components that names
 #            - an old address of a cluster that moved, from facts.env or from READDRESS_RECORD, in a policy that was written before the record (reason moved),
@@ -55,7 +57,7 @@ readdress_record() {
 # The reason unheld needs the address of the registry mirror, and it is skipped when docker does not answer for it.
 # It returns 1 with the reason on standard error when a read fails.
 readdress_scan() {
-  local existing comps_json c out addrs moved record='{}' stale='[]' reg="" reg_known=false policies role
+  local dns='[]' live new existing comps_json c out addrs moved record='{}' stale='[]' reg="" reg_known=false policies role
   existing="$(existing_clusters)" || return 1
   comps_json="$(yq -o=json -I=0 '[.clusters[] | select(.components | length > 0) | .name]' "$ROOT/harness/topology.yaml")" || return 1
   addrs="$(readdress_addrs)" || return 1
@@ -68,6 +70,16 @@ readdress_scan() {
     jq -e --arg c "$c" 'index($c) != null' >/dev/null <<<"$comps_json" || continue
     role="$(bundle_role_of "$c" 2>/dev/null)" || role=open
     policies="$(kubectl --context "kind-$c" --request-timeout=20s get networkpolicy -A -o json --show-managed-fields)" || { echo "error: could not read the NetworkPolicies of $c" >&2; return 1; }
+    live="$(jq -r '(first(.items[]? | select(.metadata.namespace == "kube-system" and .metadata.name == "coredns"
+        and .metadata.labels["cell.poc.internal/harness"] == "admission")) // null) as $p
+      | if $p == null then "absent" else
+        [$p.spec.egress[]? | select(any(.to[]?; .ipBlock.cidr? == "127.0.0.11/32")) | .ports[]?] as $ports
+        | "\(([$ports[] | select(.protocol == "UDP") | .port] | first) // "none")/\(([$ports[] | select(.protocol == "TCP") | .port] | first) // "none")" end' <<<"$policies")" || return 1
+    if [[ "$live" != absent ]]; then
+      new="$(node_dns_ports "$c")" || return 1
+      new="${new% *}/${new#* }"
+      [[ "$live" == "$new" ]] || dns="$(jq -c --arg c "$c" --arg f "$live" --arg t "$new" '. + [{cluster: $c, from: $f, to: $t}]' <<<"$dns")"
+    fi
     stale="$(jq -c --arg c "$c" --arg role "$role" --argjson addrs "$addrs" --argjson comps "$comps_json" --argjson moved "$moved" --argjson record "$record" \
       --arg reg "$reg" --argjson regKnown "$reg_known" --argjson acc "$stale" '
       ($addrs | to_entries | map({key: .value, value: .key}) | from_entries) as $holder
@@ -84,7 +96,7 @@ readdress_scan() {
         | select($why != null)
         | {cluster: $c, role: $role, namespace: $m.namespace, policy: $m.name, address: $ip, reason: $why, holder: $h}]' <<<"$policies")" || return 1
   done
-  jq -nc --argjson moved "$moved" --argjson stale "$stale" '{moved: $moved, stale: $stale,
+  jq -nc --argjson moved "$moved" --argjson stale "$stale" --argjson dns "$dns" '{moved: $moved, dns: $dns, stale: $stale,
     foreign: ([$stale[] | select(.holder != null) | {address, cluster: .holder}] | unique)}'
 }
 
@@ -108,7 +120,8 @@ readdress_problems() {
     return 0
   fi
   rm -f "$err"
-  out="$(jq -c '[.moved[] | {cluster, problem: "the node of \(.cluster) moved from \(.from) to \(.to). Run: mise run harness:readdress"}]' <<<"$scan")"
+  out="$(jq -c '[.moved[] | {cluster, problem: "the node of \(.cluster) moved from \(.from) to \(.to). Run: mise run harness:readdress"}]
+    + [.dns[]? | {cluster, problem: "the DNS ports of the node of \(.cluster) changed from \(.from) to \(.to), so the NetworkPolicy kube-system/coredns is stale. Run: mise run harness:readdress"}]' <<<"$scan")"
   while IFS=$'\t' read -r role cl text; do
     [[ -n "$cl" ]] || continue
     fix="$(readdress_fix "$role" "$cl")"

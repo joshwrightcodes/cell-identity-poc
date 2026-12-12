@@ -76,5 +76,9 @@ func refusalsBoard() Dashboard {
 		event(instant("sum by (cell) ("+Born(S("cellgw_record_frames_refused_total", pinCP), rng)+")", "{{cell}}"), true))
 	frames.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}
 	b.add(coloured(frames))
+	admission := barGauge("Admission denials by policy", "Requests that a ValidatingAdmissionPolicy denied in the time range (apiserver_validating_admission_policy_check_total, enforcement_action deny), by cluster and policy. The counter does not count a refusal for a missing param, so a refusal for a missing default-deny does not show here.", 0, 27, 24, 8, "none",
+		event(instant("sum by (k8s_cluster_name, policy) ("+Born(S("apiserver_validating_admission_policy_check_total", clusterRe, `enforcement_action="deny"`), rng)+")", "{{k8s_cluster_name}} {{policy}}"), true))
+	admission.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colWarning}
+	b.add(admission)
 	return b.d
 }

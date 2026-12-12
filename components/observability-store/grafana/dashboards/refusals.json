@@ -529,6 +529,55 @@
         "showUnfilled": true,
         "valueMode": "color"
       }
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "Admission denials by policy",
+      "description": "Requests that a ValidatingAdmissionPolicy denied in the time range (apiserver_validating_admission_policy_check_total, enforcement_action deny), by cluster and policy. The counter does not count a refusal for a missing param, so a refusal for a missing default-deny does not show here. Reads apiserver_validating_admission_policy_check_total.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (k8s_cluster_name, policy) (((apiserver_validating_admission_policy_check_total{k8s_cluster_name=~\"$cluster\", enforcement_action=\"deny\", service_name!=\"m15-synthetic\"} unless apiserver_validating_admission_policy_check_total{k8s_cluster_name=~\"$cluster\", enforcement_action=\"deny\", service_name!=\"m15-synthetic\"} offset $__range) or increase(apiserver_validating_admission_policy_check_total{k8s_cluster_name=~\"$cluster\", enforcement_action=\"deny\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{k8s_cluster_name}} {{policy}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "color": {
+            "fixedColor": "#fab219",
+            "mode": "fixed"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      }
     }
   ]
 }

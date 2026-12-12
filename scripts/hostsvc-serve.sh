@@ -11,7 +11,9 @@
 #            Fail when another process holds the port. Do nothing but sync when the process already serves
 #            with the current root and a certificate that stays valid for 14 days or more. Restart
 #            it when the root differs or the certificate is about to expire. A restart or a new start
-#            refuses while a step runs a stage, unless --force.
+#            refuses while a step runs a stage, unless --force. A start that would start a process, and
+#            each restart, fail with the kmsd start command when kmsd does not run, because a new cluster runs encryption init through it.
+#            A start that finds a current service only syncs, and needs no kmsd.
 #            With POC_STEP_ID set, a step runs this command: it never builds, stops or restarts. It runs
 #            sync only, and it fails with the restart command when a restart would be needed.
 #   stop     End the process of the pid file, but only when its command line is build/bin/hostsvc serve.
@@ -324,7 +326,7 @@ sync_tolerant() {
 }
 
 do_start() {
-  local force="" pid holders root_pem want_root why="" nofile end sha name envs
+  local force="" pid holders root_pem want_root why="" nofile end sha name envs msg
   [[ "${1:-}" != --force ]] || force=--force
   pid="$(running_pid)"
   holders="$(port_holders)"
@@ -352,10 +354,12 @@ do_start() {
       log "the host service serves already, process $pid, with the live management root"
       return 0
     fi
+    msg="$(kmsd_check)" || die "start needs kmsd, because a new cluster runs encryption init through it. $msg"
     refuse_during_stage "$force"
     log "restarting the host service: $why"
     do_stop
   else
+    msg="$(kmsd_check)" || die "start needs kmsd, because a new cluster runs encryption init through it. $msg"
     refuse_during_stage "$force"
   fi
   mkdir -p "$dir" "$stepsdir" "$keysdir" "$recoverydir" "$(dirname "$bin")"
@@ -449,6 +453,7 @@ case "${1:-}" in
   restart)
     [[ -z "${POC_STEP_ID:-}" ]] || die "a restart would end the host service that runs step $POC_STEP_ID. Run the restart after the step ends"
     refuse_during_stage "${2:-}"
+    msg="$(kmsd_check)" || die "restart needs kmsd, because a new cluster runs encryption init through it. $msg"
     do_stop
     do_start --force
     (cd "$ROOT" && CELL=management LINK_ONLY=mgmt-api mise run cell:link)

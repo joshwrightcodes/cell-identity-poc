@@ -169,7 +169,7 @@ env = { CELL = "{{get_env(name='CELL', default='dev-cp')}}" }
 run = "scripts/pki-rotate-root.sh"
 
 [tasks.hostsvc]
-description = "Run the host service: up, down or facts (facts --cluster <name>, or facts --registry for the address of the registry mirror), with the arguments after --"
+description = "Run the host service: up, down, registry (start only the registry mirror) or facts (facts --cluster <name>, or facts --registry for the address of the registry mirror), with the arguments after --"
 run = "go run ./cmd/hostsvc"
 
 [tasks.bundlectl]
@@ -177,7 +177,7 @@ description = "Run bundlectl, which packs, pushes and composes bundle sets on th
 run = "go run ./cmd/bundlectl"
 
 [tasks.bundle]
-description = "Publish and repair signed bundle sets of a cell or dev-cp, with the arguments after --: publish --target <cluster>... [--wait] signs and pushes the hydrated set, get --target <cluster> prints the last signed set, cosign --target <cluster> attaches the Sigstore bundle that mgmtd holds now (after a key rotation), verify --target <cluster> checks with cosign, offline, that mgmtd signed the root of the state, repair --target <cluster> is the break glass that applies the argocd and cell-system bundles of the last good set"
+description = "Publish and repair signed bundle sets of a cell or dev-cp, with the arguments after --: publish --target <cluster>... [--wait] signs and pushes the hydrated set, digest --target <cluster> prints the root digest of the hydrated set and signs nothing, get --target <cluster> prints the last signed set, cosign --target <cluster> attaches the Sigstore bundle that mgmtd holds now (after a key rotation), verify --target <cluster> checks with cosign, offline, that mgmtd signed the root of the state, repair --target <cluster> is the break glass that applies the argocd and cell-system bundles of the last good set"
 run = "scripts/bundle.sh"
 
 [tasks."hostsvc:serve"]
@@ -185,13 +185,41 @@ description = "Run the host service on this Mac, which answers the key requests 
 env = { CELL = "management" }
 run = "scripts/hostsvc-serve.sh"
 
+[tasks.kmsd]
+description = "Run kmsd, the key service of this Mac: ctl status|bind|create-kek|new-kek|create-tls|promote|retire|retire-tls on the control socket, with the arguments after --. kms:serve starts the service"
+run = "go run ./cmd/kmsd"
+
+[tasks."kms:serve"]
+description = "Run kmsd on this Mac, which holds the KEK of each cluster in memory only and answers the KMS plugin of each node over mTLS on 127.0.0.1:17447. The argument is start (read each key of build/kms/keys.env through POC_SECRET_READ_CMD into a pipe), stop, restart or status"
+run = "scripts/kms.sh serve"
+
+[tasks."kms:create-kek"]
+description = "Make the KEK of one cluster (--cluster <name>) or of each cluster with the admission component (--all) in the running kmsd, and store it through POC_SECRET_WRITE_CMD. The first one also makes the TLS key of kmsd"
+run = "scripts/kms.sh create-kek"
+
+[tasks."kms:rotate-kek"]
+description = "Rotate the KEK of one cluster (--cluster <name>, required): finish any retiring key first, else a new KEK, promote, canary, rewrite of every Secret, a count of zero under the old key_id, then retire"
+run = "scripts/kms.sh rotate-kek"
+
+[tasks."kms:rotate-tls"]
+description = "Rotate the TLS key of kmsd (--all, required): a pending key, both pins to the nodes, activate and restart on the new key, and the old pin goes. A failure keeps the old key"
+run = "scripts/kms.sh rotate-tls"
+
+[tasks."kms:encrypt"]
+description = "Encryption at rest of the Secrets of one cluster (--cluster <name>, required), inside its node, with the mode after --: init (bind the cluster in kmsd, start the KMS plugin, turn the API server on, rewrite every Secret, expect no plain value) or status (the plugin, the active key_id and the count of Secrets under each key_id). The modes canary, rewrite, count (each with --cluster <name>, and --key-id <id> for canary and count) and pins <pin>... (no cluster) belong to kms:rotate-kek and kms:rotate-tls"
+run = "scripts/kms.sh encrypt"
+
+[tasks."kms:node-restart"]
+description = "Restart the node container of one cluster (--cluster <name>, required), wait for a Ready node, then run harness:readdress -- --check --advise, because a container restart can move the node address"
+run = "scripts/kms.sh node-restart"
+
 [tasks.mgmt]
 description = "Run mgmtd ctl in the pod mgmtd-0 of management, with the arguments after --: status, records, pubkey, keys, keycheck, revoke, unrevoke, restore or rotate-key, reset-state to start with a new state and a new signing key, or rotate-signing-key to rotate the signing key and render it"
 env = { CELL = "management" }
 run = "scripts/mgmt.sh"
 
 [tasks."harness:up"]
-description = "Check the tool versions, create management, dev-cp and rogue through the host service, build the images, then run cell:up on each of them that has components. The two cells have no cell:up: the task asks for them with portal -- request, and waits with portal -- wait until both are valid. cell:up of dev-cp connects the secret store, or asks for secrets:connect in a second shell. The last step runs bundle -- publish --wait for dev-cp and both cells, so each of them applies a signed bundle set"
+description = "Check the tool versions and kmsd, start the registry, build the images, create management, dev-cp and rogue through the host service, then run cell:up on each of them that has components. The two cells have no cell:up: the task asks for them with portal -- request, and waits with portal -- wait until both are valid. cell:up of dev-cp connects the secret store, or asks for secrets:connect in a second shell. The last step runs bundle -- publish --wait for dev-cp and both cells, so each of them applies a signed bundle set"
 depends = ["harness:preflight"]
 run = "scripts/harness.sh up"
 
@@ -331,6 +359,14 @@ run = "scripts/gate.sh m11"
 description = "Repair what a gate:m11 run left: build every image again with no overlay and roll the cells, dev-cp and the management workloads (a roll marker keeps a stopped roll), heal every cut of the partition tool, end a restore with mgmt:resume (when the marker records a reset-state, undo the reset with mgmt:restore-state --undo-reset and restore no backup), put the sets that mgmtd holds back after a forced set, finish a root rotation that is in flight with pki:rotate-root, finish a rotation of the mgmtd signing key that is in flight with mgmt -- rotate-signing-key, approve the held cluster keys of a cell that a test recorded (not dev-cell-1) and repair the API server of dev-cell-1, and delete the namespaces m11-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
 run = "scripts/gate-m11-repair.sh"
 
+[tasks."gate:m12"]
+description = "Run the M12 end-to-end tests: least privilege, encryption of Secrets at rest through kmsd, the admission rules and the scope of the store token (TestM12KekRotation runs only with GATE_M12_ROTATE=1), plus the go test arguments after --. It needs POC_APPROVER in .envrc.local and exits with status 3 without it. It runs the repair checks of M6 to M12, the image check of M8 and the status of kmsd first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
+run = "scripts/gate.sh m12"
+
+[tasks."gate:m12:repair"]
+description = "Repair what a gate:m12 run left: start kmsd when a test stopped it, finish a KEK rotation of each cluster that still has a retiring KEK, build every image again with no overlay and roll the cells, delete the Roles and bindings that a test made, apply admission with Deny again in each cluster that a test switched to Warn, publish the hydrated set of each cluster that holds a probe set, and delete the namespaces m12-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
+run = "scripts/gate-m12-repair.sh"
+
 [tasks."gate:m15"]
 description = "Run the M15 end-to-end tests: dashboards, alert rules and the checks of the observability store, plus the go test arguments after --. It runs the repair checks of M6 to M9 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
 run = "scripts/gate.sh m15"
@@ -344,7 +380,7 @@ description = "Switch the SVID lifetime of dev-cp for the slow tier, with the ar
 run = "scripts/svid-ttl.sh"
 
 [tasks."poc:gate"]
-description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10 and gate:m15, and stops at the first failure, slow runs gate:m9 and then gate:m11, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
+description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10, gate:m12 and gate:m15, and stops at the first failure, slow runs gate:m9 and then gate:m11, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
 run = "scripts/poc-gate.sh"
 
 [tasks.partition]
@@ -386,7 +422,7 @@ description = "Repair dev-cp and dev-cell-1 after any gate:m2 run that stopped b
 run = "scripts/gate-m2-repair.sh"
 
 [tasks."harness:preflight"]
-description = "Check the tool versions and the Colima profile against harness/versions.env"
+description = "Check the tool versions and the Colima profile against harness/versions.env, and that kmsd runs with a KEK for each cluster with admission"
 depends = ["vm:up"]
 run = "scripts/preflight.sh"
 

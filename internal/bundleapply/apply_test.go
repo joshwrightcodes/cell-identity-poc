@@ -1719,7 +1719,7 @@ func TestApplyFirstSetChecksBootstrap(t *testing.T) {
 		first := e.set(1, std("v1"))
 		wantOutcome(t, e.apply("op1", first), op.OutcomeApplied, "", "")
 		seen := len(e.mirrorReg.Requests())
-		next := e.set(2, []spec{std("v1")[0], {"network-policy", "cell-system", cmap("cell-system", "np", "v2")}})
+		next := e.set(2, std("v1"))
 		if next.digests()["apps-sample"] != first.digests()["apps-sample"] {
 			t.Fatal("test setup: the digest changed")
 		}
@@ -1729,6 +1729,25 @@ func TestApplyFirstSetChecksBootstrap(t *testing.T) {
 			if strings.Contains(r.Path, hex) {
 				t.Fatalf("a checked digest was fetched again: %s", r.Path)
 			}
+		}
+	})
+	t.Run("a changed set is checked as a whole", func(t *testing.T) {
+		e := newEnv(t)
+		first := e.set(1, std("v1"))
+		wantOutcome(t, e.apply("op1", first), op.OutcomeApplied, "", "")
+		seen := len(e.mirrorReg.Requests())
+		next := e.set(2, []spec{std("v1")[0], {"network-policy", "cell-system", cmap("cell-system", "np", "v2")}})
+		if next.digests()["apps-sample"] != first.digests()["apps-sample"] {
+			t.Fatal("test setup: the digest changed")
+		}
+		wantOutcome(t, e.apply("op2", next), op.OutcomeApplied, "", "")
+		hex := strings.TrimPrefix(first.digests()["apps-sample"], "sha256:")
+		fetched := false
+		for _, r := range e.mirrorReg.Requests()[seen:] {
+			fetched = fetched || strings.Contains(r.Path, hex)
+		}
+		if !fetched {
+			t.Fatal("an unchanged component of a changed set was not checked again, and the default deny rule reads the whole set")
 		}
 	})
 }
@@ -1754,7 +1773,7 @@ func TestApplyCheckedBounded(t *testing.T) {
 	}
 	st := e.state()
 	var want []string
-	for _, b := range sets[1:] {
+	for _, b := range sets[2:] {
 		for name, d := range b.digests() {
 			want = append(want, name+"@"+d)
 		}
@@ -1847,15 +1866,13 @@ func TestApplyCheckedFollowsThePolicyInputs(t *testing.T) {
 			t.Fatalf("outcome = %+v, want the checked Widget component checked again under namespaced scope", out)
 		}
 	})
-	t.Run("custom resource definition of the set agrees with the live scope", func(t *testing.T) {
+	t.Run("an identical set is not fetched again", func(t *testing.T) {
 		e := newEnv(t)
 		served(e, true)
 		first := e.set(1, []spec{widgetCRD("Namespaced"), widgets("cell-system")})
 		wantOutcome(t, e.apply("op1", first), op.OutcomeApplied, "", "")
 		seen := len(e.mirrorReg.Requests())
-		crd := widgetCRD("Namespaced")
-		crd.body += "  versions: []\n"
-		wantOutcome(t, e.apply("op2", e.set(2, []spec{crd, widgets("cell-system")})), op.OutcomeApplied, "", "")
+		wantOutcome(t, e.apply("op2", e.set(2, []spec{widgetCRD("Namespaced"), widgets("cell-system")})), op.OutcomeApplied, "", "")
 		hex := strings.TrimPrefix(first.digests()["network-policy"], "sha256:")
 		for _, r := range e.mirrorReg.Requests()[seen:] {
 			if strings.Contains(r.Path, hex) {
@@ -2158,4 +2175,25 @@ func TestPackRawMatchesPack(t *testing.T) {
 	if err != nil || a.Digest != b.Digest || a.LayerDigest != b.LayerDigest {
 		t.Fatalf("packRaw differs from Pack: %v", err)
 	}
+}
+
+// TestApplyNamespaceDefaultDenyAcrossSet checks that the default deny rule reads the whole set: a Namespace
+// passes when another component of the set holds its default-deny, and fails when no component does.
+func TestApplyNamespaceDefaultDenyAcrossSet(t *testing.T) {
+	ns := spec{"namespaces", "argocd", "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: apps-demo\n  labels: {istio-injection: enabled}\n"}
+	deny := spec{"network-policy", "cell-system",
+		"apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: apps-demo\nspec:\n  podSelector: {}\n  policyTypes: [Ingress, Egress]\n"}
+	t.Run("in another component", func(t *testing.T) {
+		e := newEnv(t)
+		wantOutcome(t, e.apply("op1", e.set(1, []spec{ns, deny})), op.OutcomeApplied, "", "")
+	})
+	t.Run("in no component", func(t *testing.T) {
+		e := newEnv(t)
+		wantOutcome(t, e.apply("op1", e.set(1, []spec{ns, std("v1")[1]})), op.OutcomeRefused, op.ReasonComponentNotAllowed, "namespace_default_deny")
+	})
+	t.Run("removed by a later set", func(t *testing.T) {
+		e := newEnv(t)
+		wantOutcome(t, e.apply("op1", e.set(1, []spec{ns, deny})), op.OutcomeApplied, "", "")
+		wantOutcome(t, e.apply("op2", e.set(2, []spec{ns, std("v2")[1]})), op.OutcomeRefused, op.ReasonComponentNotAllowed, "namespace_default_deny")
+	})
 }

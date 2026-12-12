@@ -47,13 +47,21 @@ case "$*" in
 esac
 `
 	yq := "#!/usr/bin/env bash\ncase \"$*\" in *clusters*) echo base-cell ;; *podSubnet*) echo 10.244.0.0/16 ;; *) echo 10.96.0.0/12 ;; esac\n"
-	for name, body := range map[string]string{"kubectl": kubectl, "yq": yq} {
+	docker := `#!/usr/bin/env bash
+[[ "$1 $2" == "exec dev-cell-1-control-plane" ]] || { echo "unexpected docker call: $*" >&2; exit 2; }
+echo "-A DOCKER_OUTPUT -d 192.168.5.2/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.11:38155"
+echo "-A DOCKER_OUTPUT -d 192.168.5.2/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.11:49560"
+`
+	for name, body := range map[string]string{"kubectl": kubectl, "yq": yq, "docker": docker} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	file := factsRun(t, root, "172.18.0.3")
 	first, _ := os.ReadFile(file)
+	if !strings.Contains(string(first), "NODE_DNS_UDP_PORT='49560'") || !strings.Contains(string(first), "NODE_DNS_TCP_PORT='38155'") {
+		t.Fatalf("facts.env is %q, want the DNS ports of the node", first)
+	}
 	if !strings.Contains(string(first), "NODE_IPS='172.18.0.3'") {
 		t.Fatalf("facts.env is %q", first)
 	}
@@ -75,5 +83,38 @@ esac
 	}
 	if left, _ := filepath.Glob(filepath.Join(root, "build", "dev-cell-1", ".facts.env.*")); len(left) != 0 {
 		t.Errorf("temporary files left: %v", left)
+	}
+}
+
+// TestFactsEnvFailsWithoutDnsPorts: facts.sh stops, and names the missing port, when the DOCKER_OUTPUT chain has no DNAT for one of the two protocols.
+func TestFactsEnvFailsWithoutDnsPorts(t *testing.T) {
+	t.Parallel()
+	testtool.Need(t, "bash")
+	root := t.TempDir()
+	copyFiles(t, root, "scripts")
+	copyFiles(t, root, "cells")
+	copyFiles(t, root, "components/lib")
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubs := map[string]string{
+		"kubectl": "#!/usr/bin/env bash\necho x\n",
+		"yq":      "#!/usr/bin/env bash\ncase \"$*\" in *clusters*) echo base-cell ;; *) echo x ;; esac\n",
+		"docker":  "#!/usr/bin/env bash\necho '-A DOCKER_OUTPUT -d 192.168.5.2/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.11:49560'\n",
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command(filepath.Join(root, "scripts", "facts.sh"))
+	cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "CELL=dev-cell-1"}
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "TCP ('')") {
+		t.Errorf("err %v, output %q, want a failure that names the missing TCP port", err, out)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "build", "dev-cell-1", "facts.env")); statErr == nil {
+		t.Errorf("facts.sh wrote facts.env without the DNS ports")
 	}
 }

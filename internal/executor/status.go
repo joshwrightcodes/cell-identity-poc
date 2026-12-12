@@ -12,9 +12,14 @@ import (
 const statusReadTimeout = 10 * time.Second
 
 // NewStatus returns a function that makes the status of one celld pod. Seq rises with each call,
-// so the management plane can drop a stale report. The counts and the record figures come from e.
+// so the management plane can drop a stale report. It starts at the construction time in
+// nanoseconds, so a restart in the same pod still rises. The counts and the record figures come
+// from e.
 func NewStatus(cell, pod, podUID, version string, svidExpiry func() time.Time, e *Executor) func() op.Status {
 	var seq atomic.Uint64
+	if n := e.cfg.Now().UnixNano(); n > 0 {
+		seq.Store(uint64(n))
+	}
 	return func() op.Status {
 		ctx, cancel := context.WithTimeout(context.Background(), e.statusTimeout)
 		defer cancel()

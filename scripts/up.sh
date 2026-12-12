@@ -7,7 +7,8 @@
 # A cluster whose bundle state has source signed takes the signed path: no bootstrap apply and no root apply, and scripts/bundle.sh
 # publish in place of scripts/publish.sh. In the signed path, cell-identity, which carries the approver pin, is applied and waited for
 # before the publish. After the harness apply, a cluster with a bundle role and no state gets the bootstrap state.
-# Last, run the link phase (scripts/link.sh), unless CELL_UP_SKIP_LINK=1.
+# Then run the link phase (scripts/link.sh), unless CELL_UP_SKIP_LINK=1. Last, apply the component admission in two stages: the binding
+# namespace-default-deny only after default_deny_everywhere finds no namespace without default-deny. The harness apply and wait loops skip admission.
 # The run takes the lock of the cluster (cluster_lock in scripts/lib.sh), and a step of the host service waits for it.
 # A cell has no cluster until a signed step creates it, so cell:up of an absent cell stops with cell_needs_step and the
 # portal command. A step creates the cluster first, and then this script runs.
@@ -138,6 +139,7 @@ k get applications -A
 # The components in LATE_HARNESS read the live SPIRE server of this cluster, which exists now.
 HYDRATE_ONLY=late "$ROOT/scripts/hydrate.sh"
 for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+  [[ "${entry%%:*}" != admission ]] || continue
   harness_apply "${entry%%:*}"
 done
 # The harness apply made the namespace of the state. A cluster with a bundle role and no state gets the bootstrap state.
@@ -146,6 +148,7 @@ bundle_state_bootstrap
 # each stage of the first attestation and names the stage that fails. The other components keep the
 # plain rollout wait.
 for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+  [[ "${entry%%:*}" != admission ]] || continue
   wait_component "${entry%%:*}" "${entry#*:}"
 done
 if ((${#LINK_COMPONENTS[@]} > 0)); then
@@ -156,4 +159,11 @@ if ((${#LINK_COMPONENTS[@]} > 0)); then
     "$ROOT/scripts/link.sh"
   fi
 fi
+# The component admission comes after the link phase, and also when CELL_UP_SKIP_LINK=1 skips that phase. A later cell:link then runs under
+# the policies as the harness. It applies in two stages: admission_apply (scripts/lib.sh) holds back the binding namespace-default-deny.
+for entry in ${HARNESS_COMPONENTS[@]+"${HARNESS_COMPONENTS[@]}"}; do
+  [[ "${entry%%:*}" == admission ]] || continue
+  harness_apply admission
+  wait_component admission "${entry#*:}"
+done
 log "cell $CELL_NAME is up. Run mise run cell:verify."

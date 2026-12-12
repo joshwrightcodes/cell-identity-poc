@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Create or delete all five clusters. The up command creates management, dev-cp and rogue through the host service, builds the
-# images and sets up the base cell on every other cluster that has components in harness/topology.yaml, in topology order. A
+# Create or delete all five clusters. The up command first needs kmsd with a KEK for each cluster with admission. It starts the registry
+# alone, builds the images, creates management, dev-cp and rogue through the host service and sets up the base cell on every other cluster that has components in harness/topology.yaml, in topology order. A
 # cluster with the cell-identity set (a cell) gets no cell:up: the host service creates a cell only for a signed step, so
 # the portal request asks for every cell and the portal wait polls until each one is valid. A request for a cell that is already
 # requested counts as a success, so the two commands are safe to run again. cell:up of dev-cp also connects its secret store, as
@@ -21,9 +21,15 @@ topology="$ROOT/harness/topology.yaml"
 
 case "${1:-}" in
   up)
-    mise run hostsvc -- up
-    # The dev-cp render reads the plugin images from the local registry.
+    msg="$(kmsd_check --keys)" || die "$msg"
+    # A cluster with admission runs encryption init at create, and the init pulls the kms-plugin image. So the registry starts first, then the
+    # images, and only then the host service creates the clusters. The dev-cp render also reads the plugin images from the local registry.
+    mise run hostsvc -- registry
     mise run images
+    mise run hostsvc -- up
+    if [[ -z "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" && "$(${KMS_SERVE:-$ROOT/scripts/kms.sh} serve status 2>/dev/null | jq -r '.forward.running // false' 2>/dev/null)" != true ]]; then
+      log "kmsd runs without its telemetry forward to management. Now that management exists, run: mise run kms:serve -- restart"
+    fi
     names="$(yq -r '.clusters[] | select(.components | length > 0) | .name' "$topology")"
     [[ -n "$names" ]] || die "no cluster in $topology has components"
     read -r -a order <<<"$(echo $names)"

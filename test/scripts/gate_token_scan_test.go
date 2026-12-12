@@ -258,7 +258,7 @@ func TestTokenScanShapeNamesRecoveryPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "|"+keyseed.RecoveryPrefix+"'") {
+	if !strings.Contains(string(b), "|"+keyseed.RecoveryPrefix+"|") {
 		t.Error("the shape of gate-token-scan.sh lacks the recovery seed prefix")
 	}
 }

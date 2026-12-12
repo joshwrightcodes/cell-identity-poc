@@ -33,9 +33,11 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 | Connect the External Secrets Operator to the secret manager (README "Keys") | `mise run secrets:connect` |
 | Replace the intermediate CA (owner only, because it reads the root CA key), or the CA of `management` (README "Keys") | `CELL=dev-cp mise run pki:rotate-intermediate`, `mise run mgmt:rotate-ca` |
 | Run the Go tests, or check the Go code | `mise run test -- ./internal/topology/...`, `mise run lint` |
-| Run one gate (README "Gate of M<n>"). M10 and M11 need `POC_APPROVER`. `GATE_M8_LONG=1` and the `GATE_M11_*` flags add long tests | `mise run gate:m1`, `mise run gate:m11` |
-| Run the gates as tiers: `fast` (M1 to M8, M10, M15), `slow` (M9, then M11) or `all` | `mise run poc:gate -- fast` |
+| Run one gate (README "Gate of M<n>"). M10 to M12 need `POC_APPROVER`. `GATE_M8_LONG=1`, the `GATE_M11_*` flags and `GATE_M12_ROTATE=1` add long tests | `mise run gate:m1`, `mise run gate:m11` |
+| Run the gates as tiers: `fast` (M1 to M8, M10, M12, M15), `slow` (M9, then M11) or `all` | `mise run poc:gate -- fast` |
 | Run the manual drills of M4 and M5 and the provision run of M6, each alone after its gate | `mise run gate:m4:rotate`, `mise run gate:m5:soak`, `mise run gate:m5:drill`, `mise run gate:m6:provision` |
+| Run the key service `kmsd`, make and rotate the KEKs, encrypt a cluster, or restart a node (README "Encryption at rest") | `mise run kms:serve -- start`, `mise run kms:create-kek -- --all`, `mise run kms:rotate-kek -- --cluster dev-cell-2`, `mise run kms:rotate-tls -- --all`, `mise run kms:encrypt -- status --cluster dev-cp`, `mise run kms:node-restart -- --cluster dev-cell-2` |
+| Apply the admission policies again after a change of `internal/admission/rules.json`, in warn mode when a policy refuses a system object (README "Least privilege") | `HARNESS_ONLY=admission CELL=dev-cell-1 mise run cell:up`, `ADMISSION_WARN_ONLY=1 HARNESS_ONLY=admission CELL=dev-cell-1 mise run cell:up` |
 | Run the host service on this Mac (README "Host service and mgmtd") | `mise run hostsvc:serve -- status` |
 | Ask for a cell, wait, withdraw, recreate, retry or cancel (README "Provisioning") | `mise run portal -- request --cell dev-cell-1 --wait` |
 | Run `mgmtd ctl`: `status`, `records`, `keys`, `restore`, `backup`, `backups`, `rotate-signing-key` or `reset-state` (README "Rotate the signing key of mgmtd") | `mise run mgmt -- status` |
@@ -69,6 +71,7 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 - Extra Application fields for a component go in `components/<name>/application.yaml`.
 - Each new rule in the design gets a check in `scripts/verify.sh`.
 - Pin every image by digest.
+- Add each new account, node port, host field or writer of harness ConfigMaps to `internal/admission/rules.json` in the same change. A new platform cluster object belongs in `internal/bundle/allow.json`.
 - Review third-party files before they run, and record the result in `vendor/README.md`.
 - `build/` is generated. Do not edit it or commit it.
 

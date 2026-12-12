@@ -76,6 +76,21 @@ func TestStatusSeqRises(t *testing.T) {
 	}
 }
 
+func TestStatusSeqRisesAcrossRestart(t *testing.T) {
+	r := newRig(t)
+	expiry := func() time.Time { return time.Time{} }
+	first := NewStatus("cell-1", "p", "u", "v", expiry, r.executor("uid-1"))
+	var last uint64
+	for range 5 {
+		last = first().Seq
+	}
+	r.clock.Advance(time.Second)
+	second := NewStatus("cell-1", "p", "u", "v", expiry, r.executor("uid-1"))
+	if got := second().Seq; got <= last {
+		t.Fatalf("first seq %d after restart, want above %d", got, last)
+	}
+}
+
 // slowStatus is a bundle applier that records how much of the status deadline is left when its
 // read starts.
 type slowStatus struct {

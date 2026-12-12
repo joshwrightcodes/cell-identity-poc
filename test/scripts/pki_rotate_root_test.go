@@ -215,6 +215,13 @@ func (r *rrRig) bundles() {
 			r.t.Fatal(err)
 		}
 	}
+	admission := filepath.Join(r.build, "dev-cp", "bundles", "admission")
+	if err := os.MkdirAll(admission, 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(admission, "manifests.yaml"), []byte("apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: default-deny\n  namespace: kube-system\n"), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
 }
 
 // cellsOwe makes the cells acknowledge each adopted set only after n reads of the key sets.

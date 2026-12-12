@@ -15,6 +15,8 @@
 #       With --wait, it then polls mgmt -- bundle get every 10 s, for up to 15 min, until the operation of each target has a
 #       result. It exits 1 unless that result is applied or already_applied, and on both it writes build/<target>/published.env.
 #       A cluster of role open has no signed sets: it keeps cell:publish.
+#   bundle.sh digest --target <cluster>
+#       Print the root digest of the hydrated bundles of the target (bundlectl set and compose). It reads files, and it signs, pushes and applies nothing.
 #   bundle.sh get --target <cluster>
 #       Print the last signed set of the target, with the result of its operation (mgmt -- bundle get).
 #   bundle.sh cosign --target <cluster>
@@ -46,11 +48,11 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-usage="usage: mise run bundle -- publish --target <cluster>... [--wait] | get --target <cluster> | cosign --target <cluster> | verify --target <cluster> | repair --target <cluster> [--allow-older]"
+usage="usage: mise run bundle -- publish --target <cluster>... [--wait] | digest --target <cluster> | get --target <cluster> | cosign --target <cluster> | verify --target <cluster> | repair --target <cluster> [--allow-older]"
 
 # A phase runs for one cluster, with the settings of that cluster. The script starts itself again for each target, with CELL set.
 case "${1:-}" in
-  _check | _publish | _wait | _cosign | _repair | _verify) source "$here/lib.sh"; source "$here/keysets-lib.sh" ;;
+  _check | _digest | _publish | _wait | _cosign | _repair | _verify) source "$here/lib.sh"; source "$here/keysets-lib.sh" ;;
   *) fail() { printf 'error: %s\n' "$*" >&2; exit 1; } ;;
 esac
 
@@ -144,6 +146,15 @@ approve_pending() {
     ((SECONDS < end)) || die "timeout: another operation of $CELL_NAME stayed open for ${BUNDLE_WAIT_SECONDS:-900}s, so the approved set is still pending. Serve it with: mise run mgmt -- bundle serve --target $CELL_NAME"
     sleep "${BUNDLE_WAIT_POLL:-10}"
   done
+}
+
+_digest() {
+  local set
+  _check
+  [[ -d "$BUNDLES" ]] || die "no hydrated bundles for $CELL_NAME. Run: CELL=$CELL_NAME mise run cell:hydrate"
+  check_build_fresh
+  set="$(mise run bundlectl -- set --target "$CELL_NAME" --build "$BUILD_ROOT" --root "$ROOT" "${COMPONENTS[@]}")" || die "bundlectl set failed for $CELL_NAME: $set"
+  printf '%s' "$set" | mise run bundlectl -- compose --role "$(bundle_role)" --set - | jq -er '.digest' || die "bundlectl compose printed no root digest for $CELL_NAME"
 }
 
 _publish() {
@@ -521,7 +532,7 @@ done
 ((${#targets[@]} > 0)) || fail "$cmd needs --target. $usage"
 case "$cmd" in
   publish) ;;
-  get | cosign | repair | verify) ((${#targets[@]} == 1)) || fail "$cmd takes one --target. $usage" ;;
+  digest | get | cosign | repair | verify) ((${#targets[@]} == 1)) || fail "$cmd takes one --target. $usage" ;;
   *) fail "unknown command '$cmd'. $usage" ;;
 esac
 
@@ -566,6 +577,7 @@ case "$cmd" in
       BUNDLE_WAIT_SECONDS="$left" run_for "${targets[$i]}" _wait "${ops[$i]}" || rc=1
     done
     exit "$rc" ;;
+  digest) run_for "${targets[0]}" _digest ;;
   cosign) run_for "${targets[0]}" _cosign ;;
   repair) BUNDLE_ALLOW_OLDER="$allow_older" run_for "${targets[0]}" _repair ;;
   verify) run_for "${targets[0]}" _verify ;;

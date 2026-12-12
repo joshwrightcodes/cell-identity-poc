@@ -107,7 +107,7 @@ func runLinkScript(t *testing.T, root, logFile, script string, env ...string) (s
 }
 
 // With CELL_UP_SKIP_LINK=1, hydrate.sh renders no link component and up.sh does not run link.sh.
-// Without it, hydrate.sh renders the link component, and up.sh runs the link phase last. up.sh
+// Without it, hydrate.sh renders the link component, and up.sh runs the link phase before admission. up.sh
 // always leaves the link components to link.sh, because their renders read live facts.
 func TestLinkSkippedWhenAsked(t *testing.T) {
 	t.Parallel()
@@ -132,8 +132,20 @@ func TestLinkSkippedWhenAsked(t *testing.T) {
 	}
 	_, calls = runLinkScript(t, root, logFile, "up.sh")
 	lines := strings.Split(strings.TrimSpace(calls), "\n")
-	if lines[len(lines)-1] != "link" || strings.Contains(calls, "render central-view") {
-		t.Fatalf("up calls:\n%s\nwant link.sh as the last call, and no render of central-view in up.sh", calls)
+	last := -1
+	for i, l := range lines {
+		if l == "link" {
+			last = i
+		}
+	}
+	// Only the component admission follows the link phase.
+	for _, l := range lines[last+1:] {
+		if !strings.HasPrefix(l, "kubectl") {
+			t.Fatalf("up calls:\n%s\nwant only kubectl calls of admission after link.sh", calls)
+		}
+	}
+	if last < 0 || strings.Contains(calls, "render central-view") {
+		t.Fatalf("up calls:\n%s\nwant link.sh before the apply of admission, and no render of central-view in up.sh", calls)
 	}
 }
 

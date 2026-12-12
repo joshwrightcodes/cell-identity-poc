@@ -40,7 +40,259 @@
           "networking.k8s.io/NetworkPolicy",
           "security.istio.io/AuthorizationPolicy"
         ]
-      }
+      },
+      "clusterObjects": [
+        {
+          "kind": "ClusterRole",
+          "name": "argocd-application-controller",
+          "contentSHA256": "27e1bd734ea1dc290b7cecdf0851f61daa4c2f0da1c1f571d4b35cf1389efb18"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istio-cni",
+          "contentSHA256": "d7d7248c50e0090a436bd49099c1d1528c6d4d6e796fc274872ae9aa9c59a0c5"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istio-cni-repair-role",
+          "contentSHA256": "5bd7f28efe86b6c43067eed1cf36330c52d7b5792d13e5fc1f0ce82de6d56796"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istio-reader-clusterrole-istio-system",
+          "contentSHA256": "186c6efc2348f635130b0a3310e99b8dc303bc8f06af4ab8a27424793dfffd35"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istiod-clusterrole-istio-system",
+          "contentSHA256": "a3c1266a3c29823a819b98e09248609f0f6c9df73dfdd41da24c3880ba4418b0"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istiod-gateway-controller-istio-system",
+          "contentSHA256": "02180e8409276455f397e5bf776319a23b1a4a4fd347c3ce3507471251c5edbc"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "otel-collector",
+          "contentSHA256": "1e2d1a76a162421903572c83bc1d023701276cafb86e7cd876e4d598719ff9d9"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "otel-collector-apiserver-metrics",
+          "contentSHA256": "a490b37e2d2c1159823c13ebb4533c87e6b2a080c75bc8eb28f911b34e576304"
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "argocd-application-controller",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "argocd-application-controller"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "argocd-application-controller",
+              "namespace": "argocd"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "bundle-store-auth-delegator",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "system:auth-delegator"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "bundle-store",
+              "namespace": "cell-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istio-cni",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istio-cni"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istio-cni",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istio-cni-repair-rolebinding",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istio-cni-repair-role"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istio-cni",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istio-reader-clusterrole-istio-system",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istio-reader-clusterrole-istio-system"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istio-reader-service-account",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istiod-clusterrole-istio-system",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istiod-clusterrole-istio-system"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istiod",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istiod-gateway-controller-istio-system",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istiod-gateway-controller-istio-system"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istiod",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "otel-collector",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "otel-collector"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "otel-collector",
+              "namespace": "observability-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "otel-collector-apiserver-metrics",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "otel-collector-apiserver-metrics"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "otel-collector",
+              "namespace": "observability-system"
+            }
+          ]
+        },
+        {
+          "kind": "MutatingWebhookConfiguration",
+          "name": "istio-sidecar-injector",
+          "services": [
+            {
+              "namespace": "istio-system",
+              "name": "istiod"
+            }
+          ],
+          "contentSHA256": "23f1dde39f7e55d3544b13c71f768c8185d0f90691ed0147afcb48973eb78536"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "argocd-cell-project"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "argocd-secrets-allowed"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "argocd-cell-project"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "argocd-secrets-allowed"
+        },
+        {
+          "kind": "ValidatingWebhookConfiguration",
+          "name": "istio-validator-istio-system",
+          "services": [
+            {
+              "namespace": "istio-system",
+              "name": "istiod"
+            }
+          ],
+          "contentSHA256": "5f5c5ecf33f5a80ce2ac9c38b21ee5e04d9a1a24645d9328f00b5d3dec3da768"
+        },
+        {
+          "kind": "ValidatingWebhookConfiguration",
+          "name": "istiod-default-validator",
+          "services": [
+            {
+              "namespace": "istio-system",
+              "name": "istiod"
+            }
+          ],
+          "contentSHA256": "9f6d9b336a215a3b6a880294769bfbac841382a79e1951f945a7acd22d63ed79"
+        }
+      ],
+      "clusterRoleVerbsRefused": [
+        "*",
+        "bind",
+        "escalate",
+        "impersonate"
+      ],
+      "clusterRoleVerbExceptions": [
+        {
+          "name": "argocd-application-controller",
+          "apiGroup": "networking.k8s.io",
+          "resource": "ingresses/status",
+          "verbs": [
+            "*"
+          ],
+          "reason": "the controller holds what the istiod role grants"
+        },
+        {
+          "name": "istiod-clusterrole-istio-system",
+          "apiGroup": "networking.k8s.io",
+          "resource": "ingresses/status",
+          "verbs": [
+            "*"
+          ],
+          "reason": "upstream istiod role"
+        }
+      ]
     },
     "cp-platform": {
       "project": "cell",
@@ -87,7 +339,279 @@
           "networking.k8s.io/NetworkPolicy",
           "security.istio.io/AuthorizationPolicy"
         ]
-      }
+      },
+      "clusterObjects": [
+        {
+          "kind": "ClusterRole",
+          "name": "argocd-application-controller",
+          "contentSHA256": "656066dd6e46d0c4fe9ff111c43d4f11dd06b3bbf313a758a765d5346ff25a55"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istio-cni",
+          "contentSHA256": "d7d7248c50e0090a436bd49099c1d1528c6d4d6e796fc274872ae9aa9c59a0c5"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istio-cni-repair-role",
+          "contentSHA256": "5bd7f28efe86b6c43067eed1cf36330c52d7b5792d13e5fc1f0ce82de6d56796"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istio-reader-clusterrole-istio-system",
+          "contentSHA256": "186c6efc2348f635130b0a3310e99b8dc303bc8f06af4ab8a27424793dfffd35"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istiod-clusterrole-istio-system",
+          "contentSHA256": "a3c1266a3c29823a819b98e09248609f0f6c9df73dfdd41da24c3880ba4418b0"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "istiod-gateway-controller-istio-system",
+          "contentSHA256": "02180e8409276455f397e5bf776319a23b1a4a4fd347c3ce3507471251c5edbc"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "otel-collector",
+          "contentSHA256": "1e2d1a76a162421903572c83bc1d023701276cafb86e7cd876e4d598719ff9d9"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "otel-collector-apiserver-metrics",
+          "contentSHA256": "a490b37e2d2c1159823c13ebb4533c87e6b2a080c75bc8eb28f911b34e576304"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "spire-server-psat",
+          "contentSHA256": "c4ba6228d3793bd61389a2eb6ebb7bc50d41dff5dca0f8173b0cb8456a485b4e"
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "argocd-application-controller",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "argocd-application-controller"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "argocd-application-controller",
+              "namespace": "argocd"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "bundle-store-auth-delegator",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "system:auth-delegator"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "bundle-store",
+              "namespace": "cell-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istio-cni",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istio-cni"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istio-cni",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istio-cni-repair-rolebinding",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istio-cni-repair-role"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istio-cni",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istio-reader-clusterrole-istio-system",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istio-reader-clusterrole-istio-system"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istio-reader-service-account",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istiod-clusterrole-istio-system",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istiod-clusterrole-istio-system"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istiod",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "istiod-gateway-controller-istio-system",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "istiod-gateway-controller-istio-system"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "istiod",
+              "namespace": "istio-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "otel-collector",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "otel-collector"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "otel-collector",
+              "namespace": "observability-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "otel-collector-apiserver-metrics",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "otel-collector-apiserver-metrics"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "otel-collector",
+              "namespace": "observability-system"
+            }
+          ]
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "spire-server-psat",
+          "roleRef": {
+            "kind": "ClusterRole",
+            "name": "spire-server-psat"
+          },
+          "subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "spire-server",
+              "namespace": "spire-system"
+            }
+          ]
+        },
+        {
+          "kind": "MutatingWebhookConfiguration",
+          "name": "istio-sidecar-injector",
+          "services": [
+            {
+              "namespace": "istio-system",
+              "name": "istiod"
+            }
+          ],
+          "contentSHA256": "23f1dde39f7e55d3544b13c71f768c8185d0f90691ed0147afcb48973eb78536"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "argocd-cell-project"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "argocd-secrets-allowed"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "argocd-cell-project"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "argocd-secrets-allowed"
+        },
+        {
+          "kind": "ValidatingWebhookConfiguration",
+          "name": "istio-validator-istio-system",
+          "services": [
+            {
+              "namespace": "istio-system",
+              "name": "istiod"
+            }
+          ],
+          "contentSHA256": "5f5c5ecf33f5a80ce2ac9c38b21ee5e04d9a1a24645d9328f00b5d3dec3da768"
+        },
+        {
+          "kind": "ValidatingWebhookConfiguration",
+          "name": "istiod-default-validator",
+          "services": [
+            {
+              "namespace": "istio-system",
+              "name": "istiod"
+            }
+          ],
+          "contentSHA256": "9f6d9b336a215a3b6a880294769bfbac841382a79e1951f945a7acd22d63ed79"
+        }
+      ],
+      "clusterRoleVerbsRefused": [
+        "*",
+        "bind",
+        "escalate",
+        "impersonate"
+      ],
+      "clusterRoleVerbExceptions": [
+        {
+          "name": "argocd-application-controller",
+          "apiGroup": "networking.k8s.io",
+          "resource": "ingresses/status",
+          "verbs": [
+            "*"
+          ],
+          "reason": "the controller holds what the istiod role grants"
+        },
+        {
+          "name": "istiod-clusterrole-istio-system",
+          "apiGroup": "networking.k8s.io",
+          "resource": "ingresses/status",
+          "verbs": [
+            "*"
+          ],
+          "reason": "upstream istiod role"
+        }
+      ]
     },
     "app": {
       "project": "cell-app",
@@ -134,20 +658,124 @@
       ],
       "harnessClusterObjects": [
         {
-          "kind": "ValidatingAdmissionPolicy",
-          "name": "bundles-spare-harness"
+          "kind": "ClusterRole",
+          "name": "argocd-agent-read"
         },
         {
-          "kind": "ValidatingAdmissionPolicyBinding",
-          "name": "bundles-spare-harness"
+          "kind": "ClusterRole",
+          "name": "celld-netpol-read"
+        },
+        {
+          "kind": "ClusterRole",
+          "name": "mesh-view-read"
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "argocd-agent-read"
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "celld-netpol-read"
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "mesh-view-read"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "argocd-agent-read-only"
         },
         {
           "kind": "ValidatingAdmissionPolicy",
           "name": "bundles-app-limits"
         },
         {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "bundles-spare-harness"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "celld-owner-restart-only"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "exposure-limits"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "harness-writers"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "identity-connect"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "identity-pods"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "identity-tokens"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "mesh-view-read-only"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "namespace-default-deny"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "platform-cluster-objects"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "argocd-agent-read-only"
+        },
+        {
           "kind": "ValidatingAdmissionPolicyBinding",
           "name": "bundles-app-limits"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "bundles-spare-harness"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "celld-owner-restart-only"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "exposure-limits"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "harness-writers"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "identity-connect"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "identity-pods"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "identity-tokens"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "mesh-view-read-only"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "namespace-default-deny"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "platform-cluster-objects"
         }
       ],
       "meshGuarded": [
@@ -209,12 +837,76 @@
       ],
       "harnessClusterObjects": [
         {
+          "kind": "ClusterRole",
+          "name": "envd-netpol-read"
+        },
+        {
+          "kind": "ClusterRoleBinding",
+          "name": "envd-netpol-read"
+        },
+        {
           "kind": "ValidatingAdmissionPolicy",
           "name": "bundles-spare-harness"
         },
         {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "exposure-limits"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "harness-writers"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "identity-connect"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "identity-pods"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "identity-tokens"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "namespace-default-deny"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicy",
+          "name": "platform-cluster-objects"
+        },
+        {
           "kind": "ValidatingAdmissionPolicyBinding",
           "name": "bundles-spare-harness"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "exposure-limits"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "harness-writers"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "identity-connect"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "identity-pods"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "identity-tokens"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "namespace-default-deny"
+        },
+        {
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "name": "platform-cluster-objects"
         }
       ],
       "meshGuarded": [
