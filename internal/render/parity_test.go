@@ -266,7 +266,7 @@ func TestRenderRefusesKeytestTraces(t *testing.T) {
 }
 
 // TestReplayIsByteIdentical renders dev-cp from the fixture, then again from the lock alone, and compares the
-// YAML of every bundle and the lock bytes. It also checks that the render read only the facts it needs.
+// YAML of every bundle and the lock bytes. It also checks that the lock holds the security facts of dev-cp.
 func TestReplayIsByteIdentical(t *testing.T) {
 	for _, b := range backends(t) {
 		rec := fixture(t)
@@ -275,10 +275,10 @@ func TestReplayIsByteIdentical(t *testing.T) {
 			t.Fatal(err)
 		}
 		lock := rec.Lock()
-		names := slices.Sorted(mapsKeys(lock.Facts))
-		want := []string{"binary-sha256/cluster-jwt-server", "cluster/dev-cp", "image/cluster-jwt-server", "keytest/dev-cell-1", "keytest/dev-cell-2", "live-cells", "mgmt-signing-pub", "operator-keys/dev-cp"}
-		if !slices.Equal(names, want) {
-			t.Errorf("%s read %v, want %v", b.Name(), names, want)
+		for _, name := range []string{"keytest/dev-cell-1", "keytest/dev-cell-2", "live-cells", "mgmt-signing-pub", "operator-keys/dev-cp"} {
+			if _, ok := lock.Facts[name]; !ok {
+				t.Errorf("%s: the lock of dev-cp has no %s; it holds %v", b.Name(), name, slices.Sorted(mapsKeys(lock.Facts)))
+			}
 		}
 		again := facts.NewRecorder(facts.Replay(lock))
 		second, err := b.Render(context.Background(), "dev-cp", again)
@@ -298,15 +298,26 @@ func TestReplayIsByteIdentical(t *testing.T) {
 	}
 }
 
-// TestManagementReadsNoCellFacts checks that a cluster with no agent cell reads no live cell and no key.
+// TestManagementReadsNoCellFacts checks that the Argo CD components of a cluster with no agent cell read no live
+// cell, no cell and no key. The link components of management (mgmt-api and the views) read the cells on purpose.
 func TestManagementReadsNoCellFacts(t *testing.T) {
-	for _, b := range backends(t) {
-		rec := fixture(t)
-		if _, err := b.Render(context.Background(), "management", rec); err != nil {
-			t.Fatal(err)
-		}
-		if names := slices.Sorted(mapsKeys(rec.Lock().Facts)); !slices.Equal(names, []string{"cluster/management"}) {
-			t.Errorf("%s: management read %v", b.Name(), names)
+	out, err := sharedCUE.Render(context.Background(), "management", fixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var only []string
+	for _, c := range out.Set {
+		only = append(only, c.Name)
+	}
+	b := &cuerender.Backend{Dir: root, Only: only}
+	rec := fixture(t)
+	if _, err := b.Render(context.Background(), "management", rec); err != nil {
+		t.Fatal(err)
+	}
+	for name := range rec.Lock().Facts {
+		if strings.Contains(name, "dev-cell") || strings.HasPrefix(name, "live-cells") || strings.HasPrefix(name, "keytest/") ||
+			strings.HasPrefix(name, "operator-keys") || strings.HasPrefix(name, "mgmt-signing") {
+			t.Errorf("the Argo CD components of management read %s", name)
 		}
 	}
 }

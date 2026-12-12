@@ -25,10 +25,6 @@ import (
 _upstream:  _ @embed(file="upstream.yaml", type=text)
 _namespace: "external-secrets"
 
-// The namespaces of components/namespaces/namespaces.yaml. Only used while the namespaces component still renders
-// through hydrate; once it is ported, its objects decide.
-_baseNamespacesUnported: ["argocd", "cell-system", "istio-system", "observability-system", "istio-egress", "apps-demo", "apps-sample"]
-
 #Component: schema.#Render & {
 	// The inputs of schema.#Render, declared so that the fields below can refer to them.
 	cluster:  _
@@ -59,9 +55,7 @@ _baseNamespacesUnported: ["argocd", "cell-system", "istio-system", "observabilit
 		"common":   common
 		"facts": value: facts.value
 	}
-	baseNamespaces: [...string]
-	if ns.ported {baseNamespaces: [for o in ns.objects if o.kind == "Namespace" {o.metadata.name}]}
-	if !ns.ported {baseNamespaces: _baseNamespacesUnported}
+	baseNamespaces: [for o in ns.objects if o.kind == "Namespace" {o.metadata.name}]
 
 	let up = schema.#Upstream & {text: _upstream, tokens: "@SCOPED_NAMESPACE@": controllerNamespace}
 
