@@ -1,0 +1,164 @@
+/// Types of the cluster settings that cells/*.env hold today, and of the parts that every layer shares.
+/// A constraint failure prints the constraint, so each rule of render.sh reads as its own expression.
+module cell.schema.Schema
+
+typealias DNSLabel = String(length <= 63, matches(Regex("[a-z0-9]([-a-z0-9]*[a-z0-9])?")))
+typealias TrustDomain = String(matches(Regex("[a-z0-9]([a-z0-9.-]*[a-z0-9])?")))
+/// A lifetime of the form <n>s, <n>m or <n>h, as SPIRE takes it.
+typealias Lifetime = String(matches(Regex("[1-9][0-9]*[smh]")))
+typealias Port = Int(isBetween(1, 65535))
+typealias NodePort = Int(isBetween(30000, 32767))
+typealias IPv4 = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)"#)))
+typealias CIDR = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d)"#)))
+
+/// The bundle role decides which signed sets a cluster accepts (internal/bundle/allow.json).
+typealias Role = "cell" | "cp" | "open"
+
+/// The set names of harness/topology.yaml.
+typealias SetName = "base-cell" | "external-secrets" | "spire-server" | "relay-system" | "observability-store"
+  | "cell-identity" | "argocd-agent" | "mesh-view" | "otel-uplink" | "telemetry-uplink" | "cell-controller"
+  | "envd" | "cell-gateway" | "mgmt-plane" | "central-view" | "telemetry-gateway" | "mesh-view-hub"
+
+/// The seconds of a lifetime.
+const function seconds(d: Lifetime): Int =
+  let (n = d.dropLast(1).toInt())
+    if (d.endsWith("s")) n else if (d.endsWith("m")) n * 60 else n * 3600
+
+/// The settings of cells/common.env.
+class Common {
+  env: String(matches(Regex("[a-z0-9][a-z0-9-]{0,30}")))
+  argocdVersion: String(matches(Regex(#"v\d+\.\d+\.\d+"#)))
+  istioVersion: String(matches(Regex(#"\d+\.\d+\.\d+"#)))
+  hostsvcPort: Port
+  argocdAgent: Pinned
+  externalSecrets: Chart
+  kiali: Pinned
+}
+
+open class Chart {
+  version: String
+  chartSHA256: String(matches(Regex("[0-9a-f]{64}")))?
+}
+
+class Pinned extends Chart {
+  image: String(matches(Regex(".*@sha256:[0-9a-f]{64}")))
+  manifestsSHA256: String(matches(Regex("[0-9a-f]{64}")))?
+}
+
+/// One entry of SPIRE_CELL_SUBJECTS: <namespace>/<service account>=<role>.
+class Subject {
+  namespace: DNSLabel
+  serviceAccount: DNSLabel
+  /// agents is the path of the node aliases, so no role may take it.
+  role: DNSLabel(!matches(Regex("agents(-.*)?")))
+}
+
+/// One entry of SPIRE_LOCAL_WORKLOADS: <spiffe path>=<namespace>/<service account>.
+class LocalWorkload {
+  /// spire, cell and agents are reserved for agents and cells.
+  path: String(matches(Regex("[a-z0-9-]+(/[a-z0-9-]+)*")), !matches(Regex("(spire|cell|agents)(/.*)?")))
+  namespace: DNSLabel
+  serviceAccount: DNSLabel
+}
+
+/// The settings of the SPIRE server of a cluster (SPIRE_*), with the checks of components/spire-server/render.sh.
+class Spire {
+  trustDomain: TrustDomain
+  caTTL: Lifetime(seconds(this) >= 300 * 6) = "24h"
+  svidTTL: Lifetime(seconds(this) >= 60, seconds(this) * 6 <= seconds(caTTL))
+  upstream: "none" | "disk" = "none"
+  agentCells: Listing<DNSLabel>
+  cellSubjects: Listing<Subject>(
+    isDistinctBy((it) -> it.role),
+    isDistinctBy((it) -> "\(it.namespace)/\(it.serviceAccount)"),
+    // SPIRE_AGENT_CELLS and SPIRE_CELL_SUBJECTS are both set or both unset.
+    isEmpty == agentCells.isEmpty
+  )
+  localWorkloads: Listing<LocalWorkload>(
+    isDistinctBy((it) -> it.path.replaceAll("/", "-")),
+    // Some agent must be able to attest.
+    !isEmpty || !agentCells.isEmpty
+  )
+}
+
+/// One relay route: <node port>:<container port>=<node port of RELAY_TARGET>.
+class Route {
+  nodePort: NodePort
+  containerPort: Port
+  targetNodePort: NodePort
+}
+
+/// COLLECTOR_*.
+class Collector {
+  plane: "cell" | "environment" | "management"
+  senders: Listing<DNSLabel>
+  jobs: Listing<DNSLabel>
+  store: String?
+  cluster: DNSLabel?
+}
+
+class View {
+  cells: Listing<DNSLabel>
+  controlPlane: DNSLabel
+  meshCells: Mapping<DNSLabel, Port>
+  meshNamespaces: Listing<DNSLabel>
+}
+
+class Relay {
+  target: DNSLabel
+  viewRoutes: Listing<Route>
+  telemetryRoutes: Listing<Route>
+}
+
+/// One cluster: its topology entry, its settings and the role that its sets give it.
+class Cluster {
+  name: DNSLabel
+  podSubnet: CIDR
+  serviceSubnet: CIDR
+  fixed issuer: String = "https://\(name).issuer.poc.internal"
+  sets: Listing<SetName>
+  /// The role follows the sets, as bundle_role_of in components/lib/bundle-role.sh does.
+  fixed role: Role =
+    if (sets.contains("cell-identity")) "cell" else if (sets.contains("envd")) "cp" else "open"
+
+  fixed meshTrustDomain: String = "\(name).mesh.poc.internal"
+  bundleStorePort: Port?
+  spire: Spire?
+  /// A cell attests to the SPIRE server of this cluster.
+  spireServerCluster: DNSLabel?
+  relay: Relay?
+  /// SECRET_STORE_NAMESPACES takes exactly one namespace.
+  secretStoreNamespaces: Listing<DNSLabel>(length == 1)?
+  externalSecretsNamespace: DNSLabel?
+  collector: Collector?
+  view: View?
+}
+
+class IgnoreDifference {
+  group: String
+  kind: String
+  jqPathExpressions: Listing<String>?
+  jsonPointers: Listing<String>?
+}
+
+/// One bundle of a set: the name, the sync wave and the destination namespace of its Argo CD Application,
+/// and the extra Application fields of components/<name>/application.yaml.
+class Component {
+  name: DNSLabel
+  wave: Int
+  namespace: DNSLabel
+  ignoreDifferences: Listing<IgnoreDifference>?
+}
+
+/// A component that the harness applies, outside Argo CD.
+class HarnessComponent {
+  name: DNSLabel
+  namespace: DNSLabel
+  /// A late render reads the live SPIRE server of the cluster itself, so it renders after the waves.
+  late: Boolean = false
+}
+
+class LinkComponent {
+  name: DNSLabel
+  namespace: DNSLabel
+}

@@ -1,0 +1,859 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-server
+  namespace: spire-system
+automountServiceAccountToken: false
+---
+# The External Secrets Operator copies the upstream CA from the secret manager into Secret
+# spire-upstream. Remote keys follow <cluster>/<service>/<key>. secrets:connect applies
+# SecretStore poc-secrets in this namespace. The CRD comes from the external-secrets bundle in an
+# earlier sync wave.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: spire-upstream
+  namespace: spire-system
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: poc-secrets
+  target:
+    name: spire-upstream
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    # With a template, ESO does not copy the labels and annotations of this object, Argo CD
+    # tracking included, to the Secret. The template has no data, so the keys pass through.
+    template:
+      type: Opaque
+      metadata:
+        labels:
+          app.kubernetes.io/name: spire-server
+  data:
+    - secretKey: intermediate-key
+      remoteRef:
+        key: "dev-cp/spire-server/intermediate-key"
+    - secretKey: intermediate-cert
+      remoteRef:
+        key: "dev-cp/spire-server/intermediate-cert"
+    - secretKey: root-cert
+      remoteRef:
+        key: "dev-cp/spire-server/root-cert"
+---
+# The k8s_psat plugin reviews each agent token, and reads the pod and the node of the agent.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: spire-server-psat
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: spire-server-psat
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: spire-server-psat
+subjects:
+  - kind: ServiceAccount
+    name: spire-server
+    namespace: spire-system
+---
+# The cluster_jwt plugin writes a key hint with a merge patch of ConfigMap attest-hints, which envd creates. It reads and patches
+# that one object and no other.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spire-server-hints
+  namespace: spire-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["attest-hints"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spire-server-hints
+  namespace: spire-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spire-server-hints
+subjects:
+  - kind: ServiceAccount
+    name: spire-server
+    namespace: spire-system
+---
+# One ClusterStaticEntry per key. Each key name ends in .yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-entries
+  namespace: spire-system
+data:
+  dev-cell-1-agents-celld.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-agents-celld
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/celld
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-1
+        - cluster_jwt:sa:cell-identity-system:celld
+  dev-cell-1-celld.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-celld
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/celld
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/celld
+      selectors:
+        - unix:uid:65532
+  dev-cell-1-agents-argocd-agent.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-agents-argocd-agent
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/argocd-agent
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-1
+        - cluster_jwt:sa:argocd:argocd-agent
+  dev-cell-1-argocd-agent.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-argocd-agent
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/argocd-agent
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/argocd-agent
+      selectors:
+        - unix:uid:65532
+  dev-cell-1-agents-otel.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-agents-otel
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/otel
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-1
+        - cluster_jwt:sa:observability-system:otel-uplink
+  dev-cell-1-otel.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-otel
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/otel
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/otel
+      selectors:
+        - unix:uid:65532
+  dev-cell-1-agents-mesh-view.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-agents-mesh-view
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/mesh-view
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-1
+        - cluster_jwt:sa:mesh-view-system:mesh-view
+  dev-cell-1-mesh-view.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-1-mesh-view
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-1/mesh-view
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-1/agents/mesh-view
+      selectors:
+        - unix:uid:65532
+  dev-cell-2-agents-celld.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-agents-celld
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/celld
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-2
+        - cluster_jwt:sa:cell-identity-system:celld
+  dev-cell-2-celld.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-celld
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/celld
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/celld
+      selectors:
+        - unix:uid:65532
+  dev-cell-2-agents-argocd-agent.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-agents-argocd-agent
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/argocd-agent
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-2
+        - cluster_jwt:sa:argocd:argocd-agent
+  dev-cell-2-argocd-agent.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-argocd-agent
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/argocd-agent
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/argocd-agent
+      selectors:
+        - unix:uid:65532
+  dev-cell-2-agents-otel.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-agents-otel
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/otel
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-2
+        - cluster_jwt:sa:observability-system:otel-uplink
+  dev-cell-2-otel.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-otel
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/otel
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/otel
+      selectors:
+        - unix:uid:65532
+  dev-cell-2-agents-mesh-view.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-agents-mesh-view
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/mesh-view
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - cluster_jwt:cell:dev-cell-2
+        - cluster_jwt:sa:mesh-view-system:mesh-view
+  dev-cell-2-mesh-view.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: dev-cell-2-mesh-view
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cell/dev-cell-2/mesh-view
+      parentID: spiffe://dev.env.poc.internal/cell/dev-cell-2/agents/mesh-view
+      selectors:
+        - unix:uid:65532
+  agents-observability-system-otel-uplink.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-observability-system-otel-uplink
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/agents/observability-system/otel-uplink
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:dev-cp
+        - k8s_psat:agent_ns:observability-system
+        - k8s_psat:agent_sa:otel-uplink
+  workload-cp-otel.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-cp-otel
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cp/otel
+      parentID: spiffe://dev.env.poc.internal/agents/observability-system/otel-uplink
+      selectors:
+        - unix:uid:65532
+  agents-envd-system-envd.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-envd-system-envd
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/agents/envd-system/envd
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:dev-cp
+        - k8s_psat:agent_ns:envd-system
+        - k8s_psat:agent_sa:envd
+  workload-envd.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-envd
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/envd
+      parentID: spiffe://dev.env.poc.internal/agents/envd-system/envd
+      selectors:
+        - unix:uid:65532
+  agents-gateway-system-cell-gateway.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-gateway-system-cell-gateway
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/agents/gateway-system/cell-gateway
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:dev-cp
+        - k8s_psat:agent_ns:gateway-system
+        - k8s_psat:agent_sa:cell-gateway
+  workload-cp-gateway.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-cp-gateway
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cp/gateway
+      parentID: spiffe://dev.env.poc.internal/agents/gateway-system/cell-gateway
+      selectors:
+        - unix:uid:65532
+  agents-cell-controller-system-cell-controller.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-cell-controller-system-cell-controller
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/agents/cell-controller-system/cell-controller
+      parentID: spiffe://dev.env.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:dev-cp
+        - k8s_psat:agent_ns:cell-controller-system
+        - k8s_psat:agent_sa:cell-controller
+  workload-cp-cell-controller.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-cp-cell-controller
+    spec:
+      spiffeID: spiffe://dev.env.poc.internal/cp/cell-controller
+      parentID: spiffe://dev.env.poc.internal/agents/cell-controller-system/cell-controller
+      selectors:
+        - unix:uid:65532
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: spire-server
+  namespace: spire-system
+  labels:
+    app.kubernetes.io/name: spire-server
+spec:
+  serviceName: spire-server
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spire-server
+      annotations:
+        # SPIRE reads its configuration only at start, and a change restarts the pod. The cluster_jwt plugin
+        # reloads the cell records from the volume records while the server runs.
+        cell.poc.internal/config-checksum: "1d74f23169b094e38ceffc04f0eae40c19742849d6d823586ee061dc3e70aa61"
+    spec:
+      serviceAccountName: spire-server
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # The plugin image copies its static binary into the shared plugin volume.
+        - name: install-plugin
+          image: "localhost:5001/cluster-jwt-server@sha256:cf8a6f24fff694e2b63ee8629011c6a341b866c079cee7ebf703922dbf115636"
+          args: ["install", "/run/spire/plugins"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: plugins
+              mountPath: /run/spire/plugins
+      containers:
+        - name: spire-server
+          image: ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384
+          args: ["-config", "/run/spire/config/server.conf"]
+          # The cluster_jwt plugin inherits this environment and exports through the collector.
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "15000"
+          ports:
+            - name: grpc
+              containerPort: 8081
+          # The image has no shell. The probes run the server binary against the admin socket.
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/run/spire/sockets/api.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-server", "healthcheck", "-shallow", "-socketPath", "/run/spire/sockets/api.sock"]
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: sockets
+              mountPath: /run/spire/sockets
+            - name: plugins
+              mountPath: /run/spire/plugins
+              readOnly: true
+            - name: upstream
+              mountPath: /run/spire/upstream
+              readOnly: true
+            - name: records
+              mountPath: /run/spire/records
+              readOnly: true
+            # go-plugin creates the plugin socket in the temporary directory.
+            - name: tmp
+              mountPath: /tmp
+            # The k8s_psat plugin uses the in-cluster API client. Only this container gets the token.
+            - name: api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        - name: spire-controller-manager
+          image: ghcr.io/spiffe/spire-controller-manager:0.8.0@sha256:19e418e9d7f23fe82cbabccdc3e71861590f69a1fa8451bfdb267d7371b2b73e
+          args: ["--config", "/run/spire/controller-manager/config.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: controller-manager-config
+              mountPath: /run/spire/controller-manager
+              readOnly: true
+            - name: entries
+              mountPath: /run/spire/entries
+              readOnly: true
+            - name: sockets
+              mountPath: /run/spire/sockets
+        # The ban container reads the cells that the cluster_jwt plugin refuses from server.conf, the records and the marks
+        # file, and bans their agents through the admin socket every 10 s. It mounts each volume read-only at the path of
+        # the server container, so the paths in server.conf resolve the same. It sets no user, so it runs as the pod user,
+        # who owns the admin socket. Its health endpoint listens on the loopback only.
+        - name: agent-ban
+          image: "localhost:5001/cluster-jwt-server@sha256:cf8a6f24fff694e2b63ee8629011c6a341b866c079cee7ebf703922dbf115636"
+          args: ["ban-agents", "--server-config", "/run/spire/config/server.conf", "--socket", "/run/spire/sockets/api.sock", "--every", "10s", "--health", "127.0.0.1:8086"]
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "15000"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+              readOnly: true
+            - name: records
+              mountPath: /run/spire/records
+              readOnly: true
+            - name: sockets
+              mountPath: /run/spire/sockets
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: spire-server
+        - name: controller-manager-config
+          configMap:
+            name: spire-controller-manager
+        - name: entries
+          configMap:
+            name: spire-entries
+        - name: sockets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: plugins
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        # The disk UpstreamAuthority reads the intermediate key, the intermediate certificate and the root.
+        - name: upstream
+          secret:
+            secretName: spire-upstream
+            defaultMode: 0440
+            items:
+              - key: intermediate-key
+                path: intermediate.key
+              - key: intermediate-cert
+                path: intermediate.crt
+              - key: root-cert
+                path: root.crt
+        # envd writes ConfigMap cell-records: the signed spec and the signed record of each cell. The
+        # ConfigMap does not exist until envd has pulled the first spec, and the plugin accepts no cell
+        # until then.
+        - name: records
+          configMap:
+            name: cell-records
+            optional: true
+        # The same files as the automatic token mount, for the server container only.
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+# Agents in the cell clusters reach the server API on node port 30081. Local traffic policy keeps
+# the client address, so the NetworkPolicy can match the agent node addresses. Without agent cells
+# the Service has the type ClusterIP, and only the local plane workloads use it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: spire-server
+  namespace: spire-system
+  labels:
+    app.kubernetes.io/name: spire-server
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: spire-server
+  ports:
+    - name: grpc
+      port: 8081
+      targetPort: grpc
+      nodePort: 30081
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: spire-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N15: the collector of the cluster scrapes the metrics port, and no other pod reaches it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-server-metrics
+  namespace: spire-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 9988
+---
+# The one flow of M9: container agent-ban sends OTLP to the collector of the cluster on 4317 (flow N11), and resolves the
+# Service name of the collector through the cluster DNS, because spire-system has no other DNS rule. The collector admits
+# spire-system through COLLECTOR_SENDERS. The render keeps this policy only with the ban container, so only with a live cell.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-server-otlp
+  namespace: spire-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: "10.111.0.10/32"
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Flow N9: the k8s_psat plugin reaches the API server for TokenReview and the pod and node reads.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-server-api
+  namespace: spire-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: "10.111.0.1/32"
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-server
+  namespace: spire-system
+data:
+  server.conf: |-
+    # SPIRE server of one trust domain. render.sh replaces the @SPIRE_*@ tokens, and keeps each
+    # "section" below only when the cluster needs it. hydrate replaces dev-cp.
+    # The server API listens on 8081 for agents. Local clients, health checks and
+    # spire-controller-manager use the admin socket.
+    server {
+      bind_address = "0.0.0.0"
+      bind_port = 8081
+      socket_path = "/run/spire/sockets/api.sock"
+      trust_domain = "dev.env.poc.internal"
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      ca_key_type = "ec-p256"
+      ca_ttl = "24h"
+      # SPIRE_SVID_TTL in cells/<cluster>.env sets both SVID lifetimes, and render.sh checks its range.
+      # dev-cp uses 1m, so a gate sees two agent rotations in about a minute. An agent whose SVID
+      # expires exits (pkg/agent/svid/rotator.go), and the restarted container attests as a new agent.
+      # While the slow-tier marker build/gate/m9-svid-ttl exists, scripts/lib.sh takes SPIRE_SVID_TTL
+      # of dev-cp from it (mise run svid-ttl -- set 1h), and mise run svid-ttl -- restore removes it.
+      default_x509_svid_ttl = "1m"
+      agent_ttl = "1m"
+      # cluster_jwt agents cannot re-attest, so the server prunes them after their SVID expires.
+      prune_attested_nodes_expired_for = "1h"
+      prune_tofu_nodes = true
+      # The per-IP limit would serialise every agent behind one kind node address.
+      # The cluster_jwt plugin applies its own limit per cell. k8s_psat has no limit, and each of its
+      # attestations costs one TokenReview on the API server, a failed one too.
+      ratelimit {
+        attestation = false
+      }
+    }
+
+    plugins {
+      DataStore "sql" {
+        plugin_data {
+          database_type = "sqlite3"
+          connection_string = "/run/spire/data/datastore.sqlite3"
+        }
+      }
+
+      # CA keys stay in memory. After a restart the server signs a new CA through the upstream authority.
+      KeyManager "memory" {
+        plugin_data {}
+      }
+
+      NodeAttestor "cluster_jwt" {
+        plugin_cmd = "/run/spire/plugins/cluster-jwt-server"
+        plugin_checksum = "721e788273376452df6f39e42f7221d50bc210263bb44c9290f77668dede750f"
+        plugin_data {
+          env = "dev"
+          trust_domain = "dev.env.poc.internal"
+          records_dir = "/run/spire/records"
+          record_public_keys = ["AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="]
+          # The operator keys verify the local revocations that envd holds in key local-revocations.json of the records. The
+          # ban container reads them from this file too. The render keeps the list on one line, as operator_pin of
+          # components/lib/operator-key.sh reads it.
+          operator_public_keys = ["ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="]
+          # The plugin loads the records again at this interval. The kubelet needs up to a minute to update the
+          # mounted ConfigMap, so a record takes effect within about that time plus this interval.
+          reload_interval = "10s"
+          # The marks refuse a record that an older revision supersedes, and they survive a restart.
+          marks_file = "/run/spire/data/cluster_jwt-marks.json"
+          # The slowest reply to a challenge in the gate:m2 runs of 2026-11-09 took 9 ms. The bound is
+          # the larger of 10s and three times that time.
+          challenge_timeout = "10s"
+          # On unknown_kid for a cell with a record, the plugin patches this ConfigMap, which envd creates. envd carries the hint to
+          # mgmtd, which checks the keys of the cell at once. The render keeps this line only when the server has an API token.
+          hint_configmap = "spire-system/attest-hints"
+        }
+      }
+
+      # Plane workloads of this cluster attest with k8s_psat agent sidecars. Each sidecar gets its own
+      # agent ID from its pod UID, so two sidecars on one node never share an agent or its entries.
+      # The plugin ignores keys that it does not know, so a render test pins this exact key.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          clusters = {
+            "dev-cp" = {
+              service_account_allow_list = ["cell-controller-system:cell-controller", "envd-system:envd", "gateway-system:cell-gateway", "observability-system:otel-uplink"]
+              use_pod_uid_for_agent_id = true
+            }
+          }
+        }
+      }
+
+      # The intermediate CA from Secret spire-upstream signs the server CA.
+      UpstreamAuthority "disk" {
+        plugin_data {
+          key_file_path = "/run/spire/upstream/intermediate.key"
+          cert_file_path = "/run/spire/upstream/intermediate.crt"
+          bundle_file_path = "/run/spire/upstream/root.crt"
+        }
+      }
+    }
+
+    # Only the collector in this cluster scrapes the metrics. The default-deny policy of spire-system
+    # admits no pod on this port until a policy for the collector exists.
+    telemetry {
+      Prometheus {
+        host = "0.0.0.0"
+        port = 9988
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-controller-manager
+  namespace: spire-system
+data:
+  config.yaml: |-
+    # spire-controller-manager in static manifest mode. It reads ClusterStaticEntry files from
+    # ConfigMap spire-entries and reconciles them through the admin socket of the server.
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ControllerManagerConfig
+    metrics:
+      bindAddress: "0"
+    health:
+      healthProbeBindAddress: "0"
+    clusterName: "dev-cp"
+    # Without a value, the controller looks up the cluster domain in DNS.
+    clusterDomain: cluster.local
+    trustDomain: dev.env.poc.internal
+    spireServerSocketPath: /run/spire/sockets/api.sock
+    staticManifestPath: /run/spire/entries
+    # The controller creates, updates and deletes only the entries whose ID starts with "poc.".
+    # Leave entryIDPrefixCleanup unset: an empty value deletes every entry without a prefix.
+    entryIDPrefix: poc
+    logLevel: info
+    logEncoding: json
+    # Federation relationships have no prefix. With reconciliation on, the controller would delete them all.
+    reconcile:
+      clusterSPIFFEIDs: false
+      clusterFederatedTrustDomains: false
+      clusterStaticEntries: true

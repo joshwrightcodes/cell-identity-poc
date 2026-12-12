@@ -1,0 +1,7 @@
+/// The cluster config of the spike, in Pkl. internal/render/pklrender evaluates render/Render.pkl through
+/// pkl-go. Run config/pkl/deps.sh first.
+amends "pkl:Project"
+
+dependencies {
+  ["k8s"] = import("deps/pkl-k8s/generated-package/PklProject")
+}
