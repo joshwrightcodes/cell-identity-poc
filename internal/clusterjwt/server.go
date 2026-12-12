@@ -565,9 +565,6 @@ func (p *Plugin) attest(stream nodeattestorv1.NodeAttestor_AttestServer, o *outc
 	}
 	sent := time.Now()
 	reply, reason := recvWithin(stream, st.timeout)
-	if reason == Abandoned {
-		return p.denyTransport(o, rec.Name, reason)
-	}
 	if reason != "" {
 		return p.deny(o, rec.Name, "", reason)
 	}
@@ -672,9 +669,9 @@ func (p *Plugin) deny(o *outcome, cell, kid string, reason Reason, extra ...any)
 	return status.Error(codes.PermissionDenied, "cluster_jwt: "+string(reason))
 }
 
-// denyTransport refuses after a failed Recv or Send. It takes no failure token when the stream context
-// ended, because the server or the client cancelled the stream. Every refusal of a decoded message goes
-// through deny and charges whatever the stream state.
+// denyTransport refuses after a failed Recv before the payload, or a failed Send of the challenge. It
+// takes no failure token when the stream context ended. A stream that ends after the challenge, and every
+// refusal of a decoded message, goes through deny and charges whatever the stream state.
 func (p *Plugin) denyTransport(o *outcome, cell string, reason Reason) error {
 	o.free = o.ctx.Err() != nil
 	return p.deny(o, cell, "", reason)

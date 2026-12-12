@@ -555,27 +555,53 @@ func (f *fixture) openStream() (nodeattestorv1.NodeAttestor_AttestClient, contex
 	return stream, cancel
 }
 
-func TestCancelledStreamNotCharged(t *testing.T) {
+func TestCancelBeforePayloadNotCharged(t *testing.T) {
 	f := newFixture(t, fixtureOptions{extraHCL: "per_source_failures = 2"})
 	r := meterFixture(t, f)
 	for range 4 {
 		_, cancel := f.openStream()
 		cancel()
 	}
-	for range 4 {
+	waitCounts(t, r, map[attestKey]int64{{"unknown", "refused", "malformed"}: 4})
+	wantDenied(t, f.failUnknown(), UnknownCell)
+	wantDenied(t, f.failUnknown(), UnknownCell)
+	f.wantLimited()
+}
+
+func TestCancelAfterChallengeCharged(t *testing.T) {
+	f := newFixture(t, fixtureOptions{extraHCL: "per_source_failures = 2"})
+	r := meterFixture(t, f)
+	for range 2 {
 		h, err := f.hold("dev-cell-1")
 		if err != nil {
 			t.Fatal(err)
 		}
 		h.cancel()
 	}
-	waitCounts(t, r, map[attestKey]int64{
-		{"unknown", "refused", "malformed"}:              4,
-		{"dev-cell-1", "refused", "challenge_abandoned"}: 4,
-	})
-	wantDenied(t, f.failUnknown(), UnknownCell)
-	wantDenied(t, f.failUnknown(), UnknownCell)
+	waitCounts(t, r, map[attestKey]int64{{"dev-cell-1", "refused", "challenge_abandoned"}: 2})
 	f.wantLimited()
+}
+
+// failedSendStream is a stream whose challenge Send fails after the payload.
+type failedSendStream struct {
+	fakeStream
+}
+
+func (s *failedSendStream) Send(*nodeattestorv1.AttestResponse) error { return io.ErrClosedPipe }
+
+func TestFailedChallengeSendNotCharged(t *testing.T) {
+	f := newFixture(t, fixtureOptions{extraHCL: "per_source_failures = 2"})
+	b, _ := json.Marshal(Payload{Cell: "dev-cell-1"})
+	for range 4 {
+		ctx, cancel := context.WithCancel(metadata.NewIncomingContext(context.Background(), metadata.Pairs(ClientIPKey, "10.0.0.7")))
+		cancel()
+		s := &failedSendStream{fakeStream{ctx: ctx, reqs: []*nodeattestorv1.AttestRequest{
+			{Request: &nodeattestorv1.AttestRequest_Payload{Payload: b}}}}}
+		wantDenied(t, f.plugin.Attest(s), Abandoned)
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(ClientIPKey, "10.0.0.7"))
+	wantDenied(t, f.plugin.Attest(&fakeStream{ctx: ctx, reqs: []*nodeattestorv1.AttestRequest{
+		{Request: &nodeattestorv1.AttestRequest_Payload{Payload: []byte(`{"cell":"nope"}`)}}}}), UnknownCell)
 }
 
 func TestClientEOFCharged(t *testing.T) {

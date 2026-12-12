@@ -1792,6 +1792,8 @@ The plugin settings in `server.conf` are:
 
 The render divides each per-cell budget by `SPIRE_SERVER_REPLICAS`. While one server is down, each cell has half its budget.
 Each refusal that a source causes takes one token, unknown cell names included.
+A source that ends its stream after the challenge also pays one token. A rolling restart of agents costs each source at most `per_source_inflight` (2) tokens.
+A stream that ends before the payload, or a challenge that the server cannot send, takes no token.
 These reasons take no token: `not_configured`, `source_missing`, `source_limited`, `source_busy`, `too_many_pending`, `rate_limited` and `internal`. A success takes none.
 The lines `attested` and `attestation refused` carry the field `source_ip`.
 The plugin logs one `source_limited` line for each source in 5 minutes, and `limits loaded` with the count of sources at start.
