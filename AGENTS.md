@@ -29,6 +29,7 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 | Render bundles, then push them after a change to a cell or `dev-cp`, which take only signed sets | `mise run cell:hydrate`, `CELL=<cluster> mise run cell:hydrate && mise run bundle -- publish --target <cluster> --wait` |
 | Push to `management`, or break glass in a cluster with a signed state | `CELL=management mise run cell:publish`, `CELL=<cluster> BUNDLE_PUBLISH_UNSIGNED=1 mise run cell:publish` |
 | Publish, get, verify, cosign or repair signed bundle sets (README "Signed bundle sets") | `mise run bundle -- publish --target dev-cp --wait` |
+| Render a cluster with the config language spike (see `docs/design/config-language.md`) | `mise x -- go run ./cmd/bundlectl render --target dev-cp --facts config/testdata/reference/facts.json` |
 | Fetch upstream files for review, or move `dev-cp` to the scoped External Secrets Operator | `mise run vendor:fetch`, `mise run eso:migrate` |
 | Connect the External Secrets Operator to the secret manager (README "Keys") | `mise run secrets:connect` |
 | Replace the intermediate CA of each SPIRE server of `dev-cp` or of one server, or the CA of `management` (README "Keys"). Only the owner replaces an intermediate, because the task reads the root CA key | `CELL=dev-cp mise run pki:rotate-intermediate -- --all`, `CELL=dev-cp mise run pki:rotate-intermediate -- --server 1`, `mise run mgmt:rotate-ca` |
@@ -57,6 +58,7 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 | Need | File |
 | --- | --- |
 | Base cell design and rules | `docs/design/base-cell.md` |
+| Config language spike: CUE and Pkl backends, facts and lock | `docs/design/config-language.md` |
 | Layout and workflow | `README.md` |
 | Upstream files and their review | `vendor/README.md` |
 
