@@ -211,7 +211,7 @@ func (s *sourceLimits) seed(in map[netip.Addr]sourceState) {
 	}
 }
 
-// touch schedules a write of the limits file. A write takes place at most once each flushEvery.
+// touch schedules a write of the limits file. A write takes place at most once each s.every.
 func (s *sourceLimits) touch() {
 	if s.cfg.path == "" {
 		return

@@ -271,9 +271,10 @@ type outcome struct {
 	// src is the source of the attestation, and sources holds its buckets. Both stay zero until the source check passes.
 	src     netip.Addr
 	sources *sourceLimits
-	// ctx is the context of the stream. A refusal after it ended charges nothing: the server or the
-	// client cancelled the stream, which is no failed attestation.
-	ctx context.Context
+	// ctx is the context of the stream. free marks a refusal that is only a transport error of a
+	// cancelled stream, which takes no failure token.
+	ctx  context.Context
+	free bool
 }
 
 // count adds one finished attestation. The cell label holds the name of a loaded record or "unknown".
@@ -527,7 +528,7 @@ func (p *Plugin) attest(stream nodeattestorv1.NodeAttestor_AttestServer, o *outc
 	defer st.sources.release(src)
 	first, err := stream.Recv()
 	if err != nil {
-		return p.deny(o, "", "", Malformed)
+		return p.denyTransport(o, "", Malformed)
 	}
 	var payload Payload
 	if err := decodeStrict(first.GetPayload(), &payload); err != nil {
@@ -560,10 +561,13 @@ func (p *Plugin) attest(stream nodeattestorv1.NodeAttestor_AttestServer, o *outc
 		return status.Error(codes.Internal, "cluster_jwt: internal")
 	}
 	if err := stream.Send(&nodeattestorv1.AttestResponse{Response: &nodeattestorv1.AttestResponse_Challenge{Challenge: []byte(nonce)}}); err != nil {
-		return p.deny(o, rec.Name, "", Abandoned)
+		return p.denyTransport(o, rec.Name, Abandoned)
 	}
 	sent := time.Now()
 	reply, reason := recvWithin(stream, st.timeout)
+	if reason == Abandoned {
+		return p.denyTransport(o, rec.Name, reason)
+	}
 	if reason != "" {
 		return p.deny(o, rec.Name, "", reason)
 	}
@@ -652,7 +656,7 @@ func (p *Plugin) deny(o *outcome, cell, kid string, reason Reason, extra ...any)
 	if o.src.IsValid() {
 		kv = append(kv, "source_ip", o.src.String())
 	}
-	if o.sources != nil && chargesSource(reason) && o.ctx.Err() == nil {
+	if o.sources != nil && chargesSource(reason) && !o.free {
 		o.sources.charge(o.src)
 	}
 	if reason == SourceLimited {
@@ -666,6 +670,14 @@ func (p *Plugin) deny(o *outcome, cell, kid string, reason Reason, extra ...any)
 	}
 	p.log.Warn("attestation refused", kv...)
 	return status.Error(codes.PermissionDenied, "cluster_jwt: "+string(reason))
+}
+
+// denyTransport refuses after a failed Recv or Send. It takes no failure token when the stream context
+// ended, because the server or the client cancelled the stream. Every refusal of a decoded message goes
+// through deny and charges whatever the stream state.
+func (p *Plugin) denyTransport(o *outcome, cell string, reason Reason) error {
+	o.free = o.ctx.Err() != nil
+	return p.deny(o, cell, "", reason)
 }
 
 // chargesSource reports whether a refusal takes a failure token of its source. The faults of the server and

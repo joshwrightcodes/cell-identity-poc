@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	nodeattestorv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/nodeattestor/v1"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -605,4 +608,85 @@ func TestClientEOFCharged(t *testing.T) {
 		}
 		f.wantLimited()
 	})
+}
+
+// fakeStream is a server stream that replays two requests and runs a hook when the challenge goes out.
+type fakeStream struct {
+	grpc.ServerStream
+	ctx    context.Context
+	reqs   []*nodeattestorv1.AttestRequest
+	onSend func()
+	mu     sync.Mutex
+}
+
+func (s *fakeStream) Context() context.Context { return s.ctx }
+
+func (s *fakeStream) Recv() (*nodeattestorv1.AttestRequest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.reqs) == 0 {
+		return nil, io.EOF
+	}
+	r := s.reqs[0]
+	s.reqs = s.reqs[1:]
+	return r, nil
+}
+
+func (s *fakeStream) Send(*nodeattestorv1.AttestResponse) error {
+	if s.onSend != nil {
+		s.onSend()
+	}
+	return nil
+}
+
+// TestDecodedRefusalsChargeAfterCancel checks that a client cannot make a refusal free by cancelling
+// the stream after it sent a payload or a reply.
+func TestDecodedRefusalsChargeAfterCancel(t *testing.T) {
+	payload := func(cell string) *nodeattestorv1.AttestRequest {
+		b, _ := json.Marshal(Payload{Cell: cell})
+		return &nodeattestorv1.AttestRequest{Request: &nodeattestorv1.AttestRequest_Payload{Payload: b}}
+	}
+	reply := func(token string) *nodeattestorv1.AttestRequest {
+		b, _ := json.Marshal(Response{Token: token})
+		return &nodeattestorv1.AttestRequest{Request: &nodeattestorv1.AttestRequest_ChallengeResponse{ChallengeResponse: b}}
+	}
+	cases := []struct {
+		name string
+		want Reason
+		// stream returns a stream whose context is cancelled before the plugin refuses.
+		stream func(f *fixture, cancel context.CancelFunc, ctx context.Context, armed *bool) *fakeStream
+	}{
+		{"unknown cell", UnknownCell, func(f *fixture, cancel context.CancelFunc, ctx context.Context, _ *bool) *fakeStream {
+			cancel()
+			return &fakeStream{ctx: ctx, reqs: []*nodeattestorv1.AttestRequest{payload("nope")}}
+		}},
+		{"bad reply", WrongAudience, func(f *fixture, cancel context.CancelFunc, ctx context.Context, armed *bool) *fakeStream {
+			return &fakeStream{ctx: ctx, onSend: func() { *armed = true },
+				reqs: []*nodeattestorv1.AttestRequest{payload("dev-cell-1"), reply(f.goodToken("an-earlier-challenge"))}}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var armed bool
+			var cancel context.CancelFunc
+			clk := func() time.Time {
+				if armed && cancel != nil {
+					cancel()
+				}
+				return testNow
+			}
+			f := newFixture(t, fixtureOptions{clock: clk, extraHCL: "per_source_failures = 2"})
+			for i := range 6 {
+				var ctx context.Context
+				ctx, cancel = context.WithCancel(metadata.NewIncomingContext(context.Background(), metadata.Pairs(ClientIPKey, "10.0.0.7")))
+				armed = false
+				err := f.plugin.Attest(c.stream(f, cancel, ctx, &armed))
+				want := c.want
+				if i >= 2 {
+					want = SourceLimited
+				}
+				wantDenied(t, err, want)
+			}
+		})
+	}
 }
