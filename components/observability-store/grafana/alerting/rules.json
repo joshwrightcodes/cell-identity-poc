@@ -294,7 +294,7 @@
             "severity": "critical"
           },
           "annotations": {
-            "summary": "Fewer SPIRE servers than the replica count of dev-cp report up for 2 minutes."
+            "summary": "Fewer SPIRE servers than the replica count of dev-cp report up for 2 minutes. It also fires when the dev-cp collector stops scraping the servers."
           }
         },
         {

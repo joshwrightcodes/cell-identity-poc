@@ -45,7 +45,7 @@ func TestBoardsMatchMockup(t *testing.T) {
 		{"spiffe.json", "poc-spiffe", "SPIFFE and SPIRE", "now-24h", []string{
 			"Attestations", "Refused attestations", "Agents per cell", "Intermediate CA expires", "Key checks", "Agent bans",
 			"Attestation refusals by reason", "SVIDs issued per 10 min", "unknown_kid hints per hour", "Key set versions", "Roots per cell", "Epoch", "Trust anchors", "KMS requests by outcome",
-			"SPIRE servers up", "Sources over the failure limit", "Gate refusals by reason"}},
+			"SPIRE servers up", "Sources over the failure limit", "Gate refusals by reason", "Gate connections open"}},
 		{"argocd-bundles.json", "poc-argocd-bundles", "Argo CD and bundle sets", "now-48h", []string{
 			"Applications synced", "Applications healthy", "Rollbacks 48 h", "Store denials", "Signed sets by target", "Sync time after a tag move", "Sync operations per hour", "Root tag restores"}},
 		{"mesh.json", "poc-mesh", "Mesh and Kiali", "now-6h", []string{
@@ -247,7 +247,7 @@ func TestVanishingGaugesAreFresh(t *testing.T) {
 		"celld_approvers_version": "2m", "mgmtd_approvers_version": "1m",
 		"celld_keysets_version": "2m", "mgmtd_keysets_version": "1m", "celld_epoch": "2m", "mgmtd_epoch": "1m",
 		"mgmtd_keysets_unacked": "1m", "mgmtd_state_behind": "1m", "cellgw_queue_epoch": "1m", "cellgw_queue_restoring": "1m",
-		"cluster_jwt_sources_limited": "2m",
+		"cluster_jwt_sources_limited": "2m", "attestgate_connections_open": "1m",
 	}
 	seen := map[string]int{}
 	for _, q := range promQueries(Boards(), Rules()) {
@@ -418,7 +418,7 @@ func TestBoardsPassEveryCheck(t *testing.T) {
 func TestEventCountersFallBackToZero(t *testing.T) {
 	want := map[string][]string{
 		"poc-cell-health":    {"Islands now", "Revoked cells"},
-		"poc-spiffe":         {"Attestations", "Refused attestations", "Agent bans", "Attestation refusals by reason", "unknown_kid hints per hour", "SPIRE servers up", "Sources over the failure limit", "Gate refusals by reason"},
+		"poc-spiffe":         {"Attestations", "Refused attestations", "Agent bans", "Attestation refusals by reason", "unknown_kid hints per hour", "SPIRE servers up", "Gate refusals by reason"},
 		"poc-argocd-bundles": {"Rollbacks 48 h", "Store denials"},
 		"poc-islands":        {"Overlay entries", "Revoked streams closed"},
 		"poc-refusals":       {"Refusals by service"},
@@ -627,6 +627,24 @@ func TestSpiffeBoardHAPanels(t *testing.T) {
 	lim := panelByTitle(t, b, "Sources over the failure limit").Targets[0].Expr
 	if !strings.Contains(lim, "max(last_over_time("+S("cluster_jwt_sources_limited", pinCP)+"[2m]))") {
 		t.Errorf("Sources over the failure limit = %s", lim)
+	}
+}
+
+func TestGateConnectionsPanel(t *testing.T) {
+	p := panelByTitle(t, boardByUID(t, "poc-spiffe"), "Gate connections open")
+	want := "max by (instance) (" + fresh(S("attestgate_connections_open", pinCP), "1m") + ")"
+	if p.Type != "timeseries" || p.Targets[0].Expr != want || len(p.Targets) != 2 || !strings.Contains(p.Targets[1].Expr, "+ 256") {
+		t.Errorf("Gate connections open = %s %+v", p.Type, p.Targets)
+	}
+}
+
+func TestSpiffeHALayout(t *testing.T) {
+	b := boardByUID(t, "poc-spiffe")
+	if g := panelByTitle(t, b, "Gate refusals by reason").GridPos; g.X != 12 || g.Y != 32 {
+		t.Errorf("Gate refusals by reason at %+v", g)
+	}
+	if g := panelByTitle(t, b, "Sources over the failure limit").Targets[0]; g.EventOnly {
+		t.Error("Sources over the failure limit is EventOnly")
 	}
 }
 

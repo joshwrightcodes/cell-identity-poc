@@ -361,7 +361,7 @@ func TestRulesHA(t *testing.T) {
 			t.Errorf("%s lacks %s: %s", uid, want, e)
 		}
 	}
-	if g := ruleByUID(t, "poc-attest-gate-refusals"); !strings.Contains(ruleExpr(g), " unless ") {
-		t.Error("poc-attest-gate-refusals has no new-series term")
+	if e := ruleExpr(ruleByUID(t, "poc-source-limited")); !strings.Contains(e, "max by (k8s_cluster_name) (") {
+		t.Errorf("poc-source-limited does not take the largest value of the servers: %s", e)
 	}
 }

@@ -40,7 +40,7 @@ func ruleSpecs() []ruleSpec {
 			"gt", "The control plane refused more than 10 attestations of cell {{ $labels.cell }} in 5 minutes.", "warning", "0s", 10},
 		{"poc-spire-server-down", "SPIRE server down",
 			`count(` + fresh(`up{job="spire-server", k8s_cluster_name="dev-cp"}`, freshSlow) + ` == 1) or vector(0)`,
-			"lt", "Fewer SPIRE servers than the replica count of dev-cp report up for 2 minutes.", "critical", "2m", spireServerReplicas},
+			"lt", "Fewer SPIRE servers than the replica count of dev-cp report up for 2 minutes. It also fires when the dev-cp collector stops scraping the servers.", "critical", "2m", spireServerReplicas},
 		{"poc-attest-gate-refusals", "Attest gate refusals over 50 in 5 minutes",
 			`sum by (k8s_cluster_name) (` + Born(`attestgate_refusals_total{k8s_cluster_name="dev-cp"}`, "5m") + `)`,
 			"gt", "The attest gate of {{ $labels.k8s_cluster_name }} refused more than 50 connections in 5 minutes.", "warning", "0s", 50},

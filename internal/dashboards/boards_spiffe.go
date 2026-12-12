@@ -62,13 +62,16 @@ func spiffeBoard() Dashboard {
 		event(instant("sum by (outcome) ("+Born(S("kmsd_requests_total", pinMgmt), rng)+")", "{{outcome}}"), true))
 	kms.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colNeutral}
 	b.add(kms)
-	b.add(stat("SPIRE servers up", "SPIRE servers of dev-cp that the collector scrapes with up equal to 1 (up). Green at "+strconv.Itoa(spireServerReplicas)+", the replica count.", 0, 40, 6, 4, "none",
+	b.add(stat("SPIRE servers up", "SPIRE servers of dev-cp that the collector scrapes with up equal to 1 (up). Green at "+strconv.Itoa(spireServerReplicas)+", the replica count. The panel shows 0 when the collector scrapes no server.", 0, 40, 12, 4, "none",
 		thresholds(colCrit, step{1, colWarning}, step{spireServerReplicas, colGood}),
 		event(instant("count("+fresh(S("up", pinCP, `job="spire-server"`), freshSlow)+" == 1)", ""), false)))
-	b.add(stat("Sources over the failure limit", "Sources whose failure bucket in the cluster_jwt plugin is empty (cluster_jwt_sources_limited). The largest value of any server.", 6, 40, 6, 4, "none",
+	b.add(stat("Sources over the failure limit", "Sources whose failure bucket in the cluster_jwt plugin is empty (cluster_jwt_sources_limited). The largest value of any server.", 0, 44, 12, 4, "none",
 		thresholds(colGood, step{1, colWarning}),
-		event(instant("max("+fresh(S("cluster_jwt_sources_limited", pinCP), freshSlow)+")", ""), false)))
-	b.add(timeSeries("Gate refusals by reason", "Connections that the attest gate refused (attestgate_refusals_total), in each 10 minutes, by reason.", 12, 40, 12, 8, "none",
+		instant("max("+fresh(S("cluster_jwt_sources_limited", pinCP), freshSlow)+")", "")))
+	b.add(timeSeries("Gate refusals by reason", "Connections that the attest gate refused (attestgate_refusals_total), in each 10 minutes, by reason.", 12, 32, 12, 8, "none",
 		event(series("sum by (reason) ("+Born(S("attestgate_refusals_total", pinCP), "10m")+")", "{{reason}}"), true)))
+	b.add(timeSeries("Gate connections open", "Connections that each attest gate holds open (attestgate_connections_open). The gate refuses new connections at the cap of 256.", 12, 40, 12, 8, "none",
+		series("max by (instance) ("+fresh(S("attestgate_connections_open", pinCP), freshFast)+")", "{{instance}}"),
+		series(constLine(fresh(S("attestgate_connections_open", pinCP), freshFast), 256), "cap")))
 	return b.d
 }
