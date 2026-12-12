@@ -74,7 +74,7 @@ func admitFixture() map[string]string {
 	decoy := cidrRule(9999, "10.250.0.1/32")
 	cells := []string{"172.18.0.5/32", "172.18.0.6/32"}
 	return map[string]string{
-		"policy-spire.json":          policyJSON(decoy, cidrRule(8081, cells...)),
+		"policy-spire.json":          policyJSON(decoy, cidrRule(8082, cells...)),
 		"policy-relay-cells.json":    policyJSON(routesRule(cells, 8443, 8444, 8445)),
 		"policy-relay-upstream.json": upstreamJSON(31443, 31444, 31445),
 		"policy-gateway.json": policyJSON(cidrRule(8452, "10.250.0.2/32"), cidrRule(8450, cells...), cidrRule(8451, cells...),
@@ -153,12 +153,14 @@ func TestCheckAdmitLists(t *testing.T) {
 		wanted []string
 	}{
 		{name: "healthy", files: healthy},
-		{name: "a stale address in the SPIRE server policy", files: withFiles(healthy, map[string]string{"policy-spire.json": policyJSON(cidrRule(9999, "10.250.0.1/32"), cidrRule(8081, append(cells, "172.18.0.99/32")...))}),
-			fail: true, wanted: []string{"the SPIRE server admits '172.18.0.5/32 172.18.0.6/32 172.18.0.99/32' on port 8081", "Run: CELL=dev-cp mise run cell:up"}},
+		{name: "a stale address in the SPIRE server policy", files: withFiles(healthy, map[string]string{"policy-spire.json": policyJSON(cidrRule(9999, "10.250.0.1/32"), cidrRule(8082, append(cells, "172.18.0.99/32")...))}),
+			fail: true, wanted: []string{"the SPIRE server admits '172.18.0.5/32 172.18.0.6/32 172.18.0.99/32' on port 8082", "Run: CELL=dev-cp mise run cell:up"}},
 		{name: "a live cell is missing from the relay", files: withFiles(healthy, map[string]string{"policy-relay-cells.json": policyJSON(routesRule([]string{"172.18.0.5/32"}, 8443, 8444, 8445))}),
 			fail: true, wanted: []string{"the relay plane policy plane-cells admits '172.18.0.5/32' on its route ports", "Run: CELL=dev-cp mise run cell:up"}},
 		{name: "the relay has no plane policy for the live cells", files: withFiles(healthy, map[string]string{"policy-relay-cells.json": ""}),
 			fail: true, wanted: []string{"the relay plane policy plane-cells admits '' on its route ports"}},
+		{name: "a SPIRE server policy that admits the cells on port 8081 only", files: withFiles(healthy, map[string]string{"policy-spire.json": policyJSON(cidrRule(8081, cells...))}),
+			fail: true, wanted: []string{"the SPIRE server admits '' on port 8082", "Run: CELL=dev-cp mise run cell:up"}},
 		{name: "an unreadable plane-cells policy of the SPIRE server fails and is no absent policy", files: withFiles(healthy, map[string]string{"policy-spire.json": "ERR"}), env: []string{"STUB_KIND=management dev-cp rogue"},
 			fail: true, wanted: []string{"cannot read NetworkPolicy spire-system/plane-cells", "Run: CELL=dev-cp mise run cell:up"}},
 		{name: "an unreadable plane-cells policy of the relay fails", files: withFiles(healthy, map[string]string{"policy-relay-cells.json": "ERR"}), env: []string{"STUB_KIND=management dev-cp rogue"},

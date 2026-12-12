@@ -127,7 +127,7 @@ func TestVerifyEnvdChecks(t *testing.T) {
 	healthy := map[string]string{
 		"mgmt-root.pem": mgmtRoot, "signing-pub": pub, "status.json": `{"signed":{"epoch":1,"counter":7}}`,
 		"cell-records.json":  records("7", map[string]string{"dev-cell-1": jwks("a", "b"), "dev-cell-2": jwks("c")}),
-		"agents-policy.json": `{"spec":{"ingress":[{"from":[{"ipBlock":{"cidr":"10.250.0.1/32"}}],"ports":[{"port":9999}]},{"from":[{"ipBlock":{"cidr":"10.9.0.1/32"}},{"ipBlock":{"cidr":"10.9.0.2/32"}}],"ports":[{"port":8081}]}]}}`,
+		"agents-policy.json": `{"spec":{"ingress":[{"from":[{"ipBlock":{"cidr":"10.250.0.1/32"}}],"ports":[{"port":9999}]},{"from":[{"ipBlock":{"cidr":"10.9.0.1/32"}},{"ipBlock":{"cidr":"10.9.0.2/32"}}],"ports":[{"port":8082}]}]}}`,
 		"server.conf":        conf(pub) + "      hint_configmap = \"spire-system/attest-hints\"\n", "attest-hints": "{}", "spec-key": pub, "envd-deployment.json": envd("10.9.0.10"), "envd-policy.json": envdPolicy("10.9.0.10"),
 		"envd-peer-root.pem": mgmtRoot, "envd-pods.json": pods("envd", rootSum(mgmtRoot)), "op-key.json": opKey(map[string]string{"op.pub": pub}), "celld-pods.json": opPods(opSum(pub)), "gw-status.json": `{"epoch":1,"streams":{"dev-cell-1":1,"dev-cell-2":2}}`,
 		"live-jwks.json": jwks("a", "b"), "traces": "", "service.json": `{"spec":{"ports":[{"port":8081,"nodePort":30081}]}}`,

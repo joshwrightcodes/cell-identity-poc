@@ -203,7 +203,7 @@ record_jwks() {
 # into ConfigMap cell-records. A rebuilt cell has a new service account key, and it can have a new node address. A record
 # that holds other keys than the cell publishes is a key check for the management plane. A live cell with no record has
 # not bound yet: the check names it in one line and does not fail, because envd writes records only for bound cells. The
-# rule of the agent node port is the one for port 8081, never the first rule, and it is absent while no cell is live.
+# rule of the agent node port is the one for the attest gate port (SPIRE_GATE_PORT), never the first rule, and it is absent while no cell is live.
 check_agent_cells_current() {
   local cell ip facts want got cidrs traces want_cidrs=() stale=() keycheck=() live
   live="$(live_cells)" || { echo "$live"; return 1; }
@@ -224,7 +224,7 @@ check_agent_cells_current() {
   done
   json="$(k -n spire-system get networkpolicy plane-cells --ignore-not-found -o json)" || { echo "cannot read NetworkPolicy spire-system/plane-cells"; echo "Run: CELL=$CELL_NAME mise run cell:up"; return 1; }
   cidrs=""
-  [[ -z "$json" ]] || cidrs="$(jq -r '[.spec.ingress[]? | select(any(.ports[]?; .port == 8081)) | .from[]?.ipBlock.cidr] | sort | join(" ")' <<<"$json")"
+  [[ -z "$json" ]] || cidrs="$(jq -r --argjson p "$SPIRE_GATE_PORT" '[.spec.ingress[]? | select(any(.ports[]?; .port == $p)) | .from[]?.ipBlock.cidr] | sort | join(" ")' <<<"$json")"
   # jq sorts both sides, so the comparison does not depend on the locale of sort.
   want="$(printf '%s\n' ${want_cidrs[@]+"${want_cidrs[@]}"} | jq -Rrs 'split("\n") | map(select(length > 0)) | sort | join(" ")')"
   [[ "$cidrs" == "$want" ]] || stale+=("the NetworkPolicy admits '$cidrs', but the agent cell nodes are '$want'")
@@ -249,7 +249,7 @@ check_agent_cells_current() {
 }
 
 # check_admit_lists succeeds when every list that admits cells by node address equals the node addresses of the live cells, in
-# both directions: the plane-cells policy of the SPIRE server (port 8081), the plane-cells policy of the relay (its route ports), the
+# both directions: the plane-cells policy of the SPIRE server (the attest gate port), the plane-cells policy of the relay (its route ports), the
 # rules of N37 (8450) and N38 (8451) of the gateway, and the --cell-node arguments of the gateway. An address of a cell that has
 # no cluster fails the check as well as a live cell that is missing. A policy rule is selected by its port, never by its index.
 # While no cell is live, each cell rule is absent and each list is empty.
@@ -265,8 +265,8 @@ check_admit_lists() {
   list_of() { jq -r --argjson p "$2" '[.spec.ingress[]? | select(any(.ports[]?; .port == $p)) | .from[]?.ipBlock.cidr] | sort | join(" ")' <<<"$1"; }
   got=""
   if json="$(k -n spire-system get networkpolicy plane-cells --ignore-not-found -o json)"; then
-    [[ -z "$json" ]] || got="$(list_of "$json" 8081)"
-    [[ "$got" == "$want" ]] || problems+=("the SPIRE server admits '$got' on port 8081, and the live cells are '$want'")
+    [[ -z "$json" ]] || got="$(list_of "$json" "$SPIRE_GATE_PORT")"
+    [[ "$got" == "$want" ]] || problems+=("the SPIRE server admits '$got' on port $SPIRE_GATE_PORT, and the live cells are '$want'")
   else
     problems+=("cannot read NetworkPolicy spire-system/plane-cells")
   fi
