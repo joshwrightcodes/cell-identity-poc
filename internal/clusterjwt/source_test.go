@@ -539,3 +539,70 @@ func TestLimitsFileWrittenWhileRunning(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// openStream opens a stream from the current source with a context that the test can cancel.
+func (f *fixture) openStream() (nodeattestorv1.NodeAttestor_AttestClient, context.CancelFunc) {
+	f.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := f.client.Attest(f.srcCtx(ctx))
+	if err != nil {
+		cancel()
+		f.t.Fatal(err)
+	}
+	return stream, cancel
+}
+
+func TestCancelledStreamNotCharged(t *testing.T) {
+	f := newFixture(t, fixtureOptions{extraHCL: "per_source_failures = 2"})
+	r := meterFixture(t, f)
+	for range 4 {
+		_, cancel := f.openStream()
+		cancel()
+	}
+	for range 4 {
+		h, err := f.hold("dev-cell-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.cancel()
+	}
+	waitCounts(t, r, map[attestKey]int64{
+		{"unknown", "refused", "malformed"}:              4,
+		{"dev-cell-1", "refused", "challenge_abandoned"}: 4,
+	})
+	wantDenied(t, f.failUnknown(), UnknownCell)
+	wantDenied(t, f.failUnknown(), UnknownCell)
+	f.wantLimited()
+}
+
+func TestClientEOFCharged(t *testing.T) {
+	t.Run("before the payload", func(t *testing.T) {
+		f := newFixture(t, fixtureOptions{extraHCL: "per_source_failures = 2"})
+		for range 2 {
+			stream, cancel := f.openStream()
+			if err := stream.CloseSend(); err != nil {
+				t.Fatal(err)
+			}
+			_, err := stream.Recv()
+			wantDenied(t, err, Malformed)
+			cancel()
+		}
+		f.wantLimited()
+	})
+	t.Run("during the challenge", func(t *testing.T) {
+		f := newFixture(t, fixtureOptions{extraHCL: "per_source_failures = 2"})
+		for range 2 {
+			h, err := f.hold("dev-cell-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.stream.CloseSend(); err != nil {
+				t.Fatal(err)
+			}
+			_, err = h.stream.Recv()
+			wantDenied(t, err, Abandoned)
+			h.cancel()
+		}
+		f.wantLimited()
+	})
+}

@@ -271,6 +271,9 @@ type outcome struct {
 	// src is the source of the attestation, and sources holds its buckets. Both stay zero until the source check passes.
 	src     netip.Addr
 	sources *sourceLimits
+	// ctx is the context of the stream. A refusal after it ended charges nothing: the server or the
+	// client cancelled the stream, which is no failed attestation.
+	ctx context.Context
 }
 
 // count adds one finished attestation. The cell label holds the name of a loaded record or "unknown".
@@ -514,7 +517,7 @@ func (p *Plugin) attest(stream nodeattestorv1.NodeAttestor_AttestServer, o *outc
 	case !ok:
 		src = sharedSource
 	}
-	o.src, o.sources = src, st.sources
+	o.src, o.sources, o.ctx = src, st.sources, stream.Context()
 	if !st.sources.allow(src) {
 		return p.deny(o, "", "", SourceLimited)
 	}
@@ -649,7 +652,7 @@ func (p *Plugin) deny(o *outcome, cell, kid string, reason Reason, extra ...any)
 	if o.src.IsValid() {
 		kv = append(kv, "source_ip", o.src.String())
 	}
-	if o.sources != nil && chargesSource(reason) {
+	if o.sources != nil && chargesSource(reason) && o.ctx.Err() == nil {
 		o.sources.charge(o.src)
 	}
 	if reason == SourceLimited {
