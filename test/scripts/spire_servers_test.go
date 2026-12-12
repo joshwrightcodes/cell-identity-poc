@@ -694,6 +694,12 @@ func TestVerifyAttestGate(t *testing.T) {
 		{name: "an open bind with a live cell", setup: gated, change: func(r *spireRig) {
 			r.put("server.conf", "server {\n  bind_address = \"0.0.0.0\"\n  proxy_protocol_trusted_cidrs = [\"127.0.0.1/32\"]\n}\n")
 		}, want: []string{"does not bind 127.0.0.1"}},
+		{name: "a second bind with a live cell", setup: gated, change: func(r *spireRig) {
+			r.put("server.conf", "server {\n  bind_address = \"127.0.0.1\"\n  bind_address = \"0.0.0.0\"\n  proxy_protocol_trusted_cidrs = [\"127.0.0.1/32\"]\n}\n")
+		}, want: []string{"does not bind 127.0.0.1"}},
+		{name: "a second bind with no live cell", setup: open, env: noCell, change: func(r *spireRig) {
+			r.put("server.conf", "server {\n  bind_address = \"0.0.0.0\"\n  bind_address = \"127.0.0.1\"\n}\n")
+		}, want: []string{"does not bind 0.0.0.0"}},
 		{name: "a wide trusted CIDR", setup: gated, change: func(r *spireRig) {
 			r.put("server.conf", "server {\n  bind_address = \"127.0.0.1\"\n  proxy_protocol_trusted_cidrs = [\"0.0.0.0/0\"]\n}\n")
 		}, want: []string{"does not trust PROXY headers from 127.0.0.1/32 alone"}},

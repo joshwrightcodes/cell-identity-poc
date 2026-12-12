@@ -1786,7 +1786,7 @@ The plugin settings in `server.conf` are:
 | `per_source_refill` | `6s` | The source regains one token in each period, so an empty source is full again after 60 seconds |
 | `per_source_inflight` | 2 | The challenges in flight for one source on each server |
 | `require_source` | `true` | Refuses an attestation with no source address or with a loopback address |
-| `limits_file` | `/run/spire/data/cluster_jwt-limits.json` | The failure tokens of each source below a full bucket. A restart loads them |
+| `limits_file` | `/run/spire/data/cluster_jwt-limits.json` | The failure tokens of each source below a full bucket. A restart loads them. A file that the plugin cannot read is ignored with the warning `limits_file_invalid`, and every source starts with a full bucket |
 | `max_sources` | 4096 | The most sources that the plugin holds in memory and in the file |
 | `per_cell_inflight`, `per_cell_rate`, `per_cell_burst` | 4, 1.0 and 5 | The share of each server of 8 in flight, 2 each second and a burst of 10 for each cell |
 

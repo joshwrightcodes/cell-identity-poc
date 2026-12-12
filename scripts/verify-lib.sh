@@ -1380,11 +1380,11 @@ check_attest_gate() {
   ports="$(k -n spire-system get service spire-server -o json 2>/dev/null | jq -c '[.spec.ports[]? | {port, targetPort}]' 2>/dev/null)" \
     || { echo "could not read Service spire-system/spire-server of $CELL_NAME"; return 1; }
   if [[ "$port" != 8082 ]]; then
-    grep -qE '^[[:space:]]*bind_address = "0\.0\.0\.0"$' <<<"$conf" || bad+=("no cell is live, and the server config of $CELL_NAME does not bind 0.0.0.0. $fix")
+    { grep -qE '^[[:space:]]*bind_address = "0\.0\.0\.0"$' <<<"$conf" && [[ "$(grep -cE '^[[:space:]]*bind_address' <<<"$conf")" == 1 ]]; } || bad+=("no cell is live, and the server config of $CELL_NAME does not bind 0.0.0.0. $fix")
     ! grep -q 'proxy_protocol_trusted_cidrs' <<<"$conf" || bad+=("no cell is live, and the server config of $CELL_NAME still trusts PROXY headers. $fix")
     jq -e '. == [{"port": 8081, "targetPort": "grpc"}]' >/dev/null <<<"$ports" || bad+=("no cell is live, and Service spire-server sends $ports, not port 8081 to grpc. $fix")
   else
-    grep -qE '^[[:space:]]*bind_address = "127\.0\.0\.1"$' <<<"$conf" \
+    { grep -qE '^[[:space:]]*bind_address = "127\.0\.0\.1"$' <<<"$conf" && [[ "$(grep -cE '^[[:space:]]*bind_address' <<<"$conf")" == 1 ]]; } \
       || bad+=("a cell is live, and the server config of $CELL_NAME does not bind 127.0.0.1, so a client can skip the attest gate. $fix")
     [[ "$(grep -E '^[[:space:]]*proxy_protocol_trusted_cidrs' <<<"$conf" | tr -d '[:space:]')" == 'proxy_protocol_trusted_cidrs=["127.0.0.1/32"]' ]] \
       || bad+=("a cell is live, and the server config of $CELL_NAME does not trust PROXY headers from 127.0.0.1/32 alone. $fix")
