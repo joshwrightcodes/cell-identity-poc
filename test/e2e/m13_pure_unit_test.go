@@ -238,3 +238,42 @@ func TestM13AuthoritySKI(t *testing.T) {
 		t.Error("a reply that is no JSON parsed")
 	}
 }
+
+func TestM13JudgeRenewals(t *testing.T) {
+	const ttl = time.Minute
+	start, stop := m13At(100), m13At(280)
+	exp := func(issued ...float64) []time.Time {
+		var out []time.Time
+		for _, s := range issued {
+			out = append(out, m13At(s).Add(ttl))
+		}
+		return out
+	}
+	agent := map[string]int{"spire-agent": 0}
+	base := []m9Pod{
+		m13Pod("dev-cell-1", "celld", "u1", agent),
+		m13Pod("dev-cell-1", "otel", "u2", agent),
+		m13Pod("dev-cell-2", "argocd", "u3", agent),
+		m13Pod("dev-cp", "envd", "u4", agent),
+	}
+	end := []m9Pod{
+		m13Pod("dev-cell-1", "celld", "u1", agent),
+		m13Pod("dev-cell-1", "otel", "u2", agent),
+		m13Pod("dev-cell-2", "argocd", "u3b", agent),
+	}
+	series := map[string][]time.Time{
+		"dev-cell-1/ns/celld":  exp(90, 118, 146, 174, 202, 230, 258),
+		"dev-cell-1/ns/otel":   exp(90, 145, 170, 195, 220, 245, 270),
+		"dev-cell-2/ns/argocd": exp(95),
+	}
+	r := m13JudgeRenewals(base, end, series, ttl, start, stop, 40*time.Second)
+	if len(r.Bad) != 1 || !strings.HasPrefix(r.Bad[0], "dev-cell-1/ns/otel for 45s") {
+		t.Errorf("want one problem for dev-cell-1/ns/otel with a gap of 45s, got %q", r.Bad)
+	}
+	if want := []string{"dev-cell-2/ns/argocd", "dev-cp/ns/envd"}; !slices.Equal(r.NotJudged, want) {
+		t.Errorf("want the replaced and the gone pod not judged %q, got %q", want, r.NotJudged)
+	}
+	if r.Worst != 45*time.Second || r.WorstKey != "dev-cell-1/ns/otel" {
+		t.Errorf("want the worst gap 45s of dev-cell-1/ns/otel, got %s of %s", r.Worst, r.WorstKey)
+	}
+}

@@ -27,6 +27,13 @@ const (
 	m13AgentsLiveWait = 5 * time.Minute
 	m13BaselineIssued = 3
 	m13BaselineWait   = 2 * time.Minute
+	m13BaselineRead   = 30 * time.Second
+	// m13PromoteLag is how long the samples go on after the window. The server lists a renewed SVID only after the agent next syncs with it.
+	m13PromoteLag = 10 * time.Second
+	// m13MaxNotJudged is the most agent pods that may be replaced in one window, so a mass replacement cannot hide a failure of agents_renew.
+	m13MaxNotJudged = 2
+	// m13TTLSlack is the clock skew and rounding that an expiry may have over now plus agent_ttl.
+	m13TTLSlack = 2 * time.Second
 )
 
 // m13ServerPair is the two SPIRE server pods of dev-cp.
@@ -108,14 +115,25 @@ func m13StopUnderLoad(t *testing.T, s m13Stop, ttl time.Duration) {
 			failed++
 			return err
 		}
+		limit := time.Now().Add(ttl + m13TTLSlack)
+		for k, e := range exp {
+			if e.After(limit) {
+				t.Fatalf("agent_ttl mismatch: the agent of %s has the expiry %s, later than now plus agent_ttl %s of the ConfigMap plus %s, so the server issues longer SVIDs than the ConfigMap says. Run: CELL=%s mise run cell:restart",
+					k, e.UTC().Format(time.RFC3339), ttl, m13TTLSlack, spireCluster)
+			}
+		}
 		for k, e := range exp {
 			series[k] = append(series[k], e)
 		}
 		return nil
 	}
-	if err := sample(); err != nil {
-		t.Fatalf("read the agents through %s before the stop: %v", s.other, err)
-	}
+	waitFor(t, "a read of the agents through "+s.other+" before the stop", m13BaselineRead, func() (bool, string) {
+		if err := sample(); err != nil {
+			return false, err.Error()
+		}
+		return true, ""
+	})
+	samples, failed = 0, 0
 
 	servers, err := m13ServerPods(t)
 	if err != nil {
@@ -137,7 +155,7 @@ func m13StopUnderLoad(t *testing.T, s m13Stop, ttl time.Duration) {
 	end := stop.Add(m13StopWindow)
 	t.Logf("deleted %s (UID %s, forced %t) at %s; %s serves on through %s until %s",
 		s.victim, servers[s.victim].UID, s.force, stop.UTC().Format(time.RFC3339), s.other, other, end.UTC().Format(time.RFC3339))
-	for next := stop.Add(m13SampleEvery); !next.After(end); next = next.Add(m13SampleEvery) {
+	for next := stop.Add(m13SampleEvery); !next.After(end.Add(m13PromoteLag)); next = next.Add(m13SampleEvery) {
 		time.Sleep(time.Until(next))
 		if err := sample(); err != nil {
 			t.Logf("the sample of the agents through %s at %s failed: %v", s.other, time.Now().UTC().Format(time.RFC3339), err)
@@ -152,23 +170,17 @@ func m13StopUnderLoad(t *testing.T, s m13Stop, ttl time.Duration) {
 	t.Logf("in the stop window the probe got: %s", m13Outcomes(attempts, stop, end))
 
 	t.Run("agents_renew", func(t *testing.T) {
-		var bad []string
-		var worst time.Duration
-		worstKey := ""
-		for _, p := range base {
-			got := series[p.Key()]
-			gap := m13RenewGap(got, ttl, stop, end)
-			if gap > worst {
-				worst, worstKey = gap, p.Key()
-			}
-			if gap > m13RenewBound {
-				bad = append(bad, fmt.Sprintf("%s for %s (expiries %s)", p.Key(), gap.Round(time.Second), m13Times(got)))
-			}
+		r := m13JudgeRenewals(base, endPods, series, ttl, stop, end, m13RenewBound)
+		for _, k := range r.NotJudged {
+			t.Logf("not judged: pod %s is gone or was replaced", k)
 		}
-		t.Logf("the longest time with no new agent SVID in the stop window was %s, for %s; %d of %d samples through %s failed",
-			worst.Round(time.Second), worstKey, failed, samples, s.other)
-		if len(bad) > 0 {
-			t.Errorf("%d of %d agents got no new SVID for more than %s of the stop window: %s", len(bad), len(base), m13RenewBound, strings.Join(bad, "; "))
+		t.Logf("the longest time with no new agent SVID in the stop window was %s, for %s; %d of %d agents not judged; %d of %d samples through %s failed",
+			r.Worst.Round(time.Second), r.WorstKey, len(r.NotJudged), len(base), failed, samples, s.other)
+		if len(r.Bad) > 0 {
+			t.Errorf("%d of %d agents got no new SVID for more than %s of the stop window: %s", len(r.Bad), len(base), m13RenewBound, strings.Join(r.Bad, "; "))
+		}
+		if len(r.NotJudged) > m13MaxNotJudged {
+			t.Errorf("%d agent pods were gone or replaced at the end of the stop window, over %d, so agents_renew cannot judge the window", len(r.NotJudged), m13MaxNotJudged)
 		}
 	})
 	t.Run("no_agent_restarts", func(t *testing.T) {
@@ -241,15 +253,4 @@ func m13Outcomes(attempts []m13Attempt, stop, end time.Time) string {
 		parts = append(parts, fmt.Sprintf("%s %d", k, counts[k]))
 	}
 	return strings.Join(parts, ", ")
-}
-
-// m13Times writes the distinct times in order, as hh:mm:ss.
-func m13Times(ts []time.Time) string {
-	sorted := slices.Clone(ts)
-	slices.SortFunc(sorted, func(a, b time.Time) int { return a.Compare(b) })
-	var out []string
-	for _, t := range slices.CompactFunc(sorted, time.Time.Equal) {
-		out = append(out, t.UTC().Format("15:04:05"))
-	}
-	return strings.Join(out, " ")
 }

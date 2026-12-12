@@ -138,6 +138,49 @@ func m13RenewGap(expiries []time.Time, ttl time.Duration, start, end time.Time) 
 	return max(longest, end.Sub(last))
 }
 
+// m13RenewResult is the judgement of agents_renew.
+type m13RenewResult struct {
+	Bad, NotJudged []string
+	Worst          time.Duration
+	WorstKey       string
+}
+
+// m13JudgeRenewals judges each agent pod of base that end still holds with the same UID: m13RenewGap of its expiries in series, from start
+// to stop, must be at most bound. A pod that is gone or was replaced is not judged, as in m13AgentRestarts, because its agent stops with it.
+func m13JudgeRenewals(base, end []m9Pod, series map[string][]time.Time, ttl time.Duration, start, stop time.Time, bound time.Duration) m13RenewResult {
+	after := map[string]string{}
+	for _, p := range end {
+		after[p.Key()] = p.UID
+	}
+	var r m13RenewResult
+	for _, p := range base {
+		if uid, ok := after[p.Key()]; !ok || uid != p.UID {
+			r.NotJudged = append(r.NotJudged, p.Key())
+			continue
+		}
+		got := series[p.Key()]
+		gap := m13RenewGap(got, ttl, start, stop)
+		if gap > r.Worst {
+			r.Worst, r.WorstKey = gap, p.Key()
+		}
+		if gap > bound {
+			r.Bad = append(r.Bad, fmt.Sprintf("%s for %s (expiries %s)", p.Key(), gap.Round(time.Second), m13Times(got)))
+		}
+	}
+	return r
+}
+
+// m13Times writes the distinct times in order, as hh:mm:ss.
+func m13Times(ts []time.Time) string {
+	sorted := slices.Clone(ts)
+	slices.SortFunc(sorted, func(a, b time.Time) int { return a.Compare(b) })
+	var out []string
+	for _, t := range slices.CompactFunc(sorted, time.Time.Equal) {
+		out = append(out, t.UTC().Format("15:04:05"))
+	}
+	return strings.Join(out, " ")
+}
+
 // m13AgentRestarts compares the spire-agent containers of two pod lists. It returns one problem for each spire-agent container whose restart
 // count grew, and one note for each pod that is gone or was replaced, because a restart count cannot judge those.
 func m13AgentRestarts(base, end []m9Pod) (bad, notes []string) {
