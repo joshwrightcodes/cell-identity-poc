@@ -72,7 +72,9 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 		return render.Output{}, fmt.Errorf("target %s: %s", cluster, details(err))
 	}
 
-	values := map[string]any{}
+	// The facts go in as their JSON, compiled by CUE, so a number stays an integer where it is one and a null stays
+	// null. A detour through Go values would turn 5000 into a float and null into top.
+	values := map[string]json.RawMessage{}
 	v := base
 	b.Rounds = 0
 	for {
@@ -80,7 +82,15 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 		if b.Rounds > maxRounds {
 			return render.Output{}, fmt.Errorf("the fact needs of %s did not settle after %d rounds", cluster, maxRounds)
 		}
-		v = base.FillPath(cue.ParsePath("facts.value"), values)
+		obj, err := json.Marshal(values)
+		if err != nil {
+			return render.Output{}, err
+		}
+		fv := base.Context().CompileBytes(obj)
+		if err := fv.Err(); err != nil {
+			return render.Output{}, fmt.Errorf("facts of %s: %s", cluster, details(err))
+		}
+		v = base.FillPath(cue.ParsePath("facts.value"), fv)
 		names, err := needs(v)
 		if err != nil {
 			return render.Output{}, err
@@ -99,11 +109,10 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 			return render.Output{}, err
 		}
 		for n, raw := range got {
-			var x any
-			if err := json.Unmarshal(raw, &x); err != nil {
-				return render.Output{}, fmt.Errorf("fact %s: %w", n, err)
+			if !json.Valid(raw) {
+				return render.Output{}, fmt.Errorf("fact %s is not JSON", n)
 			}
-			values[n] = x
+			values[n] = raw
 		}
 	}
 

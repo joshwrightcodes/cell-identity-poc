@@ -442,3 +442,25 @@ func TestEmbeddedCopiesMatch(t *testing.T) {
 		}
 	}
 }
+
+// TestOperatorPubAbsent: the fact operator-pub is null while management has no ConfigMap operator-pub. A null fact
+// must reach CUE as null, so mgmt-api renders without the operator key instead of failing.
+func TestOperatorPubAbsent(t *testing.T) {
+	f, err := facts.ReadFixture(refDir + "/facts.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f["operator-pub"] = json.RawMessage("null")
+	b := &cuerender.Backend{Dir: root, Only: []string{"mgmt-api"}}
+	out, err := b.Render(context.Background(), "management", facts.NewRecorder(f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := render.YAML(out.Bundles["mgmt-api"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(y), "name: operator-key\n") || !strings.Contains(string(y), "operator-key-sha256: absent") {
+		t.Errorf("mgmt-api with no operator-pub holds the operator key, or lacks the absent annotation")
+	}
+}

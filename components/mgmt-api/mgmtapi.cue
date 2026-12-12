@@ -121,10 +121,8 @@ _subjectsCluster: "dev-cp"
 	facts: need: "mgmt-api/env-root": [if hasEnvRoot for n in envRoot.need {n}]
 
 	// Stage 2: the operator keys through the pin of mgmtd, once operator-pub exists. The fact is null while the
-	// ConfigMap is absent, and null reaches CUE as top, which unifies with a struct as one with no field. render.sh
-	// read any output of operator_pub_cm as present.
-	let operatorPub = {...} & facts.value["operator-pub"]
-	let hasOperator = len([for k, _ in operatorPub {k}]) > 0
+	// ConfigMap is absent; render.sh read any output of operator_pub_cm as present.
+	let hasOperator = facts.value["operator-pub"] != null
 	let ok = lib.#OperatorKeys & {"cluster": cluster.name, values: facts.value, pins: "mgmtd"}
 	facts: need: "mgmt-api/operator": [if hasOperator for n in ok.need {n}]
 	// mgmtd reads one file: the keys, one on each line.
