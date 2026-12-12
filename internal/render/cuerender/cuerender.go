@@ -108,7 +108,7 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 	if err := json.Unmarshal(data, &out); err != nil {
 		return render.Output{}, err
 	}
-	return out, nil
+	return out, render.Finalise(&out)
 }
 
 // needs returns every concrete fact name of facts.need. A label whose list still waits for a fact is
