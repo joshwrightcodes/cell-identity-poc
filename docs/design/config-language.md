@@ -322,10 +322,20 @@ a bundle that still holds a hydrate token (`@NAME@`), as hydrate does.
 
 ### Measurements of the port
 
-A warm render of one cluster with every component takes 2.5 to 3.5 s and about 1 GB of allocations
-(`BenchmarkCUEWarm`); CUE unification takes about half the CPU and the YAML parse of the upstream files about a
-fifth. The upstream files of `argocd` (2 MB) and `external-secrets` (1 MB) dominate. A component that embeds a
-large upstream makes its parse wait for a fact, so the host skips it in the early rounds.
+With all 26 components, one render from the fixture facts on 4 vCPU (`BenchmarkCUEWarm`, `BenchmarkCUECold`):
+
+| Cluster | Warm | Cold | Allocated | Rounds |
+| --- | --- | --- | --- | --- |
+| management | 4.2 s | 4.8 s | 1.6 GB | 3 |
+| dev-cp | 4.5 s | 4.6 s | 1.5 GB | 3 |
+| dev-cell-1 | 2.6 s | 3.1 s | 1.0 GB | 2 |
+
+CUE unification takes about half the CPU and the YAML parse of the upstream files about a fifth. The upstream
+files of `argocd` (2 MB) and `external-secrets` (1 MB) dominate. A component that embeds a large upstream makes
+its parse wait for a fact, so the host skips it in the early rounds. A hydrate with the render scripts takes about
+as long under the stubs, and longer against the clusters, where every script reads its facts again. The next
+gains are to parse each upstream file once per build instead of once per round, and to fill `target`, `only` and
+the facts in one step.
 
 ### Not done yet
 
@@ -338,4 +348,6 @@ large upstream makes its parse wait for a fact, so the host skips it in the earl
   `config/cue/policy`.
 - `argocd-agent` reads the bundles of the last hydrate (fact `bundle-objects/<cell>`), as `render.sh` did; take
   them from the render itself.
-- `facts.Live` has run only under the stubs, not against the clusters.
+- `facts.Live` has run only under the stubs, not against the clusters. The first `cell:hydrate` on the PoC is the
+  real test; `HYDRATE_ENGINE=scripts` is the way back.
+- A few components copy small pieces (the default-deny and DNS policies) that could move to `config/cue/lib`.
