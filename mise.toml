@@ -372,6 +372,14 @@ run = "scripts/gate.sh m12"
 description = "Repair what a gate:m12 run left: start kmsd when a test stopped it, finish a KEK rotation of each cluster that still has a retiring KEK, build every image again with no overlay and roll the cells, delete the Roles and bindings that a test made, apply admission with Deny again in each cluster that a test switched to Warn, publish the hydrated set of each cluster that holds a probe set, and delete the namespaces m12-*. Then it waits for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
 run = "scripts/gate-m12-repair.sh"
 
+[tasks."gate:m13"]
+description = "Run the M13 end-to-end tests: two SPIRE servers on PostgreSQL, the attest gate and its limits, the loss of one server, a cordoned node and the rotation of the datastore password, plus the go test arguments after --. It needs POC_APPROVER in .envrc.local and exits with status 3 without it. It runs the repair checks of M6 to M13 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
+run = "scripts/gate.sh m13"
+
+[tasks."gate:m13:repair"]
+description = "Repair what a gate:m13 run left: uncordon each node of build/gate/m13-cordon, wait until every SPIRE server is Ready, finish a rotation of the datastore password that build/gate/m13-rotation shows, delete the namespaces m13-* of every cluster, wait 70 s so each drained source refills, then wait for harness:status. With --check, only report, and fail with the repair command. Safe to run again"
+run = "scripts/gate-m13-repair.sh"
+
 [tasks."gate:m15"]
 description = "Run the M15 end-to-end tests: dashboards, alert rules and the checks of the observability store, plus the go test arguments after --. It runs the repair checks of M6 to M9 and the image check of M8 first, and scans the logs for a token afterwards. The task builds no image: run mise run images first"
 run = "scripts/gate.sh m15"
@@ -385,7 +393,7 @@ description = "Switch the SVID lifetime of dev-cp for the slow tier, with the ar
 run = "scripts/svid-ttl.sh"
 
 [tasks."poc:gate"]
-description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10, gate:m12 and gate:m15, and stops at the first failure, slow runs gate:m9 and then gate:m11, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
+description = "Run the gates as tiers, with the argument after --: fast runs gate:m1 to gate:m8 with gate:m6:provision, then gate:m10, gate:m12, gate:m15 and gate:m13, and stops at the first failure, slow runs gate:m9 and then gate:m11, and all runs both. It keeps the Mac awake, and it refuses battery power unless GATE_ALLOW_BATTERY=1. The manual drills gate:m4:rotate, gate:m5:soak and gate:m5:drill do not run"
 run = "scripts/poc-gate.sh"
 
 [tasks.partition]

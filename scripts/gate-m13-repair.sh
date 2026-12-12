@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Repair what a gate:m13 run can leave behind. The M13 tests cordon a node of dev-cp, rotate the datastore password and make probe objects in
+# namespaces m13-<name>. A test writes each change to build/gate/m13-* before it makes it. The script
+#   1. uncordons each node of build/gate/m13-cordon (one node name of dev-cp on each line) and removes the file;
+#   2. waits until every SPIRE server pod of dev-cp is Ready (GATE_M13_WAIT, default 300 s). When build/gate/m13-rotation shows that the role of the datastore changed
+#      (the step altered, patched or restarted-<pod>), the servers can be down for that reason, so step 3 runs first and this wait follows it;
+#   3. finishes the rotation of build/gate/m13-rotation with CELL=dev-cp mise run spire:rotate-datastore-password, which repairs a halfway run and removes the file;
+#   4. deletes the namespaces m13-<name> with the label cell.poc.internal/e2e=true in every existing cluster, and waits until none is left;
+#   5. waits GATE_M13_REFILL_WAIT seconds (default 70), so each drained source refills;
+#   6. runs mise run harness:status until it passes.
+# A line of m13-cordon that is no node name stops the script. It is safe to run again.
+#
+# Usage: gate-m13-repair.sh [--check]
+#   --check lists each trace with the repair command, and exits 1 when it finds one. A file m13-cordon or m13-rotation, a SPIRE server pod of dev-cp that is not Ready
+#   and a namespace m13-<name> are traces. It changes nothing.
+# GATE_M13_WAIT bounds each wait in seconds (default 300), and GATE_M13_POLL the seconds between two reads (default 5).
+export CELL=dev-cp
+source "$(dirname "$0")/lib.sh"
+
+check=0
+case "${1:-}" in
+  "") ;;
+  --check) check=1 ;;
+  *) die "usage: gate-m13-repair.sh [--check]" ;;
+esac
+((${#} <= 1)) || die "usage: gate-m13-repair.sh [--check]"
+repair="mise run gate:m13:repair"
+test_label="cell.poc.internal/e2e"
+cordon_file="$BUILD_ROOT/gate/m13-cordon"
+rotation_file="$BUILD_ROOT/gate/m13-rotation"
+wait_seconds="${GATE_M13_WAIT:-300}"
+poll="${GATE_M13_POLL:-5}"
+refill_seconds="${GATE_M13_REFILL_WAIT:-70}"
+node_re='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+
+existing="$(existing_clusters)" || die "could not list the clusters. Run: mise run harness:status"
+server_pods="$(spire_server_pods 2>&1)" || die "$server_pods"
+
+# cordoned_nodes prints each node of m13-cordon. A line that is no node name stops the script.
+cordoned_nodes() {
+  local line
+  [[ -f "$cordon_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ $node_re ]] || die "${cordon_file#"$ROOT"/} holds '$line', which is no node name. Fix the file, then run: $repair"
+    printf '%s\n' "$line"
+  done <"$cordon_file"
+}
+
+# m13_namespaces <cluster> prints the namespaces m13-<name> with the test label in the cluster.
+m13_namespaces() {
+  local out
+  out="$(kubectl --context "kind-$1" get namespaces -l "$test_label=true" -o name)" || return 1
+  grep '^namespace/m13-' <<<"$out" | sed 's|^namespace/||' || true
+}
+
+# servers_not_ready prints each SPIRE server pod of dev-cp that is not Ready.
+servers_not_ready() {
+  local pod
+  for pod in $server_pods; do
+    spire_server_pod_ready "$pod" || echo "$pod"
+  done
+}
+
+traces() {
+  local node pod c ns out
+  out="$(cordoned_nodes)" || exit 1
+  for node in $out; do
+    echo "build/gate/m13-cordon names the node $node, which a test cordoned"
+  done
+  if [[ -e "$rotation_file" ]]; then
+    echo "build/gate/m13-rotation exists, so a rotation of the datastore password did not finish"
+  fi
+  if grep -qx -- dev-cp <<<"$existing"; then
+    for pod in $(servers_not_ready); do
+      echo "the SPIRE server $pod of dev-cp is not Ready"
+    done
+  fi
+  for c in $existing; do
+    out="$(m13_namespaces "$c")" || die "could not list the namespaces of $c"
+    for ns in $out; do
+      echo "$c holds the test namespace $ns"
+    done
+  done
+}
+
+if ((check)); then
+  found="$(traces)" || exit 1
+  [[ -n "$found" ]] || exit 0
+  printf '%s\n' "$found" >&2
+  die "a run of gate:m13 left traces. Run: $repair"
+fi
+
+# Every failure from here on leaves the repair unfinished, and a new run continues it.
+die() { printf 'error: %s. Run: %s again\n' "$*" "$repair" >&2; exit 1; }
+
+# wait_until <seconds> <what> <command...> runs the command until it succeeds, up to the seconds.
+wait_until() {
+  local limit="$1" what="$2" waited=0
+  shift 2
+  log "waiting up to ${limit}s until $what"
+  until "$@"; do
+    ((waited < limit)) || return 1
+    sleep "$poll"
+    waited=$((waited + poll))
+  done
+}
+
+servers_ready() { [[ -z "$(servers_not_ready)" ]]; }
+wait_servers() { wait_until "$wait_seconds" "every SPIRE server of dev-cp is Ready" servers_ready || die "a SPIRE server of dev-cp is still not Ready after ${wait_seconds}s. Read: mise run cell:verify with CELL=dev-cp"; }
+
+# Step 1: the cordoned nodes.
+nodes="$(cordoned_nodes)" || exit 1
+if [[ -n "$nodes" ]]; then
+  for node in $nodes; do
+    log "uncordoning the node $node"
+    kubectl --context kind-dev-cp uncordon "$node" >/dev/null || die "could not uncordon the node $node"
+  done
+  rm -f "$cordon_file"
+fi
+
+# Steps 2 and 3: the servers and the rotation. A rotation that changed the role comes first, because the servers can be down for that reason.
+rotation_first=0
+if [[ -e "$rotation_file" ]]; then
+  last_step="$(sed -n 's/^STEP=//p' "$rotation_file" | tail -n 1)"
+  case "$last_step" in altered | patched | restarted-*) rotation_first=1 ;; esac
+fi
+((rotation_first)) || wait_servers
+if [[ -e "$rotation_file" ]]; then
+  log "build/gate/m13-rotation exists, so the rotation of the datastore password finishes"
+  CELL=dev-cp mise run spire:rotate-datastore-password || die "CELL=dev-cp mise run spire:rotate-datastore-password failed"
+fi
+((!rotation_first)) || wait_servers
+
+# Step 4: the test namespaces.
+for c in $existing; do
+  namespaces="$(m13_namespaces "$c")" || die "could not list the namespaces of $c"
+  for ns in $namespaces; do
+    kubectl --context "kind-$c" delete namespace "$ns" --wait=false >/dev/null || die "could not delete the namespace $ns of $c"
+  done
+done
+no_namespaces() {
+  local c out
+  for c in $existing; do
+    out="$(m13_namespaces "$c" 2>/dev/null)" || return 1
+    [[ -z "$out" ]] || return 1
+  done
+}
+wait_until "$wait_seconds" "no test namespace m13-* is left" no_namespaces || die "a test namespace m13-* is still there after ${wait_seconds}s"
+
+# Step 5: the refill of the drained sources.
+log "waiting ${refill_seconds}s, so each drained source refills"
+sleep "$refill_seconds"
+
+# Step 6: harness:status.
+harness_status_settled || die "harness:status reports a bad value after the repair. Read its problems"
+log "every trace of a run of gate:m13 is repaired"

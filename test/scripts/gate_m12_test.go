@@ -35,8 +35,8 @@ func TestGateM12Wired(t *testing.T) {
 		}
 	}
 	i := strings.Index(toml, "[tasks.\"poc:gate\"]")
-	if i < 0 || !strings.Contains(toml[i:], "gate:m10, gate:m12 and gate:m15") {
-		t.Errorf("the description of poc:gate does not list gate:m12 between gate:m10 and gate:m15")
+	if i < 0 || !strings.Contains(toml[i:], "gate:m10, gate:m12, gate:m15 and gate:m13") {
+		t.Errorf("the description of poc:gate does not list gate:m12 after gate:m10 and before gate:m15")
 	}
 	env := readRepoFile(t, "harness/versions.env")
 	for _, want := range []string{"\nGATE_M12_BUDGET_MINUTES=25\n", "\nGATE_M12_TEST_TIMEOUT_MINUTES=50\n"} {
@@ -45,7 +45,7 @@ func TestGateM12Wired(t *testing.T) {
 		}
 	}
 	j := strings.Index(env, "# gate:m12 budget")
-	if j < 0 || !strings.Contains(env[j:j+400], "2026-12-09") || strings.Contains(env, "provisional") {
+	if j < 0 || !strings.Contains(env[j:j+400], "2026-12-09") || strings.Contains(strings.SplitN(env, "# gate:m13 budget", 2)[0], "provisional") {
 		t.Errorf("harness/versions.env has no dated, measured comment above the limits of M12, or it still names a limit provisional")
 	}
 	if info, err := os.Stat("../../scripts/gate-m12-repair.sh"); err != nil || info.Mode()&0o111 == 0 {
@@ -60,7 +60,7 @@ func TestGateM12Chains(t *testing.T) {
 	t.Run("usage", func(t *testing.T) {
 		t.Parallel()
 		text := readRepoFile(t, "scripts/gate.sh")
-		if strings.Count(text, "m10|m11|m12|m15 [go test arguments]") != 2 {
+		if strings.Count(text, "m11|m12|m13|m15 [go test arguments]") != 2 {
 			t.Errorf("the header and the usage message of gate.sh do not both list m12 after m11")
 		}
 	})
