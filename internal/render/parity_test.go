@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"sigs.k8s.io/yaml"
@@ -27,6 +28,26 @@ const (
 
 // sharedCUE builds config/cue once for the tests of this package; each render fills its own facts.
 var sharedCUE = &cuerender.Backend{Dir: root}
+
+// fixtureRenders keeps the render of each cluster from the fixture facts, which several tests read. A test that
+// changes the facts or reads the lock renders on its own.
+var fixtureRenders sync.Map
+
+type fixtureResult struct {
+	out render.Output
+	err error
+}
+
+func fixtureRender(t *testing.T, b render.Backend, cluster string) (render.Output, error) {
+	t.Helper()
+	key := b.Name() + "/" + cluster
+	if r, ok := fixtureRenders.Load(key); ok {
+		return r.(fixtureResult).out, r.(fixtureResult).err
+	}
+	out, err := b.Render(context.Background(), cluster, fixture(t))
+	fixtureRenders.Store(key, fixtureResult{out, err})
+	return out, err
+}
 
 func backends(t *testing.T) []render.Backend {
 	t.Helper()
@@ -61,7 +82,7 @@ func TestBundlesMatchRenderScripts(t *testing.T) {
 	}
 	for _, b := range backends(t) {
 		for _, cluster := range clusters {
-			out, err := b.Render(context.Background(), cluster, fixture(t))
+			out, err := fixtureRender(t, b, cluster)
 			if err != nil {
 				t.Fatalf("%s: %v", cluster, err)
 			}
@@ -161,7 +182,7 @@ func TestSetsMatchTopology(t *testing.T) {
 	for _, b := range backends(t) {
 		for _, c := range topo.Clusters {
 			t.Run(b.Name()+"/"+c.Name, func(t *testing.T) {
-				out, err := b.Render(context.Background(), c.Name, fixture(t))
+				out, err := fixtureRender(t, b, c.Name)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -257,11 +278,11 @@ func TestRenderRefusesKeytestTraces(t *testing.T) {
 		t.Fatal(err)
 	}
 	f["keytest/dev-cell-2"] = json.RawMessage(`["kube-apiserver flag --service-account-key-file=/etc/m2-test.pub"]`)
-	for _, b := range backends(t) {
-		_, err := b.Render(context.Background(), "dev-cp", facts.NewRecorder(f))
-		if err == nil || !strings.Contains(err.Error(), "dev-cell-2") {
-			t.Errorf("%s: err = %v, want a refusal that names dev-cell-2", b.Name(), err)
-		}
+	// spire-server holds the rule, so the test renders only that component.
+	b := &cuerender.Backend{Dir: root, Only: []string{"spire-server"}}
+	_, err = b.Render(context.Background(), "dev-cp", facts.NewRecorder(f))
+	if err == nil || !strings.Contains(err.Error(), "dev-cell-2") {
+		t.Errorf("err = %v, want a refusal that names dev-cell-2", err)
 	}
 }
 
@@ -301,7 +322,7 @@ func TestReplayIsByteIdentical(t *testing.T) {
 // TestManagementReadsNoCellFacts checks that the Argo CD components of a cluster with no agent cell read no live
 // cell, no cell and no key. The link components of management (mgmt-api and the views) read the cells on purpose.
 func TestManagementReadsNoCellFacts(t *testing.T) {
-	out, err := sharedCUE.Render(context.Background(), "management", fixture(t))
+	out, err := fixtureRender(t, sharedCUE, "management")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +357,7 @@ func TestSettingsMatchEnv(t *testing.T) {
 				continue
 			}
 			t.Run(b.Name()+"/"+cluster, func(t *testing.T) {
-				out, err := b.Render(context.Background(), cluster, fixture(t))
+				out, err := fixtureRender(t, b, cluster)
 				if err != nil {
 					t.Fatal(err)
 				}
