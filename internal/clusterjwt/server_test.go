@@ -22,6 +22,7 @@ import (
 	nodeattestorv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/plugin/server/nodeattestor/v1"
 	configv1 "github.com/spiffe/spire-plugin-sdk/proto/spire/service/common/config/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
@@ -63,6 +64,16 @@ type fixture struct {
 	reloaded  chan struct{}
 	// specCounter is the counter of the spec that the fixture wrote.
 	specCounter uint64
+	// source is the peer address that srcCtx puts in the metadata. An empty value sends none.
+	source string
+}
+
+// srcCtx adds the source of the fixture to the outgoing metadata of ctx.
+func (f *fixture) srcCtx(ctx context.Context) context.Context {
+	if f.source == "" {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, ClientIPKey, f.source)
 }
 
 type fixtureOptions struct {
@@ -144,7 +155,7 @@ func newFixture(t *testing.T, o fixtureOptions) *fixture {
 	}
 	p.afterHint = o.afterHint
 	p.hintTick = o.hintTick
-	f := &fixture{t: t, plugin: p, client: new(nodeattestorv1.NodeAttestorPluginClient), logs: logs, keys: k, pub: pub, priv: priv, cm: cm, specCounter: specCounter, tick: tick, reloaded: reloaded}
+	f := &fixture{source: "10.0.0.1", t: t, plugin: p, client: new(nodeattestorv1.NodeAttestorPluginClient), logs: logs, keys: k, pub: pub, priv: priv, cm: cm, specCounter: specCounter, tick: tick, reloaded: reloaded}
 	cfg := new(configv1.ConfigServiceClient)
 	f.cfg = cfg
 	plugintest.ServeInBackground(t, plugintest.Config{
@@ -169,6 +180,11 @@ record_public_keys = [%q]
 	}
 	f.base = hcl
 	t.Cleanup(func() { _ = p.Close() })
+	for _, loose := range []string{"per_source_inflight = 1000", "per_source_failures = 1000000"} {
+		if key, _, _ := strings.Cut(loose, " "); !strings.Contains(o.extraHCL, key) {
+			hcl += loose + "\n"
+		}
+	}
 	hcl += o.extraHCL + "\n"
 	_, err = cfg.Configure(context.Background(), &configv1.ConfigureRequest{
 		CoreConfiguration: &configv1.CoreConfiguration{TrustDomain: testTrustDomain},
@@ -185,7 +201,7 @@ func (f *fixture) attest(cell string, tokenFor func(nonce string) string) (*node
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -291,7 +307,7 @@ func TestUnknownCellFails(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +327,7 @@ func TestUnsignedRecordFails(t *testing.T) {
 	f := newFixture(t, fixtureOptions{signRecordWith: other})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +343,7 @@ func TestRevokedCellFails(t *testing.T) {
 	f := newFixture(t, fixtureOptions{revoked: map[string]bool{"dev-cell-1": true}})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +359,7 @@ func TestMalformedPayloadFails(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	for _, p := range []string{``, `not json`, `{"cell":"dev-cell-1","extra":1}`, `{"cell":"dev-cell-1"} x`} {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		stream, err := f.client.Attest(ctx)
+		stream, err := f.client.Attest(f.srcCtx(ctx))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -360,7 +376,7 @@ func TestMalformedResponseFails(t *testing.T) {
 	f := newFixture(t, fixtureOptions{})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +418,7 @@ func (f *fixture) reconfigure(t *testing.T, extra string) *state {
 
 func (f *fixture) openChallenge(cell string) (nodeattestorv1.NodeAttestor_AttestClient, context.CancelFunc, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		cancel()
 		return nil, nil, err
@@ -633,7 +649,7 @@ func TestAbandonedChallenge(t *testing.T) {
 	// The client closes its side after the challenge. The plugin returns at once.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,7 +671,7 @@ func TestAbandonedChallenge(t *testing.T) {
 	waitIdle(t, f.plugin)
 
 	// The client stays silent. The plugin returns when the challenge times out.
-	stream, err = f.client.Attest(ctx)
+	stream, err = f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}

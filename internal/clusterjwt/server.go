@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -42,29 +43,37 @@ const (
 	ChallengeTimeout Reason = "challenge_timeout"
 	Abandoned        Reason = "challenge_abandoned"
 	NotConfigured    Reason = "not_configured"
+	SourceMissing    Reason = "source_missing"
+	SourceBusy       Reason = "source_busy"
+	SourceLimited    Reason = "source_limited"
 	// Internal marks a failure of the server itself, such as a nonce that cannot be generated.
 	Internal Reason = "internal"
 )
 
 const (
-	attestationsName = "cluster_jwt.attestations"
-	cellUnknown      = "unknown"
-	resultAccepted   = "accepted"
-	resultRefused    = "refused"
-	reasonNone       = "none"
+	attestationsName   = "cluster_jwt.attestations"
+	sourcesLimitedName = "cluster_jwt.sources.limited"
+	cellUnknown        = "unknown"
+	resultAccepted     = "accepted"
+	resultRefused      = "refused"
+	reasonNone         = "none"
 )
 
 const (
-	defaultRate      = 2.0
-	defaultBurst     = 10
-	defaultInflight  = 8
-	defaultTimeout   = "30s"
-	defaultReload    = "10s"
-	minReload        = time.Second
-	repeatWindow     = 5 * time.Minute
-	recordSuffix     = ".dsse.json"
-	maxKIDLogLength  = 64
-	maxRecordFileLen = 1 << 20
+	defaultRate           = 2.0
+	defaultBurst          = 10
+	defaultInflight       = 8
+	defaultTimeout        = "30s"
+	defaultReload         = "10s"
+	defaultSourceInflight = 2
+	defaultSourceFailures = 10
+	defaultSourceRefill   = "6s"
+	defaultMaxSources     = 4096
+	minReload             = time.Second
+	repeatWindow          = 5 * time.Minute
+	recordSuffix          = ".dsse.json"
+	maxKIDLogLength       = 64
+	maxRecordFileLen      = 1 << 20
 )
 
 var (
@@ -88,12 +97,20 @@ type pluginConfig struct {
 	MarksFile          string   `hcl:"marks_file"`
 	HintConfigMap      string   `hcl:"hint_configmap"`
 	HintMinInterval    string   `hcl:"hint_min_interval"`
+	PerSourceInflight  int      `hcl:"per_source_inflight"`
+	PerSourceFailures  int      `hcl:"per_source_failures"`
+	PerSourceRefill    string   `hcl:"per_source_refill"`
+	RequireSource      bool     `hcl:"require_source"`
+	LimitsFile         string   `hcl:"limits_file"`
+	MaxSources         int      `hcl:"max_sources"`
 }
 
 var configKeys = map[string]bool{
 	"env": true, "trust_domain": true, "records_dir": true, "record_public_keys": true, "operator_public_keys": true,
 	"per_cell_rate": true, "per_cell_burst": true, "per_cell_inflight": true, "challenge_timeout": true,
 	"reload_interval": true, "marks_file": true, "hint_configmap": true, "hint_min_interval": true,
+	"per_source_inflight": true, "per_source_failures": true, "per_source_refill": true, "require_source": true,
+	"limits_file": true, "max_sources": true,
 }
 
 // state is the immutable result of one Configure call.
@@ -120,6 +137,10 @@ type state struct {
 	maxInflight    int
 	limit          *limiter
 	gate           *gate
+	// sources holds the failure buckets and the in-flight caps of the sources. requireSource refuses an
+	// attestation that has no usable source.
+	sources       *sourceLimits
+	requireSource bool
 	// hintCM is the ConfigMap that receives hints, or empty when hints are off.
 	hintCM    string
 	hintEvery time.Duration
@@ -170,6 +191,8 @@ type Plugin struct {
 	afterReload  func()
 	beforeStore  func()
 	afterHint    func()
+	// nonce replaces the nonce generator.
+	nonce func() (string, error)
 	// newHints builds the hint writer for a ConfigMap.
 	newHints func(cm string) (HintWriter, error)
 	// newConfigMaps builds the client that the default hint writer uses.
@@ -222,6 +245,18 @@ func (p *Plugin) SetMeter(m metric.Meter) error {
 		return fmt.Errorf("attestation counter: %w", err)
 	}
 	p.attestations = c
+	_, err = m.Int64ObservableGauge(sourcesLimitedName,
+		metric.WithUnit("{source}"),
+		metric.WithDescription("Sources whose failure bucket is empty"),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			if st := p.st.Load(); st != nil {
+				o.Observe(int64(st.sources.limited()))
+			}
+			return nil
+		}))
+	if err != nil {
+		return fmt.Errorf("sources gauge: %w", err)
+	}
 	return nil
 }
 
@@ -229,6 +264,9 @@ func (p *Plugin) SetMeter(m metric.Meter) error {
 type outcome struct {
 	cell   string
 	reason Reason
+	// src is the source of the attestation, and sources holds its buckets. Both stay zero until the source check passes.
+	src     netip.Addr
+	sources *sourceLimits
 }
 
 // count adds one finished attestation. The cell label holds the name of a loaded record or "unknown".
@@ -267,6 +305,10 @@ const maxConfigureAttempts = 4
 // overwritten with records that the marks have since refused. A Configure that loses retries.
 func (p *Plugin) Configure(_ context.Context, req *configv1.ConfigureRequest) (*configv1.ConfigureResponse, error) {
 	var st *state
+	var loaded int
+	var loadErr error
+	var replaced *sourceLimits
+	var first bool
 	for attempt := 1; ; attempt++ {
 		old := p.st.Load()
 		var err error
@@ -277,6 +319,23 @@ func (p *Plugin) Configure(_ context.Context, req *configv1.ConfigureRequest) (*
 		if old != nil && old.rate == st.rate && old.burst == st.burst && old.maxInflight == st.maxInflight {
 			st.limit, st.gate = old.limit, old.gate
 		}
+		loaded, loadErr, replaced, first = 0, nil, nil, old == nil
+		switch {
+		case old != nil && old.sources.cfg == st.sources.cfg:
+			st.sources = old.sources
+		case old != nil:
+			kept := map[netip.Addr]sourceState{}
+			for _, b := range old.sources.snapshot() {
+				kept[b.IP] = b
+			}
+			st.sources.seed(kept)
+			replaced = old.sources
+		case st.sources.cfg.path != "":
+			var saved map[netip.Addr]sourceState
+			saved, loadErr = loadLimits(st.sources.cfg.path, p.now())
+			st.sources.seed(saved)
+			loaded = len(saved)
+		}
 		if p.beforeStore != nil {
 			p.beforeStore()
 		}
@@ -286,6 +345,15 @@ func (p *Plugin) Configure(_ context.Context, req *configv1.ConfigureRequest) (*
 		if attempt == maxConfigureAttempts {
 			return nil, status.Error(codes.Aborted, "cluster_jwt: the state changed during every attempt to configure")
 		}
+	}
+	if replaced != nil {
+		replaced.close()
+	}
+	if loadErr != nil {
+		p.log.Warn("limits_file_invalid", "file", st.sources.cfg.path, "reason", loadErr.Error())
+	}
+	if first && st.sources.cfg.path != "" {
+		p.log.Info("limits loaded", "sources", loaded)
 	}
 	p.applyInterval(st.reloadEvery)
 	p.startHints(st)
@@ -314,7 +382,9 @@ func (p *Plugin) build(text, coreTrustDomain string, commit bool, old *state) (*
 }
 
 func (p *Plugin) parse(text, coreTrustDomain string) (*state, error) {
-	cfg := pluginConfig{PerCellRate: defaultRate, PerCellBurst: defaultBurst, PerCellInflight: defaultInflight, ChallengeTimeout: defaultTimeout, ReloadInterval: defaultReload, HintMinInterval: defaultHintInterval}
+	cfg := pluginConfig{PerCellRate: defaultRate, PerCellBurst: defaultBurst, PerCellInflight: defaultInflight, ChallengeTimeout: defaultTimeout, ReloadInterval: defaultReload, HintMinInterval: defaultHintInterval,
+		PerSourceInflight: defaultSourceInflight, PerSourceFailures: defaultSourceFailures, PerSourceRefill: defaultSourceRefill,
+		RequireSource: true, MaxSources: defaultMaxSources}
 	if err := hcl.Decode(&cfg, text); err != nil {
 		return nil, fmt.Errorf("parse configuration: %w", err)
 	}
@@ -345,6 +415,16 @@ func (p *Plugin) parse(text, coreTrustDomain string) (*state, error) {
 		return nil, errors.New("per_cell_burst must be at least 1")
 	case cfg.PerCellInflight < 1:
 		return nil, errors.New("per_cell_inflight must be at least 1")
+	case cfg.PerSourceInflight < 1:
+		return nil, errors.New("per_source_inflight must be at least 1")
+	case cfg.PerSourceFailures < 1:
+		return nil, errors.New("per_source_failures must be at least 1")
+	case cfg.MaxSources < 1:
+		return nil, errors.New("max_sources must be at least 1")
+	}
+	refill, err := time.ParseDuration(cfg.PerSourceRefill)
+	if err != nil || refill <= 0 {
+		return nil, errors.New("per_source_refill must be a positive duration such as 6s")
 	}
 	timeout, err := time.ParseDuration(cfg.ChallengeTimeout)
 	if err != nil || timeout <= 0 {
@@ -382,8 +462,11 @@ func (p *Plugin) parse(text, coreTrustDomain string) (*state, error) {
 		env: cfg.Env, trustDomain: cfg.TrustDomain, timeout: timeout,
 		dir: cfg.RecordsDir, keys: keys, operatorKeys: opKeys, reloadEvery: every, marksFile: cfg.MarksFile,
 		rate: cfg.PerCellRate, burst: cfg.PerCellBurst, maxInflight: cfg.PerCellInflight,
-		limit: newLimiter(cfg.PerCellRate, cfg.PerCellBurst, p.now),
-		gate:  newGate(cfg.PerCellInflight),
+		limit:         newLimiter(cfg.PerCellRate, cfg.PerCellBurst, p.now),
+		gate:          newGate(cfg.PerCellInflight),
+		requireSource: cfg.RequireSource,
+		sources: newSourceLimits(sourceConfig{failures: cfg.PerSourceFailures, refill: refill, inflight: cfg.PerSourceInflight, max: cfg.MaxSources, path: cfg.LimitsFile},
+			func() time.Time { return p.now() }, func(msg string, kv ...any) { p.log.Warn(msg, kv...) }),
 	}, nil
 }
 
@@ -418,6 +501,21 @@ func (p *Plugin) attest(stream nodeattestorv1.NodeAttestor_AttestServer, o *outc
 	if st == nil {
 		return p.deny(o, "", "", NotConfigured)
 	}
+	src, ok := sourceFrom(stream.Context())
+	switch {
+	case !ok && st.requireSource:
+		return p.deny(o, "", "", SourceMissing)
+	case !ok:
+		src = sharedSource
+	}
+	o.src, o.sources = src, st.sources
+	if !st.sources.allow(src) {
+		return p.deny(o, "", "", SourceLimited)
+	}
+	if !st.sources.acquire(src) {
+		return p.deny(o, "", "", SourceBusy)
+	}
+	defer st.sources.release(src)
 	first, err := stream.Recv()
 	if err != nil {
 		return p.deny(o, "", "", Malformed)
@@ -442,7 +540,11 @@ func (p *Plugin) attest(stream nodeattestorv1.NodeAttestor_AttestServer, o *outc
 	}
 	defer st.gate.release(rec.Name)
 
-	nonce, err := newNonce()
+	mint := newNonce
+	if p.nonce != nil {
+		mint = p.nonce
+	}
+	nonce, err := mint()
 	if err != nil {
 		p.log.Error("nonce generation failed", "error", err.Error())
 		o.reason = Internal
@@ -480,7 +582,7 @@ func (p *Plugin) attest(stream nodeattestorv1.NodeAttestor_AttestServer, o *outc
 
 	id := fmt.Sprintf("spiffe://%s/spire/agent/%s/%s/%s/%s", st.trustDomain, PluginName, rec.Name, claims.PodUID, nonceHash(nonce))
 	p.log.Info("attested", "cell", rec.Name, "kid", kid, "namespace", claims.Namespace, "service_account", claims.ServiceAccount,
-		"agent_id", id, "challenge_reply_ms", replyMS)
+		"agent_id", id, "challenge_reply_ms", replyMS, "source_ip", src.String())
 	err = stream.Send(&nodeattestorv1.AttestResponse{Response: &nodeattestorv1.AttestResponse_AgentAttributes{
 		AgentAttributes: &nodeattestorv1.AgentAttributes{
 			SpiffeId: id,
@@ -537,8 +639,34 @@ func newNonce() (string, error) {
 // receives the token.
 func (p *Plugin) deny(o *outcome, cell, kid string, reason Reason, extra ...any) error {
 	o.reason = reason
-	p.log.Warn("attestation refused", append([]any{"reason", string(reason), "cell", cell, "kid", kid}, extra...)...)
+	kv := append([]any{"reason", string(reason), "cell", cell, "kid", kid}, extra...)
+	if o.src.IsValid() {
+		kv = append(kv, "source_ip", o.src.String())
+	}
+	if o.sources != nil && chargesSource(reason) {
+		o.sources.charge(o.src)
+	}
+	if reason == SourceLimited {
+		_, ok, suppressed, _ := p.lim.Allow("source_limited:" + o.src.String())
+		if !ok {
+			return status.Error(codes.PermissionDenied, "cluster_jwt: "+string(reason))
+		}
+		if suppressed > 0 {
+			kv = append(kv, "suppressed", suppressed)
+		}
+	}
+	p.log.Warn("attestation refused", kv...)
 	return status.Error(codes.PermissionDenied, "cluster_jwt: "+string(reason))
+}
+
+// chargesSource reports whether a refusal takes a failure token of its source. The faults of the server and
+// the refusals that happen before or because of a limit take none.
+func chargesSource(r Reason) bool {
+	switch r {
+	case NotConfigured, SourceMissing, SourceLimited, SourceBusy, TooManyPending, RateLimited, Internal:
+		return false
+	}
+	return true
 }
 
 func logCell(s string) string {

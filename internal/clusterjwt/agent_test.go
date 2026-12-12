@@ -320,7 +320,7 @@ func TestAgentAgainstServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ss, err := s.client.Attest(ctx)
+	ss, err := s.client.Attest(s.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
