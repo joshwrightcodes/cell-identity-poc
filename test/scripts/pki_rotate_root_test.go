@@ -1190,7 +1190,7 @@ func TestRotateRootSwitchRefusesAnotherServerCount(t *testing.T) {
 			}
 			return out
 		}},
-		{name: "another count", want: "stages an intermediate for 1 servers, and dev-cp runs 2", edit: func(lines []string) []string {
+		{name: "another count", want: "stages an intermediate for 1 server, and dev-cp runs 2", edit: func(lines []string) []string {
 			var out []string
 			for _, l := range lines {
 				if !strings.HasPrefix(l, "NEXT_INTERMEDIATE_SKI_1=") {

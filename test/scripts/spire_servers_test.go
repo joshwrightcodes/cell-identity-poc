@@ -385,6 +385,31 @@ func TestSpireServerReadyPodSkipsStopped(t *testing.T) {
 	})
 }
 
+// TestServerCountOfAClusterWithNoSettingsFile: a cluster that has no cells/<cluster>.env runs one server. Under set -e, spire_server_pods and
+// peer_root_pem keep going with the default and do not stop on the missing file.
+func TestServerCountOfAClusterWithNoSettingsFile(t *testing.T) {
+	t.Parallel()
+	t.Run("spire_server_pods", func(t *testing.T) {
+		t.Parallel()
+		r := newSpireRig(t)
+		out, code := r.run("dev-cp", `set -eo pipefail; spire_server_pods no-such-cluster; echo done`)
+		if want := "spire-server-0\ndone\n"; code != 0 || out != want {
+			t.Fatalf("exit %d, output %q, want %q", code, out, want)
+		}
+	})
+	t.Run("peer_root_pem", func(t *testing.T) {
+		t.Parallel()
+		r := newSpireRig(t)
+		out, code := r.run("dev-cp", `set -eo pipefail; source "$1/components/lib/peer-root.sh"; peer_root_pem no-such-cluster dev.env.poc.internal; echo done`)
+		if code == 0 || !strings.Contains(out, "could not read the trust bundle from spire-server-0 in no-such-cluster") || strings.Contains(out, "spire-server-1") || strings.Contains(out, "done") {
+			t.Fatalf("exit %d, output %q, want the read of spire-server-0 only, and its error", code, out)
+		}
+		if !strings.Contains(r.read("kubectl.log"), "exec spire-server-0") {
+			t.Fatalf("no read of spire-server-0:\n%s", r.read("kubectl.log"))
+		}
+	})
+}
+
 // TestRestartRollsOneAtATime: restart.sh deletes one SPIRE server pod, waits until its new pod is Ready, and only then deletes the next. A
 // pod that never gets Ready stops the roll with a hint, and the next pod keeps running. Management runs one server.
 func TestRestartRollsOneAtATime(t *testing.T) {

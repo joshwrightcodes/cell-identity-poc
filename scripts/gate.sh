@@ -13,7 +13,7 @@
 # After the tests, m5, m5-soak, m5-drill, m6, m6-provision, m7, m8, m10, m11, m12 and m15 scan the logs of the M5 components since the start for a token (scripts/gate-token-scan.sh).
 # Every gate runs under keep_awake, refuses battery power, and prints the Sleep and DarkWake lines of pmset -g log since its start.
 # m15 runs the checks of m6 to m8, then gate-m15-repair.sh --check, which runs gate-m9-repair.sh --check first. Then it checks the container
-# agent-ban in spire-server-0 of dev-cp and runs the image check of m8, which covers cluster-jwt-server.
+# agent-ban in each SPIRE server pod of dev-cp and runs the image check of m8, which covers cluster-jwt-server.
 # Before the clock starts, it runs gate-m15-intermediate.sh, which stops the gate when the intermediate CA of dev-cp has under 7 days left. The owner then rotates it.
 # It then runs the tests that match ^TestM15, and scans the logs of the M5 components for a token afterwards.
 # m10 runs the checks of m6 to m8, gate-m9-repair.sh --check and gate-m10-repair.sh --check, then the image check of m8. It needs POC_APPROVER (from the
@@ -27,7 +27,7 @@
 # harness/versions.env, and scans the logs for a token afterwards. It skips TestM12KekRotation unless GATE_M12_ROTATE=1, which adds 5 minutes to the budget and 10 minutes to the timeout.
 # m8, m9, m10, m11, m12 and m15 export POC_APPROVER in the same way, because the Go helpers approve cell sets as that approver.
 # m9 runs the slow tier of "The slow tier" in the M9 plan. Phase 0: gate-m6-repair.sh, gate-m7-repair.sh,
-# gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in spire-server-0 of dev-cp, cell-proxy of the
+# gate-m8-repair.sh and gate-m9-repair.sh with --check, the image check of m8 with agent-ban in each SPIRE server pod of dev-cp, cell-proxy of the
 # mesh-view tunnel in each cell and the three cell-proxy servers of management added, svid-ttl.sh set at the slow-tier lifetime, and a token
 # scan from the start of the gate. Then each M9 test in its own go test invocation with -failfast, its own events file build/gate-m9-<test>.json and a token scan from its own start. It
 # stops at the first failure. With -run in the go test arguments, it runs one invocation with that pattern (events in build/gate-m9-run.json).
@@ -311,7 +311,7 @@ if [[ "$milestone" == m6 || "$milestone" == m6-provision || "$milestone" == m7 |
     done
   fi
   # The M9 tests close revoked connections in the cell-proxy servers of management and of the mesh-view tunnel of each cell, and the
-  # container agent-ban in spire-server-0 of dev-cp bans the agents of a revoked cell. The image check of spire-server covers agent-ban.
+  # container agent-ban in each SPIRE server pod of dev-cp bans the agents of a revoked cell. The image check of spire-server covers agent-ban.
   if [[ "$milestone" == m9 ]]; then
     targets+=("management:central-view-system:deployment/argocd-agent-principal:mise run images -- cell-proxy, then CELL=management LINK_ONLY=central-view mise run cell:link"
       "management:observability-system:deployment/telemetry-gateway:mise run images -- cell-proxy, then CELL=management LINK_ONLY=telemetry-gateway mise run cell:link"

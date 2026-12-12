@@ -88,10 +88,11 @@ if [[ "$mode" == init ]]; then
     jq -nc '{created: false, secret: "spire-system/spire-datastore"}'
     exit 0
   fi
-  es_rc=0
-  es="$(k -n "$ns" get externalsecret spire-datastore --ignore-not-found -o json 2>&1)" || es_rc=$?
+  es_rc=0 es_text=""
+  es="$(k -n "$ns" get externalsecret spire-datastore --ignore-not-found -o json 2>/dev/null)" || es_rc=$?
   if ((es_rc != 0)); then
-    [[ "$es" == *"the server doesn't have a resource type"* ]] \
+    es_text="$(k -n "$ns" get externalsecret spire-datastore --ignore-not-found -o json 2>&1 >/dev/null || true)"
+    [[ "$es_text" == *"the server doesn't have a resource type"* ]] \
       || json_fail "$name" "could not read ExternalSecret $ns/spire-datastore, so nothing changed. Read: mise x -- kubectl --context kind-$CELL_NAME -n $ns get externalsecret spire-datastore"
   elif [[ -n "$es" ]]; then
     synced="$(printf '%s' "$es" | jq -r '.status.syncedResourceVersion // ""' 2>/dev/null)" \

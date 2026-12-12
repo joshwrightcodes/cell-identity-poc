@@ -39,3 +39,35 @@ check_apps_synced`
 		})
 	}
 }
+
+// TestVerifyProbeDialRowFailsOnABadServerCount: when SPIRE_SERVER_REPLICAS is no count from 1 to 9, the probe-dial rows of verify.sh become one failed row with the
+// error, and no dial runs.
+func TestVerifyProbeDialRowFailsOnABadServerCount(t *testing.T) {
+	t.Parallel()
+	verify, err := filepath.Abs("../../scripts/verify.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := `eval "$(sed -n '/^check()/,/^}/p' "$VERIFY")"
+failures=0
+k() { echo "k $*"; }
+expect_dial_blocked() { echo "dial $*"; }
+SPIRE_SERVER_REPLICAS="$COUNT"
+eval "$(sed -n '/^  if ! server_pods="$(spire_server_pods 2>&1)"; then$/,/^  done$/p' "$VERIFY")"
+echo "failures=$failures"`
+	t.Run("a bad count", func(t *testing.T) {
+		t.Parallel()
+		out, errOut, err := libFunc(t, "dev-cp", call, "VERIFY="+verify, "COUNT=0")
+		if err != nil || !strings.Contains(out, "FAIL  A probe pod in default of dev-cp cannot open TCP to the ports of each SPIRE server pod") ||
+			!strings.Contains(out, "SPIRE_SERVER_REPLICAS '0' of dev-cp is not a server count") || !strings.Contains(out, "failures=1") || strings.Contains(out, "PASS  ") {
+			t.Errorf("err %v, output %q %q; want one failed row with the error and no passed row", err, out, errOut)
+		}
+	})
+	t.Run("two servers", func(t *testing.T) {
+		t.Parallel()
+		out, errOut, err := libFunc(t, "dev-cp", call, "VERIFY="+verify, "COUNT=2")
+		if err != nil || strings.Contains(out, "FAIL") || !strings.Contains(out, "failures=0") || strings.Count(out, "PASS  ") != 6 {
+			t.Errorf("err %v, output %q %q; want six passed rows of two servers and no failure", err, out, errOut)
+		}
+	})
+}

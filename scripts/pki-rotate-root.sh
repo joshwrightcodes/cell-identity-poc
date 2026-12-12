@@ -486,11 +486,13 @@ step_switch() {
   [[ -n "$NEW_B64" ]] || fail "build/pki/root-next.env is incomplete. Delete it, and run: mise run pki:rotate-root -- --step add"
   staged_count="$(grep -c '^NEXT_INTERMEDIATE_SKI_[0-9]=' "$next_env" || true)"
   replicas="$(printf '%s\n' "$ordinals" | wc -l | tr -d ' ')"
+  staged_noun=servers
+  ((staged_count != 1)) || staged_noun=server
   if ((staged_count == 0)) && [[ -n "$(env_field "$next_env" NEXT_INTERMEDIATE_SKI)" ]]; then
     fail "build/pki/root-next.env comes from a rotation of one server (M11), and it stages no intermediate for each server, so nothing was written. Finish that rotation with the M11 commit and one server before the move to $replicas servers. Do not delete the file: the env-roots set holds both roots, so --step add refuses without it"
   fi
   ((staged_count == replicas)) \
-    || fail "build/pki/root-next.env stages an intermediate for $staged_count servers, and $CELL_NAME runs $replicas (SPIRE_SERVER_REPLICAS), so nothing was written. --step switch needs the server count of --step add. Set SPIRE_SERVER_REPLICAS in cells/$CELL_NAME.env back to $staged_count, and run: mise run pki:rotate-root -- --step switch"
+    || fail "build/pki/root-next.env stages an intermediate for $staged_count $staged_noun, and $CELL_NAME runs $replicas (SPIRE_SERVER_REPLICAS), so nothing was written. --step switch needs the server count of --step add. Set SPIRE_SERVER_REPLICAS in cells/$CELL_NAME.env back to $staged_count, and run: mise run pki:rotate-root -- --step switch"
   for n in $ordinals; do
     [[ -n "$(env_field "$next_env" "NEXT_INTERMEDIATE_SKI_$n")" ]] \
       || fail "build/pki/root-next.env names no staged intermediate for spire-server-$n, so nothing was written. --step switch needs the servers of --step add"

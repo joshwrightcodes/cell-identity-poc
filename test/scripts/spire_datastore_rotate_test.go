@@ -32,7 +32,7 @@ const dsOldPassword = "OldPassw0rdOfTheDatastoreRole123"
 // allow, and a sign-in to the pod address checks it. STUB_UNREADY names a server pod that is not Ready before its restart, and STUB_DS_UNREADY makes spire-datastore-0
 // not Ready, and STUB_NEVER_READY names a server pod whose new pod never gets Ready. STUB_ALTER_FAIL and STUB_PATCH_FAIL fail the ALTER
 // or the patch, and echo the statement or the body on standard error as psql and kubectl do. attempt-pw holds the password of the last
-// ALTER or patch. STUB_ES sets ExternalSecret spire-datastore: absent (default), nocrd, unsynced or synced. The ALTER and the sign-in read the statement or the password on standard input. The events log holds the ordered steps.
+// ALTER or patch. STUB_ES sets ExternalSecret spire-datastore: absent (default), nocrd, unsynced, synced, warn (synced, with a warning on standard error) or denied (a read error that is no absent CRD). The ALTER and the sign-in read the statement or the password on standard input. The events log holds the ordered steps.
 const dsKubectl = `#!/usr/bin/env bash
 d="$STUB_STATE"
 jq() { "$STUB_JQ" "$@"; }
@@ -104,6 +104,8 @@ case " $* " in
       nocrd) echo 'error: the server doesn'"'"'t have a resource type "externalsecret"' >&2; exit 1 ;;
       unsynced) echo '{"metadata":{"name":"spire-datastore"},"status":{"conditions":[{"type":"Ready","status":"False"}]}}' ;;
       synced) echo '{"metadata":{"name":"spire-datastore"},"status":{"syncedResourceVersion":"1-abc"}}' ;;
+      warn) echo 'Warning: a deprecated field' >&2; echo '{"metadata":{"name":"spire-datastore"},"status":{"syncedResourceVersion":"1-abc"}}' ;;
+      denied) echo 'Error from server (Forbidden): externalsecrets.external-secrets.io "spire-datastore" is forbidden' >&2; exit 1 ;;
     esac ;;
   *" create -f - "*)
     jq -j 'select(.metadata.name == "spire-datastore") | .data.password | @base64d' >"$d/secret-pw"
@@ -320,7 +322,7 @@ func TestRotateDatastorePasswordOrder(t *testing.T) {
 	for _, tc := range []struct {
 		es     string
 		create bool
-	}{{"unsynced", false}, {"synced", true}, {"nocrd", true}} {
+	}{{"unsynced", false}, {"synced", true}, {"nocrd", true}, {"warn", true}, {"denied", false}} {
 		t.Run("--init with ExternalSecret "+tc.es, func(t *testing.T) {
 			t.Parallel()
 			r := newDsRig(t)
@@ -335,8 +337,12 @@ func TestRotateDatastorePasswordOrder(t *testing.T) {
 				}
 				return
 			}
-			if code == 0 || statErr == nil || !strings.Contains(out, "ExternalSecret spire-system/spire-datastore exists and has not synced") {
-				t.Fatalf("exit %d, stdout %q, Secret made %v; want a refusal", code, out, statErr == nil)
+			want := "ExternalSecret spire-system/spire-datastore exists and has not synced"
+			if tc.es == "denied" {
+				want = "could not read ExternalSecret spire-system/spire-datastore, so nothing changed"
+			}
+			if code == 0 || statErr == nil || !strings.Contains(out, want) {
+				t.Fatalf("exit %d, stdout %q, Secret made %v; want a refusal that says %q", code, out, statErr == nil, want)
 			}
 		})
 	}

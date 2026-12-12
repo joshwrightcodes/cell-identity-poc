@@ -14,7 +14,7 @@ source "$PEER_ROOT_ROOT/scripts/ko-image.sh"
 # cells/<cluster>.env (default 1), and uses the first that answers.
 peer_root_pem() {
   local cluster="$1" td="$2" err bundle="" checked n i got=0 tried=""
-  n="$(sed -n 's/^SPIRE_SERVER_REPLICAS=//p' "$PEER_ROOT_ROOT/cells/$cluster.env" 2>/dev/null | tail -n 1 | tr -d "'\"")"
+  n="$({ sed -n 's/^SPIRE_SERVER_REPLICAS=//p' "$PEER_ROOT_ROOT/cells/$cluster.env" 2>/dev/null || true; } | tail -n 1 | tr -d "'\"")"
   n="${n:-1}"
   if [[ ! "$n" =~ ^[1-9]$ ]]; then
     printf 'error: SPIRE_SERVER_REPLICAS %s of %s is not a server count from 1 to 9\n' "'$n'" "$cluster" >&2

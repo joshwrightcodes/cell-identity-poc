@@ -1033,7 +1033,7 @@ spire_server_pods() {
   if [[ "$cluster" == "$CELL_NAME" ]]; then
     n="${SPIRE_SERVER_REPLICAS:-1}"
   else
-    n="$(sed -n 's/^SPIRE_SERVER_REPLICAS=//p' "$ROOT/cells/$cluster.env" 2>/dev/null | tail -n 1)"
+    n="$({ sed -n 's/^SPIRE_SERVER_REPLICAS=//p' "$ROOT/cells/$cluster.env" 2>/dev/null || true; } | tail -n 1)"
     n="${n:-1}"
   fi
   [[ "$n" =~ ^[1-9]$ ]] || { echo "SPIRE_SERVER_REPLICAS '$n' of $cluster is not a server count from 1 to 9" >&2; return 1; }
