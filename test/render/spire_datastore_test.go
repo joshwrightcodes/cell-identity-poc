@@ -1,8 +1,10 @@
 package render
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -353,7 +355,7 @@ func TestDatastorePasswordGenerated(t *testing.T) {
 func TestNoDatastoreForSqlite(t *testing.T) {
 	t.Parallel()
 	for _, cluster := range []string{"management", "dev-cp"} {
-		r := renderCell(t, cluster)
+		r := renderCell(t, cluster, "SPIRE_DATASTORE=sqlite3", "SPIRE_SERVER_REPLICAS=1")
 		if r.err != nil {
 			t.Fatalf("%s render failed: %v\n%s", cluster, r.err, r.stderr)
 		}
@@ -370,5 +372,52 @@ func TestNoDatastoreForSqlite(t *testing.T) {
 	r := renderCell(t, "management", "SPIRE_DATASTORE=mysql")
 	if r.err == nil || !strings.Contains(r.stderr, "SPIRE_DATASTORE 'mysql'") {
 		t.Errorf("a bad SPIRE_DATASTORE gives %v\n%s", r.err, r.stderr)
+	}
+}
+
+// TestDatastoreSocketDirMounted ties unix_socket_directories to the mount path of the socket emptyDir, so the socket never lands
+// on the read-only root. The path is the default of libpq in the image, because the entry point clears PGHOST before its psql
+// calls at the first start.
+func TestDatastoreSocketDirMounted(t *testing.T) {
+	t.Parallel()
+	_, objs := datastoreRender(t)
+	pod, c := datastorePod(t, objs)
+	conf := get[string](t, objs["ConfigMap/spire-datastore-settings"], "data", "postgresql.conf")
+	m := regexp.MustCompile(`(?m)^unix_socket_directories = '([^']*)'$`).FindStringSubmatch(conf)
+	if m == nil {
+		t.Fatalf("postgresql.conf sets no unix_socket_directories:\n%s", conf)
+	}
+	if m[1] != "/var/run/postgresql" {
+		t.Errorf("unix_socket_directories is %q, want /var/run/postgresql, the libpq default of the image", m[1])
+	}
+	var mount string
+	for _, v := range get[[]any](t, c, "volumeMounts") {
+		if get[string](t, v, "name") == "socket" {
+			mount = get[string](t, v, "mountPath")
+		}
+	}
+	if mount != m[1] {
+		t.Errorf("the socket volume mounts at %q, and unix_socket_directories is %q", mount, m[1])
+	}
+	if _, ok := lookup(named(t, get[[]any](t, pod, "volumes"), "socket"), "emptyDir"); !ok {
+		t.Error("the socket volume is not an emptyDir")
+	}
+}
+
+// TestDatastoreGraceAbovePreStop: the preStop hook stops PostgreSQL with the fast mode and a wait bound, and the grace period
+// of the pod is above that bound, so the kubelet never kills a clean shutdown.
+func TestDatastoreGraceAbovePreStop(t *testing.T) {
+	t.Parallel()
+	_, objs := datastoreRender(t)
+	pod, c := datastorePod(t, objs)
+	cmd := fmt.Sprint(get[[]any](t, c, "lifecycle", "preStop", "exec", "command"))
+	m := regexp.MustCompile(`^\[pg_ctl stop .*-m fast -w -t ([0-9]+)\]$`).FindStringSubmatch(cmd)
+	if m == nil {
+		t.Fatalf("preStop is %s, want pg_ctl stop with -m fast -w -t <seconds>", cmd)
+	}
+	wait, _ := strconv.Atoi(m[1])
+	grace, ok := lookup(pod, "terminationGracePeriodSeconds")
+	if !ok || grace.(float64) <= float64(wait) {
+		t.Errorf("terminationGracePeriodSeconds is %v, want above the pg_ctl wait of %d s", grace, wait)
 	}
 }

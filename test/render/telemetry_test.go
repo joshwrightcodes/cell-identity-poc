@@ -619,8 +619,9 @@ func TestNetworkPolicyIstioAgentPort(t *testing.T) {
 }
 
 // TestSpireServerPluginTelemetry checks that container spire-server of dev-cp sends OTLP to the collector, so the plugin that it
-// starts inherits the endpoint. The container sets no service name, because the plugin would take it. A cluster with no live
-// cell keeps no cluster_jwt plugin and no variable.
+// starts inherits the endpoint. The container sets no service name, because the plugin would take it. Its resource attributes
+// hold only service.instance.id, so the plugins of two servers write two series. A cluster with no live cell keeps no
+// cluster_jwt plugin and no variable.
 func TestSpireServerPluginTelemetry(t *testing.T) {
 	t.Parallel()
 	server := func(t *testing.T, r result, cluster string) map[string]any {
@@ -638,10 +639,11 @@ func TestSpireServerPluginTelemetry(t *testing.T) {
 	if env["OTEL_METRIC_EXPORT_INTERVAL"] != "15000" {
 		t.Errorf("spire-server exports every %q ms, want 15000", env["OTEL_METRIC_EXPORT_INTERVAL"])
 	}
-	for k := range env {
-		if k == "OTEL_SERVICE_NAME" || k == "OTEL_RESOURCE_ATTRIBUTES" {
-			t.Errorf("spire-server sets %s, which would rename the plugin service", k)
-		}
+	if _, ok := env["OTEL_SERVICE_NAME"]; ok {
+		t.Error("spire-server sets OTEL_SERVICE_NAME, which would rename the plugin service")
+	}
+	if got := env["OTEL_RESOURCE_ATTRIBUTES"]; got != "service.instance.id=$(POD_NAME)" {
+		t.Errorf("spire-server sets OTEL_RESOURCE_ATTRIBUTES %q, want only service.instance.id=$(POD_NAME)", got)
 	}
 	t.Run("no live cell", func(t *testing.T) {
 		if env := envOf(t, server(t, renderCell(t, "dev-cp", liveEnv("management dev-cp rogue")), "dev-cp")); len(env) != 0 {
@@ -650,7 +652,8 @@ func TestSpireServerPluginTelemetry(t *testing.T) {
 	})
 }
 
-// TestExportInterval checks the four emitters on the paths of the gate: mgmtd, the cell gateway, agent-ban and spire-server.
+// TestExportInterval checks the five emitters on the paths of the gate: mgmtd, the cell gateway, agent-ban, spire-server and
+// attest-gate.
 func TestExportInterval(t *testing.T) {
 	t.Parallel()
 	found := map[string]int{}
@@ -662,7 +665,7 @@ func TestExportInterval(t *testing.T) {
 						name := get[string](t, ctr, "name")
 						env := envOf(t, ctr)
 						switch name {
-						case "mgmtd", "cellgw", "agent-ban", "spire-server":
+						case "mgmtd", "cellgw", "agent-ban", "spire-server", "attest-gate":
 						default:
 							if env["OTEL_METRIC_EXPORT_INTERVAL"] != "" && c.name != "telemetry-gateway" {
 								t.Errorf("%s/%s container %s sets an export interval of %s", cr.name, c.name, name, env["OTEL_METRIC_EXPORT_INTERVAL"])
@@ -681,7 +684,7 @@ func TestExportInterval(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"mgmtd", "cellgw", "agent-ban", "spire-server"} {
+	for _, name := range []string{"mgmtd", "cellgw", "agent-ban", "spire-server", "attest-gate"} {
 		if found[name] == 0 {
 			t.Errorf("no container %s sends OTLP in any render", name)
 		}

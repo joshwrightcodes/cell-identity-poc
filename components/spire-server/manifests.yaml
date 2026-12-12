@@ -1,9 +1,9 @@
 # The SPIRE server of one trust domain. render.sh fills in the plugin image, the config checksum,
 # the agent node addresses and the local workload peers. It drops each object,
 # container and volume that the cluster does not need:
-#   - with no agent cell: the plugin installer, the record volume, the node port and the policy
-#     for the agent nodes.
-#   - with no upstream authority: ExternalSecret spire-upstream and its volume.
+#   - with no agent cell: the plugin installer, the attest gate, the record volume, the node port and
+#     the policy for the agent nodes.
+#   - with no upstream authority: ExternalSecret spire-upstream, the init container stage and its volumes.
 #   - with no local workload: the API token, the k8s_psat RBAC and the policies of flows N8 and N9.
 #   - when the external-secrets bundle holds Namespace spire-system as its store namespace: the
 #     Namespace below.
@@ -53,16 +53,7 @@ spec:
       metadata:
         labels:
           app.kubernetes.io/name: spire-server
-  data:
-    - secretKey: intermediate-key
-      remoteRef:
-        key: "@CELL_NAME@/spire-server/intermediate-key"
-    - secretKey: intermediate-cert
-      remoteRef:
-        key: "@CELL_NAME@/spire-server/intermediate-cert"
-    - secretKey: root-cert
-      remoteRef:
-        key: "@CELL_NAME@/spire-server/root-cert"
+  data: "@SPIRE_UPSTREAM_DATA@"
 ---
 # The k8s_psat plugin reviews each agent token, and reads the pod and the node of the agent.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -178,6 +169,34 @@ spec:
           volumeMounts:
             - name: plugins
               mountPath: /run/spire/plugins
+        - name: stage
+          image: "@SPIRE_PLUGIN_IMAGE@"
+          args: "@SPIRE_STAGE_ARGS@"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: upstream-all
+              mountPath: /run/spire/upstream-all
+              readOnly: true
+            - name: datastore
+              mountPath: /run/spire/datastore
+              readOnly: true
+            - name: staged
+              mountPath: /run/spire/staged
       containers:
         - name: spire-server
           image: ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384
@@ -188,6 +207,12 @@ spec:
               value: http://otel-collector.observability-system.svc.cluster.local:4317
             - name: OTEL_METRIC_EXPORT_INTERVAL
               value: "15000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
           ports:
             - name: grpc
               containerPort: 8081
@@ -195,8 +220,9 @@ spec:
           readinessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/run/spire/sockets/api.sock"]
-            periodSeconds: 10
+            periodSeconds: 5
             timeoutSeconds: 5
+            failureThreshold: 2
           livenessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-shallow", "-socketPath", "/run/spire/sockets/api.sock"]
@@ -225,8 +251,8 @@ spec:
             - name: plugins
               mountPath: /run/spire/plugins
               readOnly: true
-            - name: upstream
-              mountPath: /run/spire/upstream
+            - name: staged
+              mountPath: /run/spire/staged
               readOnly: true
             - name: records
               mountPath: /run/spire/records
@@ -273,6 +299,12 @@ spec:
               value: http://otel-collector.observability-system.svc.cluster.local:4317
             - name: OTEL_METRIC_EXPORT_INTERVAL
               value: "15000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -297,6 +329,40 @@ spec:
             - name: sockets
               mountPath: /run/spire/sockets
               readOnly: true
+        - name: attest-gate
+          image: "@SPIRE_PLUGIN_IMAGE@"
+          args: ["attest-gate", "--listen", "0.0.0.0:8082", "--upstream", "127.0.0.1:8081", "--max-conns", "256", "--source-conns", "16", "--source-rate", "5", "--source-burst", "20", "--first-record", "5s", "--health", "127.0.0.1:8088"]
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "15000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
+          ports:
+            - name: gate
+              containerPort: 8082
+          readinessProbe:
+            exec:
+              command: ["/ko-app/cluster-jwt-server", "attest-gate-probe", "--health", "127.0.0.1:8088", "--timeout", "2s"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
       volumes:
         - name: config
           configMap:
@@ -318,18 +384,21 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
-        # The disk UpstreamAuthority reads the intermediate key, the intermediate certificate and the root.
-        - name: upstream
+        - name: upstream-all
           secret:
             secretName: spire-upstream
             defaultMode: 0440
+        - name: datastore
+          secret:
+            secretName: spire-datastore
+            defaultMode: 0440
             items:
-              - key: intermediate-key
-                path: intermediate.key
-              - key: intermediate-cert
-                path: intermediate.crt
-              - key: root-cert
-                path: root.crt
+              - key: password
+                path: password
+        - name: staged
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         # envd writes ConfigMap cell-records: the signed spec and the signed record of each cell. The
         # ConfigMap does not exist until envd has pulled the first spec, and the plugin accepts no cell
         # until then.
@@ -381,7 +450,7 @@ spec:
   ports:
     - name: grpc
       port: 8081
-      targetPort: grpc
+      targetPort: gate
       nodePort: 30081
 ---
 apiVersion: networking.k8s.io/v1

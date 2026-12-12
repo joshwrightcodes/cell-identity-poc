@@ -760,8 +760,8 @@ func TestRenderSpireServer(t *testing.T) {
 			t.Fatalf("pod securityContext is %v", sc)
 		}
 		containers := append(get[[]any](t, pod, "initContainers"), get[[]any](t, pod, "containers")...)
-		if len(containers) != 4 {
-			t.Fatalf("got %d containers, want install-plugin, spire-server, spire-controller-manager and agent-ban", len(containers))
+		if len(containers) != 6 {
+			t.Fatalf("got %d containers, want install-plugin, stage, spire-server, spire-controller-manager, agent-ban and attest-gate", len(containers))
 		}
 		for _, c := range containers {
 			name := get[string](t, c, "name")
@@ -773,7 +773,7 @@ func TestRenderSpireServer(t *testing.T) {
 				!slices.Equal(get[[]any](t, csc, "capabilities", "drop"), []any{"ALL"}) {
 				t.Fatalf("%s securityContext is %v", name, csc)
 			}
-			if _, ok := c.(map[string]any)["ports"]; ok && name != "spire-server" {
+			if _, ok := c.(map[string]any)["ports"]; ok && name != "spire-server" && name != "attest-gate" {
 				t.Fatalf("%s declares ports", name)
 			}
 		}
@@ -799,16 +799,12 @@ func TestRenderSpireServer(t *testing.T) {
 				t.Fatalf("the render prints %s", key)
 			}
 		}
-		upstream := named(t, volumes, "upstream")
+		upstream := named(t, volumes, "upstream-all")
 		if get[string](t, upstream, "secret", "secretName") != "spire-upstream" {
-			t.Fatal("upstream volume does not use Secret spire-upstream")
+			t.Fatal("upstream-all volume does not use Secret spire-upstream")
 		}
-		var keys []string
-		for _, it := range get[[]any](t, upstream, "secret", "items") {
-			keys = append(keys, get[string](t, it, "key")+"->"+get[string](t, it, "path"))
-		}
-		if !slices.Equal(keys, []string{"intermediate-key->intermediate.key", "intermediate-cert->intermediate.crt", "root-cert->root.crt"}) {
-			t.Fatalf("upstream items are %v", keys)
+		if staged := named(t, volumes, "staged"); get[string](t, staged, "emptyDir", "medium") != "Memory" || get[string](t, staged, "emptyDir", "sizeLimit") != "1Mi" {
+			t.Fatalf("staged volume is %v, want an emptyDir in memory of 1Mi", staged)
 		}
 	})
 
@@ -859,7 +855,7 @@ func TestRenderSpireServer(t *testing.T) {
 			`reload_interval = "10s"`,
 			`marks_file = "/run/spire/data/cluster_jwt-marks.json"`,
 			`UpstreamAuthority "disk"`,
-			`bundle_file_path = "/run/spire/upstream/root.crt"`,
+			`bundle_file_path = "/run/spire/staged/root.crt"`,
 			`records_dir = "/run/spire/records"`,
 			// Three times the slowest challenge reply of the gate:m2 runs, with a floor of 10s.
 			`challenge_timeout = "10s"`,
@@ -928,8 +924,10 @@ func TestRenderSpireServer(t *testing.T) {
 			pairs = append(pairs, get[string](t, d, "secretKey")+"<-"+get[string](t, d, "remoteRef", "key"))
 		}
 		if !slices.Equal(pairs, []string{
-			"intermediate-key<-dev-cp/spire-server/intermediate-key",
-			"intermediate-cert<-dev-cp/spire-server/intermediate-cert",
+			"intermediate-key-0<-dev-cp/spire-server-0/intermediate-key",
+			"intermediate-cert-0<-dev-cp/spire-server-0/intermediate-cert",
+			"intermediate-key-1<-dev-cp/spire-server-1/intermediate-key",
+			"intermediate-cert-1<-dev-cp/spire-server-1/intermediate-cert",
 			"root-cert<-dev-cp/spire-server/root-cert",
 		}) {
 			t.Fatalf("data is %v", pairs)
@@ -1090,7 +1088,11 @@ func TestRenderFailsClosed(t *testing.T) {
 
 // goldenSpireDevCP holds the dev-cp render of M2 at commit 2d8cb64 and the changes that M4 made on purpose:
 // the records volume, record_public_keys, reload_interval and marks_file in server.conf, and two ConfigMaps
-// less. The stub image digest is replaced by stubDigest. The tests compare the parts that matter.
+// less. M13 changed it on purpose by hand: two replicas, the init container stage, container attest-gate, the volumes
+// upstream-all, datastore and staged, the faster readiness, the per-ordinal keys of ExternalSecret spire-upstream, the
+// Service target gate, and in server.conf the loopback bind, the PROXY trust, the postgres datastore, the staged paths
+// and the plugin budgets. Review the diff of the file by hand before each commit. The stub image digest is replaced by
+// stubDigest. The tests compare the parts that matter.
 const goldenSpireDevCP = "testdata/spire-server-dev-cp.golden.yaml"
 
 // psatOnly matches the lines that the k8s_psat path and the telemetry block add to server.conf.
@@ -1124,6 +1126,13 @@ func TestSpireServerDevCPKeepsM2Objects(t *testing.T) {
 	m2 := docs(t, string(want))
 	for _, key := range []string{"ClusterRole/spire-server-psat", "ClusterRoleBinding/spire-server-psat", "NetworkPolicy/spire-server-api", "NetworkPolicy/spire-server-metrics",
 		"Role/spire-server-hints", "RoleBinding/spire-server-hints", "NetworkPolicy/spire-server-otlp"} {
+		if _, ok := got[key]; !ok {
+			t.Fatalf("render has no %s", key)
+		}
+		delete(got, key)
+	}
+	// M13 adds the datastore objects. The TestDatastore tests check them.
+	for _, key := range datastoreObjects {
 		if _, ok := got[key]; !ok {
 			t.Fatalf("render has no %s", key)
 		}
@@ -1273,7 +1282,9 @@ func checkPSAT(t *testing.T, objs map[string]object, cluster, td string, workloa
 	}
 	for _, c := range append(get[[]any](t, pod, "containers"), func() []any { l, _ := lookup(pod, "initContainers"); s, _ := l.([]any); return s }()...) {
 		var paths []string
-		for _, m := range get[[]any](t, c, "volumeMounts") {
+		mounts, _ := lookup(c, "volumeMounts")
+		list, _ := mounts.([]any)
+		for _, m := range list {
 			if get[string](t, m, "name") == "api-token" {
 				paths = append(paths, get[string](t, m, "mountPath"))
 			}
@@ -1802,4 +1813,574 @@ func TestSpireServerOTLPFlow(t *testing.T) {
 			t.Error("the render prints spire-server-otlp with no ban container")
 		}
 	})
+}
+
+// serverObjects renders the server of a cluster with its cells/<cluster>.env, and fails the test when the render fails.
+func serverObjects(t *testing.T, cluster string, env ...string) (result, map[string]object) {
+	t.Helper()
+	r := renderCell(t, cluster, env...)
+	if r.err != nil {
+		t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+	}
+	return r, docs(t, hydrated(r.stdout, cluster))
+}
+
+// serverPod returns the pod spec of StatefulSet spire-server.
+func serverPod(t *testing.T, objs map[string]object) map[string]any {
+	t.Helper()
+	return get[map[string]any](t, objs["StatefulSet/spire-server"], "spec", "template", "spec")
+}
+
+// podContainers returns the init containers and the containers of a pod spec.
+func podContainers(pod map[string]any) []any {
+	init, _ := pod["initContainers"].([]any)
+	main, _ := pod["containers"].([]any)
+	return append(slices.Clone(init), main...)
+}
+
+// containerNamed returns the init container or the container with the name, or nil.
+func containerNamed(pod map[string]any, name string) map[string]any {
+	for _, c := range podContainers(pod) {
+		if m, ok := c.(map[string]any); ok && m["name"] == name {
+			return m
+		}
+	}
+	return nil
+}
+
+// containerNames returns the names of the init containers and the containers of a pod spec.
+func containerNames(pod map[string]any) []string {
+	var out []string
+	for _, c := range podContainers(pod) {
+		out = append(out, fmt.Sprint(lookupOr(c, "name")))
+	}
+	return out
+}
+
+// serverBlock decodes the server block of a SPIRE config.
+type serverBlock struct {
+	BindAddress  string   `hcl:"bind_address"`
+	BindPort     int      `hcl:"bind_port"`
+	TrustedCIDRs []string `hcl:"proxy_protocol_trusted_cidrs"`
+}
+
+func decodeServerBlock(t *testing.T, text string) serverBlock {
+	t.Helper()
+	var conf struct {
+		Server serverBlock `hcl:"server"`
+	}
+	if err := hcl.Decode(&conf, text); err != nil {
+		t.Fatalf("server.conf does not parse: %v", err)
+	}
+	return conf.Server
+}
+
+func serverConfText(t *testing.T, objs map[string]object) string {
+	t.Helper()
+	return get[string](t, objs["ConfigMap/spire-server"], "data", "server.conf")
+}
+
+// argValue returns the value after flag in an argument list, or "".
+func argValue(args []any, flag string) string {
+	for i, a := range args {
+		if a == flag && i+1 < len(args) {
+			return fmt.Sprint(args[i+1])
+		}
+	}
+	return ""
+}
+
+const noLiveCell = "STUB_KIND_CLUSTERS=management dev-cp rogue"
+
+// TestSpireServerReplicas: dev-cp runs two servers on the PostgreSQL datastore, from SPIRE_SERVER_REPLICAS and SPIRE_DATASTORE of
+// cells/dev-cp.env. podManagementPolicy keeps its default OrderedReady, because the field cannot change. management runs one. A
+// count above 1 without postgres, a count out of range, and postgres without the disk upstream stop the render.
+func TestSpireServerReplicas(t *testing.T) {
+	t.Parallel()
+	if got := cellEnv(t, "dev-cp", "SPIRE_SERVER_REPLICAS") + " " + cellEnv(t, "dev-cp", "SPIRE_DATASTORE"); got != "2 postgres" {
+		t.Errorf("cells/dev-cp.env sets SPIRE_SERVER_REPLICAS and SPIRE_DATASTORE to %q, want 2 postgres", got)
+	}
+	for cluster, want := range map[string]float64{"dev-cp": 2, "management": 1} {
+		_, objs := serverObjects(t, cluster)
+		sts := objs["StatefulSet/spire-server"]
+		if got := get[float64](t, sts, "spec", "replicas"); got != want {
+			t.Errorf("%s runs %v servers, want %v", cluster, got, want)
+		}
+		if p, ok := lookup(sts, "spec", "podManagementPolicy"); ok && p != "OrderedReady" {
+			t.Errorf("%s podManagementPolicy is %v, want OrderedReady", cluster, p)
+		}
+	}
+	for _, tc := range []struct {
+		name, want string
+		env        []string
+	}{
+		{"two servers on SQLite", "SPIRE_SERVER_REPLICAS 2 needs SPIRE_DATASTORE=postgres", []string{"SPIRE_AGENT_CELLS=dev-cell-1", "SPIRE_SERVER_REPLICAS=2"}},
+		{"no server", "SPIRE_SERVER_REPLICAS '0' is not a server count", []string{"SPIRE_AGENT_CELLS=dev-cell-1", "SPIRE_SERVER_REPLICAS=0"}},
+		{"ten servers", "SPIRE_SERVER_REPLICAS '10' is not a server count", []string{"SPIRE_AGENT_CELLS=dev-cell-1", "SPIRE_DATASTORE=postgres", "SPIRE_SERVER_REPLICAS=10"}},
+		{"a word", "SPIRE_SERVER_REPLICAS 'two' is not a server count", []string{"SPIRE_AGENT_CELLS=dev-cell-1", "SPIRE_SERVER_REPLICAS=two"}},
+		{"postgres without the disk upstream", "SPIRE_DATASTORE=postgres needs SPIRE_UPSTREAM=disk", []string{"SPIRE_AGENT_CELLS=dev-cell-1", "SPIRE_DATASTORE=postgres", "SPIRE_UPSTREAM="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := render(t, tc.env...)
+			if r.err == nil || r.stdout != "" || !strings.Contains(r.stderr, tc.want) {
+				t.Fatalf("err %v, stdout %d bytes, stderr %q; want a stop that says %q", r.err, len(r.stdout), r.stderr, tc.want)
+			}
+		})
+	}
+}
+
+// TestSpireBindsLoopback: with a live cell the server API binds 127.0.0.1:8081, the address that the gate dials, so no path from
+// the network skips the gate. With no live cell there is no gate, and the server binds 0.0.0.0.
+func TestSpireBindsLoopback(t *testing.T) {
+	t.Parallel()
+	_, objs := serverObjects(t, "dev-cp")
+	text := serverConfText(t, objs)
+	s := decodeServerBlock(t, text)
+	if s.BindAddress != "127.0.0.1" || s.BindPort != 8081 {
+		t.Errorf("the server binds %s:%d, want 127.0.0.1:8081", s.BindAddress, s.BindPort)
+	}
+	if n := len(regexp.MustCompile(`(?m)^\s*bind_address\s*=`).FindAllString(text, -1)); n != 1 {
+		t.Errorf("server.conf has %d bind_address lines, want 1", n)
+	}
+	gate := containerNamed(serverPod(t, objs), "attest-gate")
+	if gate == nil {
+		t.Fatal("the pod has no attest-gate container")
+	}
+	if got := argValue(get[[]any](t, gate, "args"), "--upstream"); got != fmt.Sprintf("%s:%d", s.BindAddress, s.BindPort) {
+		t.Errorf("the gate dials %s, and the server binds %s:%d", got, s.BindAddress, s.BindPort)
+	}
+
+	t.Run("no live cell", func(t *testing.T) {
+		_, objs := serverObjects(t, "dev-cp", noLiveCell)
+		if s := decodeServerBlock(t, serverConfText(t, objs)); s.BindAddress != "0.0.0.0" || s.BindPort != 8081 {
+			t.Errorf("the server binds %s:%d with no gate, want 0.0.0.0:8081", s.BindAddress, s.BindPort)
+		}
+	})
+}
+
+// TestProxyTrustLoopbackOnly: SPIRE takes the source address of a PROXY header only from 127.0.0.1/32, the gate in the pod. A
+// server with no gate trusts no PROXY header.
+func TestProxyTrustLoopbackOnly(t *testing.T) {
+	t.Parallel()
+	_, objs := serverObjects(t, "dev-cp")
+	text := serverConfText(t, objs)
+	if got := decodeServerBlock(t, text).TrustedCIDRs; !slices.Equal(got, []string{"127.0.0.1/32"}) {
+		t.Errorf("proxy_protocol_trusted_cidrs is %v, want only 127.0.0.1/32", got)
+	}
+	if !regexp.MustCompile(`(?m)^  proxy_protocol_trusted_cidrs = \["127\.0\.0\.1/32"\]$`).MatchString(text) {
+		t.Errorf("server.conf lacks the literal line proxy_protocol_trusted_cidrs = [\"127.0.0.1/32\"] in the server block:\n%s", text)
+	}
+	for _, env := range [][]string{{noLiveCell}, nil} {
+		cluster := "dev-cp"
+		if env == nil {
+			cluster = "management"
+		}
+		_, objs := serverObjects(t, cluster, env...)
+		if strings.Contains(serverConfText(t, objs), "proxy_protocol") {
+			t.Errorf("the %s server %v trusts PROXY headers with no gate", cluster, env)
+		}
+	}
+}
+
+// TestServiceTargetsGate: Service spire-server keeps one port, 8081 with node port 30081, and targets the gate port 8082. With no
+// live cell it targets the server port 8081, and has the type ClusterIP.
+func TestServiceTargetsGate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, env, target string
+		container         string
+		port              float64
+	}{
+		{"live cell", "", "gate", "attest-gate", 8082},
+		{"no live cell", noLiveCell, "grpc", "spire-server", 8081},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var env []string
+			if tc.env != "" {
+				env = append(env, tc.env)
+			}
+			_, objs := serverObjects(t, "dev-cp", env...)
+			spec := get[map[string]any](t, objs["Service/spire-server"], "spec")
+			ports := get[[]any](t, spec, "ports")
+			if len(ports) != 1 || get[float64](t, ports[0], "port") != 8081 || lookupOr(ports[0], "targetPort") != tc.target {
+				t.Fatalf("Service ports are %v, want one port 8081 with targetPort %s", ports, tc.target)
+			}
+			if node, ok := lookup(ports[0], "nodePort"); (tc.env == "") != ok || (ok && node != float64(30081)) {
+				t.Errorf("Service node port is %v, want 30081 with a live cell and none without", node)
+			}
+			var owners []string
+			for _, c := range podContainers(serverPod(t, objs)) {
+				list, _ := lookupOr(c, "ports").([]any)
+				for _, p := range list {
+					if lookupOr(p, "name") == tc.target {
+						owners = append(owners, fmt.Sprintf("%v:%v", lookupOr(c, "name"), lookupOr(p, "containerPort")))
+					}
+				}
+			}
+			if want := []string{fmt.Sprintf("%s:%v", tc.container, tc.port)}; !slices.Equal(owners, want) {
+				t.Errorf("the port %s is %v, want %v", tc.target, owners, want)
+			}
+			if gate := containerNamed(serverPod(t, objs), "attest-gate"); (gate != nil) != (tc.env == "") {
+				t.Errorf("the pod holds attest-gate: %v, want it only with a live cell", gate != nil)
+			} else if gate != nil && argValue(get[[]any](t, gate, "args"), "--listen") != "0.0.0.0:8082" {
+				t.Errorf("the gate listens on %s, want 0.0.0.0:8082", argValue(get[[]any](t, gate, "args"), "--listen"))
+			}
+		})
+	}
+}
+
+// TestAttestGateContainer: container attest-gate runs the plugin image by digest with the limits of the Gate row, requests 10m and
+// 16Mi with a memory limit of 64Mi, a read-only root, no API token and no volume.
+func TestAttestGateContainer(t *testing.T) {
+	t.Parallel()
+	r, objs := serverObjects(t, "dev-cp")
+	pod := serverPod(t, objs)
+	gate := containerNamed(pod, "attest-gate")
+	if gate == nil {
+		t.Fatal("the pod has no attest-gate container")
+	}
+	if got := get[string](t, gate, "image"); got != "localhost:5001/cluster-jwt-server@"+r.digest {
+		t.Errorf("attest-gate image is %q, want the plugin image by digest", got)
+	}
+	want := []string{"attest-gate", "--listen", "0.0.0.0:8082", "--upstream", "127.0.0.1:8081", "--max-conns", "256", "--source-conns", "16",
+		"--source-rate", "5", "--source-burst", "20", "--first-record", "5s", "--health", "127.0.0.1:8088"}
+	if got := fmt.Sprint(get[[]any](t, gate, "args")); got != fmt.Sprint(want) {
+		t.Errorf("attest-gate args are %s, want %v", got, want)
+	}
+	if _, ok := gate["command"]; ok {
+		t.Errorf("attest-gate sets a command %v, want the entry point of the image", gate["command"])
+	}
+	if res := fmt.Sprint(lookupOr(gate, "resources")); res != "map[limits:map[memory:64Mi] requests:map[cpu:10m memory:16Mi]]" {
+		t.Errorf("attest-gate resources are %s", res)
+	}
+	if _, ok := gate["volumeMounts"]; ok {
+		t.Errorf("attest-gate mounts %v, want no volume and no API token", gate["volumeMounts"])
+	}
+	sc := get[map[string]any](t, gate, "securityContext")
+	if sc["allowPrivilegeEscalation"] != false || sc["readOnlyRootFilesystem"] != true || !slices.Equal(get[[]any](t, sc, "capabilities", "drop"), []any{"ALL"}) {
+		t.Errorf("attest-gate securityContext is %v", sc)
+	}
+	if _, ok := sc["capabilities"].(map[string]any)["add"]; ok {
+		t.Error("attest-gate adds a capability")
+	}
+	if pod["automountServiceAccountToken"] != false {
+		t.Error("the pod mounts a ServiceAccount token")
+	}
+}
+
+// effectiveUser returns the user that a container runs as: its own runAsUser, or the one of the pod.
+func effectiveUser(pod, c map[string]any) any {
+	if u, ok := lookup(c, "securityContext", "runAsUser"); ok {
+		return u
+	}
+	return lookupOr(pod, "securityContext", "runAsUser")
+}
+
+// TestServerMountsOnlyStaged: only the init container stage mounts the Secret volumes upstream-all and datastore. It stages the
+// intermediate of its own ordinal and the pgpass file into the memory volume staged, which spire-server mounts read-only, and from
+// which the disk UpstreamAuthority and the datastore connection read. stage writes the key 0400 and pgpass 0600, so it runs as
+// the user of spire-server. The pgpass fields of stage match the connection string.
+func TestServerMountsOnlyStaged(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		postgres bool
+		render   func(t *testing.T) map[string]object
+	}{
+		{"dev-cp on postgres", true, func(t *testing.T) map[string]object { _, objs := serverObjects(t, "dev-cp"); return objs }},
+		{"one server on SQLite", false, func(t *testing.T) map[string]object {
+			r := render(t, "SPIRE_AGENT_CELLS=dev-cell-1")
+			if r.err != nil {
+				t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+			}
+			return docs(t, r.stdout)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := tc.render(t)
+			pod := serverPod(t, objs)
+			for _, c := range podContainers(pod) {
+				name := fmt.Sprint(lookupOr(c, "name"))
+				for _, m := range mountList(t, c) {
+					vol, rest, _ := strings.Cut(m, "=")
+					switch {
+					case (vol == "upstream-all" || vol == "datastore") && name != "stage":
+						t.Errorf("%s mounts %s", name, m)
+					case vol == "staged" && name != "stage" && !strings.HasSuffix(rest, ",true"):
+						t.Errorf("%s mounts staged writable: %s", name, m)
+					}
+				}
+			}
+			stage := containerNamed(pod, "stage")
+			server := containerNamed(pod, "spire-server")
+			if stage == nil || server == nil {
+				t.Fatalf("the pod holds %v, want stage and spire-server", containerNames(pod))
+			}
+			wantStage := []string{"upstream-all=/run/spire/upstream-all,true", "staged=/run/spire/staged,<nil>"}
+			if tc.postgres {
+				wantStage = []string{"upstream-all=/run/spire/upstream-all,true", "datastore=/run/spire/datastore,true", "staged=/run/spire/staged,<nil>"}
+			}
+			if got := mountList(t, stage); !slices.Equal(got, wantStage) {
+				t.Errorf("stage mounts %v, want %v", got, wantStage)
+			}
+			if !slices.Contains(mountList(t, server), "staged=/run/spire/staged,true") {
+				t.Errorf("spire-server mounts %v, want staged read-only at /run/spire/staged", mountList(t, server))
+			}
+			volumes := get[[]any](t, pod, "volumes")
+			if v := named(t, volumes, "upstream-all"); get[string](t, v, "secret", "secretName") != "spire-upstream" {
+				t.Errorf("upstream-all is %v", v)
+			}
+			hasDatastore := slices.ContainsFunc(volumes, func(v any) bool { return lookupOr(v, "name") == "datastore" })
+			if hasDatastore != tc.postgres {
+				t.Errorf("the pod has the datastore volume: %v, want %v", hasDatastore, tc.postgres)
+			}
+			if u, w := effectiveUser(pod, stage), effectiveUser(pod, server); u == nil || u != w {
+				t.Errorf("stage runs as %v and spire-server as %v; the staged key (0400) and pgpass (0600) need one user", u, w)
+			}
+
+			args := get[[]any](t, stage, "args")
+			want := []any{"stage", "--pod", "$(POD_NAME)", "--pod-prefix", "spire-server", "--upstream", "/run/spire/upstream-all", "--to", "/run/spire/staged"}
+			if tc.postgres {
+				want = append(want, "--datastore", "/run/spire/datastore", "--db-host", "spire-datastore.spire-system.svc.cluster.local",
+					"--db-port", "5432", "--db-name", "spire", "--db-user", "spire")
+			}
+			if !slices.Equal(args, want) {
+				t.Errorf("stage args are %v, want %v", args, want)
+			}
+			if env := fmt.Sprint(lookupOr(stage, "env")); env != "[map[name:POD_NAME valueFrom:map[fieldRef:map[fieldPath:metadata.name]]]]" {
+				t.Errorf("stage env is %s, want POD_NAME from metadata.name", env)
+			}
+
+			text := serverConfText(t, objs)
+			for _, want := range []string{`key_file_path = "/run/spire/staged/intermediate.key"`, `cert_file_path = "/run/spire/staged/intermediate.crt"`,
+				`bundle_file_path = "/run/spire/staged/root.crt"`} {
+				if !strings.Contains(text, want) {
+					t.Errorf("server.conf lacks %s", want)
+				}
+			}
+			if strings.Contains(text, "/run/spire/upstream") {
+				t.Error("server.conf reads the Secret volume")
+			}
+			var top map[string]any
+			if err := hcl.Decode(&top, text); err != nil {
+				t.Fatal(err)
+			}
+			data := hclAt(t, top, "plugins", "DataStore", "sql", "plugin_data").([]map[string]any)[0]
+			if !tc.postgres {
+				if data["database_type"] != "sqlite3" {
+					t.Errorf("the datastore is %v, want sqlite3", data)
+				}
+				return
+			}
+			conn := fmt.Sprint(data["connection_string"])
+			wantConn := "host=" + argValue(args, "--db-host") + " port=" + argValue(args, "--db-port") + " dbname=" + argValue(args, "--db-name") +
+				" user=" + argValue(args, "--db-user") + " sslmode=disable passfile=/run/spire/staged/pgpass connect_timeout=5"
+			if data["database_type"] != "postgres" || conn != wantConn || data["max_open_conns"] != 10 || data["max_idle_conns"] != 10 {
+				t.Errorf("the datastore is %v, want postgres with %q and 10 connections", data, wantConn)
+			}
+		})
+	}
+}
+
+// TestUpstreamPerOrdinal: ExternalSecret spire-upstream holds the intermediate pair of each ordinal, as intermediate-key-<n> and
+// intermediate-cert-<n> from <cluster>/spire-server-<n>/intermediate-key and -cert, and the root. Each remote key has the three
+// parts of secret_name in scripts/lib.sh: no part is empty or holds a slash or white space.
+func TestUpstreamPerOrdinal(t *testing.T) {
+	t.Parallel()
+	pairs := func(t *testing.T, objs map[string]object) []string {
+		t.Helper()
+		var out []string
+		for _, d := range get[[]any](t, objs["ExternalSecret/spire-upstream"], "spec", "data") {
+			key := get[string](t, d, "remoteRef", "key")
+			if !regexp.MustCompile(`^[^/\s]+/[^/\s]+/[^/\s]+$`).MatchString(key) {
+				t.Errorf("remote key %q does not have the three parts of secret_name", key)
+			}
+			out = append(out, get[string](t, d, "secretKey")+"<-"+key)
+		}
+		return out
+	}
+	_, objs := serverObjects(t, "dev-cp")
+	want := []string{"intermediate-key-0<-dev-cp/spire-server-0/intermediate-key", "intermediate-cert-0<-dev-cp/spire-server-0/intermediate-cert",
+		"intermediate-key-1<-dev-cp/spire-server-1/intermediate-key", "intermediate-cert-1<-dev-cp/spire-server-1/intermediate-cert",
+		"root-cert<-dev-cp/spire-server/root-cert"}
+	if got := pairs(t, objs); !slices.Equal(got, want) {
+		t.Errorf("two servers: data is %v, want %v", got, want)
+	}
+	r := render(t, "SPIRE_AGENT_CELLS=dev-cell-1")
+	if r.err != nil {
+		t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+	}
+	want = []string{"intermediate-key-0<-dev-cp/spire-server-0/intermediate-key", "intermediate-cert-0<-dev-cp/spire-server-0/intermediate-cert",
+		"root-cert<-dev-cp/spire-server/root-cert"}
+	if got := pairs(t, docs(t, hydrated(r.stdout, "dev-cp"))); !slices.Equal(got, want) {
+		t.Errorf("one server: data is %v, want %v", got, want)
+	}
+}
+
+// TestPluginBudgetsSplit: each server takes its share of the per-cell budgets of the Attestation row (8 in flight, 2 each
+// second, a burst of 10): ceil(8 / n), 2 / n and ceil(10 / n) for n servers. The per-source keys and the limits file on the data
+// volume are set explicitly.
+func TestPluginBudgetsSplit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		env             []string
+		inflight, burst int
+		rate            float64
+	}{
+		{"one server", []string{"SPIRE_AGENT_CELLS=dev-cell-1"}, 8, 10, 2},
+		{"two servers", []string{"SPIRE_AGENT_CELLS=dev-cell-1", "SPIRE_DATASTORE=postgres", "SPIRE_SERVER_REPLICAS=2"}, 4, 5, 1},
+		{"three servers", []string{"SPIRE_AGENT_CELLS=dev-cell-1", "SPIRE_DATASTORE=postgres", "SPIRE_SERVER_REPLICAS=3"}, 3, 4, 0.666667},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := render(t, tc.env...)
+			if r.err != nil {
+				t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+			}
+			var conf struct {
+				Plugins struct {
+					NodeAttestor struct {
+						ClusterJWT struct {
+							Data struct {
+								Inflight       int     `hcl:"per_cell_inflight"`
+								Rate           float64 `hcl:"per_cell_rate"`
+								Burst          int     `hcl:"per_cell_burst"`
+								SourceInflight int     `hcl:"per_source_inflight"`
+								SourceFailures int     `hcl:"per_source_failures"`
+								SourceRefill   string  `hcl:"per_source_refill"`
+								RequireSource  *bool   `hcl:"require_source"`
+								LimitsFile     string  `hcl:"limits_file"`
+								MaxSources     int     `hcl:"max_sources"`
+							} `hcl:"plugin_data"`
+						} `hcl:"cluster_jwt"`
+					} `hcl:"NodeAttestor"`
+				} `hcl:"plugins"`
+			}
+			if err := hcl.Decode(&conf, serverConfText(t, docs(t, r.stdout))); err != nil {
+				t.Fatal(err)
+			}
+			d := conf.Plugins.NodeAttestor.ClusterJWT.Data
+			if d.Inflight != tc.inflight || d.Rate != tc.rate || d.Burst != tc.burst {
+				t.Errorf("per-cell budgets are %d in flight, %v each second, burst %d; want %d, %v, %d", d.Inflight, d.Rate, d.Burst, tc.inflight, tc.rate, tc.burst)
+			}
+			if d.SourceInflight != 2 || d.SourceFailures != 10 || d.SourceRefill != "6s" || d.RequireSource == nil || !*d.RequireSource ||
+				d.LimitsFile != "/run/spire/data/cluster_jwt-limits.json" || d.MaxSources != 4096 {
+				t.Errorf("per-source settings are %+v", d)
+			}
+		})
+	}
+}
+
+// TestServerInstanceID: spire-server (whose environment the plugin inherits), agent-ban and attest-gate each set
+// OTEL_RESOURCE_ATTRIBUTES=service.instance.id=$(POD_NAME), with POD_NAME from the pod name before it, so two servers write two
+// series.
+func TestServerInstanceID(t *testing.T) {
+	t.Parallel()
+	_, objs := serverObjects(t, "dev-cp")
+	pod := serverPod(t, objs)
+	for _, name := range []string{"spire-server", "agent-ban", "attest-gate"} {
+		c := containerNamed(pod, name)
+		if c == nil {
+			t.Fatalf("the pod has no %s container", name)
+		}
+		pos := map[string]int{}
+		for i, e := range get[[]any](t, c, "env") {
+			pos[get[string](t, e, "name")] = i
+			switch lookupOr(e, "name") {
+			case "POD_NAME":
+				if lookupOr(e, "valueFrom", "fieldRef", "fieldPath") != "metadata.name" {
+					t.Errorf("%s POD_NAME is %v, want metadata.name", name, e)
+				}
+			case "OTEL_RESOURCE_ATTRIBUTES":
+				if lookupOr(e, "value") != "service.instance.id=$(POD_NAME)" {
+					t.Errorf("%s OTEL_RESOURCE_ATTRIBUTES is %v", name, lookupOr(e, "value"))
+				}
+			}
+		}
+		p, okP := pos["POD_NAME"]
+		o, okO := pos["OTEL_RESOURCE_ATTRIBUTES"]
+		if !okP || !okO || p > o {
+			t.Errorf("%s env order is %v, want POD_NAME before OTEL_RESOURCE_ATTRIBUTES", name, pos)
+		}
+	}
+}
+
+// TestServerReadiness: spire-server is ready through healthcheck every 5 s and leaves the endpoints after 2 failures. attest-gate is
+// ready while its health endpoint can dial the server. That endpoint binds the loopback, so the probe runs attest-gate-probe in
+// the container, with a kubelet timeout above the wait of the probe.
+func TestServerReadiness(t *testing.T) {
+	t.Parallel()
+	_, objs := serverObjects(t, "dev-cp")
+	pod := serverPod(t, objs)
+	probe := get[map[string]any](t, containerNamed(pod, "spire-server"), "readinessProbe")
+	if fmt.Sprint(lookupOr(probe, "exec", "command")) != "[/opt/spire/bin/spire-server healthcheck -socketPath /run/spire/sockets/api.sock]" ||
+		probe["periodSeconds"] != float64(5) || probe["failureThreshold"] != float64(2) {
+		t.Errorf("spire-server readiness is %v, want healthcheck every 5 s with 2 failures", probe)
+	}
+	gate := containerNamed(pod, "attest-gate")
+	if gate == nil {
+		t.Fatal("the pod has no attest-gate container")
+	}
+	gp := get[map[string]any](t, gate, "readinessProbe")
+	cmd := get[[]any](t, gp, "exec", "command")
+	if len(cmd) < 2 || cmd[0] != "/ko-app/cluster-jwt-server" || cmd[1] != "attest-gate-probe" {
+		t.Fatalf("attest-gate readiness runs %v, want /ko-app/cluster-jwt-server attest-gate-probe", cmd)
+	}
+	if got, want := argValue(cmd, "--health"), argValue(get[[]any](t, gate, "args"), "--health"); got != want || want == "" {
+		t.Errorf("the probe asks %q, and the gate serves health on %q", got, want)
+	}
+	wait, err := time.ParseDuration(argValue(cmd, "--timeout"))
+	if err != nil {
+		t.Fatalf("the probe sets no --timeout: %v", cmd)
+	}
+	if limit, _ := gp["timeoutSeconds"].(float64); limit < 2 || time.Duration(limit)*time.Second <= wait {
+		t.Errorf("the probe timeoutSeconds is %v, want at least 2 and above the probe wait of %s", gp["timeoutSeconds"], wait)
+	}
+	if _, ok := gate["livenessProbe"]; ok {
+		t.Error("attest-gate has a liveness probe, which would restart it while the server starts")
+	}
+}
+
+// TestManagementServerUnchanged: the management server keeps one server on SQLite with the disk key manager, binds 0.0.0.0 with no
+// gate and no PROXY trust, has no init container and no stage, and the render fetches no image.
+func TestManagementServerUnchanged(t *testing.T) {
+	t.Parallel()
+	r, objs := serverObjects(t, "management")
+	if strings.TrimSpace(r.log) != "" {
+		t.Errorf("the render ran host commands:\n%s", r.log)
+	}
+	sts := objs["StatefulSet/spire-server"]
+	if get[float64](t, sts, "spec", "replicas") != 1 {
+		t.Errorf("management runs %v servers", lookupOr(sts, "spec", "replicas"))
+	}
+	pod := serverPod(t, objs)
+	if names := containerNames(pod); !slices.Equal(names, []string{"spire-server", "spire-controller-manager"}) {
+		t.Errorf("the pod holds %v, want spire-server and spire-controller-manager only", names)
+	}
+	for _, v := range get[[]any](t, pod, "volumes") {
+		if n := lookupOr(v, "name"); n == "staged" || n == "upstream-all" || n == "datastore" {
+			t.Errorf("the pod has the volume %v", n)
+		}
+	}
+	text := serverConfText(t, objs)
+	if s := decodeServerBlock(t, text); s.BindAddress != "0.0.0.0" || s.BindPort != 8081 || len(s.TrustedCIDRs) != 0 {
+		t.Errorf("the server block is %+v, want 0.0.0.0:8081 with no PROXY trust", s)
+	}
+	var top map[string]any
+	if err := hcl.Decode(&top, text); err != nil {
+		t.Fatal(err)
+	}
+	data := hclAt(t, top, "plugins", "DataStore", "sql", "plugin_data").([]map[string]any)[0]
+	if data["database_type"] != "sqlite3" || data["connection_string"] != "/run/spire/data/datastore.sqlite3" {
+		t.Errorf("the datastore is %v, want SQLite on the data volume", data)
+	}
+	ports := get[[]any](t, objs["Service/spire-server"], "spec", "ports")
+	if len(ports) != 1 || lookupOr(ports[0], "targetPort") != "grpc" {
+		t.Errorf("Service ports are %v, want one port to grpc", ports)
+	}
+	for _, key := range datastoreObjects {
+		if objs[key] != nil {
+			t.Errorf("the management render holds %s", key)
+		}
+	}
 }

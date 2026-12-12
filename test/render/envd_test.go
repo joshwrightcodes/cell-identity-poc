@@ -209,7 +209,7 @@ func TestEnvdRender(t *testing.T) {
 		for _, rule := range get[[]any](t, np, "spec", "egress") {
 			egress = append(egress, fmt.Sprintf("%s %v", peerList(t, rule, "to"), portList(t, rule)))
 		}
-		want := []string{"10.9.0.10/32 [31446]", "172.18.0.4/32 [6443]", "10.111.0.1/32 [443]", "spire-system/spire-server [8081]", "gateway-system/cell-gateway [8452]", "observability-system/otel-collector [4317]",
+		want := []string{"10.9.0.10/32 [31446]", "172.18.0.4/32 [6443]", "10.111.0.1/32 [443]", "spire-system/spire-server [8082]", "gateway-system/cell-gateway [8452]", "observability-system/otel-collector [4317]",
 			"172.18.0.7/32 [5000]", "cell-system/bundle-store [5000]"}
 		if !slices.Equal(egress, want) {
 			t.Errorf("egress rules are %v, want %v", egress, want)
@@ -671,4 +671,118 @@ func TestEnvdRecoveryPin(t *testing.T) {
 			}
 		}
 	})
+}
+
+// spireEgressPorts returns the ports of the egress rules of a policy that reach the SPIRE server pods.
+func spireEgressPorts(t *testing.T, np object) []int {
+	t.Helper()
+	if np == nil {
+		t.Fatal("no policy")
+	}
+	var out []int
+	for _, rule := range get[[]any](t, np, "spec", "egress") {
+		peers, _ := lookupOr(rule, "to").([]any)
+		if slices.ContainsFunc(peers, func(p any) bool {
+			return lookupOr(p, "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name") == "spire-system" &&
+				lookupOr(p, "podSelector", "matchLabels", "app.kubernetes.io/name") == "spire-server"
+		}) {
+			out = append(out, portList(t, rule)...)
+		}
+	}
+	return out
+}
+
+// gateVariants are the two states of the gate rule: a live cell gives the attest gate on 8082, no live cell the server on 8081.
+var gateVariants = []struct {
+	name, kind string
+	port       int
+}{
+	{"live cell", "STUB_KIND_CLUSTERS=management dev-cp rogue dev-cell-2", 8082},
+	{"no live cell", "STUB_KIND_CLUSTERS=management dev-cp rogue", 8081},
+}
+
+// serverPodPort resolves the target port of Service spire-server to the port number of its container.
+func serverPodPort(t *testing.T, objs map[string]object) int {
+	t.Helper()
+	target := lookupOr(get[[]any](t, objs["Service/spire-server"], "spec", "ports")[0], "targetPort")
+	for _, c := range podContainers(serverPod(t, objs)) {
+		list, _ := lookupOr(c, "ports").([]any)
+		for _, p := range list {
+			if lookupOr(p, "name") == target {
+				return int(get[float64](t, p, "containerPort"))
+			}
+		}
+	}
+	t.Fatalf("no container port %v", target)
+	return 0
+}
+
+// TestPlanePoliciesGatePort: a NetworkPolicy matches the pod port after the Service translation. So the harness plane policies of
+// spire-system and the egress rules of the four dev-cp clients (envd, cell-controller, cell-gateway, otel-uplink) admit the
+// pod port that Service spire-server targets: 8082 with a live cell, 8081 with none.
+func TestPlanePoliciesGatePort(t *testing.T) {
+	t.Parallel()
+	for _, v := range gateVariants {
+		t.Run(v.name, func(t *testing.T) {
+			_, server := serverObjects(t, "dev-cp", v.kind)
+			if got := serverPodPort(t, server); got != v.port {
+				t.Fatalf("Service spire-server targets pod port %d, want %d", got, v.port)
+			}
+			r := renderEnvd(t, v.kind)
+			if r.err != nil {
+				t.Fatalf("envd render failed: %v\n%s", r.err, r.stderr)
+			}
+			envd := objectsIn(t, r.stdout)
+			names := []string{"plane-envd", "plane-workloads"}
+			if v.port == 8082 {
+				names = append(names, "plane-cells")
+			}
+			for _, name := range names {
+				spec := planePolicy(t, envd, "spire-system", name)
+				if got := portList(t, get[[]any](t, spec, "ingress")[0]); !slices.Equal(got, []int{v.port}) {
+					t.Errorf("spire-system/%s admits %v, want %d", name, got, v.port)
+				}
+			}
+			for _, key := range keysOfObjects(envd) {
+				if strings.HasPrefix(key, "NetworkPolicy spire-system/") {
+					for _, rule := range get[[]any](t, envd[key], "spec", "ingress") {
+						if got := portList(t, rule); !slices.Equal(got, []int{v.port}) {
+							t.Errorf("%s admits %v, want only %d", key, got, v.port)
+						}
+					}
+				}
+			}
+			clients := map[string]object{"envd": envd["NetworkPolicy envd-system/envd"]}
+			for _, c := range []struct{ component, policy string }{
+				{"cell-controller", "NetworkPolicy cell-controller-system/cell-controller"},
+				{"cell-gateway", "NetworkPolicy gateway-system/cell-gateway"},
+				{"otel-uplink", "NetworkPolicy observability-system/otel-uplink"},
+			} {
+				r := renderScript(t, c.component, "/ko-app/stub", append(append([]string{"STUB_CELL=dev-cp"}, bundleFacts...), v.kind)...)
+				if r.err != nil {
+					t.Fatalf("%s render failed: %v\n%s", c.component, r.err, r.stderr)
+				}
+				clients[c.component] = objectsIn(t, r.stdout)[c.policy]
+			}
+			for name, np := range clients {
+				if got := spireEgressPorts(t, np); !slices.Equal(got, []int{v.port}) {
+					t.Errorf("%s reaches the server on %v, want %d", name, got, v.port)
+				}
+			}
+		})
+	}
+}
+
+// TestEnvdSpireEgressFollowsGate: the egress rule of envd to the SPIRE server follows the gate rule.
+func TestEnvdSpireEgressFollowsGate(t *testing.T) {
+	t.Parallel()
+	for _, v := range gateVariants {
+		r := renderEnvd(t, v.kind)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		if got := spireEgressPorts(t, objectsIn(t, r.stdout)["NetworkPolicy envd-system/envd"]); !slices.Equal(got, []int{v.port}) {
+			t.Errorf("%s: envd reaches the server on %v, want %d", v.name, got, v.port)
+		}
+	}
 }

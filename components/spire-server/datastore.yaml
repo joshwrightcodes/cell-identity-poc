@@ -87,6 +87,7 @@ spec:
     spec:
       serviceAccountName: spire-datastore
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 70
@@ -134,7 +135,7 @@ spec:
           lifecycle:
             preStop:
               exec:
-                command: ["pg_ctl", "stop", "-D", "/var/lib/postgresql/18/docker", "-m", "fast", "-w"]
+                command: ["pg_ctl", "stop", "-D", "/var/lib/postgresql/18/docker", "-m", "fast", "-w", "-t", "45"]
           resources:
             requests:
               cpu: 100m
