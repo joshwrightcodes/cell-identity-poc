@@ -46,6 +46,9 @@ func TestRulesListed(t *testing.T) {
 		{"poc-island", "Island started", "0s", "warning", "gt", 120},
 		{"poc-intermediate-ca", "Intermediate CA under 7 days", "0s", "critical", "lt", 604800},
 		{"poc-attest-refusals", "Attestation refusals over 10 in 5 minutes", "0s", "warning", "gt", 10},
+		{"poc-spire-server-down", "SPIRE server down", "2m", "critical", "lt", 2},
+		{"poc-attest-gate-refusals", "Attest gate refusals over 50 in 5 minutes", "0s", "warning", "gt", 50},
+		{"poc-source-limited", "Source limited", "5m", "warning", "gt", 0},
 		{"poc-set-not-applied", "Set not applied, or a rollback", "0s", "warning", "gt", 0},
 		{"poc-collector-queue", "Collector queue over 80% of its cap", "1m", "warning", "gt", 0.8},
 		{"poc-tag-overwrite", "Source tag overwritten", "0s", "critical", "gt", 0},
@@ -130,6 +133,7 @@ var ruleGroupLabels = map[string]string{
 	"poc-keyset-refused": "k8s_cluster_name", "poc-keyset-unacked": "class", "poc-state-behind": "k8s_cluster_name",
 	"poc-keys-held": "k8s_cluster_name", "poc-gateway-restoring": "k8s_cluster_name", "poc-record-frame-refused": "cell",
 	"poc-admission-warn-only": "k8s_cluster_name", "poc-kms-unhealthy": "cluster",
+	"poc-spire-server-down": "k8s_cluster_name", "poc-attest-gate-refusals": "k8s_cluster_name", "poc-source-limited": "k8s_cluster_name",
 }
 
 func TestRuleSelectorsNameEmitterOrGroupLabel(t *testing.T) {
@@ -164,7 +168,7 @@ func TestRuleFileParses(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 19 {
+	if len(back.Groups) != 1 || len(back.Groups[0].Rules) != 22 {
 		t.Errorf("round trip lost rules: %+v", back)
 	}
 	seen := map[string]bool{}
@@ -344,5 +348,20 @@ func TestRulesKeysets(t *testing.T) {
 		if r := ruleByUID(t, uid); r.For != hold {
 			t.Errorf("%s holds %s", uid, r.For)
 		}
+	}
+}
+
+func TestRulesHA(t *testing.T) {
+	for uid, want := range map[string]string{
+		"poc-spire-server-down":    `count(last_over_time(up{job="spire-server", k8s_cluster_name="dev-cp"}[2m]) == 1) or vector(0)`,
+		"poc-attest-gate-refusals": Born(`attestgate_refusals_total{k8s_cluster_name="dev-cp"}`, "5m"),
+		"poc-source-limited":       `last_over_time(cluster_jwt_sources_limited{k8s_cluster_name="dev-cp"}[2m])`,
+	} {
+		if e := ruleExpr(ruleByUID(t, uid)); !strings.Contains(e, want) {
+			t.Errorf("%s lacks %s: %s", uid, want, e)
+		}
+	}
+	if g := ruleByUID(t, "poc-attest-gate-refusals"); !strings.Contains(ruleExpr(g), " unless ") {
+		t.Error("poc-attest-gate-refusals has no new-series term")
 	}
 }

@@ -1,5 +1,10 @@
 package dashboards
 
+import "strconv"
+
+// spireServerReplicas is SPIRE_SERVER_REPLICAS of cells/dev-cp.env. TestSpireReplicasMatchTheCell keeps the two equal.
+const spireServerReplicas = 2
+
 func spiffeBoard() Dashboard {
 	domain := queryVar("trust_domain", "Trust domain", `label_values(trust_ca_not_after_seconds{`+notSynth+`}, trust_domain)`)
 	b := newBoard("spiffe.json", "poc-spiffe", "SPIFFE and SPIRE", "24h", clusterVar("Cluster"), cellVar(), domain)
@@ -14,8 +19,8 @@ func spiffeBoard() Dashboard {
 		event(instant(attest("accepted"), ""), false))
 	s(1, "Refused attestations", "Attestations that the cluster_jwt plugin refused in the time range.", "none", thresholds(colGood, step{1, colWarning}),
 		event(instant(attest("refused"), ""), false))
-	s(2, "Agents per cell", "Unbanned agents of each cell. A series that stops reporting leaves the panel within a minute.", "none", thresholds(colNeutral),
-		instant("sum by (cell) ("+fresh(S("agentban_agents", pinCP, `cell=~"$cell"`), freshFast)+")", "{{cell}}"))
+	s(2, "Agents per cell", "Unbanned agents of each cell (agentban_agents). Each SPIRE server replica reports every cell, so the panel takes the largest value. A series that stops reporting leaves the panel within a minute.", "none", thresholds(colNeutral),
+		instant("max by (cell) ("+fresh(S("agentban_agents", pinCP, `cell=~"$cell"`), freshFast)+")", "{{cell}}"))
 	s(3, "Intermediate CA expires", "Days until the intermediate CA expires. Warning under 14 days, critical under 7 days.", "suffix: days",
 		thresholds(colCrit, step{7, colWarning}, step{14, colGood}),
 		instant("(min("+fresh(S("trust_ca_not_after_seconds", clusterRe, `ca="intermediate"`, `trust_domain=~"$trust_domain"`), freshSlow)+") - time()) / 86400", ""))
@@ -57,5 +62,13 @@ func spiffeBoard() Dashboard {
 		event(instant("sum by (outcome) ("+Born(S("kmsd_requests_total", pinMgmt), rng)+")", "{{outcome}}"), true))
 	kms.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colNeutral}
 	b.add(kms)
+	b.add(stat("SPIRE servers up", "SPIRE servers of dev-cp that the collector scrapes with up equal to 1 (up). Green at "+strconv.Itoa(spireServerReplicas)+", the replica count.", 0, 40, 6, 4, "none",
+		thresholds(colCrit, step{1, colWarning}, step{spireServerReplicas, colGood}),
+		event(instant("count("+fresh(S("up", pinCP, `job="spire-server"`), freshSlow)+" == 1)", ""), false)))
+	b.add(stat("Sources over the failure limit", "Sources whose failure bucket in the cluster_jwt plugin is empty (cluster_jwt_sources_limited). The largest value of any server.", 6, 40, 6, 4, "none",
+		thresholds(colGood, step{1, colWarning}),
+		event(instant("max("+fresh(S("cluster_jwt_sources_limited", pinCP), freshSlow)+")", ""), false)))
+	b.add(timeSeries("Gate refusals by reason", "Connections that the attest gate refused (attestgate_refusals_total), in each 10 minutes, by reason.", 12, 40, 12, 8, "none",
+		event(series("sum by (reason) ("+Born(S("attestgate_refusals_total", pinCP), "10m")+")", "{{reason}}"), true)))
 	return b.d
 }

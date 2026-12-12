@@ -2,8 +2,11 @@ package dashboards
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -41,7 +44,8 @@ func TestBoardsMatchMockup(t *testing.T) {
 			"Cells valid", "Spec revision lag", "Gateway streams", "Outbox items", "Islands now", "Revoked cells", "Cells", "celld SVID remaining", "Upstream age by layer"}},
 		{"spiffe.json", "poc-spiffe", "SPIFFE and SPIRE", "now-24h", []string{
 			"Attestations", "Refused attestations", "Agents per cell", "Intermediate CA expires", "Key checks", "Agent bans",
-			"Attestation refusals by reason", "SVIDs issued per 10 min", "unknown_kid hints per hour", "Key set versions", "Roots per cell", "Epoch", "Trust anchors", "KMS requests by outcome"}},
+			"Attestation refusals by reason", "SVIDs issued per 10 min", "unknown_kid hints per hour", "Key set versions", "Roots per cell", "Epoch", "Trust anchors", "KMS requests by outcome",
+			"SPIRE servers up", "Sources over the failure limit", "Gate refusals by reason"}},
 		{"argocd-bundles.json", "poc-argocd-bundles", "Argo CD and bundle sets", "now-48h", []string{
 			"Applications synced", "Applications healthy", "Rollbacks 48 h", "Store denials", "Signed sets by target", "Sync time after a tag move", "Sync operations per hour", "Root tag restores"}},
 		{"mesh.json", "poc-mesh", "Mesh and Kiali", "now-6h", []string{
@@ -243,6 +247,7 @@ func TestVanishingGaugesAreFresh(t *testing.T) {
 		"celld_approvers_version": "2m", "mgmtd_approvers_version": "1m",
 		"celld_keysets_version": "2m", "mgmtd_keysets_version": "1m", "celld_epoch": "2m", "mgmtd_epoch": "1m",
 		"mgmtd_keysets_unacked": "1m", "mgmtd_state_behind": "1m", "cellgw_queue_epoch": "1m", "cellgw_queue_restoring": "1m",
+		"cluster_jwt_sources_limited": "2m",
 	}
 	seen := map[string]int{}
 	for _, q := range promQueries(Boards(), Rules()) {
@@ -413,7 +418,7 @@ func TestBoardsPassEveryCheck(t *testing.T) {
 func TestEventCountersFallBackToZero(t *testing.T) {
 	want := map[string][]string{
 		"poc-cell-health":    {"Islands now", "Revoked cells"},
-		"poc-spiffe":         {"Attestations", "Refused attestations", "Agent bans", "Attestation refusals by reason", "unknown_kid hints per hour"},
+		"poc-spiffe":         {"Attestations", "Refused attestations", "Agent bans", "Attestation refusals by reason", "unknown_kid hints per hour", "SPIRE servers up", "Sources over the failure limit", "Gate refusals by reason"},
 		"poc-argocd-bundles": {"Rollbacks 48 h", "Store denials"},
 		"poc-islands":        {"Overlay entries", "Revoked streams closed"},
 		"poc-refusals":       {"Refusals by service"},
@@ -600,5 +605,45 @@ func TestBoardsKeysetPanels(t *testing.T) {
 				t.Errorf("%s %q lacks %s: %s", c.board, c.title, w, e)
 			}
 		}
+	}
+}
+
+func TestSpiffeBoardHAPanels(t *testing.T) {
+	b := boardByUID(t, "poc-spiffe")
+	up := panelByTitle(t, b, "SPIRE servers up").Targets[0].Expr
+	for _, want := range []string{`count(last_over_time(up{k8s_cluster_name="dev-cp", job="spire-server"`, `[2m]) == 1)`, "or vector(0)"} {
+		if !strings.Contains(up, want) {
+			t.Errorf("SPIRE servers up lacks %s: %s", want, up)
+		}
+	}
+	th := panelByTitle(t, b, "SPIRE servers up").FieldConfig.Defaults.Thresholds
+	if th == nil || th.Steps[len(th.Steps)-1].Value == nil || *th.Steps[len(th.Steps)-1].Value != spireServerReplicas {
+		t.Errorf("SPIRE servers up thresholds = %+v, want the last step at %d", th, spireServerReplicas)
+	}
+	gate := panelByTitle(t, b, "Gate refusals by reason")
+	if gate.Type != "timeseries" || !strings.Contains(gate.Targets[0].Expr, Born(S("attestgate_refusals_total", pinCP), "10m")) || !strings.Contains(gate.Targets[0].Expr, "sum by (reason)") {
+		t.Errorf("Gate refusals by reason = %s %s", gate.Type, gate.Targets[0].Expr)
+	}
+	lim := panelByTitle(t, b, "Sources over the failure limit").Targets[0].Expr
+	if !strings.Contains(lim, "max(last_over_time("+S("cluster_jwt_sources_limited", pinCP)+"[2m]))") {
+		t.Errorf("Sources over the failure limit = %s", lim)
+	}
+}
+
+func TestAgentsPerCellNotSummed(t *testing.T) {
+	e := panelByTitle(t, boardByUID(t, "poc-spiffe"), "Agents per cell").Targets[0].Expr
+	if !strings.Contains(e, "max by (cell) (") || strings.Contains(e, "sum by (cell)") {
+		t.Errorf("Agents per cell = %s", e)
+	}
+}
+
+func TestSpireReplicasMatchTheCell(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repoRoot, "cells", "dev-cp.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^SPIRE_SERVER_REPLICAS=(\d+)$`).FindSubmatch(data)
+	if m == nil || string(m[1]) != strconv.Itoa(spireServerReplicas) {
+		t.Errorf("SPIRE_SERVER_REPLICAS = %q, spireServerReplicas = %d", m, spireServerReplicas)
 	}
 }

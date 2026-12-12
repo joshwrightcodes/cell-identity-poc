@@ -38,6 +38,15 @@ func ruleSpecs() []ruleSpec {
 		{"poc-attest-refusals", "Attestation refusals over 10 in 5 minutes",
 			`sum by (cell) (` + Born(`cluster_jwt_attestations_total{k8s_cluster_name="dev-cp", result="refused"}`, "5m") + `)`,
 			"gt", "The control plane refused more than 10 attestations of cell {{ $labels.cell }} in 5 minutes.", "warning", "0s", 10},
+		{"poc-spire-server-down", "SPIRE server down",
+			`count(` + fresh(`up{job="spire-server", k8s_cluster_name="dev-cp"}`, freshSlow) + ` == 1) or vector(0)`,
+			"lt", "Fewer SPIRE servers than the replica count of dev-cp report up for 2 minutes.", "critical", "2m", spireServerReplicas},
+		{"poc-attest-gate-refusals", "Attest gate refusals over 50 in 5 minutes",
+			`sum by (k8s_cluster_name) (` + Born(`attestgate_refusals_total{k8s_cluster_name="dev-cp"}`, "5m") + `)`,
+			"gt", "The attest gate of {{ $labels.k8s_cluster_name }} refused more than 50 connections in 5 minutes.", "warning", "0s", 50},
+		{"poc-source-limited", "Source limited",
+			`max by (k8s_cluster_name) (` + fresh(`cluster_jwt_sources_limited{k8s_cluster_name="dev-cp"}`, freshSlow) + `)`,
+			"gt", "The cluster_jwt plugin of {{ $labels.k8s_cluster_name }} limits a source for 5 minutes.", "warning", "5m", 0},
 		{"poc-set-not-applied", "Set not applied, or a rollback",
 			`count_over_time((count by (k8s_cluster_name) (argocd_app_info{job="argocd", sync_status!="Synced", k8s_cluster_name!=""}))[10m:1m]) >= 10 or ` +
 				`sum by (k8s_cluster_name) (` + Born(`bundle_apply_outcomes_total{outcome="rolled_back", k8s_cluster_name!=""}`, "10m") + `) > 0`,
@@ -97,6 +106,7 @@ var ruleGroupLabel = map[string]string{
 	"poc-keyset-refused": "k8s_cluster_name", "poc-keyset-unacked": "class", "poc-state-behind": "k8s_cluster_name",
 	"poc-keys-held": "k8s_cluster_name", "poc-gateway-restoring": "k8s_cluster_name", "poc-record-frame-refused": "cell",
 	"poc-admission-warn-only": "k8s_cluster_name", "poc-kms-unhealthy": "cluster",
+	"poc-spire-server-down": "k8s_cluster_name", "poc-attest-gate-refusals": "k8s_cluster_name", "poc-source-limited": "k8s_cluster_name",
 }
 
 // marked adds the label synthetic="true" to each series whose group label holds a value of the gate (m15-<hex>).

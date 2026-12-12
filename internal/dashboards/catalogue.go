@@ -105,6 +105,10 @@ var Catalogue = []Metric{
 	own("cellctl.step.stage.duration", KindHistogram, "s", ClusterControlPlane),
 
 	own("cluster_jwt.attestations", KindCounter, "{attestation}", ClusterControlPlane),
+	own("cluster_jwt.sources.limited", KindGauge, "{source}", ClusterControlPlane),
+
+	own("attestgate.connections.open", KindUpDownCounter, "", ClusterControlPlane),
+	own("attestgate.refusals", KindCounter, "", ClusterControlPlane),
 
 	own("celld.approvers.refused", KindCounter, "", ClusterCell),
 	own("celld.approvers.version", KindGauge, "", ClusterCell),

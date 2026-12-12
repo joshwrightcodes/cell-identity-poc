@@ -240,6 +240,180 @@
           }
         },
         {
+          "uid": "poc-spire-server-down",
+          "title": "SPIRE server down",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(count(last_over_time(up{job=\"spire-server\", k8s_cluster_name=\"dev-cp\"}[2m]) == 1) or vector(0), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        2
+                      ],
+                      "type": "lt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "2m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Fewer SPIRE servers than the replica count of dev-cp report up for 2 minutes."
+          }
+        },
+        {
+          "uid": "poc-attest-gate-refusals",
+          "title": "Attest gate refusals over 50 in 5 minutes",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(sum by (k8s_cluster_name) (((attestgate_refusals_total{k8s_cluster_name=\"dev-cp\"} unless attestgate_refusals_total{k8s_cluster_name=\"dev-cp\"} offset 5m) or increase(attestgate_refusals_total{k8s_cluster_name=\"dev-cp\"}[5m]))), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        50
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The attest gate of {{ $labels.k8s_cluster_name }} refused more than 50 connections in 5 minutes."
+          }
+        },
+        {
+          "uid": "poc-source-limited",
+          "title": "Source limited",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(max by (k8s_cluster_name) (last_over_time(cluster_jwt_sources_limited{k8s_cluster_name=\"dev-cp\"}[2m])), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "5m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The cluster_jwt plugin of {{ $labels.k8s_cluster_name }} limits a source for 5 minutes."
+          }
+        },
+        {
           "uid": "poc-set-not-applied",
           "title": "Set not applied, or a rollback",
           "condition": "C",
