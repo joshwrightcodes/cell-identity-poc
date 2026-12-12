@@ -1,11 +1,12 @@
-# Machine-readable reference of the PoC architecture, as built at M9 (commit 550bebd), with the least privilege and encryption additions of M12.
+# Machine-readable reference of the PoC architecture, as built at M9 (commit 550bebd), with the least privilege and encryption additions of M12
+# and the SPIRE high availability and attestation limits of M13.
 # The diagram for people is docs/images/retrospective-architecture.svg, described in docs/retrospective.md.
 # Each entry names its source: TA = docs/design/target-architecture.md, SC = docs/design/poc-scope.md,
 # BC = docs/design/base-cell.md, README = README.md (section name).
 # Ports are kind NodePorts on node addresses of the shared kind network unless a connection says otherwise.
 
 version: 1
-as_of: "2026-12-09"
+as_of: "2026-12-12"
 
 layers:
   - name: management plane
@@ -31,7 +32,7 @@ trust_domains:
     ca: self-signed root, KeyManager "disk" on the data volume, no upstream authority (README "Keys of the management plane")
   - name: dev.env.poc.internal
     cluster: dev-cp
-    ca: 30-day intermediate from an offline one-year root, loaded with UpstreamAuthority "disk"; KeyManager "memory" (README "Keys")
+    ca: one 30-day intermediate for each SPIRE server, from one offline one-year root, loaded with UpstreamAuthority "disk"; KeyManager "memory" (README "Keys")
     issues_for: [dev-cp workloads, cell workloads, cell SPIRE agents]
   - name: "<cell>.mesh.poc.internal"
     cluster: each cell
@@ -56,12 +57,14 @@ clusters:
   - name: dev-cp
     trust_domain: dev.env.poc.internal
     components:
-      - spire-server: node attestors cluster_jwt (cells) and k8s_psat (plane workloads in dev-cp).
+      - spire-server: two servers, spire-server-0 and spire-server-1, in one StatefulSet on one node. Node attestors cluster_jwt (cells) and k8s_psat (plane workloads in dev-cp). Each server binds 127.0.0.1:8081 and trusts PROXY headers from 127.0.0.1/32 only. An init container stage copies only the intermediate of its own ordinal and the datastore password into a memory volume. spire-controller-manager and agent-ban run in each pod. (README "SPIRE high availability")
+      - attest-gate: a container beside each SPIRE server, a mode of the cluster-jwt-server binary, on port 8082. Service spire-server and node port 30081 target it. It caps the open and new connections of each source, closes a connection with no TLS record after 5 seconds, and sends a PROXY v2 header with the source address to the server on the loopback. (README "SPIRE high availability")
+      - spire-datastore: PostgreSQL 18 StatefulSet spire-datastore-0 in spire-system, with a 1Gi volume and no replica. Both SPIRE servers share it. A Password generator of the External Secrets Operator makes its password in the cluster. (README "SPIRE high availability")
       - envd: pulls signed specs and work from mgmtd, writes records, steps and overlays to ConfigMaps.
       - cell-gateway (cellgw): SQLite queue, outbox and bind inbox for cell work.
       - cell-controller: verifies signed steps and sends them to the host service.
       - relay-view and relay-telemetry: TLS passthrough relays to management.
-      - external-secrets: syncs the intermediate CA from the secret manager into spire-system only.
+      - external-secrets: syncs the intermediate CA of each SPIRE server and the root certificate from the secret manager into spire-system only, and runs the Password generator of the datastore.
       - otel-uplink: telemetry of dev-cp to the telemetry gateway.
       - admission: seven ValidatingAdmissionPolicies with their bindings, built from internal/admission/rules.json. identity-pods, identity-tokens, identity-connect, exposure-limits, namespace-default-deny, harness-writers and platform-cluster-objects. A harness component, applied last by cell:up. (README "Least privilege")
       - kms-plugin: KMS v2 plugin as a static pod on the host network of each node. It forwards each wrap and unwrap to kmsd. (README "Encryption at rest")
@@ -127,9 +130,9 @@ connections:
   - id: 1
     from: cell spire-agent sidecar
     to: dev-cp SPIRE server
-    port: 30081
+    port: 30081, then the attest gate on 8082 of either server pod
     transport: SPIRE agent protocol
-    purpose: node attestation, then SVID renewal
+    purpose: node attestation, then SVID renewal. The gate caps 16 open and 5 new connections each second (burst 20) for each source; the plugin gives each source 10 failure tokens and 2 challenges in flight on each server
     authentication: pod-bound projected token with a server nonce in the audience, verified against the cluster keys in the signed cell record; server ID checked first
   - id: 2
     from: celld
@@ -234,15 +237,15 @@ connections:
     transport: Kubernetes API
     purpose: signed registry of cells for every cell-proxy server
   - id: 18
-    from: agent-ban container
-    to: SPIRE server admin socket
+    from: agent-ban container of each SPIRE server pod
+    to: SPIRE server admin socket of the same pod
     transport: BanAgent
     purpose: ban the agents of a revoked cell
   - id: 19
     from: External Secrets Operator in dev-cp
     to: the secret manager
     port: 443
-    purpose: intermediate CA key, certificate and root into Secret spire-upstream
+    purpose: the intermediate CA key and certificate of each SPIRE server, and the root, into Secret spire-upstream
     authentication: read-only access token
   - id: 20
     from: operator on the Mac
@@ -301,6 +304,21 @@ connections:
     port: 8080 and 8181
     transport: HTTP
     purpose: health and readiness probes of the kubelet
+  - id: 28
+    flow: N55
+    from: spire-server pods in spire-system of dev-cp
+    to: spire-datastore
+    port: 5432 (in cluster)
+    transport: PostgreSQL, no TLS
+    purpose: the shared SPIRE datastore of both servers
+    authentication: SCRAM-SHA-256 password of the role spire from Secret spire-datastore, staged as pgpass; NetworkPolicy admits only the server pods, and the datastore pod has no egress
+  - id: 29
+    from: attest-gate container
+    to: SPIRE server of the same pod
+    port: 127.0.0.1:8081
+    transport: TCP with a PROXY v2 header, then the SPIRE agent protocol
+    purpose: pass the source address of each connection to the cluster_jwt plugin
+    authentication: SPIRE trusts the PROXY header from 127.0.0.1/32 only
 
 flows:
   least_privilege: >-
@@ -317,9 +335,15 @@ flows:
     While kmsd is down, an API server that runs reads Secrets from its cache. A restarted API server cannot read them until kmsd returns.
     kms:rotate-kek rotates one KEK, and kms:rotate-tls rotates the TLS key of kmsd. (README "Encryption at rest")
   attestation: >-
-    The cluster_jwt plugin loads the cell record from the signed spec and any local overlay, rejects an unknown key ID first,
+    The cluster_jwt plugin first refuses a source with no failure tokens left or with 2 challenges in flight, before it reads the payload.
+    It loads the cell record from the signed spec and any local overlay, rejects an unknown key ID first,
     checks namespace and service account, requires a pod-bound token of at most 15 minutes with the audience spire-<env>/<nonce>,
-    caps in-flight challenges at 8 per cell, and returns can_reattest = false with a nonce-hash agent ID. (TA)
+    caps in-flight challenges at 8 per cell across the servers, and returns can_reattest = false with a nonce-hash agent ID. (TA, README "SPIRE high availability")
+  spire_high_availability: >-
+    dev-cp runs two SPIRE servers on one PostgreSQL datastore. Both chain to one offline root, and each signs through its own intermediate.
+    With one server stopped, every agent renews through the other. Each server takes half of each per-cell budget and keeps its own source
+    limits, which persist in a file on its data volume. pki:rotate-intermediate -- --server <n> rotates one intermediate, and
+    spire:rotate-datastore-password rotates the datastore password. (README "SPIRE high availability")
   key_check_and_issuer_bind: >-
     mgmtd reads each cluster JWKS from the provider (the host service) over pinned TLS, binds the issuer at first start with a
     nonce token, signs the keys into the cell record, and checks again every 15 minutes or at once on an unknown_kid hint. (TA, README)

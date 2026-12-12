@@ -23,7 +23,8 @@ The UIs in `management` show the cells, their telemetry and their meshes, and th
 
 1. Clone the repository. Change to its directory.
 2. Run `mise trust`. Then run `mise install`.
-3. Create the root CA, the intermediate CA and the root certificate in your secret manager.
+3. Create the root CA, one intermediate CA for each SPIRE server of `dev-cp`, and the root certificate in your secret manager.
+   `dev-cp` runs two SPIRE servers, so it needs two intermediates.
    Follow steps 1 to 3 of [Keys](../README.md#keys).
    Keep the root CA bundle where the cluster access token cannot read it.
 4. Copy `.envrc.local.example` to `.envrc.local`. Replace each placeholder.
@@ -79,7 +80,7 @@ Then it runs these eight steps in order:
 | --- | --- | --- |
 | 1 | `CELL_UP_SKIP_LINK=1 CELL=management mise run cell:up` | Prepares the management plane |
 | 2 | `CELL=management LINK_ONLY=mgmt-api mise run cell:link` | Starts `mgmtd` |
-| 3 | `CELL=dev-cp mise run cell:up` | Prepares the environment control plane and its SPIRE server |
+| 3 | `CELL=dev-cp mise run cell:up` | Prepares the environment control plane, its two SPIRE servers and their datastore |
 | 4 | `CELL=management LINK_ONLY=mgmt-api mise run cell:link` | Adds the root of `dev-cp` to `mgmtd` |
 | 5 | `mise run portal -- request --cell dev-cell-1 --cell dev-cell-2` | Asks for the two cells |
 | 6 | `mise run portal -- wait --cell dev-cell-1 --cell dev-cell-2` | Waits until both cells are valid |
@@ -242,7 +243,7 @@ Each dashboard answers one question:
 - **Work and provisioning steps:** does the work queue move?
 - **Refusals across the PoC:** which service refuses requests, and why?
 
-Seventeen alert rules sit in the folder `Cell identity PoC alerts`. They send no notification. The dashboards are read-only, so a change in the UI does not persist.
+Twenty-two alert rules sit in the folder `Cell identity PoC alerts`. They send no notification. The dashboards are read-only, so a change in the UI does not persist.
 [Dashboards and alert rules](../README.md#dashboards-and-alert-rules) gives the details.
 
 For a quick check, open Explore. Choose the Prometheus data source. Run this query:
@@ -278,6 +279,8 @@ mise x -- kubectl --context kind-dev-cp -n spire-system exec spire-server-0 -c s
 
 A cell agent has an ID of the form `spiffe://dev.env.poc.internal/spire/agent/cluster_jwt/<cell>/<pod UID>/<nonce hash>`.
 Each attestation gives a new agent ID. Run `entry show` instead of `agent list` to see the workload IDs.
+`dev-cp` runs two SPIRE servers, `spire-server-0` and `spire-server-1`, on one PostgreSQL datastore. Each pod lists every agent.
+[SPIRE high availability](../README.md#spire-high-availability) gives the details, and the steps that move a live harness to two servers.
 
 ## Stop and rebuild
 
@@ -333,4 +336,5 @@ Keep the Mac awake while you use the PoC. [SVID lifetimes and sleep](../README.m
 | `FAIL: <tool> is <version>, expected <version>` | A tool version differs from `harness/versions.env`. Run `mise install` |
 | `harness:down` fails with a Docker error after a restart | The VM does not run. Run `mise run vm:up` first |
 | `cell_needs_step: cell <cell> has no cluster` | Only the portal creates a cell. Run the portal command in the message |
+| `Secret spire-system/spire-upstream holds no intermediate-cert-<n>` | A SPIRE server has no intermediate of its own. The owner runs `CELL=dev-cp mise run pki:rotate-intermediate -- --all` |
 | `telemetry` is bad in `harness:status` | The collectors retry for up to 5 minutes after a start. Run `harness:status` again after 5 minutes |

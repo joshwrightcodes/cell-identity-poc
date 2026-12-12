@@ -54,7 +54,7 @@ Follow these steps for the first setup:
 
 1. Run `mise trust` and `mise install` in the checkout.
 2. Create the keys and `.envrc.local`, as steps 1 to 4 of [Keys](#keys) describe.
-   The SPIRE server in `dev-cp` cannot start without them.
+   The SPIRE servers in `dev-cp` cannot start without them.
 3. Create the clusters:
 
    ```sh
@@ -305,8 +305,8 @@ mise run harness:status
 
 The last `cell:link` copies the new `dev-cp` root and node address into the central view.
 
-`CELL=dev-cp mise run cell:restart` restarts the SPIRE server, which then signs a new CA through the intermediate.
-The server keeps its datastore, so the agents keep their identities.
+`CELL=dev-cp mise run cell:restart` restarts the SPIRE servers one at a time, and each new server signs a new CA through its intermediate.
+Each pod is Ready before the next one stops. The servers keep their datastore, so the agents keep their identities.
 On 2026-11-09 the new server pod was Ready about 2 seconds after the old pod stopped. No agent of a cell restarted.
 A `cell:restart` of `dev-cp` took 3 seconds from the delete to a Ready new pod. The agents of both cells ran on for 75 seconds after it with no restart, longer than one SVID lifetime.
 
@@ -644,6 +644,9 @@ A live fact that a render reads from a cluster is not a file, so a change in it 
 | A node container restarts | `mise run harness:readdress -- --check`. When it reports a move, run `mise run harness:readdress` | The NetworkPolicies of N51 and N52, and the collector egress to the API server, hold node /32 addresses. N50 holds the Docker DNS ports of the node, which change at each start of the node container |
 | The `management` node moves or is created again | `mise run kms:serve -- restart` | The port-forward N54 of `kmsd` targets the collector Service of `management`, and a restart opens it again |
 | The Mac restarts | `mise run kms:serve -- start`, then `mise run hostsvc:serve -- start` | `kmsd` holds the KEKs in memory only |
+| `SPIRE_SERVER_REPLICAS` changes | The owner runs `CELL=dev-cp mise run pki:rotate-intermediate -- --all`. Then run `CELL=dev-cp mise run cell:up`. For the first move to more servers, follow [Move a live harness to two servers](#move-a-live-harness-to-two-servers) | Each ordinal needs its own intermediate pair, and the render reads the pairs |
+| The SPIRE datastore is new or lost | Nothing by hand | The datastore holds the attested agents and the entries. spire-controller-manager writes the entries again, and each agent attests again as a new agent |
+| A limit of the `cluster_jwt` plugin or the attest gate changes in the render | `CELL=dev-cp mise run cell:up` | The plugin reads its config at start, and the gate reads its flags at start |
 
 After the bootstrap apply, `cell:up` moves a store from M7 to M8.
 It applies the rendered store network policy and StatefulSet with the field manager of Argo CD, so that the old probe and port go.
@@ -1042,7 +1045,7 @@ The gate runs in phases:
 `GATE_M9_BUDGET_MINUTES` bounds the whole tier, and `GATE_M9_TEST_TIMEOUT_MINUTES` is the timeout of each `go test` invocation.
 A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
-`mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10`, `gate:m12` and `gate:m15`, and stops at the first failure.
+`mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10`, `gate:m12`, `gate:m15` and `gate:m13`, and stops at the first failure.
 `GATE_FAST_BUDGET_MINUTES` is 515. This is 1.5 times one clean run, 20525 s on 2026-12-09, rounded up to 5 minutes.
 `mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11` with `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` set to 1. The slow tier skips the root rotation test, because each run leaves one more retired root in `dev-cp`. `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. A run of both tiers takes about 11 hours, as of 2026-12-08. The fast tier took 5 h 49 min on 2026-12-01. The slow tier took 5 h 7 min: `gate:m9` took 4 h 18 min and `gate:m11` took 49 min, in two runs. The budget of `gate:m11` is `GATE_M11_BUDGET_MINUTES`, 30 minutes as of 2026-12-08. For each flag that is set, `gate.sh` adds the minutes of that test to its budget and its timeout.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
@@ -1261,7 +1264,7 @@ A floor rollback also fires the rule "Set not applied, or a rollback".
 It closes the expired operations, restores a raised floor, removes a guard pause and deletes the namespaces `m10-*`.
 It publishes the hydrated set of each target in `build/gate/m10-targets`, and then waits for `harness:status`.
 `mise run gate:m10:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
-`mise run poc:gate -- fast` runs `gate:m10` after `gate:m8`, and before `gate:m12` and `gate:m15`.
+`mise run poc:gate -- fast` runs `gate:m10` after `gate:m8`, and before `gate:m12`, `gate:m15` and `gate:m13`.
 
 ## Key sets and recovery
 
@@ -1337,8 +1340,8 @@ The owner runs it. It reads no root CA key, and it makes the new root in memory.
 The quorum signs the step that adds the new root and the step that retires the old one.
 The steps run in this order:
 
-1. `add` makes a new root and a staged intermediate that it signs. It writes the new root to the secret manager at `<POC_ROOT_CA_ITEM>/root-<UTC time>`. It writes the staged intermediate to `next-intermediate-key` and `next-intermediate-cert` of `dev-cp`. The writes run one at a time, because the secret manager refuses parallel writes. Then the quorum signs an `env-roots` set with both roots. The task syncs the Secret, restarts the SPIRE server, and checks that its bundle holds both roots. Last it renders `dev-cp` and the management copies, and it waits until each cell acknowledges the set.
-2. `switch` checks that the held set holds the new root and that each cell acknowledged it. It copies the staged intermediate into `intermediate-key` and `intermediate-cert`, syncs the Secret and restarts the SPIRE server. Then it checks that the active authority has the subject key ID of the staged certificate. A mismatch stops the step with exit status 1. The SPIRE server keeps its cached CA when a reload fails.
+1. `add` makes a new root and a staged intermediate that it signs. It writes the new root to the secret manager at `<POC_ROOT_CA_ITEM>/root-<UTC time>`. It writes one staged intermediate for each SPIRE server to `dev-cp/spire-server-<n>/next-intermediate-key` and `next-intermediate-cert`. The writes run one at a time, because the secret manager refuses parallel writes. Then the quorum signs an `env-roots` set with both roots. The task syncs the Secret, restarts the SPIRE servers one at a time, and checks that the bundle of each server holds both roots. Last it renders `dev-cp` and the management copies, and it waits until each cell acknowledges the set.
+2. `switch` checks that the held set holds the new root and that each cell acknowledged it. It copies the staged intermediate of each server into `dev-cp/spire-server-<n>/intermediate-key` and `intermediate-cert`, and syncs the Secret. It restarts the SPIRE servers one at a time. After each restart, it checks that the active authority of that server has the subject key ID of its staged certificate. A mismatch stops the step with exit status 1. A SPIRE server keeps its cached CA when a reload fails.
 3. `retire` waits one SVID lifetime after the switch. Then the quorum signs an `env-roots` set with the new root alone. The task waits until each cell acknowledges it.
 
 Run `mise run pki:rotate-root` alone to run the three steps in order.
@@ -1370,7 +1373,7 @@ The first run of `retire` took 5 minutes 28 seconds and exited with status 4 for
 After the heal, the second run of `retire` took 2 minutes 1 second.
 The checks of the root rotation in `gate:m11` took 15 minutes 4 seconds in total.
 
-The SPIRE server keeps a retired root in its bundle until the root expires.
+Each SPIRE server keeps a retired root in its bundle until the root expires.
 SPIRE agents still receive it, and only the cell trust bundles drop it.
 `upstreamauthority taint` and `revoke` cannot name a root that an intermediate signs, so the task runs neither.
 `build/pki/retired-roots.env` lists each retired root with its end time. A later rotation expects those extra roots in the server bundle.
@@ -1727,7 +1730,205 @@ It builds the images with no overlay and rolls the cells, and it deletes the Rol
 It applies `admission` with Deny again in each cluster that a test switched to Warn.
 It publishes the hydrated set of each cluster with a probe set, deletes the namespaces `m12-*` and waits for `harness:status`.
 `mise run gate:m12:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
-`mise run poc:gate -- fast` runs `gate:m12` after `gate:m10` and before `gate:m15`.
+`mise run poc:gate -- fast` runs `gate:m12` after `gate:m10`, and before `gate:m15` and `gate:m13`.
+
+## SPIRE high availability
+
+With M13, attestation in `dev-cp` continues when one SPIRE server stops, and the SPIRE servers limit the attestations of each source.
+`dev-cp` runs two SPIRE servers, `spire-server-0` and `spire-server-1`, in StatefulSet `spire-server`.
+Both servers share one PostgreSQL 18 datastore, `spire-datastore-0` in `spire-system`.
+Both chain to the same offline root, and each server signs through its own intermediate CA.
+An agent dials Service `spire-server`, and opens a new connection after each SVID rotation. So each agent can reach either server.
+`cells/dev-cp.env` sets `SPIRE_SERVER_REPLICAS=2` and `SPIRE_DATASTORE=postgres`.
+The default is one server on SQLite, and `management` keeps that default.
+
+Each server pod of `dev-cp` holds these containers:
+
+| Container | What it does |
+| --- | --- |
+| `stage` (init) | Copies the pair of its own ordinal and the root into a memory volume. The pair is `intermediate-key-<n>` and `intermediate-cert-<n>` of Secret `spire-upstream`. It also writes the datastore password as a `pgpass` file with mode 0600 |
+| `spire-server` | Binds `127.0.0.1:8081`, and trusts a PROXY header only from `127.0.0.1/32`. It reads the staged intermediate and `pgpass`, and never mounts the pair of the other server |
+| `attest-gate` | Listens on port 8082. Service `spire-server` and node port 30081 target it. It sends each connection to the loopback with a PROXY v2 header that carries the source address |
+| `spire-controller-manager` | Writes the registration entries. It runs in both pods with no leader election, because its static mode refuses leader election |
+| `agent-ban` | Bans the agents of a revoked cell. Each ban writes to the shared datastore, so both pods report the same agent count |
+
+The datastore is StatefulSet `spire-datastore`, with the image `postgres:18.7-alpine3.23` by digest and a 1Gi volume.
+Service `spire-datastore` serves TCP 5432. The database and the role are both named `spire`, and the role signs in with SCRAM.
+Only the server pods reach the datastore (flow N55), and the datastore pod has no egress. The connection has no TLS.
+ExternalSecret `spire-datastore` takes the password from the Password generator `spire-datastore`, 32 letters and digits, at its first sync.
+It uses `refreshPolicy: CreatedOnce` and `creationPolicy: Orphan`, so it does not write an old password back after a rotation.
+The password stays in the cluster, and no step reads it on the Mac.
+`vendor/README.md` records the review of the PostgreSQL image.
+
+The liveness probe of each server allows a datastore outage of 360 seconds. The readiness probe keeps the full health check, so a server without its datastore leaves the endpoints of the Service.
+While the datastore is down, no agent renews.
+
+### The attest gate and the limits
+
+Each attest gate has these limits for each source address:
+
+| Limit | Value |
+| --- | --- |
+| Open connections of one source | 16 (`--source-conns`) |
+| New connections of one source | 5 each second, with a burst of 20 (`--source-rate`, `--source-burst`) |
+| Open connections of all sources | 256 (`--max-conns`). At this cap, the gate waits for a free slot |
+| Time to the first TLS record | 5 seconds (`--first-record`) |
+
+The gate logs `connection refused` with the reason and the source, at most one line for each reason in 10 seconds.
+TLS hides the result of an attestation from the gate. Because of this, the `cluster_jwt` plugin counts failed attestations itself.
+It refuses a source over its limit in its first step, before it reads the payload, sends a challenge or checks a token.
+The plugin settings in `server.conf` are:
+
+| Setting | Value | What it does |
+| --- | --- | --- |
+| `per_source_failures` | 10 | The failure tokens of one source on each server |
+| `per_source_refill` | `6s` | One token comes back in each period, so an empty source is full again after 60 seconds |
+| `per_source_inflight` | 2 | The challenges in flight for one source on each server |
+| `require_source` | `true` | Refuses an attestation with no source address or with a loopback address |
+| `limits_file` | `/run/spire/data/cluster_jwt-limits.json` | The failure tokens of each source below a full bucket. A restart loads them |
+| `max_sources` | 4096 | The most sources that the file keeps |
+| `per_cell_inflight`, `per_cell_rate`, `per_cell_burst` | 4, 1.0 and 5 | The share of each server of 8 in flight, 2 each second and a burst of 10 for each cell |
+
+The render divides each per-cell budget by `SPIRE_SERVER_REPLICAS`. While one server is down, each cell has half its budget.
+Each refusal that a source causes takes one token, unknown cell names included.
+These reasons take no token: `not_configured`, `source_missing`, `source_limited`, `source_busy`, `too_many_pending`, `rate_limited` and `internal`. A success takes none.
+The lines `attested` and `attestation refused` carry the field `source_ip`.
+The plugin logs one `source_limited` line for each source in 5 minutes, and `limits loaded` with the count of sources at start.
+In kind, every pod of a cell reaches `dev-cp` with the node address of its cell, so a source is a cell.
+A flood from a pod inside a cell therefore also delays the new agents of that cell.
+SPIRE's own limit for each address stays off, because it makes a client wait and refuses nothing.
+
+The SPIRE servers, the gate and the plugin send three new series:
+
+- `attestgate.connections.open` counts the open connections of each gate.
+- `attestgate.refusals` counts the connections that each gate refused, by reason.
+- `cluster_jwt.sources.limited` reports the sources with no failure tokens on each server.
+
+`cluster_jwt.attestations` gets the reasons `source_missing`, `source_busy` and `source_limited`.
+Each container of a server pod sets `service.instance.id` to its pod name, so the two servers write separate series.
+
+### Rotate the keys of the SPIRE servers
+
+| Credential | Rotate | Break glass |
+| --- | --- | --- |
+| The intermediate CA of each server, in the secret manager | `CELL=dev-cp mise run pki:rotate-intermediate -- --server <n>` rotates one server. `-- --all`, the default, rotates each server | The same command. The other server serves during the restart |
+| The datastore password, in the cluster only | `mise run spire:rotate-datastore-password` | The same command |
+
+Only the owner runs `pki:rotate-intermediate`, because it reads the root CA key.
+For each chosen ordinal, it signs a new intermediate and writes it to `dev-cp/spire-server-<n>/intermediate-key` and `intermediate-cert`.
+It then runs `secrets:connect`, and waits until Secret `spire-upstream` holds each new certificate in `intermediate-cert-<n>`.
+It restarts the chosen server pods one at a time, and each pod is Ready before the next one stops.
+After each restart, it checks that the active authority of that pod chains to its new intermediate.
+Last, it restarts the harness Deployments, so that each agent attests again.
+[Keys](#keys) describes the markers and the settings.
+
+`spire:rotate-datastore-password` makes a new password in memory and sets it with `ALTER ROLE` through `psql` over the local socket.
+It then patches Secret `spire-datastore` through the standard input of `kubectl patch`.
+Next, it restarts the servers one at a time with no wait after the patch, so that each new pod stages the new password.
+SPIRE closes idle datastore connections after 30 seconds, so a server that waits would lose its pool.
+Last, it checks over TCP that the new password signs in and that the old one fails.
+No password reaches an argument list, a file, a log line or the output.
+The task writes `build/gate/m13-rotation` before it changes the role, and removes it at the end.
+A run that stops after the change keeps the file. Run the same command again to finish it.
+`spire:rotate-datastore-password -- --check` changes nothing and reports the state.
+When Secret `spire-datastore` is lost and the generator cannot run, `spire:rotate-datastore-password -- --init` makes a new Secret.
+Then run `mise run spire:rotate-datastore-password` again.
+
+### Move a live harness to two servers
+
+A harness from before M13 runs one SPIRE server on SQLite, and Secret `spire-upstream` has no pair for each ordinal.
+The render needs the pairs first, so the move runs `pki:rotate-intermediate -- --all` twice:
+
+1. Run `CELL=dev-cp mise run pki:rotate-intermediate -- --all`. It writes the pair of each ordinal and stops at its Secret check, because the live ExternalSecret reads no pair of an ordinal yet. The marker stays.
+2. Run `CELL=dev-cp mise run cell:up`. It renders the new ExternalSecret, the datastore and both servers.
+3. Run `CELL=dev-cp mise run pki:rotate-intermediate -- --all` again. It signs new pairs, finishes on both live servers and removes the marker.
+4. Run `CELL=<cell> mise run cell:up` for each cell. Then run `mise run hostsvc:serve -- restart`.
+5. Run `CELL=dev-cp mise run cell:up` again, so that the admit lists of `dev-cp` match the cell nodes.
+6. Run `CELL=management mise run cell:up`. `management` takes the new images and a new `peer-root`, because the new server CAs change the live roots of `dev-cp`.
+7. Run `mise run harness:status`.
+
+No data moves from SQLite, so every agent attests again once.
+The old pair `dev-cp/spire-server/intermediate-key` and `intermediate-cert` stays in the secret manager for the owner to delete.
+The move of 2026-12-12 took these times: the two runs of step 1 and step 3 took 176 and 154 seconds.
+The first `cell:up` of `dev-cp` took 208 seconds, the cells 109 and 115 seconds, and the restart of the host service 62 seconds.
+The second `cell:up` of `dev-cp` took 60 seconds, and the `cell:up` of `management` 189 seconds.
+The last agent attested 9 minutes 16 seconds after the datastore started, and no agent restarted.
+
+### Runbook: SPIRE high availability
+
+The attest gate logs these reasons with `connection refused`:
+
+| Reason | Cause | Fix |
+| --- | --- | --- |
+| `source_conns` | The source holds 16 open connections at this gate | Read the field `source`. A flood from that node address is the usual cause. Stop the pod that floods |
+| `source_rate` | The source opened new connections faster than 5 each second, past the burst of 20 | As for `source_conns`. The agents of one cell opened at most 2 in one second at 1m (measured 2026-12-12) |
+| `not_tls` | The first byte of the connection does not start a TLS handshake | A client that is not a SPIRE agent, for example a scan. The gate closes it, and SPIRE logs nothing |
+| `slow_start` | The connection sent no byte within 5 seconds | A silent client. The gate closes it |
+| `upstream` | The gate could not dial the server on the loopback | The `spire-server` container of that pod is down or restarts. Read its log. Run `CELL=dev-cp mise run cell:verify` |
+
+The `cluster_jwt` plugin logs these reasons with `attestation refused`:
+
+| Reason | Cause | Fix |
+| --- | --- | --- |
+| `source_missing` | The attestation came with no source address, or with a loopback address | A path skips the gate, or SPIRE did not trust the PROXY header. Run `CELL=dev-cp mise run cell:verify`, which runs `check_attest_gate`. Then run `CELL=dev-cp mise run cell:up` |
+| `source_busy` | The source holds 2 challenges in flight on this server | Another attestation from the same node address waits for its challenge. The agent retries. Under a flood, the flood source gets this reason |
+| `source_limited` | The source has no failure tokens on this server | Find the pod that fails behind that node address. Stop it. The source refills one token each 6 seconds, so it is full after 60 seconds. A restart keeps the limit |
+| `too_many_pending` | The cell holds 4 challenges in flight on this server | Many new agents of one cell attest at once. The agents retry |
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| The rule `poc-spire-server-down` fires, or `spire.servers` of `harness:status` shows fewer Ready servers than `want` | A server pod is down. The agents renew through the other server. The rule also fires when one restart takes more than about 2 minutes, and when the collector of `dev-cp` no longer scrapes the servers | Read `mise x -- kubectl --context kind-dev-cp -n spire-system describe pod spire-server-<n>`. Run `CELL=dev-cp mise run cell:verify`. When the servers are up, check the collector with `mise run obs:uplink-status dev-cp` |
+| Both servers are not Ready, `spire.datastore` of `harness:status` is `false`, and no agent renews | `spire-datastore-0` is down | It restarts by itself. The servers were Ready 5 seconds after the datastore on 2026-12-12. After 360 seconds the server liveness probe restarts the servers. Read `mise x -- kubectl --context kind-dev-cp -n spire-system describe pod spire-datastore-0` |
+| `cell:verify` reports that a password rotation of the datastore did not finish | A run of `spire:rotate-datastore-password` stopped after it changed the role | Run `mise run spire:rotate-datastore-password` |
+| The rule `poc-source-limited` fires | A source had no failure tokens for 5 minutes | Read the `source_limited` lines of the plugin for the `source_ip`. Stop the pod that fails behind that node address |
+| The rule `poc-attest-gate-refusals` fires | The gates refused more than 50 connections in 5 minutes | Read the panel "Gate refusals by reason" and the `connection refused` lines of `attest-gate` |
+| `cell:verify` reports that the server config does not bind 127.0.0.1, or that Service `spire-server` does not target the port `gate` | The live server skips the gate | Run `CELL=dev-cp mise run cell:up` |
+| `cell:verify` reports that Secret `spire-upstream` holds no `intermediate-cert-<n>` | A server has no intermediate of its own | The owner runs `CELL=dev-cp mise run pki:rotate-intermediate -- --all` |
+
+The object of `dev-cp` in `harness:status` has the field `spire`.
+`servers` holds the Ready servers and the count of `SPIRE_SERVER_REPLICAS`, and `datastore` shows whether `spire-datastore-0` is Ready.
+`gate` shows for each server pod whether its container `attest-gate` is Ready.
+`limitedSources` holds, for each server, the count of sources with no failure tokens. It only reports.
+The field `bans` holds the state of the container `agent-ban` of each pod.
+
+### Gate of M13
+
+`mise run gate:m13` runs the end-to-end tests of this section. Build the images first with `mise run images`.
+It needs `POC_APPROVER` in `.envrc.local`, and it exits with status 3 without it.
+It runs the repair checks of M6 to M13 and the image check of M8. Then it runs the tests whose names start with `TestM13`.
+Afterwards it scans the logs for a token.
+`GATE_M13_BUDGET_MINUTES` is 70, and `GATE_M13_TEST_TIMEOUT_MINUTES` is 140. Both are estimates until two clean runs set them.
+`GATE_M13_FLOOD_BOUND_SECONDS` is 30, the bound for a new agent of the victim cell under the flood.
+A Go timeout skips every cleanup, so run `gate:m13:repair` after a timeout.
+
+The gate makes these checks:
+
+1. `TestM13ServerStopped` stops `spire-server-1` with a graceful delete, then `spire-server-0` with no grace period. A cordon keeps each new pod Pending for 3 minutes. Each agent of both cells and of `dev-cp` renews through the other server with no restart. A probe attests under the intermediate of the other server.
+2. `TestM13FloodBound` floods the servers for 6 minutes from an unregistered pod in `dev-cell-2`. Three new agents of `dev-cell-1` attest within the flood bound, and the flood source gets `source_busy` and `source_limited`.
+3. `TestM13FailureLimit` drains the failure tokens of the `dev-cell-2` source on both servers. Each server then refuses with `source_limited` before a nonce, a probe of `dev-cell-1` still attests, and the source refills.
+4. `TestM13LimitsSurviveRestart` keeps the source drained and restarts each server with `cell:restart`. Each restarted server loads the limits file, and refuses the source after fewer charged refusals than a full bucket.
+5. `TestM13GateRefusals` sends `GET`, a silent connection and a burst to node port 30081. The gates log `not_tls`, `slow_start` and `source_rate`, and SPIRE logs nothing.
+6. `TestM13ClusterIPSource` attests from a pod in `dev-cp` through the ClusterIP, and the plugin logs the pod address as the source.
+7. `TestM13DatastoreRestart` deletes `spire-datastore-0` under probe load. Both servers are Ready again within 2 minutes, no agent restarts, and a probe attests within 60 seconds.
+8. `TestM13DatastorePasswordRotation` runs `spire:rotate-datastore-password` under probe load. The old password fails, no agent restarts, and the test records the failed probe attempts.
+
+The measured values of the live runs on 2026-12-12:
+
+- In two runs with one server stopped, the longest agent gap with no new SVID was 31 to 33 seconds, against a bound of 40 seconds. In each 3-minute window, 89 to 90 probes attested under the other intermediate, with no failure and no agent restart. Both servers served again 4 to 12 seconds after the uncordon.
+- Under the flood, the victims attested in 0.5, 0.7 and 0.9 seconds. The flood made 3698 attempts in 360 seconds. Most refusals were `source_limited` (3006) and `source_busy` (450), and none was `too_many_pending`.
+- No agent of `dev-cell-2` attested during the flood, and three of them restarted 3 to 5 times. The flood pod shared their node address, so a flood inside a cell delays that cell.
+- The rule `poc-attest-gate-refusals` fired 47 seconds after the flood started, and `poc-source-limited` after 5 minutes 48 seconds.
+- Each server refused with `source_limited` after 10 charged refusals, with an empty `kid`. A probe of `dev-cell-1` attested during the limit. A good probe of `dev-cell-2` attested 5.9 seconds after the last failure.
+- After a restart, each server refused the drained source after 0 or 1 charged tries, from the persisted bucket. Each restart of a server took about 5 seconds.
+- After a restart of the datastore, it was Ready after 5 seconds, and both servers 5 seconds later. The longest agent gap was 30 seconds, with no agent restart. A probe attested 0.3 seconds after the datastore was Ready.
+- A rotation of the datastore password took 11 seconds, and 0 of 5 probe attempts failed.
+
+`mise run gate:m13:repair` uncordons each node of `build/gate/m13-cordon` and waits until each SPIRE server is Ready.
+It finishes a password rotation that `build/gate/m13-rotation` records.
+It deletes the NetworkPolicy `spire-system/m13-clusterip-source`, the namespaces `m13-*` and the probe Jobs, policies and agents of `build/gate/m13-probes`.
+Then it waits 70 seconds, so that each drained source refills, and it waits for `harness:status`.
+`mise run gate:m13:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
+`mise run poc:gate -- fast` runs `gate:m13` last, after `gate:m15`.
 
 ## Refused keys, signing key rotation and lost state
 
@@ -1843,7 +2044,7 @@ A cell that has not rolled yet refuses an operation of the new key as `signature
 
 Between the restart of the SPIRE server and the first write of `envd` under the new key, the plugin holds no records.
 In that time a new pod cannot attest. Agents that already run still renew.
-`mise run gate:m4:rotate` measures this time and prints it as `ATTESTATION_GAP_SECONDS`.
+`mise run gate:m4:rotate` measures this time. It prints one `ATTESTATION_GAP_SECONDS` line for each SPIRE server pod that restarted, from the start and the log of that pod.
 The rotation keeps the epoch and raises the counter by one. It clears the stored history, because the old key signed it, so `restore` has no older revision to serve.
 
 ### Check a bind
@@ -2159,7 +2360,7 @@ Grafana blocks the user `admin` for 5 minutes after 5 failed logins, and the blo
 
 ### Dashboards and alert rules
 
-Grafana in `management` provisions eight dashboards and seventeen alert rules from files.
+Grafana in `management` provisions eight dashboards and twenty-two alert rules from files.
 The Go package `internal/dashboards` generates the files, and the bundle `observability-store` carries them into `lgtm-0`.
 The dashboards sit in the folder `Cell identity PoC`. The alert rules sit in the folder `Cell identity PoC alerts`.
 Each dashboard has a variable for the cluster, and most have a variable for the cell.
@@ -2172,7 +2373,7 @@ Each dashboard answers one question:
 | Cell health overview | Is each cell valid, connected and in step with its spec? It shows the SVID life left, the gateway streams, the outbox, islands and revoked cells. The table "Cells" has the columns "Approvers" and "Approvers lag" |
 | Islands and revocation | Which layer lost its upstream, and how long ago? It also shows the collector queue of `dev-cp`, the overlay entries and the streams that a revoke closed |
 | Argo CD and bundle sets | Does each cluster run the signed set? It shows the applications, the rollbacks of the last 48 hours, the sync time after a tag move, the store denials and the panel "Root tag restores" |
-| SPIFFE and SPIRE | Does attestation work? It shows attestations and refusals by reason, the agents of each cell, the agent bans and the key checks. It also shows the expiry of each trust anchor |
+| SPIFFE and SPIRE | Does attestation work? It shows attestations and refusals by reason, the agents of each cell, the agent bans and the key checks. It also shows the expiry of each trust anchor. Four panels show the servers of `dev-cp` and their limits: "SPIRE servers up", "Sources over the failure limit", "Gate refusals by reason" and "Gate connections open" |
 | Telemetry pipeline | Does each sender reach the store? It shows the exports that the gateway accepted, the source tags that it overwrote and the seconds since the last export |
 | Mesh and Kiali | Does the mesh use mTLS and answer requests? It shows the request success, the Kiali tunnels and the shortest life of a proxy certificate |
 | Work and provisioning steps | Does the work queue move? It shows the queue depth, the claims, the throttled reports, the open steps and the stages of the last provision |
@@ -2199,6 +2400,9 @@ M10 added four more series:
 - `celld.approvers.version` and `celld.approvers.refused` report the directory that a cell holds and the directory changes that it refused, by detail.
 - `mgmtd.approvers.version` reports the current directory.
 
+M13 added three more series. [SPIRE high availability](#spire-high-availability) describes them.
+The panel "Agents per cell" takes the largest value of the two `agent-ban` containers, because each reports every cell.
+
 A rollback that stops at the floor ends as `rolled_back` with the detail `floor`. It also fires the rule "Set not applied, or a rollback".
 
 The export interval of the SPIRE server, `agent-ban`, the cell gateway and `mgmtd` is 15 seconds.
@@ -2206,7 +2410,7 @@ The collector adds the scrape job `istio-agent`. It reads the certificate expiry
 The measured export of the `dev-cp` collector rose from about 11.0 MB per hour to about 12.1 MB per hour (measured 2026-11-26).
 That is about 26 MB more in 24 hours, against a margin of about 123 MB.
 
-The seventeen alert rules evaluate every 30 seconds, and none sends a notification:
+The twenty-two alert rules evaluate every 30 seconds, and none sends a notification:
 
 | Rule | Fires when | Severity |
 | --- | --- | --- |
@@ -2214,6 +2418,9 @@ The seventeen alert rules evaluate every 30 seconds, and none sends a notificati
 | Island started | A layer has lost its upstream for more than 120 seconds | warning |
 | Intermediate CA under 7 days | The intermediate CA of a trust domain expires in less than 7 days | critical |
 | Attestation refusals over 10 in 5 minutes | The control plane refused more than 10 attestations of one cell in 5 minutes | warning |
+| SPIRE server down | Fewer SPIRE servers of `dev-cp` than the replica count report up, for 2 minutes. It also fires when the collector of `dev-cp` no longer scrapes the servers | critical |
+| Attest gate refusals over 50 in 5 minutes | The attest gates of `dev-cp` refused more than 50 connections in 5 minutes | warning |
+| Source limited | The `cluster_jwt` plugin holds a source with no failure tokens, for 5 minutes | warning |
 | Set not applied, or a rollback | A cluster has an application out of sync for 10 minutes, or it restored the last good set | warning |
 | Collector queue over 80% of its cap | An exporter queue holds more than 80% of its capacity, for 1 minute | warning |
 | Source tag overwritten | The telemetry gateway overwrote the source tag of a sender | critical |
@@ -2227,6 +2434,8 @@ The seventeen alert rules evaluate every 30 seconds, and none sends a notificati
 | Held keys | A key check found held cluster keys, in the last 5 minutes | warning |
 | Gateway restoring | The gateway uses a restored queue store with no envd sync, for 5 minutes | warning |
 | Record frame refused | The gateway refused a record frame of a cell, in the last 5 minutes | warning |
+| Admission policy only warns | An admission policy warned in the last 10 minutes, so its binding does not deny | warning |
+| KMS unhealthy | `kmsd` failed requests of a cluster in 5 minutes, the cluster has no active KEK, or the status calls no longer reached `kmsd` | critical |
 
 A rule with no data stays in the state OK.
 
@@ -2256,10 +2465,10 @@ A Go timeout skips every cleanup, so run `gate:m15:repair` after a timeout.
 
 The gate makes four checks:
 
-1. `TestM15Provisioned` checks that Grafana holds the eight dashboards and seventeen rules, and that they come from files.
+1. `TestM15Provisioned` checks that Grafana holds the eight dashboards and twenty-two rules, and that they come from files.
 2. `TestM15PanelsReturnData` runs every panel query on a fresh harness. A panel for an event can stay empty.
 3. `TestM15EventsShow` runs a revoke, a cut and a key rotation, and it waits for each to show on its dashboard.
-4. `TestM15AlertRulesFireAndClear` makes eight rules fire and clear: the first seven rows of the table and the Kiali tunnel rule. The other rules have no live fire-and-clear check in this test.
+4. `TestM15AlertRulesFireAndClear` makes eight rules fire and clear. They are the first four rows of the table, the rows from "Set not applied, or a rollback" to "Source tag overwritten", and the Kiali tunnel rule. The other rules have no live fire-and-clear check in this test.
 
 In the live runs, a revoke showed on Cell health after 11 seconds. The proof of a cut showed after 27 seconds. The proof of a cut is the age of the last export of the cut cell at the telemetry gateway, above 30 seconds.
 The Stream column of a cut cell reached 0 after 88 seconds, so the check allows 2 minutes.
@@ -2274,7 +2483,7 @@ It then deletes the namespaces `m15-*`.
 Last, it fails with the owner command `CELL=dev-cp mise run pki:rotate-intermediate` when a marker of an unfinished rotation exists, and it keeps the marker.
 `mise run gate:m15:repair -- --check` only reports, and it fails with the repair command when it finds a trace.
 Each run repeats the restart of `dev-cp` and each live cell, so a run takes several minutes.
-`mise run poc:gate -- fast` runs `gate:m10`, `gate:m12` and then `gate:m15`, after `gate:m8`.
+`mise run poc:gate -- fast` runs `gate:m10`, `gate:m12`, `gate:m15` and then `gate:m13`, after `gate:m8`.
 
 ## Collectors and uplinks
 
@@ -2986,10 +3195,10 @@ Each image reaches its cluster through one command:
 | Image | Runs in | Reaches the cluster through |
 | --- | --- | --- |
 | `netprobe` | Test pods of the gates and `cell:verify` probes in every cluster | `mise run gate:m1`, `mise run gate:m2` and `mise run cell:verify` |
-| `cluster-jwt-server` | The init container of the SPIRE server in `dev-cp` | `CELL=dev-cp mise run cell:up`, through the `spire-server` bundle and Argo CD |
+| `cluster-jwt-server` | The init containers `install-plugin` and `stage`, and the containers `agent-ban` and `attest-gate`, of each SPIRE server pod in `dev-cp` | `CELL=dev-cp mise run cell:up`, through the `spire-server` bundle and Argo CD |
 | `cluster-jwt-agent` | The init container of the `celld` pod in each cell | `CELL=<cell> mise run cell:up`, through the harness apply |
 | `celld` | The `celld` container in each cell | `CELL=<cell> mise run cell:up`, through the harness apply |
-| `attestprobe` | Test Jobs of `gate:m2` in `dev-cell-1` | `mise run gate:m2` |
+| `attestprobe` | Test Jobs of `gate:m2` in `dev-cell-1`, and of `gate:m13` in `dev-cp` and both cells | `mise run gate:m2`, `mise run gate:m13` |
 | `mgmtd` | StatefulSet `mgmtd` in `mgmt-system` of `management` | `CELL=management LINK_ONLY=mgmt-api mise run cell:link`, after `mise run images -- mgmtd` |
 | `envd` | Deployment `envd` in `envd-system` of `dev-cp` | `CELL=dev-cp mise run cell:up`, through the harness apply |
 
@@ -3028,7 +3237,8 @@ Run `mise run portal -- retry --cell <cell>` for each open cell.
 
 ## Keys
 
-The SPIRE server in `dev-cp` gets its CA from an intermediate CA, and a root CA signs the intermediate.
+Each SPIRE server in `dev-cp` gets its CA from its own intermediate CA, and one root CA signs each intermediate.
+`dev-cp` runs two servers, `spire-server-0` and `spire-server-1`, so it has two intermediates.
 The keys live in your secret manager. The External Secrets Operator in `dev-cp` copies them into Secret
 `spire-upstream` in the namespace `spire-system`.
 No script in this repository writes a key to a file. etcd in `dev-cp` still stores each Secret on the disk of the VM, with no encryption.
@@ -3037,13 +3247,16 @@ A remote key has three parts, `<item>/<section>/<field>`, and no part holds a `/
 A cluster reads each key from the remote key `<cluster>/<service>/<key>`.
 The cluster is the item, the service is the section, and the key is the field.
 Every script builds a remote key with `secret_name` in `scripts/lib.sh`.
-The ExternalSecret `spire-upstream` reads these three keys:
+The ExternalSecret `spire-upstream` reads these keys, with one pair for each ordinal `<n>` of `SPIRE_SERVER_REPLICAS`:
 
 | Remote key | Secret key | Contents |
 | --- | --- | --- |
-| `dev-cp/spire-server/intermediate-key` | `intermediate-key` | The private key of the intermediate CA, as one PEM block `EC PRIVATE KEY` |
-| `dev-cp/spire-server/intermediate-cert` | `intermediate-cert` | The certificate of the intermediate CA |
+| `dev-cp/spire-server-<n>/intermediate-key` | `intermediate-key-<n>` | The private key of the intermediate CA of `spire-server-<n>`, as one PEM block `EC PRIVATE KEY` |
+| `dev-cp/spire-server-<n>/intermediate-cert` | `intermediate-cert-<n>` | The certificate of the intermediate CA of `spire-server-<n>` |
 | `dev-cp/spire-server/root-cert` | `root-cert` | The certificate of the root CA |
+
+The init container `stage` of each server pod copies only the pair of its own ordinal into a memory volume.
+The server container never mounts the pair of the other server.
 
 During a root rotation of `dev-cp`, `root-cert` holds both certificates. [Rotate the root of dev-cp](#rotate-the-root-of-dev-cp) describes the task.
 
@@ -3082,14 +3295,16 @@ Because of this, an error line never reaches your secret manager.
    unset root
    ```
 
-2. Create the intermediate CA from the root key and certificate, and store its key and certificate as separate fields:
+2. Create one intermediate CA for each SPIRE server from the root key and certificate. Store the key and the certificate of each as separate fields:
 
    ```sh
-   inter="$({ <read> <root-item>/<root-section>/key; echo; <read> <root-item>/<root-section>/cert; } | mise run pki -- intermediate --days 30)" &&
-     key="$(printf '%s\n' "$inter" | mise run pki -- key)" &&
-     cert="$(printf '%s\n' "$inter" | mise run pki -- cert)" &&
-     printf '%s\n' "$key" | <write> <dev-cp/spire-server/intermediate-key> &&
-     printf '%s\n' "$cert" | <write> <dev-cp/spire-server/intermediate-cert>
+   for n in 0 1; do
+     inter="$({ <read> <root-item>/<root-section>/key; echo; <read> <root-item>/<root-section>/cert; } | mise run pki -- intermediate --days 30)" &&
+       key="$(printf '%s\n' "$inter" | mise run pki -- key)" &&
+       cert="$(printf '%s\n' "$inter" | mise run pki -- cert)" &&
+       printf '%s\n' "$key" | <write> <dev-cp/spire-server-$n/intermediate-key> &&
+       printf '%s\n' "$cert" | <write> <dev-cp/spire-server-$n/intermediate-cert> || break
+   done
    unset inter key cert
    ```
 
@@ -3133,27 +3348,30 @@ The Secret and the store live outside every bundle, so Argo CD never deletes the
 Run `secrets:connect` again after a change of the access token.
 `cell:verify` in `dev-cp` checks that the store is Ready and that each ExternalSecret refreshed within twice its interval.
 
-The intermediate is valid for 30 days, and the root for one year.
+Each intermediate is valid for 30 days, and the root for one year.
 The operator reads the keys again every hour.
-`cell:verify` in `dev-cp` fails when the intermediate expires in 7 days or less.
-The owner replaces the intermediate in one step. The task reads the root CA key, so no gate and no unattended script runs it.
-`cell:verify` and `gate:m15` name this command 7 days before the intermediate expires. Run:
+`cell:verify` in `dev-cp` fails when an intermediate expires in 7 days or less, and it names the server.
+The owner replaces the intermediates in one step. The task reads the root CA key, so no gate and no unattended script runs it.
+`cell:verify` and `gate:m15` name this command 7 days before an intermediate expires. Run:
 
 ```sh
 CELL=dev-cp mise run pki:rotate-intermediate
 ```
+
+The task rotates the intermediate of each server, as `-- --all` does. Add `-- --server <n>` to rotate the intermediate of `spire-server-<n>` alone.
 
 The task reads the root CA at `POC_ROOT_CA`, or at `ROOT_CA` in `build/pki/root.env`, through `POC_SECRET_READ_CMD`.
 It stops when the root certificate is not one of the certificates in `dev-cp/spire-server/root-cert`.
 Then pkigen signs a new intermediate, and the root key passes through pipes only.
 The task writes `build/pki/intermediate-rotating` before its first write, and it removes the file after the last check.
 A failure after the first write keeps the file, and the owner runs the task again.
-`POC_SECRET_WRITE_CMD` stores the new key and certificate at the two remote keys of the table above.
-The task then runs `secrets:connect`, and waits until Secret `spire-upstream` holds the new certificate.
-Next, it runs `cell:restart` in `dev-cp`.
-Last, it checks that the active X.509 authority of the server has the new intermediate as its upstream authority.
-`PKI_ROTATE_CHECK_WAIT` bounds each of the two waits in seconds. The default is 120.
-`cell:verify` in `dev-cp` also fails when the active authority does not chain to the intermediate in the Secret.
+`POC_SECRET_WRITE_CMD` stores the new key and certificate of each chosen server at its two remote keys of the table above.
+The task then runs `secrets:connect`, and waits until Secret `spire-upstream` holds each new certificate.
+Next, it restarts the chosen servers one at a time, and each pod is Ready before the next one stops.
+After each restart, it checks that the active X.509 authority of that server has its new intermediate as its upstream authority.
+Last, it restarts the harness Deployments, so that each agent attests again. This restart reads `build/dev-cp/bundles`, so run the task in the worktree that rendered the harness.
+`PKI_ROTATE_CHECK_WAIT` bounds each wait in seconds. The default is 120.
+`cell:verify` in `dev-cp` also fails when the active authority of a server does not chain to the intermediate of its ordinal in the Secret.
 The root key stays in pipes, the new intermediate key stays in a shell variable and a pipe, and the task prints no key.
 `PKI_INTERMEDIATE_DAYS` sets the validity of the new intermediate. The default is 30.
 Use a write identity for this task, and not the read-only cluster token.
