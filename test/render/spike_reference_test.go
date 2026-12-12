@@ -70,6 +70,7 @@ func TestSpikeReference(t *testing.T) {
 		"cluster/management": clusterFacts(),
 		"cluster/dev-cp":     clusterFacts(),
 		"cluster/dev-cell-1": clusterFacts(),
+		"cluster/dev-cell-2": clusterFacts(),
 		"live-cells":         []string{"management", "dev-cp", "dev-cell-1", "dev-cell-2", "rogue"},
 		"mgmt-signing-pub":   stubMgmtKey,
 		"image/cluster-jwt-server": map[string]string{

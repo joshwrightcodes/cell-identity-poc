@@ -56,10 +56,10 @@ import (
 			secretKey!: strings.MaxRunes(
 				253,
 			) &
-			strings.MinRunes(
-				1,
-			) &
-			=~"^[-._a-zA-Z0-9]+$"
+				strings.MinRunes(
+					1,
+				) &
+				=~"^[-._a-zA-Z0-9]+$"
 
 			// SourceRef allows you to override the source
 			// from which the value will be pulled.
@@ -96,10 +96,10 @@ import (
 					name!: strings.MaxRunes(
 						253,
 					) &
-					strings.MinRunes(
-						1,
-					) &
-					=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+						strings.MinRunes(
+							1,
+						) &
+						=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 				}
 
 				// SecretStoreRef defines which SecretStore to fetch the ExternalSecret data.
@@ -112,10 +112,10 @@ import (
 					name?: strings.MaxRunes(
 						253,
 					) &
-					strings.MinRunes(
-						1,
-					) &
-					=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+						strings.MinRunes(
+							1,
+						) &
+						=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 				}
 			}
 		}]
@@ -230,10 +230,10 @@ import (
 					name!: strings.MaxRunes(
 						253,
 					) &
-					strings.MinRunes(
-						1,
-					) &
-					=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+						strings.MinRunes(
+							1,
+						) &
+						=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 				}
 
 				// SecretStoreRef defines which SecretStore to fetch the ExternalSecret data.
@@ -246,10 +246,10 @@ import (
 					name?: strings.MaxRunes(
 						253,
 					) &
-					strings.MinRunes(
-						1,
-					) &
-					=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+						strings.MinRunes(
+							1,
+						) &
+						=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 				}
 			}
 		}]
@@ -281,10 +281,10 @@ import (
 			name?: strings.MaxRunes(
 				253,
 			) &
-			strings.MinRunes(
-				1,
-			) &
-			=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+				strings.MinRunes(
+					1,
+				) &
+				=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 		}
 
 		// ExternalSecretTarget defines the Kubernetes Secret to be created
@@ -306,10 +306,10 @@ import (
 			name?: strings.MaxRunes(
 				253,
 			) &
-			strings.MinRunes(
-				1,
-			) &
-			=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+				strings.MinRunes(
+					1,
+				) &
+				=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 
 			// Template defines a blueprint for the created Secret resource.
 			template?: {
@@ -337,10 +337,10 @@ import (
 							key!: strings.MaxRunes(
 								253,
 							) &
-							strings.MinRunes(
-								1,
-							) &
-							=~"^[-._a-zA-Z0-9]+$"
+								strings.MinRunes(
+									1,
+								) &
+								=~"^[-._a-zA-Z0-9]+$"
 
 							// TemplateScope defines the scope of the template when processing template data.
 							templateAs?: "Values" | "KeysAndValues"
@@ -350,10 +350,10 @@ import (
 						name!: strings.MaxRunes(
 							253,
 						) &
-						strings.MinRunes(
-							1,
-						) &
-						=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+							strings.MinRunes(
+								1,
+							) &
+							=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 					}
 					literal?: string
 
@@ -365,10 +365,10 @@ import (
 							key!: strings.MaxRunes(
 								253,
 							) &
-							strings.MinRunes(
-								1,
-							) &
-							=~"^[-._a-zA-Z0-9]+$"
+								strings.MinRunes(
+									1,
+								) &
+								=~"^[-._a-zA-Z0-9]+$"
 
 							// TemplateScope defines the scope of the template when processing template data.
 							templateAs?: "Values" | "KeysAndValues"
@@ -378,10 +378,10 @@ import (
 						name!: strings.MaxRunes(
 							253,
 						) &
-						strings.MinRunes(
-							1,
-						) &
-						=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+							strings.MinRunes(
+								1,
+							) &
+							=~"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 					}
 
 					// TemplateTarget defines the target field where the template result will be stored.
