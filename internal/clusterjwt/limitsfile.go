@@ -57,6 +57,10 @@ func loadLimits(path string, now time.Time) (map[netip.Addr]sourceState, error) 
 		if !s.IP.IsValid() || s.Tokens != s.Tokens || s.Tokens < 0 || s.At.IsZero() {
 			return map[netip.Addr]sourceState{}, fmt.Errorf("limits entry %q is not valid", s.IP)
 		}
+		s.IP = s.IP.WithZone("").Unmap()
+		if s.IP.IsLoopback() || s.IP.IsUnspecified() {
+			continue
+		}
 		if s.At.After(now) {
 			s.At = now
 		}
@@ -97,5 +101,13 @@ func writeLimits(path string, s []sourceState) (err error) {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

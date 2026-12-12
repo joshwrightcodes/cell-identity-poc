@@ -68,6 +68,8 @@ type sourceLimits struct {
 
 	mu      sync.Mutex
 	buckets map[netip.Addr]*sourceState
+	// every is the shortest time between two writes of the limits file. It is guarded by mu.
+	every time.Duration
 
 	// flushMu orders the file writes. The fields below it are guarded by mu.
 	flushMu   sync.Mutex
@@ -78,7 +80,7 @@ type sourceLimits struct {
 }
 
 func newSourceLimits(cfg sourceConfig, now func() time.Time, warn func(string, ...any)) *sourceLimits {
-	return &sourceLimits{cfg: cfg, now: now, warn: warn, gate: newGate(cfg.inflight), buckets: map[netip.Addr]*sourceState{}}
+	return &sourceLimits{cfg: cfg, now: now, warn: warn, gate: newGate(cfg.inflight), buckets: map[netip.Addr]*sourceState{}, every: flushEvery}
 }
 
 // refilled returns the tokens of b at now. The caller holds mu.
@@ -187,8 +189,25 @@ func (s *sourceLimits) seed(in map[netip.Addr]sourceState) {
 		c := b
 		s.buckets[ip] = &c
 	}
-	for len(s.buckets) > s.cfg.max {
-		s.makeRoom()
+	if len(s.buckets) <= s.cfg.max {
+		return
+	}
+	type kept struct {
+		ip     netip.Addr
+		tokens float64
+	}
+	all := make([]kept, 0, len(s.buckets))
+	for ip, b := range s.buckets {
+		all = append(all, kept{ip, s.refilled(b, now)})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].tokens != all[j].tokens {
+			return all[i].tokens < all[j].tokens
+		}
+		return all[i].ip.Less(all[j].ip)
+	})
+	for _, k := range all[s.cfg.max:] {
+		delete(s.buckets, k.ip)
 	}
 }
 
@@ -203,7 +222,7 @@ func (s *sourceLimits) touch() {
 	if s.closed || s.timer != nil {
 		return
 	}
-	wait := max(0, flushEvery-time.Since(s.lastWrite))
+	wait := max(0, s.every-time.Since(s.lastWrite))
 	s.timer = time.AfterFunc(wait, func() {
 		s.mu.Lock()
 		s.timer = nil

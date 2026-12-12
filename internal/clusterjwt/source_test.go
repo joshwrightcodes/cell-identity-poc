@@ -3,7 +3,9 @@ package clusterjwt
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -192,6 +194,18 @@ func TestFailuresCharged(t *testing.T) {
 			_, err := f.attest("dev-cell-1", func(string) string { return f.goodToken("an-earlier-challenge") })
 			return err
 		}, WrongAudience},
+		{"challenge abandoned", "", func(f *fixture) error {
+			h, err := f.hold("dev-cell-1")
+			if err != nil {
+				return err
+			}
+			defer h.cancel()
+			if err := h.stream.CloseSend(); err != nil {
+				return err
+			}
+			_, err = h.stream.Recv()
+			return err
+		}, Abandoned},
 		{"challenge timeout", `challenge_timeout = "100ms"`, func(f *fixture) error {
 			h, err := f.hold("dev-cell-1")
 			if err != nil {
@@ -455,7 +469,6 @@ func limitedGauge(t *testing.T, r *sdkmetric.ManualReader) int64 {
 	return 0
 }
 
-
 func TestSourcesLimitedGauge(t *testing.T) {
 	clk := &testClock{t: testNow}
 	f := newFixture(t, fixtureOptions{clock: clk.now, extraHCL: "per_source_failures = 2"})
@@ -477,5 +490,52 @@ func TestSourcesLimitedGauge(t *testing.T) {
 	clk.advance(6 * time.Second)
 	if n := limitedGauge(t, r); n != 0 {
 		t.Fatalf("gauge = %d after a refill, want 0", n)
+	}
+}
+
+func TestSourceLimitedBeforeSourceBusy(t *testing.T) {
+	f := newFixture(t, fixtureOptions{extraHCL: "per_source_inflight = 1\nper_source_failures = 1"})
+	h, err := f.hold("dev-cell-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.cancel()
+	f.plugin.st.Load().sources.charge(netip.MustParseAddr(f.source))
+	wantDenied(t, f.early(), SourceLimited)
+}
+
+func TestSourceLimitedLinesKeepFaultLines(t *testing.T) {
+	f := newFixture(t, fixtureOptions{extraHCL: "per_source_failures = 1"})
+	for i := range 40 {
+		f.source = fmt.Sprintf("10.2.0.%d", i+1)
+		wantDenied(t, f.failUnknown(), UnknownCell)
+		f.wantLimited()
+	}
+	f.plugin.logLimited(f.plugin.log.Error, "records_unreadable", "test fault")
+	if n := len(f.logLines("records_unreadable")); n != 1 {
+		t.Fatalf("%d records_unreadable lines after 40 limited sources, want 1", n)
+	}
+}
+
+func TestLimitsFileWrittenWhileRunning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "limits.json")
+	f := newFixture(t, fixtureOptions{extraHCL: limitsHCL(path)})
+	src := f.plugin.st.Load().sources
+	src.mu.Lock()
+	src.every = 20 * time.Millisecond
+	src.mu.Unlock()
+	for range 3 {
+		wantDenied(t, f.failUnknown(), UnknownCell)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, err := loadLimits(path, testNow)
+		if err == nil && len(got) == 1 && got[netip.MustParseAddr(f.source)].Tokens == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the file holds %v (err %v) without a Close, want the source with an empty bucket", got, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -65,6 +65,7 @@ const (
 	defaultInflight       = 8
 	defaultTimeout        = "30s"
 	defaultReload         = "10s"
+	maxLoggedSources      = 256
 	defaultSourceInflight = 2
 	defaultSourceFailures = 10
 	defaultSourceRefill   = "6s"
@@ -184,6 +185,8 @@ type Plugin struct {
 	marksWarned bool
 	// lim limits the log lines that a fault repeats on every tick.
 	lim *lograte.Limiter
+	// srcLim limits the source_limited lines, so many sources cannot suppress the fault lines of lim.
+	srcLim *lograte.Limiter
 
 	// Test seams. They stay nil in production.
 	afterResolve func()
@@ -218,6 +221,7 @@ type Plugin struct {
 func New() *Plugin {
 	p := &Plugin{now: time.Now, log: hclog.NewNullLogger(), done: make(chan struct{})}
 	p.lim = lograte.New(repeatWindow, 32, func() time.Time { return p.now() })
+	p.srcLim = lograte.New(repeatWindow, maxLoggedSources, func() time.Time { return p.now() })
 	p.hintLim = lograte.New(hintLogWindow, 8, func() time.Time { return p.now() })
 	p.hintCh = make(chan string, hintQueueSize)
 	p.newHints = p.defaultHintWriter
@@ -329,6 +333,8 @@ func (p *Plugin) Configure(_ context.Context, req *configv1.ConfigureRequest) (*
 				kept[b.IP] = b
 			}
 			st.sources.seed(kept)
+			// Charges that in-flight attestations make on the old instance after this snapshot are lost, and
+			// the new gate does not count their slots.
 			replaced = old.sources
 		case st.sources.cfg.path != "":
 			var saved map[netip.Addr]sourceState
@@ -647,7 +653,7 @@ func (p *Plugin) deny(o *outcome, cell, kid string, reason Reason, extra ...any)
 		o.sources.charge(o.src)
 	}
 	if reason == SourceLimited {
-		_, ok, suppressed, _ := p.lim.Allow("source_limited:" + o.src.String())
+		_, ok, suppressed, _ := p.srcLim.Allow(o.src.String())
 		if !ok {
 			return status.Error(codes.PermissionDenied, "cluster_jwt: "+string(reason))
 		}

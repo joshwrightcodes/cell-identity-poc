@@ -49,7 +49,7 @@ func TestLimitsSurviveConfigure(t *testing.T) {
 	}
 	ip := netip.MustParseAddr(f.source)
 
-	clk2 := &testClock{t: testNow}
+	clk2 := &testClock{t: testNow.Add(3 * time.Second)}
 	p, logs := f.limitsPlugin(limitsHCL(path), clk2.now)
 	if !strings.Contains(logs.String(), `"@message":"limits loaded"`) || !strings.Contains(logs.String(), `"sources":1`) {
 		t.Fatalf("no limits loaded line with one source:\n%s", logs.String())
@@ -61,7 +61,7 @@ func TestLimitsSurviveConfigure(t *testing.T) {
 	if !src.allow(netip.MustParseAddr("10.0.0.2")) {
 		t.Fatal("another source is limited")
 	}
-	clk2.advance(6 * time.Second)
+	clk2.advance(3 * time.Second)
 	if !src.allow(ip) {
 		t.Fatal("the loaded bucket did not refill from its write time")
 	}
@@ -247,4 +247,49 @@ func TestReconfigureKeepsSourceBuckets(t *testing.T) {
 	f.wantLimited()
 	f.reconfigure(t, "per_source_failures = 5")
 	f.wantLimited()
+}
+
+func TestLimitsFileAddressesNormalised(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "limits.json")
+	in := []sourceState{
+		{IP: netip.MustParseAddr("::ffff:10.0.0.1"), Tokens: 1, At: testNow},
+		{IP: netip.MustParseAddr("fe80::2%eth0"), Tokens: 1, At: testNow},
+		{IP: netip.MustParseAddr("127.0.0.1"), Tokens: 1, At: testNow},
+		{IP: netip.MustParseAddr("0.0.0.0"), Tokens: 1, At: testNow},
+	}
+	if err := writeLimits(path, in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadLimits(path, testNow)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("loaded %v, err %v, want two normalised sources", got, err)
+	}
+	for _, ip := range []string{"10.0.0.1", "fe80::2"} {
+		if _, ok := got[netip.MustParseAddr(ip)]; !ok {
+			t.Fatalf("no %s in %v", ip, got)
+		}
+	}
+}
+
+func TestSeedTrimsLargeFileQuickly(t *testing.T) {
+	s := newSourceLimits(sourceConfig{failures: 10, refill: time.Second, inflight: 1, max: 100}, func() time.Time { return testNow }, func(string, ...any) {})
+	in := map[netip.Addr]sourceState{}
+	for i := range 60000 {
+		ip := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
+		in[ip] = sourceState{IP: ip, Tokens: float64(i % 9), At: testNow}
+	}
+	start := time.Now()
+	s.seed(in)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("seed took %v", d)
+	}
+	snap := s.snapshot()
+	if len(snap) != 100 {
+		t.Fatalf("%d sources kept, want 100", len(snap))
+	}
+	for _, b := range snap {
+		if b.Tokens != 0 {
+			t.Fatalf("kept a bucket with %v tokens, want the emptiest", b.Tokens)
+		}
+	}
 }
