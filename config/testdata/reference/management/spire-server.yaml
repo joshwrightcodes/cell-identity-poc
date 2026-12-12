@@ -1,0 +1,525 @@
+# The SPIRE server of one trust domain. render.sh fills in the plugin image, the config checksum,
+# the agent node addresses and the local workload peers. It drops each object,
+# container and volume that the cluster does not need:
+#   - with no agent cell: the plugin installer, the record volume, the node port and the policy
+#     for the agent nodes.
+#   - with no upstream authority: ExternalSecret spire-upstream and its volume.
+#   - with no local workload: the API token, the k8s_psat RBAC and the policies of flows N8 and N9.
+#   - when the external-secrets bundle holds Namespace spire-system as its store namespace: the
+#     Namespace below.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spire-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+  annotations:
+    # A bundle that drops the namespace, or a deleted Application, must not delete it and the CA
+    # key on the data volume.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-server
+  namespace: spire-system
+automountServiceAccountToken: false
+---
+# The k8s_psat plugin reviews each agent token, and reads the pod and the node of the agent.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: spire-server-psat
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: spire-server-psat
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: spire-server-psat
+subjects:
+  - kind: ServiceAccount
+    name: spire-server
+    namespace: spire-system
+---
+# One ClusterStaticEntry per key. Each key name ends in .yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-entries
+  namespace: spire-system
+data:
+  agents-central-view-system-argocd-agent-principal.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-central-view-system-argocd-agent-principal
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/agents/central-view-system/argocd-agent-principal
+      parentID: spiffe://mgmt.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:management
+        - k8s_psat:agent_ns:central-view-system
+        - k8s_psat:agent_sa:argocd-agent-principal
+  workload-argocd-principal.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-argocd-principal
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/argocd/principal
+      parentID: spiffe://mgmt.poc.internal/agents/central-view-system/argocd-agent-principal
+      selectors:
+        - unix:uid:65532
+  agents-observability-system-telemetry-gateway.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-observability-system-telemetry-gateway
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/agents/observability-system/telemetry-gateway
+      parentID: spiffe://mgmt.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:management
+        - k8s_psat:agent_ns:observability-system
+        - k8s_psat:agent_sa:telemetry-gateway
+  workload-telemetry.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-telemetry
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/telemetry
+      parentID: spiffe://mgmt.poc.internal/agents/observability-system/telemetry-gateway
+      selectors:
+        - unix:uid:65532
+  agents-mesh-view-system-mesh-view-hub.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-mesh-view-system-mesh-view-hub
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/agents/mesh-view-system/mesh-view-hub
+      parentID: spiffe://mgmt.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:management
+        - k8s_psat:agent_ns:mesh-view-system
+        - k8s_psat:agent_sa:mesh-view-hub
+  workload-kiali.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-kiali
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/kiali
+      parentID: spiffe://mgmt.poc.internal/agents/mesh-view-system/mesh-view-hub
+      selectors:
+        - unix:uid:65532
+  agents-mgmt-system-mgmtd.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: agents-mgmt-system-mgmtd
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/agents/mgmt-system/mgmtd
+      parentID: spiffe://mgmt.poc.internal/spire/server
+      selectors:
+        - k8s_psat:cluster:management
+        - k8s_psat:agent_ns:mgmt-system
+        - k8s_psat:agent_sa:mgmtd
+  workload-api.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ClusterStaticEntry
+    metadata:
+      name: workload-api
+    spec:
+      spiffeID: spiffe://mgmt.poc.internal/api
+      parentID: spiffe://mgmt.poc.internal/agents/mgmt-system/mgmtd
+      selectors:
+        - unix:uid:65532
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: spire-server
+  namespace: spire-system
+  labels:
+    app.kubernetes.io/name: spire-server
+spec:
+  serviceName: spire-server
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spire-server
+      annotations:
+        # SPIRE reads its configuration only at start, and a change restarts the pod. The cluster_jwt plugin
+        # reloads the cell records from the volume records while the server runs.
+        cell.poc.internal/config-checksum: "bc1645c54c2eb44b307ff96799b959d6df0a5e2472281ff07ff3cf464ef2cf0e"
+    spec:
+      serviceAccountName: spire-server
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-server
+          image: ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384
+          args: ["-config", "/run/spire/config/server.conf"]
+          ports:
+            - name: grpc
+              containerPort: 8081
+          # The image has no shell. The probes run the server binary against the admin socket.
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/run/spire/sockets/api.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-server", "healthcheck", "-shallow", "-socketPath", "/run/spire/sockets/api.sock"]
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: sockets
+              mountPath: /run/spire/sockets
+            # go-plugin creates the plugin socket in the temporary directory.
+            - name: tmp
+              mountPath: /tmp
+            # The k8s_psat plugin uses the in-cluster API client. Only this container gets the token.
+            - name: api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        - name: spire-controller-manager
+          image: ghcr.io/spiffe/spire-controller-manager:0.8.0@sha256:19e418e9d7f23fe82cbabccdc3e71861590f69a1fa8451bfdb267d7371b2b73e
+          args: ["--config", "/run/spire/controller-manager/config.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: controller-manager-config
+              mountPath: /run/spire/controller-manager
+              readOnly: true
+            - name: entries
+              mountPath: /run/spire/entries
+              readOnly: true
+            - name: sockets
+              mountPath: /run/spire/sockets
+      volumes:
+        - name: config
+          configMap:
+            name: spire-server
+        - name: controller-manager-config
+          configMap:
+            name: spire-controller-manager
+        - name: entries
+          configMap:
+            name: spire-entries
+        - name: sockets
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        # The same files as the automatic token mount, for the server container only.
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+# Agents in the cell clusters reach the server API on node port 30081. Local traffic policy keeps
+# the client address, so the NetworkPolicy can match the agent node addresses. Without agent cells
+# the Service has the type ClusterIP, and only the local plane workloads use it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: spire-server
+  namespace: spire-system
+  labels:
+    app.kubernetes.io/name: spire-server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spire-server
+  ports:
+    - name: grpc
+      port: 8081
+      targetPort: grpc
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: spire-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N8: the SPIRE agent sidecar of each local plane workload reaches the server API. Each
+# workload pod carries the label app.kubernetes.io/name=<service account>.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-server-workloads
+  namespace: spire-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: central-view-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: argocd-agent-principal
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mesh-view-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mesh-view-hub
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mgmt-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mgmtd
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: telemetry-gateway
+      ports:
+        - protocol: TCP
+          port: 8081
+---
+# Flow N15: the collector of the cluster scrapes the metrics port, and no other pod reaches it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-server-metrics
+  namespace: spire-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 9988
+---
+# Flow N9: the k8s_psat plugin reaches the API server for TokenReview and the pod and node reads.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-server-api
+  namespace: spire-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: "10.111.0.1/32"
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-server
+  namespace: spire-system
+data:
+  server.conf: |-
+    # SPIRE server of one trust domain. render.sh replaces the @SPIRE_*@ tokens, and keeps each
+    # "section" below only when the cluster needs it. hydrate replaces management.
+    # The server API listens on 8081 for agents. Local clients, health checks and
+    # spire-controller-manager use the admin socket.
+    server {
+      bind_address = "0.0.0.0"
+      bind_port = 8081
+      socket_path = "/run/spire/sockets/api.sock"
+      trust_domain = "mgmt.poc.internal"
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      ca_key_type = "ec-p256"
+      ca_ttl = "2160h"
+      # SPIRE_SVID_TTL in cells/<cluster>.env sets both SVID lifetimes, and render.sh checks its range.
+      # dev-cp uses 1m, so a gate sees two agent rotations in about a minute. An agent whose SVID
+      # expires exits (pkg/agent/svid/rotator.go), and the restarted container attests as a new agent.
+      # While the slow-tier marker build/gate/m9-svid-ttl exists, scripts/lib.sh takes SPIRE_SVID_TTL
+      # of dev-cp from it (mise run svid-ttl -- set 1h), and mise run svid-ttl -- restore removes it.
+      default_x509_svid_ttl = "1h"
+      agent_ttl = "1h"
+      # cluster_jwt agents cannot re-attest, so the server prunes them after their SVID expires.
+      prune_attested_nodes_expired_for = "1h"
+      prune_tofu_nodes = true
+      # The per-IP limit would serialise every agent behind one kind node address.
+      # The cluster_jwt plugin applies its own limit per cell. k8s_psat has no limit, and each of its
+      # attestations costs one TokenReview on the API server, a failed one too.
+      ratelimit {
+        attestation = false
+      }
+    }
+
+    plugins {
+      DataStore "sql" {
+        plugin_data {
+          database_type = "sqlite3"
+          connection_string = "/run/spire/data/datastore.sqlite3"
+        }
+      }
+
+      # With no upstream authority, the CA is a self-signed root. Its key lives on the data volume, so a
+      # restart keeps the root, and every peer copy of it stays valid.
+      KeyManager "disk" {
+        plugin_data {
+          keys_path = "/run/spire/data/keys.json"
+        }
+      }
+
+      # Plane workloads of this cluster attest with k8s_psat agent sidecars. Each sidecar gets its own
+      # agent ID from its pod UID, so two sidecars on one node never share an agent or its entries.
+      # The plugin ignores keys that it does not know, so a render test pins this exact key.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          clusters = {
+            "management" = {
+              service_account_allow_list = ["central-view-system:argocd-agent-principal", "mesh-view-system:mesh-view-hub", "mgmt-system:mgmtd", "observability-system:telemetry-gateway"]
+              use_pod_uid_for_agent_id = true
+            }
+          }
+        }
+      }
+
+    }
+
+    # Only the collector in this cluster scrapes the metrics. The default-deny policy of spire-system
+    # admits no pod on this port until a policy for the collector exists.
+    telemetry {
+      Prometheus {
+        host = "0.0.0.0"
+        port = 9988
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-controller-manager
+  namespace: spire-system
+data:
+  config.yaml: |-
+    # spire-controller-manager in static manifest mode. It reads ClusterStaticEntry files from
+    # ConfigMap spire-entries and reconciles them through the admin socket of the server.
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ControllerManagerConfig
+    metrics:
+      bindAddress: "0"
+    health:
+      healthProbeBindAddress: "0"
+    clusterName: "management"
+    # Without a value, the controller looks up the cluster domain in DNS.
+    clusterDomain: cluster.local
+    trustDomain: mgmt.poc.internal
+    spireServerSocketPath: /run/spire/sockets/api.sock
+    staticManifestPath: /run/spire/entries
+    # The controller creates, updates and deletes only the entries whose ID starts with "poc.".
+    # Leave entryIDPrefixCleanup unset: an empty value deletes every entry without a prefix.
+    entryIDPrefix: poc
+    logLevel: info
+    logEncoding: json
+    # Federation relationships have no prefix. With reconciliation on, the controller would delete them all.
+    reconcile:
+      clusterSPIFFEIDs: false
+      clusterFederatedTrustDomains: false
+      clusterStaticEntries: true
