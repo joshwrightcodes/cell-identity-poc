@@ -18,8 +18,7 @@ func newGateM13Rig(t *testing.T) *m9Rig {
 	return r
 }
 
-// TestGateM13Wired: mise.toml defines gate:m13 and gate:m13:repair, and harness/versions.env holds the limits of M13 with a comment that names each one
-// provisional until the live part.
+// TestGateM13Wired: mise.toml defines gate:m13 and gate:m13:repair, and harness/versions.env holds the limits of M13, each with a dated, measured comment.
 func TestGateM13Wired(t *testing.T) {
 	t.Parallel()
 	toml := readRepoFile(t, "mise.toml")
@@ -33,7 +32,7 @@ func TestGateM13Wired(t *testing.T) {
 		t.Errorf("the description of poc:gate does not list gate:m13 after gate:m15")
 	}
 	env := readRepoFile(t, "harness/versions.env")
-	for _, want := range []string{"\nGATE_M13_BUDGET_MINUTES=70\n", "\nGATE_M13_TEST_TIMEOUT_MINUTES=140\n", "\nGATE_M13_FLOOD_BOUND_SECONDS=30\n"} {
+	for _, want := range []string{"\nGATE_M13_BUDGET_MINUTES=40\n", "\nGATE_M13_TEST_TIMEOUT_MINUTES=80\n", "\nGATE_M13_FLOOD_BOUND_SECONDS=30\n"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("harness/versions.env lacks the line %q", strings.TrimSpace(want))
 		}
@@ -44,8 +43,8 @@ func TestGateM13Wired(t *testing.T) {
 			continue
 		}
 		above := env[strings.LastIndex(env[:j], "\n# gate:m13")+1 : j]
-		if !strings.HasPrefix(above, "# gate:m13") || !strings.Contains(above, "provisional until the live part") {
-			t.Errorf("harness/versions.env has no comment above %s that names it provisional until the live part", name)
+		if !strings.HasPrefix(above, "# gate:m13") || !strings.Contains(above, "2026-12-12") || strings.Contains(above, "provisional") {
+			t.Errorf("harness/versions.env has no dated, measured comment above %s, or it still names the limit provisional", name)
 		}
 	}
 	if info, err := os.Stat("../../scripts/gate-m13-repair.sh"); err != nil || info.Mode()&0o111 == 0 {
@@ -82,8 +81,8 @@ func TestGateM13Phase0Checks(t *testing.T) {
 			}
 		}
 		runs := goRuns(calls)
-		if len(runs) != 1 || !strings.Contains(runs[0], " -timeout 140m ") || !strings.Contains(runs[0], "-tags e2e") {
-			t.Errorf("runs %q, want one run with -timeout 140m", runs)
+		if len(runs) != 1 || !strings.Contains(runs[0], " -timeout 80m ") || !strings.Contains(runs[0], "-tags e2e") {
+			t.Errorf("runs %q, want one run with -timeout 80m", runs)
 		}
 		if strings.Contains(calls, "m15 repair") || strings.Contains(calls, "kms:serve -- status") {
 			t.Errorf("gate m13 ran the check of M15 or the status of kmsd:\n%s", calls)

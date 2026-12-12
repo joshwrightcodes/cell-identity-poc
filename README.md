@@ -1046,7 +1046,7 @@ The gate runs in phases:
 A Go timeout skips every cleanup, so run `gate:m9:repair` after a timeout.
 
 `mise run poc:gate -- fast` runs `gate:m1` to `gate:m8`, with `gate:m6:provision`, then `gate:m10`, `gate:m12`, `gate:m15` and `gate:m13`, and stops at the first failure.
-`GATE_FAST_BUDGET_MINUTES` is 515. This is 1.5 times one clean run, 20525 s on 2026-12-09, rounded up to 5 minutes. That run had no `gate:m13`, so the value is an estimate for a fast tier with M13.
+`GATE_FAST_BUDGET_MINUTES` is 545. This is 1.5 times one clean run with `gate:m13`, 21774 s on 2026-12-13, rounded up to 5 minutes.
 `mise run poc:gate -- slow` runs `gate:m9` and then `gate:m11` with `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` set to 1. The slow tier skips the root rotation test, because each run leaves one more retired root in `dev-cp`. `mise run poc:gate -- all` runs both tiers. `gate:m11` skips its flagged tests unless the environment sets `GATE_M11_ROOT`, `GATE_M11_MGMTKEY` and `GATE_M11_RESTORE` to 1. A run of both tiers takes about 11 hours, as of 2026-12-08. The fast tier took 5 h 49 min on 2026-12-01. The slow tier took 5 h 7 min: `gate:m9` took 4 h 18 min and `gate:m11` took 49 min, in two runs. The budget of `gate:m11` is `GATE_M11_BUDGET_MINUTES`, 30 minutes as of 2026-12-08. For each flag that is set, `gate.sh` adds the minutes of that test to its budget and its timeout.
 The manual drills `gate:m4:rotate`, `gate:m5:soak` and `gate:m5:drill` do not run.
 
@@ -1901,8 +1901,8 @@ The field `bans` holds the state of the container `agent-ban` of each pod.
 It needs `POC_APPROVER` in `.envrc.local`, and it exits with status 3 without it.
 It runs the repair checks of M6 to M13 and the image check of M8. Then it runs the tests whose names start with `TestM13`.
 Afterwards it scans the logs for a token.
-`GATE_M13_BUDGET_MINUTES` is 70, and `GATE_M13_TEST_TIMEOUT_MINUTES` is 140. Both are estimates until two clean runs set them.
-`GATE_M13_FLOOD_BOUND_SECONDS` is 30, the bound for a new agent of the victim cell under the flood. This value is also an estimate.
+`GATE_M13_BUDGET_MINUTES` is 40, and `GATE_M13_TEST_TIMEOUT_MINUTES` is 80, as of 2026-12-12. The budget is 1.5 times the slower of two clean test runs, rounded up to 5 minutes.
+`GATE_M13_FLOOD_BOUND_SECONDS` is 30, the bound for a new agent of the victim cell under the flood. In two runs on 2026-12-12, the victims attested in 0.1 to 0.9 seconds.
 A Go timeout skips every cleanup, so run `gate:m13:repair` after a timeout.
 
 The gate makes these checks:
