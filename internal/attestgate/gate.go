@@ -12,8 +12,8 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/connlimit"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/lograte"
 )
 
 // Refusal reasons.
@@ -32,7 +33,12 @@ const (
 	ReasonUpstream    = "upstream"
 )
 
+var refusalReasons = []string{ReasonSourceConns, ReasonSourceRate, ReasonNotTLS, ReasonSlowStart, ReasonUpstream}
+
 const (
+	logWindow    = 10 * time.Second
+	minBackoff   = 5 * time.Millisecond
+	maxBackoff   = time.Second
 	tlsHandshake = 0x16
 	dialTimeout  = 3 * time.Second
 )
@@ -88,12 +94,16 @@ type gate struct {
 	rates    *rates
 	open     metric.Int64UpDownCounter
 	refusals metric.Int64Counter
+	logLimit *lograte.Limiter
 	wg       sync.WaitGroup
 }
 
+// refuse counts a refusal and logs it, at most one line for each reason in each window.
 func (g *gate) refuse(reason string, src netip.Addr) {
 	g.refusals.Add(context.Background(), 1, metric.WithAttributes(attribute.String("reason", reason)))
-	g.cfg.Log.Warn("connection refused", "reason", reason, "source", src.String())
+	if _, ok, suppressed, _ := g.logLimit.Allow(reason); ok {
+		g.cfg.Log.Warn("connection refused", "reason", reason, "source", src.String(), "suppressed", suppressed)
+	}
 }
 
 // serve runs the gate on ln, which it owns.
@@ -102,7 +112,7 @@ func serve(ctx context.Context, ln net.Listener, cfg Config) error {
 		ln.Close()
 		return err
 	}
-	g := &gate{cfg: cfg, rates: newRates(cfg.SourceRate, cfg.SourceBurst, cfg.Now)}
+	g := &gate{cfg: cfg, rates: newRates(cfg.SourceRate, cfg.SourceBurst, cfg.Now), logLimit: lograte.New(logWindow, len(refusalReasons), time.Now)}
 	var err error
 	if g.open, err = cfg.Meter.Int64UpDownCounter("attestgate.connections.open", metric.WithDescription("Connections that the gate holds open")); err != nil {
 		ln.Close()
@@ -112,21 +122,29 @@ func serve(ctx context.Context, ln net.Listener, cfg Config) error {
 		ln.Close()
 		return err
 	}
-	limited := connlimit.ListenPerSource(&countingListener{Listener: ln, g: g}, cfg.MaxConns, cfg.SourceConns, 0, 0, nil)
+	limited := connlimit.ListenPerSourceRefuse(ln, cfg.MaxConns, cfg.SourceConns, 0, 0, nil, func(src netip.Addr) { g.refuse(ReasonSourceConns, src.Unmap()) })
 	go func() {
 		<-ctx.Done()
 		limited.Close()
 	}()
 	cfg.Log.Info("attest gate started", "listen", ln.Addr().String(), "upstream", cfg.Upstream)
+	var backoff time.Duration
 	for {
 		c, err := limited.Accept()
 		if err != nil {
-			g.wg.Wait()
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				g.wg.Wait()
 				return nil
 			}
-			return fmt.Errorf("attestgate: accept: %w", err)
+			backoff = min(max(2*backoff, minBackoff), maxBackoff)
+			cfg.Log.Warn("accept failed", "error", err.Error(), "retry_in", backoff.String())
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+			}
+			continue
 		}
+		backoff = 0
 		g.open.Add(ctx, 1)
 		g.wg.Add(1)
 		go func() {
@@ -135,52 +153,6 @@ func serve(ctx context.Context, ln net.Listener, cfg Config) error {
 			g.handle(ctx, c)
 		}()
 	}
-}
-
-// countingListener sees every connection before connlimit does. connlimit closes a connection above the
-// cap of its source without a trace, so a connection that closes with no use is the refusal.
-type countingListener struct {
-	net.Listener
-	g *gate
-}
-
-func (l *countingListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return &countedConn{Conn: c, g: l.g}, nil
-}
-
-type countedConn struct {
-	net.Conn
-	g         *gate
-	used      atomic.Bool
-	closeOnce sync.Once
-}
-
-func (c *countedConn) Read(p []byte) (int, error)  { c.used.Store(true); return c.Conn.Read(p) }
-func (c *countedConn) Write(p []byte) (int, error) { c.used.Store(true); return c.Conn.Write(p) }
-func (c *countedConn) SetDeadline(t time.Time) error {
-	c.used.Store(true)
-	return c.Conn.SetDeadline(t)
-}
-func (c *countedConn) SetReadDeadline(t time.Time) error {
-	c.used.Store(true)
-	return c.Conn.SetReadDeadline(t)
-}
-func (c *countedConn) SetWriteDeadline(t time.Time) error {
-	c.used.Store(true)
-	return c.Conn.SetWriteDeadline(t)
-}
-
-func (c *countedConn) Close() error {
-	c.closeOnce.Do(func() {
-		if !c.used.Load() {
-			c.g.refuse(ReasonSourceConns, addrOf(c.Conn.RemoteAddr()).Addr().Unmap())
-		}
-	})
-	return c.Conn.Close()
 }
 
 func addrOf(a net.Addr) netip.AddrPort {
@@ -210,7 +182,9 @@ func (g *gate) handle(ctx context.Context, c net.Conn) {
 	}
 	first := make([]byte, 1)
 	if _, err := io.ReadFull(c, first); err != nil {
-		g.refuse(ReasonSlowStart, ip)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			g.refuse(ReasonSlowStart, ip)
+		}
 		return
 	}
 	if first[0] != tlsHandshake {

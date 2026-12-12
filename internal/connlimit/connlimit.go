@@ -39,6 +39,12 @@ func Listen(inner net.Listener, maxConns int, maxAge, grace time.Duration, now f
 // and Expired is always false. ListenPerSource panics when maxConns or perSource is not positive
 // or maxAge or grace is negative, because each value is a fixed setting of the caller.
 func ListenPerSource(inner net.Listener, maxConns, perSource int, maxAge, grace time.Duration, now func() time.Time) net.Listener {
+	return ListenPerSourceRefuse(inner, maxConns, perSource, maxAge, grace, now, nil)
+}
+
+// ListenPerSourceRefuse is ListenPerSource with a hook. A non-nil onRefuse is called with the source
+// of each connection that the per-source cap closes, inside Accept, so it has to return quickly.
+func ListenPerSourceRefuse(inner net.Listener, maxConns, perSource int, maxAge, grace time.Duration, now func() time.Time, onRefuse func(src netip.Addr)) net.Listener {
 	if maxConns < 1 || perSource < 1 || maxAge < 0 || grace < 0 {
 		panic("connlimit: maxConns and perSource must be positive, and maxAge and grace must not be negative")
 	}
@@ -47,7 +53,7 @@ func ListenPerSource(inner net.Listener, maxConns, perSource int, maxAge, grace 
 	}
 	return &listener{
 		Listener: inner, slots: make(chan struct{}, maxConns), done: make(chan struct{}),
-		maxAge: maxAge, grace: grace, now: now, perSource: perSource, sources: map[netip.Addr]int{},
+		maxAge: maxAge, grace: grace, now: now, perSource: perSource, sources: map[netip.Addr]int{}, onRefuse: onRefuse,
 	}
 }
 
@@ -64,6 +70,7 @@ type listener struct {
 	perSource int
 	mu        sync.Mutex
 	sources   map[netip.Addr]int
+	onRefuse  func(netip.Addr)
 }
 
 // sourceOf returns the remote IP of c without its port, zone or 4-in-6 form. An address that does
@@ -120,6 +127,9 @@ func (l *listener) Accept() (net.Conn, error) {
 			// Closing a connection above the cap leaves the slot taken for the next one.
 			if src = sourceOf(c); !l.admit(src) {
 				c.Close()
+				if l.onRefuse != nil {
+					l.onRefuse(src)
+				}
 				continue
 			}
 		}

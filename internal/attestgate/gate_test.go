@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/netip"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -135,6 +137,10 @@ func (h *harness) waitRefusals(t *testing.T, reason string, want int64) {
 	for {
 		got, _ := h.read(t)
 		if got[reason] == want {
+			time.Sleep(50 * time.Millisecond)
+			if again, _ := h.read(t); len(again) != 1 || again[reason] != want {
+				t.Fatalf("refusals %v, want only %s=%d", again, reason, want)
+			}
 			return
 		}
 		if time.Now().After(deadline) {
@@ -363,6 +369,116 @@ func TestGateTelemetry(t *testing.T) {
 	got, _ := h.read(t)
 	if len(got) != 1 {
 		t.Fatalf("refusals %v", got)
+	}
+}
+
+func TestGateFirstRecordDeadlineCleared(t *testing.T) {
+	t.Parallel()
+	up := startUpstream(t)
+	h := startGate(t, "tcp4", "127.0.0.1:0", up.ln.Addr().String(), func(c *Config) { c.FirstRecord = 200 * time.Millisecond })
+	c := dial(t, "tcp4", h.addr)
+	echo(t, c)
+	time.Sleep(600 * time.Millisecond)
+	echo(t, c)
+}
+
+func TestGateHalfClose(t *testing.T) {
+	t.Parallel()
+	up := startUpstream(t)
+	h := startGate(t, "tcp4", "127.0.0.1:0", up.ln.Addr().String(), nil)
+	c := dial(t, "tcp4", h.addr).(*net.TCPConn)
+	payload := append([]byte{0x16}, bytes.Repeat([]byte("x"), 1000)...)
+	if _, err := c.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got, err := io.ReadAll(c)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("read %d bytes, %v; want the %d bytes sent", len(got), err, len(payload))
+	}
+}
+
+func TestGateClientCloseNotRefused(t *testing.T) {
+	t.Parallel()
+	up := startUpstream(t)
+	h := startGate(t, "tcp4", "127.0.0.1:0", up.ln.Addr().String(), nil)
+	for range 3 {
+		dial(t, "tcp4", h.addr).Close()
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got, _ := h.read(t); len(got) != 0 {
+		t.Fatalf("refusals %v for clients that closed with no data", got)
+	}
+}
+
+type lineCounter struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (l *lineCounter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.n += bytes.Count(p, []byte("connection refused"))
+	return len(p), nil
+}
+
+func TestGateRefusalLogBounded(t *testing.T) {
+	t.Parallel()
+	up := startUpstream(t)
+	lc := &lineCounter{}
+	h := startGate(t, "tcp4", "127.0.0.1:0", up.ln.Addr().String(), func(c *Config) { c.Log = slog.New(slog.NewTextHandler(lc, nil)) })
+	const flood = 40
+	for range flood {
+		c := dial(t, "tcp4", h.addr)
+		_, _ = c.Write([]byte("GET /"))
+	}
+	h.waitRefusals(t, ReasonNotTLS, flood)
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if lc.n != 1 {
+		t.Fatalf("%d refusal lines for %d refusals of one reason, want 1", lc.n, flood)
+	}
+}
+
+// flakyListener fails its first accepts with an error that is not net.ErrClosed.
+type flakyListener struct {
+	net.Listener
+	fails atomic.Int32
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.fails.Add(-1) >= 0 {
+		return nil, syscall.EMFILE
+	}
+	return l.Listener.Accept()
+}
+
+func TestGateAcceptErrorRetries(t *testing.T) {
+	t.Parallel()
+	up := startUpstream(t)
+	inner, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl := &flakyListener{Listener: inner}
+	fl.fails.Store(2)
+	cfg := Config{Listen: inner.Addr().String(), Upstream: up.ln.Addr().String(), MaxConns: 8, SourceConns: 8, SourceRate: 100, SourceBurst: 100, FirstRecord: time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, fl, cfg) }()
+	echo(t, dial(t, "tcp4", inner.Addr().String()))
+	select {
+	case err := <-done:
+		t.Fatalf("serve stopped on an accept error: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
