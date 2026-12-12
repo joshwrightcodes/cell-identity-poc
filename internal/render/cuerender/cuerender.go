@@ -7,6 +7,7 @@
 package cuerender
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -107,7 +108,7 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 	}
 
 	var out render.Output
-	for _, field := range []string{"checks", "bootstrap", "set", "harness", "link", "bundles"} {
+	for _, field := range []string{"checks", "bootstrap", "set", "harness", "link", "bundles", "env", "commonEnv"} {
 		fv := v.LookupPath(cue.ParsePath(field))
 		if err := fv.Validate(cue.Concrete(true), cue.Final()); err != nil {
 			return render.Output{}, fmt.Errorf("%s of %s: %s", field, cluster, details(err))
@@ -124,6 +125,8 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 		"harness":   v.LookupPath(cue.ParsePath("harness")),
 		"link":      v.LookupPath(cue.ParsePath("link")),
 		"bundles":   v.LookupPath(cue.ParsePath("bundles")),
+		"env":       v.LookupPath(cue.ParsePath("env")),
+		"commonEnv": v.LookupPath(cue.ParsePath("commonEnv")),
 	})
 	if err != nil {
 		return render.Output{}, fmt.Errorf("export %s: %s", cluster, details(err))
@@ -177,4 +180,31 @@ func isIncomplete(v cue.Value) bool {
 // details prints every error of err with its positions.
 func details(err error) string {
 	return cueerrors.Details(err, nil)
+}
+
+// Policy evaluates package config/cue/policy of the CUE module in root and returns its allow value as
+// internal/bundle/allow.json writes it: JSON with two-space indents and a final newline.
+func Policy(root string) ([]byte, error) {
+	insts := load.Instances([]string{"./config/cue/policy"}, &load.Config{Dir: root})
+	if err := insts[0].Err; err != nil {
+		return nil, fmt.Errorf("load config/cue/policy: %w", err)
+	}
+	v := cuecontext.New().BuildInstance(insts[0])
+	if err := v.Validate(cue.Concrete(false), cue.Hidden(true)); err != nil {
+		return nil, fmt.Errorf("config/cue/policy: %s", details(err))
+	}
+	allow := v.LookupPath(cue.ParsePath("allow"))
+	if err := allow.Validate(cue.Concrete(true), cue.Final()); err != nil {
+		return nil, fmt.Errorf("config/cue/policy allow: %s", details(err))
+	}
+	data, err := json.Marshal(allow)
+	if err != nil {
+		return nil, fmt.Errorf("export config/cue/policy: %s", details(err))
+	}
+	var b bytes.Buffer
+	if err := json.Indent(&b, data, "", "  "); err != nil {
+		return nil, err
+	}
+	b.WriteByte('\n')
+	return b.Bytes(), nil
 }

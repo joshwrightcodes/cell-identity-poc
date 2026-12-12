@@ -30,6 +30,9 @@ type Output struct {
 	Link    []map[string]any `json:"link"`
 	// Bundles holds the objects of each ported component.
 	Bundles map[string][]map[string]any `json:"bundles"`
+	// Env and CommonEnv hold the settings of cells/<cluster>.env and cells/common.env, as the files write them.
+	Env       map[string]string `json:"env"`
+	CommonEnv map[string]string `json:"commonEnv"`
 }
 
 // Bootstrap is layer 1 of a cluster.

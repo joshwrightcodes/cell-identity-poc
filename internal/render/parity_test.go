@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,9 +25,12 @@ const (
 	refDir = root + "/config/testdata/reference"
 )
 
+// sharedCUE builds config/cue once for the tests of this package; each render fills its own facts.
+var sharedCUE = &cuerender.Backend{Dir: root}
+
 func backends(t *testing.T) []render.Backend {
 	t.Helper()
-	return []render.Backend{&cuerender.Backend{Dir: root}}
+	return []render.Backend{sharedCUE}
 }
 
 func fixture(t *testing.T) *facts.Recorder {
@@ -305,4 +309,107 @@ func TestManagementReadsNoCellFacts(t *testing.T) {
 			t.Errorf("%s: management read %v", b.Name(), names)
 		}
 	}
+}
+
+// TestSettingsMatchEnv checks that cells/<cluster>.env and cells/common.env hold exactly the settings of
+// config/cue, so the scripts, which still read the files, see what the config renders.
+func TestSettingsMatchEnv(t *testing.T) {
+	files, err := filepath.Glob(root + "/cells/*.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range backends(t) {
+		for _, f := range files {
+			cluster := strings.TrimSuffix(filepath.Base(f), ".env")
+			if cluster == "common" {
+				continue
+			}
+			t.Run(b.Name()+"/"+cluster, func(t *testing.T) {
+				out, err := b.Render(context.Background(), cluster, fixture(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range []struct {
+					file string
+					want map[string]string
+				}{{f, out.Env}, {root + "/cells/common.env", out.CommonEnv}} {
+					got := readEnv(t, p.file)
+					for _, k := range slices.Sorted(maps.Keys(mergeKeys(got, p.want))) {
+						if got[k] != p.want[k] {
+							t.Errorf("%s: %s = %q, config/cue has %q", filepath.Base(p.file), k, got[k], p.want[k])
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func mergeKeys(a, b map[string]string) map[string]bool {
+	m := map[string]bool{}
+	for k := range a {
+		m[k] = true
+	}
+	for k := range b {
+		m[k] = true
+	}
+	return m
+}
+
+// readEnv reads KEY=value lines of an env file; a value may be in double quotes, as the files write lists.
+func readEnv(t *testing.T, path string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("%s: line %q is not KEY=value", path, line)
+		}
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = v[1 : len(v)-1]
+		}
+		env[k] = v
+	}
+	return env
+}
+
+// TestPolicyMatchesAllowJSON checks that internal/bundle/allow.json is the allow value of config/cue/policy
+// (mise run config:policy writes it).
+func TestPolicyMatchesAllowJSON(t *testing.T) {
+	got, err := cuerender.Policy(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(root + "/internal/bundle/allow.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("internal/bundle/allow.json differs from config/cue/policy; run mise run config:policy\n%s", firstDiff(string(want), string(got)))
+	}
+}
+
+// firstDiff shows the first line where two texts differ.
+func firstDiff(want, got string) string {
+	w, g := strings.Split(want, "\n"), strings.Split(got, "\n")
+	for i := range max(len(w), len(g)) {
+		var a, b string
+		if i < len(w) {
+			a = w[i]
+		}
+		if i < len(g) {
+			b = g[i]
+		}
+		if a != b {
+			return fmt.Sprintf("line %d:\n  file   %q\n  config %q", i+1, a, b)
+		}
+	}
+	return ""
 }

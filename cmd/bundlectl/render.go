@@ -180,3 +180,38 @@ func writeRender(dir string, o cfgrender.Output, lock facts.Lock) error {
 	}
 	return os.Rename(tmp, dir)
 }
+
+// cmdPolicy writes internal/bundle/allow.json from config/cue/policy. With --check it writes nothing and fails
+// when the file differs. It prints one JSON object: the path and whether the file changed or differs.
+func cmdPolicy(args []string, out io.Writer) error {
+	fset := flag.NewFlagSet("policy", flag.ContinueOnError)
+	fset.SetOutput(io.Discard)
+	root := fset.String("root", ".", "repository root")
+	check := fset.Bool("check", false, "fail when allow.json differs, and write nothing")
+	if err := fset.Parse(args); err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	if fset.NArg() != 0 {
+		return fmt.Errorf("policy takes no arguments, got %q", fset.Args())
+	}
+	want, err := cuerender.Policy(*root)
+	if err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	path := filepath.Join(*root, "internal", "bundle", "allow.json")
+	got, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("policy: %w", err)
+	}
+	same := string(got) == string(want)
+	if *check {
+		if !same {
+			return fmt.Errorf("policy: %s differs from config/cue/policy; run mise run config:policy", path)
+		}
+	} else if !same {
+		if err := os.WriteFile(path, want, 0o644); err != nil {
+			return fmt.Errorf("policy: %w", err)
+		}
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"path": path, "current": same})
+}

@@ -136,6 +136,14 @@ run = "scripts/config-upstream.sh"
 description = "List each components/<name>/upstream.yaml that differs from its upstream.sh, and exit 1 when one differs. Writes nothing"
 run = "scripts/config-upstream.sh --check"
 
+[tasks."config:policy"]
+description = "Write internal/bundle/allow.json, the allow-list of signed bundle sets, from config/cue/policy"
+run = "go run ./cmd/bundlectl policy"
+
+[tasks."config:policy:check"]
+description = "Exit 1 when internal/bundle/allow.json differs from config/cue/policy. Writes nothing"
+run = "go run ./cmd/bundlectl policy --check"
+
 [tasks."obs:uplink-status"]
 description = "Report each hop of the telemetry path of one cluster: its collector queue and failures, the uplink, the gateway counts for that sender, and the newest sample in the store. Prints one JSON object that names the first failing hop"
 usage = 'arg "<cluster>"'
