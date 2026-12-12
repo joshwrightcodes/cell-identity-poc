@@ -208,21 +208,19 @@ func TestDepsCheckOpaOutsideBundleapply(t *testing.T) {
 	}
 }
 
-// TestDepsCheckConfigLanguages: only bundlectl compiles CUE or pkl-go, and only internal/render/cuerender and
-// internal/render/pklrender import them.
+// TestDepsCheckConfigLanguages: only bundlectl compiles CUE, and only internal/render/cuerender imports it.
 func TestDepsCheckConfigLanguages(t *testing.T) {
 	t.Parallel()
 	m := depsModule
-	deps := append(cleanDeps(), m+"/cmd/bundlectl errors cuelang.org/go/cue github.com/apple/pkl-go/pkl")
+	deps := append(cleanDeps(), m+"/cmd/bundlectl errors cuelang.org/go/cue")
 	imports := append(cleanImports(),
-		m+"/internal/render/cuerender cuelang.org/go/cue",
-		m+"/internal/render/pklrender github.com/apple/pkl-go/pkl")
+		m+"/internal/render/cuerender cuelang.org/go/cue")
 	if _, stderr, _, code := runDepsCheck(t, map[string][]string{"deps": deps, "imports": imports}); code != 0 {
-		t.Fatalf("bundlectl and the two backends: exit %d:\n%s", code, stderr)
+		t.Fatalf("bundlectl and the backend: exit %d:\n%s", code, stderr)
 	}
 
 	deps[3] += " cuelang.org/go/cue"
-	imports = append(imports, m+"/internal/mgmt cuelang.org/go/cue/load", m+"/internal/render/pklrenderx github.com/apple/pkl-go/pkl")
+	imports = append(imports, m+"/internal/mgmt cuelang.org/go/cue/load", m+"/internal/render/cuerenderx cuelang.org/go/cue")
 	_, stderr, _, code := runDepsCheck(t, map[string][]string{"deps": deps, "imports": imports})
 	if code != 1 {
 		t.Fatalf("exit %d, want 1:\n%s", code, stderr)
@@ -230,7 +228,7 @@ func TestDepsCheckConfigLanguages(t *testing.T) {
 	wantLines(t, stderr, []string{
 		"deps-check: config_outside_bundlectl: cellgw compiles cuelang.org/go/cue (linux/arm64)",
 		"deps-check: config_outside_render: internal/mgmt imports cuelang.org/go/cue/load (darwin/arm64)",
-		"deps-check: config_outside_render: internal/render/pklrenderx imports github.com/apple/pkl-go/pkl (linux/arm64)",
+		"deps-check: config_outside_render: internal/render/cuerenderx imports cuelang.org/go/cue (linux/arm64)",
 		"deps-check: 6 rule failures",
 	}, []string{"bundlectl compiles", "render/cuerender imports"})
 }

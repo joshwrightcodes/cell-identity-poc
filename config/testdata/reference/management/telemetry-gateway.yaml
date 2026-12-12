@@ -1,0 +1,449 @@
+# The telemetry gateway of management. render.sh fills in the @...@ values, and
+# components/lib/spire-sidecar.sh adds the k8s_psat SPIRE agent, which gives cell-proxy the SVID
+# spiffe://mgmt.poc.internal/telemetry.
+#
+# cell-proxy ends SPIFFE mTLS on :8444 from the dev-cp relay, checks the sender ID, the cell registry
+# and the proof of each cell pod, sets the source attributes of every resource again from the verified ID, and forwards
+# OTLP in plaintext gRPC to the store lgtm.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: telemetry-gateway
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+automountServiceAccountToken: false
+---
+# Flow N2: the dev-cp relay reaches cell-proxy on the node port. The local traffic policy keeps the
+# source address, so the NetworkPolicy can admit only the dev-cp node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: telemetry-listener
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: telemetry-gateway
+  ports:
+    - name: telemetry
+      port: 8444
+      targetPort: 8444
+      nodePort: 31444
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: telemetry-gateway
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: telemetry-gateway
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # N2: the dev-cp relay, through node port 31444 with the local traffic policy. The kubelet
+    # probes run inside the pod (N23), so no node address needs a port.
+    - from:
+        - ipBlock:
+            cidr: 10.9.0.9/32
+      ports:
+        - protocol: TCP
+          port: 8444
+  egress:
+    # N8: the SPIRE agent sidecar attests to the SPIRE server of management.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: spire-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-server
+      ports:
+        - protocol: TCP
+          port: 8081
+    # N10: the gateway forwards OTLP to the store, and sends its own OTLP there too.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lgtm
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetry-gateway
+  namespace: observability-system
+  labels:
+    app.kubernetes.io/name: telemetry-gateway
+    cell.poc.internal/harness: telemetry-gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetry-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetry-gateway
+        cell.poc.internal/harness: telemetry-gateway
+      annotations:
+        poc.internal/peer-root-sha256: "19e43c36c61d9f89f6915cdbecd6c26125892b23cd24b5bbbf6c81ab346798b0"
+        poc.internal/registry-signer-sha256: "f7785044c05328b7f4d0bc1439e6e68f1b119d24d6d151a9d57c990c92e36aa0"
+        cell.poc.internal/config-checksum: 5db8cc3f14c4c3fb572022ad056533bac87732f8f26c7a366613114e043ed830
+    spec:
+      serviceAccountName: telemetry-gateway
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: agent-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+        # The telemetry entry selects unix:uid:65532, the user of the ko base image.
+        - name: cell-proxy
+          image: "localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - spiffe-server
+            - --listen=:8444
+            - --backend=otlp
+            - --upstream=lgtm.observability-system.svc.cluster.local:4317
+            - --upstream-wait=2m
+            - "--allow-id=^spiffe://dev\\.env\\.poc\\.internal/(cell/[a-z0-9-]+|cp)/otel$"
+            - --registry-dir=/run/cell-proxy/registry
+            - --registry-signer=/run/cell-proxy/registry-signer/signer.pub
+            - --registry-reload=10s
+            - --proof-subject=otel=observability-system/otel-uplink
+            - --peer-bundle=/run/cell-proxy/peer-root/root.crt
+            - --peer-trust-domain=dev.env.poc.internal
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: cell-proxy-telemetry
+            # Each pod gets its own metric series, so a counter that starts again after a restart
+            # never continues the series of the pod before it. Prometheus keeps service.instance.id
+            # as a label.
+            # The SDK exports metrics every 60 seconds by default. A shorter period makes the overwrite
+            # counter reach the store sooner, for the alarm and for the tests.
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "10000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # The gateway sends its own telemetry straight to the store, not through the collector. The
+            # collector drops each metric whose name, joined to its unit, maps to the alarm series. The
+            # resource attributes are the row that the collector sets for management.
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME),k8s.cluster.name=management,platform.plane=management
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://lgtm.observability-system.svc.cluster.local:4317
+            # The worst decoded request holds about 50 MiB, and the gateway serves 16 calls at once,
+            # so the heap peaks near 860 MiB. The Go runtime collects harder at 1000 MiB, below the
+            # memory limit of 1280 MiB.
+            - name: GOMEMLIMIT
+              value: 1000MiB
+          ports:
+            - name: telemetry
+              containerPort: 8444
+          # The listener opens only after the first connection to the store is ready, so the probe
+          # covers that connection. The probe makes one handshake with no client certificate and
+          # checks the server ID. It starts no telemetry and needs no node address.
+          startupProbe:
+            exec:
+              command:
+                - /ko-app/cell-proxy
+                - probe
+                - --upstream=127.0.0.1:8444
+                - --expect-id=spiffe://mgmt.poc.internal/telemetry
+                - --peer-bundle=/run/cell-proxy/own-root/bundle.crt
+                - --peer-trust-domain=mgmt.poc.internal
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - /ko-app/cell-proxy
+                - probe
+                - --upstream=127.0.0.1:8444
+                - --expect-id=spiffe://mgmt.poc.internal/telemetry
+                - --peer-bundle=/run/cell-proxy/own-root/bundle.crt
+                - --peer-trust-domain=mgmt.poc.internal
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /ko-app/cell-proxy
+                - probe
+                - --upstream=127.0.0.1:8444
+                - --expect-id=spiffe://mgmt.poc.internal/telemetry
+                - --peer-bundle=/run/cell-proxy/own-root/bundle.crt
+                - --peer-trust-domain=mgmt.poc.internal
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 1280Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: registry
+              mountPath: /run/cell-proxy/registry
+              readOnly: true
+            - name: registry-signer
+              mountPath: /run/cell-proxy/registry-signer
+              readOnly: true
+            - name: peer-root
+              mountPath: /run/cell-proxy/peer-root
+              readOnly: true
+            - name: own-root
+              mountPath: /run/cell-proxy/own-root
+              readOnly: true
+      volumes:
+        - name: registry
+          configMap:
+            name: cell-registry
+        - name: registry-signer
+          configMap:
+            name: registry-signer
+        - name: peer-root
+          configMap:
+            name: peer-root
+        - name: own-root
+          configMap:
+            name: spire-trust-bundle-telemetry-gateway
+        - name: agent-config
+          configMap:
+            name: spire-agent-telemetry-gateway
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-telemetry-gateway
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: spire-agent
+                  audience: spire-server
+                  expirationSeconds: 600
+      shareProcessNamespace: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-telemetry-gateway
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+data:
+  agent.conf: |-
+    # SPIRE agent for a plane workload. It runs as a sidecar in the telemetry-gateway pod and attests
+    # to the SPIRE server of its own cluster with k8s_psat. spire-sidecar.sh replaces the @SPIRE_*@ tokens.
+    # The agent checks that the server presents spiffe://mgmt.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends its token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "spire-server.spire-system.svc.cluster.local"
+      server_port = 8081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "mgmt.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again, and gets a new agent ID from its pod UID.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      # The token has the audience spire-server and lives at most 10 minutes. The server checks it with
+      # TokenReview, and reads the pod and its node.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          cluster = "management"
+          token_path = "/var/run/secrets/tokens/spire-agent"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of each caller from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-telemetry-gateway
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9
+    QQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk
+    VedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG
+    GnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g
+    KnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41
+    CFJy3CCOI77HTlSm3c+BIek=
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: peer-root
+  namespace: observability-system
+  annotations:
+    poc.internal/peer-root-sha256: 19e43c36c61d9f89f6915cdbecd6c26125892b23cd24b5bbbf6c81ab346798b0
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+data:
+  root.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: registry-signer
+  namespace: observability-system
+  annotations:
+    poc.internal/registry-signer-sha256: f7785044c05328b7f4d0bc1439e6e68f1b119d24d6d151a9d57c990c92e36aa0
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+data:
+  signer.pub: |
+    AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cell-registry-publish
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - create
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - cell-registry
+    verbs:
+      - get
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cell-registry-publish
+  namespace: observability-system
+  labels:
+    cell.poc.internal/harness: telemetry-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cell-registry-publish
+subjects:
+  - kind: ServiceAccount
+    name: mgmtd
+    namespace: mgmt-system

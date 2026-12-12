@@ -1,0 +1,620 @@
+# The in-cluster OpenTelemetry collector. render.sh fills in the config and the image. The collector
+# receives OTLP on 4317, scrapes the metrics endpoints of its own cluster, watches the Kubernetes
+# events, sets the source attributes of the cluster on every signal, and exports through a
+# persistent queue. It stays outside the mesh, because Envoy sends traces and access logs to it in
+# plaintext, and it has no SPIRE sidecar: the uplink carries its signals out of the cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: otel-collector
+  namespace: observability-system
+automountServiceAccountToken: false
+---
+# The prometheus receiver lists and watches pods to find its scrape targets, and the k8s_objects receiver
+# lists and watches events.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-collector
+rules:
+  - apiGroups: [""]
+    resources: [pods, events]
+    verbs: [list, watch]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-collector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: otel-collector
+subjects:
+  - kind: ServiceAccount
+    name: otel-collector
+    namespace: observability-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+  namespace: observability-system
+data:
+  config.yaml: |-
+    extensions:
+      file_storage:
+        directory: /var/lib/otelcol/queue
+        create_directory: true
+        timeout: 10s
+        compaction:
+          directory: /var/lib/otelcol/compaction
+          on_start: true
+          on_rebound: true
+          rebound_needed_threshold_mib: 100
+          rebound_trigger_threshold_mib: 10
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            max_recv_msg_size_mib: 3
+          http:
+            endpoint: 0.0.0.0:4318
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: envoy
+              scrape_interval: 30s
+              metrics_path: /stats/prometheus
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [apps-demo, apps-sample, istio-egress]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_number]
+                  regex: istio-proxy;15090
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_phase]
+                  regex: Pending|Succeeded|Failed|Unknown
+                  action: drop
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: namespace
+            - job_name: istio-agent
+              scrape_interval: 30s
+              metrics_path: /stats/prometheus
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [apps-demo, apps-sample, istio-egress]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_number]
+                  regex: istio-proxy;15090
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_ip]
+                  regex: (.+)
+                  replacement: $$1:15020
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_pod_phase]
+                  regex: Pending|Succeeded|Failed|Unknown
+                  action: drop
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: namespace
+              metric_relabel_configs:
+                - source_labels: [__name__, resource_name]
+                  regex: istio_agent_cert_expiry_seconds;default
+                  action: keep
+            - job_name: istiod
+              scrape_interval: 30s
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [istio-system]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_container_name]
+                  regex: istiod;discovery
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_ip]
+                  regex: (.+)
+                  replacement: $$1:15014
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_pod_phase]
+                  regex: Pending|Succeeded|Failed|Unknown
+                  action: drop
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: namespace
+            - job_name: argocd
+              scrape_interval: 30s
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [argocd]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+                  regex: argocd-application-controller|argocd-repo-server|argocd-server
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_ip]
+                  regex: argocd-application-controller;(.+)
+                  replacement: $$1:8082
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_ip]
+                  regex: argocd-repo-server;(.+)
+                  replacement: $$1:8084
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_ip]
+                  regex: argocd-server;(.+)
+                  replacement: $$1:8083
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_pod_phase]
+                  regex: Pending|Succeeded|Failed|Unknown
+                  action: drop
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: namespace
+            - job_name: argocd-agent
+              scrape_interval: 30s
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [argocd]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_name]
+                  regex: argocd-agent;argocd-agent
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_ip]
+                  regex: (.+)
+                  replacement: $$1:8181
+                  target_label: __address__
+                - source_labels: [__meta_kubernetes_pod_phase]
+                  regex: Pending|Succeeded|Failed|Unknown
+                  action: drop
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+                - source_labels: [__meta_kubernetes_namespace]
+                  target_label: namespace
+      k8s_objects:
+        auth_type: serviceAccount
+        objects:
+          - name: events
+            group: events.k8s.io
+            mode: watch
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 512
+        spike_limit_mib: 128
+      transform/otlp:
+        error_mode: propagate
+        trace_statements:
+          - context: resource
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+          - context: scope
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+          - context: span
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+          - context: spanevent
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+        metric_statements:
+          - context: resource
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+          - context: scope
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+          - context: datapoint
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+        log_statements:
+          - context: resource
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+          - context: scope
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+          - context: log
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE]|[sS][oO][uU][rR][cC][eE][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR]|[dD][eE][sS][tT][iI][nN][aA][tT][iI][oO][nN][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR])[^A-Za-z0-9]*$")' ]
+      transform/scrape:
+        error_mode: propagate
+        metric_statements:
+          - context: resource
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE])[^A-Za-z0-9]*$")' ]
+          - context: scope
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE])[^A-Za-z0-9]*$")' ]
+          - context: datapoint
+            statements: [ 'delete_matching_keys(attributes, "^[^A-Za-z0-9]*([kK]8[sS][^A-Za-z0-9]+[cC][lL][uU][sS][tT][eE][rR][^A-Za-z0-9]+[nN][aA][mM][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[pP][lL][aA][nN][eE]|[pP][lL][aA][tT][fF][oO][rR][mM][^A-Za-z0-9]+[cC][eE][lL][lL]|[dD][eE][pP][lL][oO][yY][mM][eE][nN][tT][^A-Za-z0-9]+[eE][nN][vV][iI][rR][oO][nN][mM][eE][nN][tT][^A-Za-z0-9]+[nN][aA][mM][eE])[^A-Za-z0-9]*$")' ]
+
+      resource:
+        attributes:
+          - key: k8s.cluster.name
+            value: dev-cell-2
+            action: upsert
+          - key: platform.plane
+            value: cell
+            action: upsert
+          - key: deployment.environment.name
+            value: dev
+            action: upsert
+          - key: platform.cell
+            value: dev-cell-2
+            action: upsert
+    exporters:
+      otlp_grpc:
+        endpoint: otel-uplink.observability-system.svc.cluster.local:4319
+        tls:
+          insecure: true
+        timeout: 15s
+        keepalive:
+          time: 30s
+          timeout: 10s
+          permit_without_stream: true
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 0
+        sending_queue:
+          enabled: true
+          num_consumers: 4
+          queue_size: 402653184
+          sizer: bytes
+          storage: file_storage
+          batch:
+            flush_timeout: 5s
+            min_size: 64500
+            max_size: 129000
+            sizer: bytes
+    service:
+      extensions: [file_storage]
+      telemetry:
+        logs:
+          encoding: json
+        metrics:
+          level: normal
+          readers:
+            - periodic:
+                interval: 30000
+                exporter:
+                  otlp:
+                    protocol: grpc
+                    endpoint: http://127.0.0.1:4317
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, transform/otlp, resource]
+          exporters: [otlp_grpc]
+        logs:
+          receivers: [otlp, k8s_objects]
+          processors: [memory_limiter, transform/otlp, resource]
+          exporters: [otlp_grpc]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, transform/otlp, resource]
+          exporters: [otlp_grpc]
+        metrics/scrape:
+          receivers: [prometheus]
+          processors: [memory_limiter, transform/scrape, resource]
+          exporters: [otlp_grpc]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: otel-collector
+  labels:
+    app.kubernetes.io/name: otel-collector
+  namespace: observability-system
+spec:
+  serviceName: otel-collector
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: otel-collector
+      annotations:
+        poc.internal/collector-config-sha256: 4e1391e7aa0345bbee3d33562776bc1144ddd3a2a9c37921f90272caa3b0c193
+    spec:
+      serviceAccountName: otel-collector
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otel-collector
+          image: "docker.io/otel/opentelemetry-collector-k8s:0.164.0@sha256:8f7e5aaac0302f090164d5f9c14e4437d8037c5aaa2d025fc3ad74c1922602eb"
+          args: ["--config", "/etc/otelcol/config.yaml"]
+          # The Go runtime collects harder at 600 MiB, below the memory limit of 768Mi and above the
+          # limit of the memory_limiter processor (512 MiB).
+          env:
+            - name: GOMEMLIMIT
+              value: 600MiB
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+          # The receiver opens 4317 after the pipelines start, so the probe covers them. The kubelet
+          # reaches the port from a node address (flow N23).
+          readinessProbe:
+            tcpSocket:
+              port: otlp-grpc
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: otlp-grpc
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
+              readOnly: true
+            - name: queue
+              mountPath: /var/lib/otelcol
+            # The receivers need an API token. Only this container mounts it.
+            - name: api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+  # The queue volume holds the file_storage queue and its compaction copy. The claim template is
+  # immutable. README.md says how to resize the volume.
+  volumeClaimTemplates:
+    - metadata:
+        name: queue
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  labels:
+    app.kubernetes.io/name: otel-collector
+  namespace: observability-system
+spec:
+  selector:
+    app.kubernetes.io/name: otel-collector
+  ports:
+    - name: grpc-otlp
+      port: 4317
+      targetPort: otlp-grpc
+      appProtocol: grpc
+    - name: http-otlp
+      port: 4318
+      targetPort: otlp-http
+      appProtocol: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: observability-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N24. The store has no egress, so it resolves no name.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: observability-system
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values: [lgtm]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: 10.111.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Flow N23: the kubelet probes each pod from a node address. The store and the gateway probe
+# themselves inside the pod, so they admit no node address. The collector, the uplink and prom-readonly
+# admit a node address on their probe port only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-nodes
+  namespace: observability-system
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values: [lgtm, telemetry-gateway, otel-collector, otel-uplink, prom-readonly]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+---
+# Flow N11 in: only the namespaces of COLLECTOR_SENDERS send OTLP on 4317, because a pod of any other
+# namespace could forge the signals of this cluster through the collector. The bundle store sends
+# OTLP over gRPC on 4317 (the store proxy) and over HTTP on 4318 (the registry), and no other pod of its namespace may use them. Add a namespace to COLLECTOR_SENDERS
+# when a new workload sends OTLP. A node address reaches the probe port only (flow N23).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: collector
+  namespace: observability-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [apps-demo, argocd, istio-egress, cell-identity-system, mesh-view-system]
+      ports:
+        - protocol: TCP
+          port: 4317
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-uplink
+      ports:
+        - protocol: TCP
+          port: 4317
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cell-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bundle-store
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+# Flows N10 or N19 (the exporter), N15 (the scrape targets) and N16 (the API server) out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: collector-egress
+  namespace: observability-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-uplink
+      ports:
+        - protocol: TCP
+          port: 4319
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: 10.111.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [apps-demo, apps-sample, istio-egress]
+      ports:
+        - protocol: TCP
+          port: 15090
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [apps-demo, apps-sample, istio-egress]
+      ports:
+        - protocol: TCP
+          port: 15020
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: istio-system
+          podSelector:
+            matchLabels:
+              app: istiod
+      ports:
+        - protocol: TCP
+          port: 15014
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: argocd
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [argocd-application-controller, argocd-repo-server]
+      ports:
+        - protocol: TCP
+          port: 8082
+        - protocol: TCP
+          port: 8084
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: argocd
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: argocd-agent
+      ports:
+        - protocol: TCP
+          port: 8181

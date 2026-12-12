@@ -17,7 +17,6 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/cuerender"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/facts"
-	"github.com/joshwrightcodes/cell-identity-poc/internal/render/pklrender"
 )
 
 const (
@@ -27,17 +26,7 @@ const (
 
 func backends(t *testing.T) []render.Backend {
 	t.Helper()
-	out := []render.Backend{&cuerender.Backend{Dir: root + "/config/cue"}}
-	if p, err := pklrender.Find(); err == nil {
-		if os.Getenv("SPIKE_PKL") == "1" {
-			b := &pklrender.Backend{Dir: root + "/config/pkl", Pkl: p}
-			t.Cleanup(func() { _ = b.Close() })
-			out = append(out, b)
-		}
-	} else {
-		t.Logf("no Pkl backend: %v", err)
-	}
-	return out
+	return []render.Backend{&cuerender.Backend{Dir: root + "/config/cue"}}
 }
 
 func fixture(t *testing.T) *facts.Recorder {
@@ -49,71 +38,44 @@ func fixture(t *testing.T) *facts.Recorder {
 	return facts.NewRecorder(f)
 }
 
-var checksumRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
-// normalise removes the differences that the port makes on purpose:
-//   - The config checksum: render.sh hashes the yq text of the ConfigMaps before hydrate replaces @CELL_NAME@, and
-//     the port hashes the final ConfigMaps. Both are a SHA-256, and both change when the config changes.
-//   - The entries of spire-entries: yq and the language print each entry with other YAML spacing. The test
-//     compares the parsed entries.
-func normalise(o map[string]any) map[string]any {
-	data, _ := json.Marshal(o)
-	var c map[string]any
-	_ = json.Unmarshal(data, &c)
-	if render.Key(c) == "StatefulSet/spire-system/spire-server" {
-		ann := c["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)["annotations"].(map[string]any)
-		if s, _ := ann["cell.poc.internal/config-checksum"].(string); checksumRE.MatchString(s) {
-			ann["cell.poc.internal/config-checksum"] = "<sha256>"
-		}
-	}
-	if render.Key(c) == "ConfigMap/spire-system/spire-entries" {
-		if d, ok := c["data"].(map[string]any); ok {
-			for k, v := range d {
-				var e any
-				_ = yaml.Unmarshal([]byte(v.(string)), &e)
-				d[k] = e
-			}
-		}
-	}
-	return c
-}
-
-// TestBundlesMatchRenderScripts renders the ported components with each backend from the fixture facts of
-// TestSpikeReference, and compares them with the render.sh output, object by object.
+// TestBundlesMatchRenderScripts renders each cluster from the fixture facts, and compares every bundle that the
+// backend renders with the render.sh output in config/testdata/reference, object by object. TestPortParity in
+// test/render runs hydrate.sh itself and writes these references.
 func TestBundlesMatchRenderScripts(t *testing.T) {
-	refs, err := filepath.Glob(refDir + "/*/*.yaml")
-	if err != nil || len(refs) == 0 {
-		t.Fatalf("no reference renders: %v", err)
+	entries, err := os.ReadDir(refDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clusters []string
+	for _, e := range entries {
+		if e.IsDir() {
+			clusters = append(clusters, e.Name())
+		}
+	}
+	if len(clusters) == 0 {
+		t.Fatal("no reference renders")
 	}
 	for _, b := range backends(t) {
-		outputs := map[string]render.Output{}
-		for _, ref := range refs {
-			cluster, component := filepath.Base(filepath.Dir(ref)), strings.TrimSuffix(filepath.Base(ref), ".yaml")
-			t.Run(b.Name()+"/"+cluster+"/"+component, func(t *testing.T) {
-				out, ok := outputs[cluster]
-				if !ok {
-					out, err = b.Render(context.Background(), cluster, fixture(t))
+		for _, cluster := range clusters {
+			out, err := b.Render(context.Background(), cluster, fixture(t))
+			if err != nil {
+				t.Fatalf("%s: %v", cluster, err)
+			}
+			for _, component := range slices.Sorted(mapsKeys(out.Bundles)) {
+				t.Run(b.Name()+"/"+cluster+"/"+component, func(t *testing.T) {
+					data, err := os.ReadFile(filepath.Join(refDir, cluster, component+".yaml"))
 					if err != nil {
 						t.Fatal(err)
 					}
-					outputs[cluster] = out
-				}
-				data, err := os.ReadFile(ref)
-				if err != nil {
-					t.Fatal(err)
-				}
-				want, err := render.Docs(data)
-				if err != nil {
-					t.Fatal(err)
-				}
-				got, ok := out.Bundles[component]
-				if !ok {
-					t.Fatalf("no bundle %s; bundles: %v", component, slices.Sorted(mapsKeys(out.Bundles)))
-				}
-				if d := render.Diff(want, got, normalise); len(d) > 0 {
-					t.Errorf("%d differences:\n%s", len(d), strings.Join(d, "\n"))
-				}
-			})
+					want, err := render.Docs(data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if d := render.Diff(want, out.Bundles[component], render.ParityNormalise); len(d) > 0 {
+						t.Errorf("%d differences:\n%s", len(d), strings.Join(d, "\n"))
+					}
+				})
+			}
 		}
 	}
 }
@@ -303,7 +265,7 @@ func TestReplayIsByteIdentical(t *testing.T) {
 		}
 		lock := rec.Lock()
 		names := slices.Sorted(mapsKeys(lock.Facts))
-		want := []string{"cluster/dev-cp", "image/cluster-jwt-server", "keytest/dev-cell-1", "keytest/dev-cell-2", "live-cells", "mgmt-signing-pub", "operator-keys/dev-cp"}
+		want := []string{"binary-sha256/cluster-jwt-server", "cluster/dev-cp", "image/cluster-jwt-server", "keytest/dev-cell-1", "keytest/dev-cell-2", "live-cells", "mgmt-signing-pub", "operator-keys/dev-cp"}
 		if !slices.Equal(names, want) {
 			t.Errorf("%s read %v, want %v", b.Name(), names, want)
 		}
@@ -338,43 +300,6 @@ func TestManagementReadsNoCellFacts(t *testing.T) {
 	}
 }
 
-// TestBackendsAgree renders every cluster with each backend and compares the whole output byte for byte, and the
-// facts that each read. The writer prints embedded YAML and the config checksum, so nothing may differ.
-func TestBackendsAgree(t *testing.T) {
-	bs := backends(t)
-	if len(bs) < 2 {
-		t.Skip("needs both backends (SPIKE_PKL=1)")
-	}
-	for _, cluster := range []string{"management", "dev-cp", "dev-cell-1", "dev-cell-2", "rogue"} {
-		var want []byte
-		var wantLock facts.Lock
-		for i, b := range bs {
-			rec := fixture(t)
-			out, err := b.Render(context.Background(), cluster, rec)
-			if err != nil {
-				t.Fatalf("%s %s: %v", b.Name(), cluster, err)
-			}
-			got, err := json.Marshal(out)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if i == 0 {
-				want, wantLock = got, rec.Lock()
-				continue
-			}
-			if string(got) != string(want) {
-				var w, g map[string]any
-				_ = json.Unmarshal(want, &w)
-				_ = json.Unmarshal(got, &g)
-				t.Errorf("%s: %s and %s differ:\n%s", cluster, bs[0].Name(), b.Name(), render.Diff([]map[string]any{w}, []map[string]any{g}, func(m map[string]any) map[string]any { return m }))
-			}
-			if a, b := wantLock.Digest(), rec.Lock().Digest(); a != b {
-				t.Errorf("%s: the backends read other facts: %s and %s", cluster, a, b)
-			}
-		}
-	}
-}
-
 // TestEmbeddedFilesMatchComponents: CUE embeds only files of its module and Pkl reads only below its root
 // directory, so each config holds a copy of server.conf and controller-manager.yaml. The copies must stay
 // equal to components/spire-server.
@@ -384,7 +309,7 @@ func TestEmbeddedFilesMatchComponents(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, dir := range []string{"config/cue/layers/platform/spireserver", "config/pkl/layers/platform/spireserver"} {
+		for _, dir := range []string{"config/cue/components/spireserver"} {
 			got, err := os.ReadFile(filepath.Join(root, dir, name))
 			if err != nil {
 				t.Fatal(err)

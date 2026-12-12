@@ -9,8 +9,8 @@
 #   opa_forbidden           a package imports, or a binary compiles, opa/v1/sdk, opa/v1/plugins, opa/v1/runtime or opa/v1/storage/disk
 #   opa_outside_appliers    a binary other than celld and envd compiles an OPA package
 #   opa_outside_bundleapply a package outside internal/bundleapply imports an OPA package
-#   config_outside_bundlectl a binary other than bundlectl compiles cuelang.org/go or github.com/apple/pkl-go
-#   config_outside_render   a package outside internal/render/cuerender and internal/render/pklrender imports one of them
+#   config_outside_bundlectl a binary other than bundlectl compiles cuelang.org/go
+#   config_outside_render   a package outside internal/render/cuerender imports cuelang.org/go
 # It runs only `go list`, and it builds and runs nothing. A failed `go list` exits 2.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,8 +19,8 @@ module=github.com/joshwrightcodes/cell-identity-poc
 opa=github.com/open-policy-agent/opa
 forbidden=("$opa/v1/sdk" "$opa/v1/plugins" "$opa/v1/runtime" "$opa/v1/storage/disk")
 appliers=" celld envd "
-# The config languages run only on the Mac, in bundlectl render. No in-cluster binary may compile them.
-config_langs=(cuelang.org/go github.com/apple/pkl-go)
+# The config language runs only on the Mac, in bundlectl render. No in-cluster binary may compile them.
+config_langs=(cuelang.org/go)
 ko_platforms="${KO_DEFAULTPLATFORMS:-linux/arm64}"
 platforms="${DEPS_CHECK_PLATFORMS:-${ko_platforms//,/ } darwin/arm64}"
 failures=0
@@ -88,7 +88,7 @@ for platform in $platforms; do
       fail "opa_outside_bundleapply: $rel imports $hit ($platform)"
     fi
     case "$rel" in
-      internal/render/cuerender | internal/render/pklrender) ;;
+      internal/render/cuerender) ;;
       *)
         for l in "${config_langs[@]}"; do
           if hit="$(first_match "$l" "$pkgs")"; then

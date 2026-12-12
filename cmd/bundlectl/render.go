@@ -2,8 +2,8 @@ package main
 
 // bundlectl render evaluates the cluster config in a config language (spike of docs/design/config-language.md).
 //
-//	bundlectl render --target <t> [--backend cue|pkl] [--facts live|lock|<fixture.json>] [--accept <fact>,...]
-//	                 [--root <dir>] [--build <dir>] [--out <dir>] [--pkl <path>]
+//	bundlectl render --target <t> [--facts live|lock|<fixture.json>] [--accept <fact>,...]
+//	                 [--root <dir>] [--build <dir>] [--out <dir>]
 //
 // It writes, under --out (default <build>/<target>/render):
 //   - bundles/<component>/manifests.yaml for each ported component,
@@ -33,11 +33,10 @@ import (
 	cfgrender "github.com/joshwrightcodes/cell-identity-poc/internal/render"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/cuerender"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/render/facts"
-	"github.com/joshwrightcodes/cell-identity-poc/internal/render/pklrender"
 )
 
 type renderFlags struct {
-	target, backend, factsFrom, accept, root, build, out, pkl string
+	target, factsFrom, accept, root, build, out string
 }
 
 func cmdRender(ctx context.Context, args []string, out io.Writer) error {
@@ -45,13 +44,11 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 	fset.SetOutput(io.Discard)
 	var f renderFlags
 	fset.StringVar(&f.target, "target", "", "cluster to render")
-	fset.StringVar(&f.backend, "backend", "cue", "config language: cue or pkl")
 	fset.StringVar(&f.factsFrom, "facts", "live", "live, lock, or the path of a fixture")
 	fset.StringVar(&f.accept, "accept", "", "security facts that may change, separated by commas")
 	fset.StringVar(&f.root, "root", ".", "repository root")
 	fset.StringVar(&f.build, "build", "build", "build directory")
 	fset.StringVar(&f.out, "out", "", "output directory (default <build>/<target>/render)")
-	fset.StringVar(&f.pkl, "pkl", "", "pkl binary (default: pkl on PATH)")
 	if err := fset.Parse(args); err != nil {
 		return fmt.Errorf("render: %w", err)
 	}
@@ -132,20 +129,7 @@ func cmdRender(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func renderBackend(f renderFlags) (cfgrender.Backend, error) {
-	switch f.backend {
-	case "cue":
-		return &cuerender.Backend{Dir: filepath.Join(f.root, "config", "cue")}, nil
-	case "pkl":
-		p := f.pkl
-		if p == "" {
-			var err error
-			if p, err = pklrender.Find(); err != nil {
-				return nil, fmt.Errorf("render: no pkl binary: %w", err)
-			}
-		}
-		return &pklrender.Backend{Dir: filepath.Join(f.root, "config", "pkl"), Pkl: p}, nil
-	}
-	return nil, fmt.Errorf("render: unknown backend %q: cue or pkl", f.backend)
+	return &cuerender.Backend{Dir: filepath.Join(f.root, "config", "cue")}, nil
 }
 
 // writeRender writes the output into a fresh directory next to dir and renames it into place, so a reader sees

@@ -44,6 +44,8 @@ const (
 	ShapeString    Shape = "string"
 	ShapeStrings   Shape = "strings"
 	ShapeStringMap Shape = "string-map"
+	// ShapeJSON is any JSON value. Objects are written with sorted keys.
+	ShapeJSON Shape = "json"
 )
 
 // Kind is one allowed family of fact names: a fixed prefix and, for most, one argument.
@@ -60,21 +62,51 @@ type Kind struct {
 var (
 	clusterArg = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 	repoArg    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	envArg     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
+	// peerArg is <cluster>/<trust domain>: the trust bundle of the SPIRE server of the cluster, checked
+	// against the trust domain.
+	peerArg = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
 )
 
 // Kinds lists every fact that a render may read. A name outside this list is refused, so the config
-// cannot reach anything that this file does not name.
+// cannot reach anything that this file does not name. Each kind has one reader in live.go.
 var Kinds = []Kind{
 	{Prefix: "cluster", Arg: clusterArg, Class: Info, Shape: ShapeStringMap,
-		Doc: "the facts.env values of a cluster: POD_CIDR, NODE_IPS, API_SERVER_IPS, API_SERVER_PORT, API_SERVICE_IP, DNS_SERVICE_IP"},
+		Doc: "the facts.env values of a cluster: POD_CIDR, SERVICE_CIDR, NODE_IPS, API_SERVER_IPS, API_SERVER_PORT, API_SERVICE_IP, DNS_SERVICE_IP"},
 	{Prefix: "live-cells", Class: Info, Shape: ShapeStrings,
-		Doc: "the kind clusters that exist now (live_cells in components/lib/live-cells.sh)"},
+		Doc: "the clusters of the catalog that exist now (live_cells in components/lib/live-cells.sh)"},
+	{Prefix: "kind-clusters", Class: Info, Shape: ShapeStrings,
+		Doc: "every kind cluster (kind_clusters in components/lib/live-cells.sh)"},
+	{Prefix: "hostsvc-cluster", Arg: clusterArg, Class: Info, Shape: ShapeJSON,
+		Doc: "the host service facts of a cluster, with its node address (mise run hostsvc -- facts --cluster)"},
+	{Prefix: "registry", Class: Info, Shape: ShapeJSON,
+		Doc: "the registry mirror: address and port (mise run hostsvc -- facts --registry)"},
+	{Prefix: "hostsvc-address", Arg: clusterArg, Class: Info, Shape: ShapeString,
+		Doc: "the address of host.docker.internal in the node of a cluster (hostsvc_address in components/lib/hostsvc-pin.sh)"},
+	{Prefix: "hostsvc-pin", Class: Security, Shape: ShapeStringMap,
+		Doc: "the certificate that the host service presents: pem and sha256 (hostsvc_pin_configmap in components/lib/hostsvc-pin.sh)"},
+	{Prefix: "api-resources", Arg: clusterArg, Class: Info, Shape: ShapeJSON,
+		Doc: "the API resources of a cluster: plural, group, namespaced and kind (kubectl api-resources)"},
+	{Prefix: "spire-server-exists", Arg: clusterArg, Class: Info, Shape: ShapeStrings,
+		Doc: "the StatefulSet spire-server of a cluster, or nothing when it does not exist"},
 	{Prefix: "mgmt-signing-pub", Class: Security, Shape: ShapeString,
 		Doc: "the public signing key of mgmtd (mgmt_signing_pub in components/lib/mgmt-key.sh)"},
+	{Prefix: "mgmt-signing-next-pub", Class: Security, Shape: ShapeString,
+		Doc: "the staged next signing key of mgmtd, or an empty string (mgmt_signing_next_pub in components/lib/mgmt-key.sh)"},
+	{Prefix: "approvers-pin", Arg: envArg, Class: Security, Shape: ShapeString,
+		Doc: "the approver directory that celld pins for an env, or an empty string (mgmt_approvers_pin in components/lib/mgmt-key.sh)"},
 	{Prefix: "operator-keys", Arg: clusterArg, Class: Security, Shape: ShapeStrings,
-		Doc: "the operator keys that a cluster pins (operator_pub_keys in components/lib/operator-key.sh)"},
-	{Prefix: "image", Arg: repoArg, Class: Security, Shape: ShapeStringMap,
-		Doc: "a ko image of build/images.env: ref (pinned by digest) and sha256 of its binary"},
+		Doc: "the operator keys that a cluster pins, through the pins envd, gateway and server (operator_pub_keys in components/lib/operator-key.sh)"},
+	{Prefix: "operator-keys-mgmtd", Arg: clusterArg, Class: Security, Shape: ShapeStrings,
+		Doc: "the operator keys that mgmtd pins (operator_pub_keys <cluster> mgmtd)"},
+	{Prefix: "operator-pub", Class: Security, Shape: ShapeJSON,
+		Doc: "ConfigMap mgmt-system/operator-pub of management, or null when it is absent (operator_pub_cm)"},
+	{Prefix: "peer-root", Arg: peerArg, Class: Security, Shape: ShapeString,
+		Doc: "the checked trust bundle of the SPIRE server of a cluster, as PEM (peer_root_pem in components/lib/peer-root.sh)"},
+	{Prefix: "image", Arg: repoArg, Class: Security, Shape: ShapeString,
+		Doc: "a ko image of build/images.env, pinned by digest (ko_image in scripts/ko-image.sh)"},
+	{Prefix: "binary-sha256", Arg: repoArg, Class: Security, Shape: ShapeString,
+		Doc: "the SHA-256 of /ko-app/<repo> in the ko image of repo (ko_binary_sha256 in scripts/ko-image.sh)"},
 	{Prefix: "keytest", Arg: clusterArg, Class: Info, Shape: ShapeStrings,
 		Doc: "traces of the M2 key rotation test on the node of a cell (keytest_leftover in scripts/gate-traces.sh); a render refuses any"},
 }
@@ -255,6 +287,10 @@ func canonical(raw json.RawMessage, shape Shape) (json.RawMessage, error) {
 			return nil, fmt.Errorf("want an object of strings: %w", err)
 		}
 		v = m
+	case ShapeJSON:
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("want JSON: %w", err)
+		}
 	default:
 		return nil, fmt.Errorf("unknown shape %q", shape)
 	}

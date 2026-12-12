@@ -1,0 +1,1558 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mesh-view-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+    cell.poc.internal/harness: mesh-view-hub
+---
+# The tunnel hub of the mesh view in management. render.sh fills in the @...@ values and one
+# --tunnel-cell argument for each cell of MESH_VIEW_CELLS, and components/lib/spire-sidecar.sh adds
+# the k8s_psat SPIRE agent, which gives cell-proxy the SVID spiffe://mgmt.poc.internal/kiali.
+#
+# cell-proxy ends SPIFFE mTLS on :8444 from the dev-cp relay, checks the ID of the cell tunnel and the
+# cell registry and the proof of the cell pod, and keeps one HTTP/2 tunnel for each cell. For each cell it serves one plaintext
+# HTTP listener, where only Kiali connects. The hub passes a request through the tunnel with only
+# the headers Accept, Accept-Encoding, Content-Type and User-Agent. The allow-list of the cell
+# tunnel decides which reads reach the Kubernetes API of the cell, so the hub does not repeat it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mesh-view-hub
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+automountServiceAccountToken: false
+---
+# Flow N3: the dev-cp relay reaches cell-proxy on the node port. The local traffic policy keeps the
+# source address, so the NetworkPolicy can admit only the dev-cp node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mesh-view-listener
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: mesh-view-hub
+  ports:
+    - name: tunnel
+      port: 8444
+      targetPort: 8444
+      nodePort: 31445
+---
+# Flow N13: Kiali reaches the HTTP listener of each cell. render.sh adds one port for each cell.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mesh-view-hub
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+spec:
+  selector:
+    app.kubernetes.io/name: mesh-view-hub
+  ports:
+    - name: cell-1
+      port: 18001
+      targetPort: 18001
+      appProtocol: http
+    - name: cell-2
+      port: 18002
+      targetPort: 18002
+      appProtocol: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N24: every pod resolves the Service names of its peers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: "10.111.0.10/32"
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mesh-view-hub
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mesh-view-hub
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # N3: the dev-cp relay, through node port 31445 with the local traffic policy. The probes run
+    # inside the pod (N23), so no node address needs another port.
+    - from:
+        - ipBlock:
+            cidr: 10.9.0.9/32
+      ports:
+        - protocol: TCP
+          port: 8444
+    # N13: only Kiali reaches the HTTP listener of a cell. render.sh sets the ports.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kiali
+      ports:
+        - protocol: TCP
+          port: 18001
+        - protocol: TCP
+          port: 18002
+  egress:
+    # N8: the SPIRE agent sidecar attests to the SPIRE server of management.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: spire-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-server
+      ports:
+        - protocol: TCP
+          port: 8081
+    # N11: cell-proxy exports its own OTLP to the collector of the cluster.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+# Kiali reads three peers and nothing else. The kubelet probes its API port from a node address (flow
+# N23). No pod reaches port 20001, and kubectl port-forward enters the pod through the kubelet (flow
+# N25).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kiali
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kiali
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 20001
+  egress:
+    # N13: the HTTP listener of each cell on the hub.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mesh-view-hub
+      ports:
+        - protocol: TCP
+          port: 18001
+        - protocol: TCP
+          port: 18002
+    # N12: the read-only Prometheus proxy.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prom-readonly
+      ports:
+        - protocol: TCP
+          port: 9091
+    # N14: the API server of management.
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: "10.111.0.1/32"
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mesh-view-hub
+  namespace: mesh-view-system
+  labels:
+    app.kubernetes.io/name: mesh-view-hub
+    cell.poc.internal/harness: mesh-view-hub
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mesh-view-hub
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mesh-view-hub
+        cell.poc.internal/harness: mesh-view-hub
+      annotations:
+        poc.internal/peer-root-sha256: "19e43c36c61d9f89f6915cdbecd6c26125892b23cd24b5bbbf6c81ab346798b0"
+        poc.internal/registry-signer-sha256: "f7785044c05328b7f4d0bc1439e6e68f1b119d24d6d151a9d57c990c92e36aa0"
+        cell.poc.internal/config-checksum: ebe3f1ef69ddf75296e63cfd400b1b6f3d376f48c50883363cfa106c8bb652bc
+    spec:
+      serviceAccountName: mesh-view-hub
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: agent-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+        # The kiali entry selects unix:uid:65532, the user of the ko base image. mgmtd publishes the
+        # registry, and cell-proxy loads it again every 10 seconds, so a revoked cell reaches the hub without a new pod.
+        # The proof of each tunnel connection comes from the account mesh-view in mesh-view-system.
+        - name: cell-proxy
+          image: "localhost:5001/cell-proxy@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - spiffe-server
+            - --listen=:8444
+            - --backend=tunnel
+            - "--allow-id=^spiffe://dev\\.env\\.poc\\.internal/cell/([a-z0-9-]+)/mesh-view$"
+            - --registry-dir=/run/cell-proxy/registry
+            - --registry-signer=/run/cell-proxy/registry-signer/signer.pub
+            - --registry-reload=10s
+            - --proof-subject=mesh-view=mesh-view-system/mesh-view
+            - --peer-bundle=/run/cell-proxy/peer-root/root.crt
+            - --peer-trust-domain=dev.env.poc.internal
+            # A dead path ends a tunnel after 15 seconds, well inside one SVID life of 1 minute.
+            - --tunnel-read-idle=10s
+            - --tunnel-ping-timeout=5s
+            - "--tunnel-cell=dev-cell-1=:18001"
+            - "--tunnel-cell=dev-cell-2=:18002"
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: cell-proxy-mesh-hub
+            # Each pod gets its own metric series, so a counter that starts again after a restart
+            # never continues the series of the pod before it.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+          ports:
+            - name: tunnel
+              containerPort: 8444
+          # The probe makes one handshake with no client certificate and checks the server ID. It
+          # starts no tunnel and needs no node address.
+          startupProbe:
+            exec:
+              command:
+                - /ko-app/cell-proxy
+                - probe
+                - --upstream=127.0.0.1:8444
+                - --expect-id=spiffe://mgmt.poc.internal/kiali
+                - --peer-bundle=/run/cell-proxy/own-root/bundle.crt
+                - --peer-trust-domain=mgmt.poc.internal
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - /ko-app/cell-proxy
+                - probe
+                - --upstream=127.0.0.1:8444
+                - --expect-id=spiffe://mgmt.poc.internal/kiali
+                - --peer-bundle=/run/cell-proxy/own-root/bundle.crt
+                - --peer-trust-domain=mgmt.poc.internal
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - /ko-app/cell-proxy
+                - probe
+                - --upstream=127.0.0.1:8444
+                - --expect-id=spiffe://mgmt.poc.internal/kiali
+                - --peer-bundle=/run/cell-proxy/own-root/bundle.crt
+                - --peer-trust-domain=mgmt.poc.internal
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: registry
+              mountPath: /run/cell-proxy/registry
+              readOnly: true
+            - name: registry-signer
+              mountPath: /run/cell-proxy/registry-signer
+              readOnly: true
+            - name: peer-root
+              mountPath: /run/cell-proxy/peer-root
+              readOnly: true
+            - name: own-root
+              mountPath: /run/cell-proxy/own-root
+              readOnly: true
+      volumes:
+        - name: registry
+          configMap:
+            name: cell-registry
+        - name: registry-signer
+          configMap:
+            name: registry-signer
+        - name: peer-root
+          configMap:
+            name: peer-root
+        - name: own-root
+          configMap:
+            name: spire-trust-bundle-mesh-view-hub
+        - name: agent-config
+          configMap:
+            name: spire-agent-mesh-view-hub
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-mesh-view-hub
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: spire-agent
+                  audience: spire-server
+                  expirationSeconds: 600
+      shareProcessNamespace: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-mesh-view-hub
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+data:
+  agent.conf: |-
+    # SPIRE agent for a plane workload. It runs as a sidecar in the mesh-view-hub pod and attests
+    # to the SPIRE server of its own cluster with k8s_psat. spire-sidecar.sh replaces the @SPIRE_*@ tokens.
+    # The agent checks that the server presents spiffe://mgmt.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends its token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "spire-server.spire-system.svc.cluster.local"
+      server_port = 8081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "mgmt.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again, and gets a new agent ID from its pod UID.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      # The token has the audience spire-server and lives at most 10 minutes. The server checks it with
+      # TokenReview, and reads the pod and its node.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          cluster = "management"
+          token_path = "/var/run/secrets/tokens/spire-agent"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of each caller from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-mesh-view-hub
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9
+    QQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk
+    VedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG
+    GnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g
+    KnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41
+    CFJy3CCOI77HTlSm3c+BIek=
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: peer-root
+  namespace: mesh-view-system
+  annotations:
+    poc.internal/peer-root-sha256: 19e43c36c61d9f89f6915cdbecd6c26125892b23cd24b5bbbf6c81ab346798b0
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+data:
+  root.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: registry-signer
+  namespace: mesh-view-system
+  annotations:
+    poc.internal/registry-signer-sha256: f7785044c05328b7f4d0bc1439e6e68f1b119d24d6d151a9d57c990c92e36aa0
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+data:
+  signer.pub: |
+    AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cell-registry-publish
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - create
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - cell-registry
+    verbs:
+      - get
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cell-registry-publish
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cell-registry-publish
+subjects:
+  - kind: ServiceAccount
+    name: mgmtd
+    namespace: mgmt-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kiali-multi-cluster-secret
+  namespace: mesh-view-system
+  labels:
+    cell.poc.internal/harness: mesh-view-hub
+type: Opaque
+stringData: {"dev-cell-1": "apiVersion: v1\nkind: Config\nclusters:\n  - name: dev-cell-1\n    cluster:\n      server: http://mesh-view-hub.mesh-view-system.svc:18001\nusers:\n  - name: dev-cell-1\n    user: {}\ncontexts:\n  - name: dev-cell-1\n    context:\n      cluster: dev-cell-1\n      user: dev-cell-1\ncurrent-context: dev-cell-1\n", "dev-cell-2": "apiVersion: v1\nkind: Config\nclusters:\n  - name: dev-cell-2\n    cluster:\n      server: http://mesh-view-hub.mesh-view-system.svc:18002\nusers:\n  - name: dev-cell-2\n    user: {}\ncontexts:\n  - name: dev-cell-2\n    context:\n      cluster: dev-cell-2\n      user: dev-cell-2\ncurrent-context: dev-cell-2\n"}
+---
+# Source: kiali-server/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kiali
+  namespace: "mesh-view-system"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+---
+# Source: kiali-server/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kiali
+  namespace: "mesh-view-system"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+data:
+  config.yaml: |
+    ai:
+      chat:
+        enabled: false
+        providers: []
+      consumption:
+        allowed_users_dashboard: []
+        budgets: []
+        prices_config_map: ""
+      enabled: false
+      metrics: false
+    auth:
+      openshift:
+        client_id_prefix: kiali
+        impersonation:
+          allowed_groups: []
+          allowed_users: []
+          enabled: false
+      strategy: anonymous
+    clustering:
+      autodetect_secrets:
+        enabled: true
+        label: kiali.io/multiCluster=true
+      clusters: []
+      ignore_home_cluster: true
+    deployment:
+      additional_pod_containers_yaml: []
+      additional_pod_init_containers_yaml: []
+      additional_service_yaml: {}
+      affinity:
+        node: {}
+        pod: {}
+        pod_anti: {}
+      cluster_wide_access: false
+      configmap_annotations: {}
+      custom_envs: []
+      custom_secrets: []
+      discovery_selectors:
+        default:
+          - matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: ["apps-demo", "apps-sample", "istio-system", "istio-egress", "mesh-view-system"]
+      dns:
+        config: {}
+        policy: ""
+      extra_labels: {}
+      host_aliases: []
+      hpa:
+        api_version: autoscaling/v2
+        spec: {}
+      image_digest: ""
+      image_name: quay.io/kiali/kiali
+      image_pull_policy: IfNotPresent
+      image_pull_secrets: []
+      image_version: v2.34.1
+      ingress:
+        additional_labels: {}
+        class_name: nginx
+        override_yaml:
+          metadata: {}
+      instance_name: kiali
+      logger:
+        log_format: json
+        log_level: info
+        log_prometheus_queries: false
+        sampler_rate: "1"
+        time_field_format: 2006-01-02T15:04:05Z07:00
+      namespace: mesh-view-system
+      network_policy:
+        enabled: false
+      node_selector: {}
+      pod_annotations:
+        proxy.istio.io/config: '{ "holdApplicationUntilProxyStarts": true }'
+      pod_disruption_budget:
+        api_version: policy/v1
+        spec: {}
+      pod_labels: {}
+      priority_class_name: ""
+      probes:
+        liveness:
+          initial_delay_seconds: 5
+          period_seconds: 30
+        readiness:
+          initial_delay_seconds: 5
+          period_seconds: 30
+        startup:
+          failure_threshold: 6
+          initial_delay_seconds: 30
+          period_seconds: 10
+      remote_cluster_resources_only: false
+      replicas: 1
+      resources:
+        limits:
+          memory: 768Mi
+        requests:
+          cpu: 50m
+          memory: 192Mi
+      secret_name: kiali
+      security_context: {}
+      service_annotations: {}
+      service_labels: {}
+      service_type: ""
+      strategy:
+        type: Recreate
+      tls_config:
+        source: config
+      tolerations: []
+      topology_spread_constraints: []
+      version_label: v2.34.1
+      view_only_mode: true
+    external_services:
+      custom_dashboards:
+        enabled: true
+      grafana:
+        enabled: false
+      istio:
+        istio_api_enabled: false
+      perses:
+        enabled: false
+      prometheus:
+        enabled: true
+        query_scope:
+          platform_plane: cell
+        url: http://prom-readonly.observability-system.svc:9091
+      tracing:
+        enabled: false
+    identity:
+      cert_file: ""
+      private_key_file: ""
+    kiali_feature_flags:
+      disabled_features:
+        - logs-tab
+    kubernetes_config:
+      cluster_name: management
+    login_token:
+      signing_key: 4c13bb623cc7c67d25700971ce53e487
+    server:
+      observability:
+        metrics:
+          enabled: false
+          port: 9090
+      port: 20001
+      web_root: /kiali
+---
+# Source: kiali-server/templates/role-viewer.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kiali-viewer
+  namespace: "mesh-view-system"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+rules:
+  - apiGroups: [""]
+    resources:
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - replicationcontrollers
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps"]
+    resources:
+      - daemonsets
+      - deployments
+      - replicasets
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["batch"]
+    resources:
+      - cronjobs
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.istio.io
+      - security.istio.io
+      - extensions.istio.io
+      - telemetry.istio.io
+      - inference.networking.k8s.io
+    resources: ["*"]
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - gatewayclasses
+      - gateways
+      - grpcroutes
+      - httproutes
+      - referencegrants
+      - tcproutes
+      - tlsroutes
+      - udproutes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps.openshift.io"]
+    resources:
+      - deploymentconfigs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["route.openshift.io"]
+    resources:
+      - routes
+    verbs:
+      - get
+  - apiGroups: ["authentication.k8s.io"]
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups: ["oauth.openshift.io"]
+    resources:
+      - oauthclients
+    resourceNames:
+      - kiali-mesh-view-system
+    verbs:
+      - get
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources:
+      - mutatingwebhookconfigurations
+    verbs:
+      - list
+---
+# Source: kiali-server/templates/rolebinding.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kiali-viewer
+  namespace: "mesh-view-system"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kiali-viewer
+subjects:
+  - kind: ServiceAccount
+    name: kiali
+    namespace: "mesh-view-system"
+---
+# Source: kiali-server/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: kiali
+  namespace: "mesh-view-system"
+  labels:
+    app: kiali
+    app.kubernetes.io/instance: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/part-of: kiali
+    app.kubernetes.io/version: v2.34.1
+    helm.sh/chart: kiali-server-2.34.1
+    version: v2.34.1
+    cell.poc.internal/harness: mesh-view-hub
+  annotations:
+spec:
+  ports:
+    - name: http
+      appProtocol: http
+      protocol: TCP
+      port: 20001
+  selector:
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+---
+# Source: kiali-server/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kiali
+  namespace: "mesh-view-system"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+  annotations:
+    poc.internal/link-stage: after-tunnels
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kiali
+      app.kubernetes.io/instance: kiali
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      name: kiali
+      labels:
+        helm.sh/chart: kiali-server-2.34.1
+        app: kiali
+        app.kubernetes.io/name: kiali
+        app.kubernetes.io/instance: kiali
+        version: "v2.34.1"
+        app.kubernetes.io/version: "v2.34.1"
+        app.kubernetes.io/part-of: "kiali"
+        cell.poc.internal/harness: mesh-view-hub
+      annotations:
+        checksum/config: 8df4b2e21be5d9e07b3e7d7d2086195095de38aedcb1e2023397a2d718170758
+        prometheus.io/scrape: "false"
+        prometheus.io/port: ""
+        prometheus.io/scheme: ""
+        kiali.io/dashboards: go,kiali
+        poc.internal/clusters-sha256: 5fa790074e0e122889b2f37fa1805b65552437128357d4ecde2238b184eaa50b
+    spec:
+      serviceAccountName: kiali
+      containers:
+        - image: "quay.io/kiali/kiali:v2.34.1@sha256:88d96c7b7b9bd9ceaf3b2a8097c0b0d2c5ae15f8d3a17017a5f3a163f5115d2c"
+          imagePullPolicy: "IfNotPresent"
+          name: kiali
+          command:
+            - "/opt/kiali/kiali"
+            - "-config"
+            - "/kiali-configuration/config.yaml"
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: api-port
+              containerPort: 20001
+          readinessProbe:
+            httpGet:
+              path: /kiali/healthz
+              port: api-port
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          livenessProbe:
+            httpGet:
+              path: /kiali/healthz
+              port: api-port
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          startupProbe:
+            httpGet:
+              path: /kiali/healthz
+              port: api-port
+              scheme: HTTP
+            failureThreshold: 6
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          env:
+            - name: ACTIVE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LOG_LEVEL
+              value: "info"
+            - name: LOG_FORMAT
+              value: "json"
+            - name: LOG_TIME_FIELD_FORMAT
+              value: "2006-01-02T15:04:05Z07:00"
+            - name: LOG_SAMPLER_RATE
+              value: "1"
+          volumeMounts:
+            - name: kiali-configuration
+              mountPath: "/kiali-configuration"
+            - name: kiali-cert
+              mountPath: "/kiali-cert"
+            - name: kiali-secret
+              mountPath: "/kiali-secret"
+            - name: kiali-cabundle
+              mountPath: "/kiali-cabundle"
+            - name: "kiali-multi-cluster-secret"
+              mountPath: "/kiali-remote-cluster-secrets/kiali-multi-cluster-secret"
+              readOnly: true
+          resources:
+            limits:
+              memory: 768Mi
+            requests:
+              cpu: 50m
+              memory: 192Mi
+      volumes:
+        - name: kiali-configuration
+          configMap:
+            name: kiali
+        - name: kiali-cert
+          secret:
+            secretName: istio.kiali-service-account
+            optional: true
+        - name: kiali-secret
+          secret:
+            secretName: "kiali"
+            optional: true
+        - name: kiali-cabundle
+          configMap:
+            name: kiali-cabundle
+            optional: true
+        - name: "kiali-multi-cluster-secret"
+          secret:
+            secretName: "kiali-multi-cluster-secret"
+            optional: true
+---
+# Source: kiali-server/templates/role-viewer.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kiali-viewer
+  namespace: "apps-demo"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+rules:
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - replicationcontrollers
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps"]
+    resources:
+      - daemonsets
+      - deployments
+      - replicasets
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["batch"]
+    resources:
+      - cronjobs
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.istio.io
+      - security.istio.io
+      - extensions.istio.io
+      - telemetry.istio.io
+      - inference.networking.k8s.io
+    resources: ["*"]
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - gatewayclasses
+      - gateways
+      - grpcroutes
+      - httproutes
+      - referencegrants
+      - tcproutes
+      - tlsroutes
+      - udproutes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps.openshift.io"]
+    resources:
+      - deploymentconfigs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["route.openshift.io"]
+    resources:
+      - routes
+    verbs:
+      - get
+  - apiGroups: ["authentication.k8s.io"]
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups: ["oauth.openshift.io"]
+    resources:
+      - oauthclients
+    resourceNames:
+      - kiali-mesh-view-system
+    verbs:
+      - get
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources:
+      - mutatingwebhookconfigurations
+    verbs:
+      - list
+---
+# Source: kiali-server/templates/rolebinding.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kiali-viewer
+  namespace: "apps-demo"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kiali-viewer
+subjects:
+  - kind: ServiceAccount
+    name: kiali
+    namespace: "mesh-view-system"
+---
+# Source: kiali-server/templates/role-viewer.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kiali-viewer
+  namespace: "apps-sample"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+rules:
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - replicationcontrollers
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps"]
+    resources:
+      - daemonsets
+      - deployments
+      - replicasets
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["batch"]
+    resources:
+      - cronjobs
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.istio.io
+      - security.istio.io
+      - extensions.istio.io
+      - telemetry.istio.io
+      - inference.networking.k8s.io
+    resources: ["*"]
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - gatewayclasses
+      - gateways
+      - grpcroutes
+      - httproutes
+      - referencegrants
+      - tcproutes
+      - tlsroutes
+      - udproutes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps.openshift.io"]
+    resources:
+      - deploymentconfigs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["route.openshift.io"]
+    resources:
+      - routes
+    verbs:
+      - get
+  - apiGroups: ["authentication.k8s.io"]
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups: ["oauth.openshift.io"]
+    resources:
+      - oauthclients
+    resourceNames:
+      - kiali-mesh-view-system
+    verbs:
+      - get
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources:
+      - mutatingwebhookconfigurations
+    verbs:
+      - list
+---
+# Source: kiali-server/templates/rolebinding.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kiali-viewer
+  namespace: "apps-sample"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kiali-viewer
+subjects:
+  - kind: ServiceAccount
+    name: kiali
+    namespace: "mesh-view-system"
+---
+# Source: kiali-server/templates/role-viewer.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kiali-viewer
+  namespace: "istio-system"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+rules:
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - replicationcontrollers
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps"]
+    resources:
+      - daemonsets
+      - deployments
+      - replicasets
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["batch"]
+    resources:
+      - cronjobs
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.istio.io
+      - security.istio.io
+      - extensions.istio.io
+      - telemetry.istio.io
+      - inference.networking.k8s.io
+    resources: ["*"]
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - gatewayclasses
+      - gateways
+      - grpcroutes
+      - httproutes
+      - referencegrants
+      - tcproutes
+      - tlsroutes
+      - udproutes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps.openshift.io"]
+    resources:
+      - deploymentconfigs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["route.openshift.io"]
+    resources:
+      - routes
+    verbs:
+      - get
+  - apiGroups: ["authentication.k8s.io"]
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups: ["oauth.openshift.io"]
+    resources:
+      - oauthclients
+    resourceNames:
+      - kiali-mesh-view-system
+    verbs:
+      - get
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources:
+      - mutatingwebhookconfigurations
+    verbs:
+      - list
+---
+# Source: kiali-server/templates/rolebinding.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kiali-viewer
+  namespace: "istio-system"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kiali-viewer
+subjects:
+  - kind: ServiceAccount
+    name: kiali
+    namespace: "mesh-view-system"
+---
+# Source: kiali-server/templates/role-viewer.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kiali-viewer
+  namespace: "istio-egress"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+rules:
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - pods
+      - replicationcontrollers
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps"]
+    resources:
+      - daemonsets
+      - deployments
+      - replicasets
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["batch"]
+    resources:
+      - cronjobs
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.istio.io
+      - security.istio.io
+      - extensions.istio.io
+      - telemetry.istio.io
+      - inference.networking.k8s.io
+    resources: ["*"]
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - gatewayclasses
+      - gateways
+      - grpcroutes
+      - httproutes
+      - referencegrants
+      - tcproutes
+      - tlsroutes
+      - udproutes
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["apps.openshift.io"]
+    resources:
+      - deploymentconfigs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups: ["route.openshift.io"]
+    resources:
+      - routes
+    verbs:
+      - get
+  - apiGroups: ["authentication.k8s.io"]
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups: ["oauth.openshift.io"]
+    resources:
+      - oauthclients
+    resourceNames:
+      - kiali-mesh-view-system
+    verbs:
+      - get
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources:
+      - mutatingwebhookconfigurations
+    verbs:
+      - list
+---
+# Source: kiali-server/templates/rolebinding.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kiali-viewer
+  namespace: "istio-egress"
+  labels:
+    helm.sh/chart: kiali-server-2.34.1
+    app: kiali
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/instance: kiali
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
+    app.kubernetes.io/part-of: "kiali"
+    cell.poc.internal/harness: mesh-view-hub
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kiali-viewer
+subjects:
+  - kind: ServiceAccount
+    name: kiali
+    namespace: "mesh-view-system"

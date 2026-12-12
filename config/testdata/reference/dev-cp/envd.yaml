@@ -1,0 +1,819 @@
+# The environment executor of dev-cp. render.sh fills in the @...@ values, adds the SPIRE agent sidecar
+# (components/lib/spire-sidecar.sh) and the harness label, and prints the ConfigMaps and the
+# NetworkPolicies.
+#
+# envd pulls the signed spec and the cell records from mgmtd, verifies them under the pinned
+# management key, and writes them to ConfigMap spire-system/cell-records. The cluster_jwt plugin of the
+# SPIRE server reads that ConfigMap. Its SVID is spiffe://dev.env.poc.internal/envd.
+#
+# envd also holds the local revocations that the operator key signs: it reads ConfigMap envd-system/local-revocations
+# through Role envd-revocations and verifies each entry against the keys in ConfigMap envd-system/operator-key.
+#
+# It also writes the signed spec and the signed steps to ConfigMap cell-controller-system/cell-steps for the cell
+# controller, and reads ConfigMap step-status there. The Role envd-steps, in the bundle of the cell controller, allows
+# both, so that bundle must be applied first.
+#
+# envd also applies the signed bundle sets of dev-cp. It reads them from the registry mirror, writes them to the bundle store
+# with a projected token of the audience bundle-store, keeps its state in ConfigMap envd-system/bundle-state, and asks
+# Argo CD for the state of the Applications. Role envd-argocd, ClusterRole envd-netpol-read and Role envd-bundle-state
+# give the rights that the apply engine needs. The guard bundles-spare-harness comes from components/lib/bundle-guard.sh.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: envd-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+    cell.poc.internal/harness: envd
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: envd
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+automountServiceAccountToken: false
+---
+# envd writes the records as ConfigMap cell-records in spire-system. Create cannot name the object,
+# and get and update name only that one. envd calls Get, Create and Update on the ConfigMap, and Get
+# on ConfigMap attest-hints, which it creates empty and the SPIRE server patches.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: envd-records
+  namespace: spire-system
+  labels:
+    cell.poc.internal/harness: envd
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [cell-records]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [attest-hints]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: envd-records
+  namespace: spire-system
+  labels:
+    cell.poc.internal/harness: envd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: envd-records
+subjects:
+  - kind: ServiceAccount
+    name: envd
+    namespace: envd-system
+---
+# envd reads the signed local revocation entries from ConfigMap local-revocations, which only the operator scripts on the Mac
+# write. Get names only that object.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: envd-revocations
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [local-revocations]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: envd-revocations
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: envd-revocations
+subjects:
+  - kind: ServiceAccount
+    name: envd
+    namespace: envd-system
+---
+# The apply engine of envd lists the Applications and asks Argo CD for a hard refresh of the Application root. On a
+# rollback it terminates the running sync operation of root and of the component Applications. The render puts root and
+# the components of the role in allow.json into resourceNames (components/lib/bundle-apps.sh). Nothing else in argocd.
+# The right to patch also covers the spec of these Applications. That is no more than patch on root already gives,
+# because root writes the spec of each component Application.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: envd-argocd
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: envd
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [list]
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    resourceNames: [root, apps-demo, argocd, cell-system, external-secrets, istio-base, istio-cni, istio-egress, istiod, mesh-policy, namespaces, network-policy, observability-system, relay-system, spire-server]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: envd-argocd
+  namespace: argocd
+  labels:
+    cell.poc.internal/harness: envd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: envd-argocd
+subjects:
+  - kind: ServiceAccount
+    name: envd
+    namespace: envd-system
+---
+# The engine reads the NetworkPolicies that carry the harness label in every namespace, so that no bundle blocks a plane flow.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: envd-netpol-read
+  labels:
+    cell.poc.internal/harness: envd
+rules:
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: envd-netpol-read
+  labels:
+    cell.poc.internal/harness: envd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: envd-netpol-read
+subjects:
+  - kind: ServiceAccount
+    name: envd
+    namespace: envd-system
+---
+# The engine keeps its state in ConfigMap bundle-state. Create cannot name the object, and get and update name only that one.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: envd-bundle-state
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [bundle-state]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: envd-bundle-state
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: envd-bundle-state
+subjects:
+  - kind: ServiceAccount
+    name: envd
+    namespace: envd-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: envd
+  namespace: envd-system
+  labels:
+    app.kubernetes.io/name: envd
+    cell.poc.internal/harness: envd
+spec:
+  replicas: 1
+  # One writer at a time: the new pod starts after the old one stops.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: envd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: envd
+        cell.poc.internal/harness: envd
+      annotations:
+        poc.internal/peer-root-sha256: "51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d"
+        poc.internal/spec-key-sha256: "b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142"
+        cell.poc.internal/config-checksum: b0f7b223cfecd35630cf6e6a2db1ba62faee4326ad2c72a8665e6e506c0460b0
+    spec:
+      serviceAccountName: envd
+      # Only the envd container mounts the token, as the projected volume envd-api-token.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: agent-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+        - name: envd
+          image: "localhost:5001/envd@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - run
+            - --upstream=10.9.0.10:31446
+            - --expect-id=spiffe://mgmt.poc.internal/api
+            - --peer-bundle=/run/envd/peer-root/root.crt
+            - --peer-trust-domain=mgmt.poc.internal
+            - --spec-key-file=/run/envd/spec-key/spec.pub
+            - --env=dev
+            - --output-configmap=spire-system/cell-records
+            - --gateway=https://cell-gateway.gateway-system.svc.cluster.local:8452
+            - --gateway-id=spiffe://dev.env.poc.internal/cp/gateway
+            - --hints-configmap=spire-system/attest-hints
+            - --steps-configmap=cell-controller-system/cell-steps
+            - --step-status-configmap=cell-controller-system/step-status
+            - --cluster=dev-cp
+            - --bundle-mirror=172.18.0.7:5000
+            - --bundle-store=bundle-store.cell-system.svc.cluster.local:5000
+            - --bundle-store-token=/var/run/secrets/bundle-store/token
+            - --bundle-state-configmap=envd-system/bundle-state
+            - --bundle-health-timeout=5m
+            - --report-rate=5
+            - --bundle-refill-every=60s
+            - --root-guard-every=10s
+            # The operator keys and the input of the local revocations go together. envd reads the key file again on each
+            # use.
+            - --operator-key-file=/run/envd/operator-key/keys.pub
+            - --revocations-configmap=envd-system/local-revocations
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: envd
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+          ports:
+            - name: health
+              containerPort: 8080
+          # The kubelet reaches the health port from the node (flow N23). The endpoint does not depend on
+          # the management plane, so a pod that starts while mgmtd is down is Ready.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: peer-root
+              mountPath: /run/envd/peer-root
+              readOnly: true
+            - name: spec-key
+              mountPath: /run/envd/spec-key
+              readOnly: true
+            - name: operator-key
+              mountPath: /run/envd/operator-key
+              readOnly: true
+            - name: envd-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: bundle-store-token
+              mountPath: /var/run/secrets/bundle-store
+              readOnly: true
+      volumes:
+        - name: peer-root
+          configMap:
+            name: peer-root
+        - name: spec-key
+          configMap:
+            name: mgmt-spec-key
+        - name: operator-key
+          configMap:
+            name: operator-key
+        # The bundle store accepts this token only for the audience bundle-store, and only from the account envd.
+        - name: bundle-store-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: bundle-store
+                  expirationSeconds: 600
+        - name: envd-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: agent-config
+          configMap:
+            name: spire-agent-envd
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-envd
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: spire-agent
+                  audience: spire-server
+                  expirationSeconds: 600
+      shareProcessNamespace: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-envd
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+data:
+  agent.conf: |-
+    # SPIRE agent for a plane workload. It runs as a sidecar in the envd pod and attests
+    # to the SPIRE server of its own cluster with k8s_psat. spire-sidecar.sh replaces the @SPIRE_*@ tokens.
+    # The agent checks that the server presents spiffe://dev.env.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends its token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "spire-server.spire-system.svc.cluster.local"
+      server_port = 8081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "dev.env.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again, and gets a new agent ID from its pod UID.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      # The token has the audience spire-server and lives at most 10 minutes. The server checks it with
+      # TokenReview, and reads the pod and its node.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          cluster = "dev-cp"
+          token_path = "/var/run/secrets/tokens/spire-agent"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of each caller from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-envd
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: peer-root
+  namespace: envd-system
+  annotations:
+    poc.internal/peer-root-sha256: 51c5579bc84a2811cbf2511058dfa1440c71791aa07aeee1a86249a77e10e94d
+  labels:
+    cell.poc.internal/harness: envd
+data:
+  root.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBXTCCAQOgAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfjs9
+    QQAc2aZjNgmAkYXTV5qJoBnsm+5HEfYOK759c3RfgEwuM03zBPY3W2rV/oBhqeJk
+    VedDtKGIl7JWXE9WJ6NsMGowDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFPB29jH1r3coTosS1mSuMABl4vbdMCgGA1UdEQEB/wQeMByG
+    GnNwaWZmZTovL21nbXQucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUCIC9g
+    KnkFiQePKADxXxAz30R3pJHcc0LheyaR1h7ED+KAAiEAuixvfb9yMLEaJR2j6u41
+    CFJy3CCOI77HTlSm3c+BIek=
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-spec-key
+  namespace: envd-system
+  annotations:
+    poc.internal/spec-key-sha256: b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142
+  labels:
+    cell.poc.internal/harness: envd
+data:
+  spec.pub: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: operator-key
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+data:
+  keys.pub: |
+    ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: envd
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: envd
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.9.0.10/32
+      ports:
+        - protocol: TCP
+          port: 31446
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: 10.111.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: spire-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-server
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gateway-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cell-gateway
+      ports:
+        - protocol: TCP
+          port: 8452
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.7/32
+      ports:
+        - protocol: TCP
+          port: 5000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cell-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bundle-store
+      ports:
+        - protocol: TCP
+          port: 5000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N35: every pod of the namespace resolves names through the cluster DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: envd-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: 10.111.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plane-envd-store
+  namespace: cell-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envd-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envd
+      ports:
+        - protocol: TCP
+          port: 5000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plane-envd
+  namespace: spire-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envd-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envd
+      ports:
+        - protocol: TCP
+          port: 8081
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plane-workloads
+  namespace: spire-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-uplink
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gateway-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cell-gateway
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cell-controller-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cell-controller
+      ports:
+        - protocol: TCP
+          port: 8081
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plane-cells
+  namespace: spire-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.9.0.1/32
+        - ipBlock:
+            cidr: 10.9.0.2/32
+      ports:
+        - protocol: TCP
+          port: 8081
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plane-cells
+  namespace: relay-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.9.0.1/32
+        - ipBlock:
+            cidr: 10.9.0.2/32
+      ports:
+        - protocol: TCP
+          port: 8443
+        - protocol: TCP
+          port: 8445
+        - protocol: TCP
+          port: 8444
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: plane-upstream
+  namespace: relay-system
+  labels:
+    cell.poc.internal/harness: envd
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.9.0.10/32
+      ports:
+        - protocol: TCP
+          port: 31443
+        - protocol: TCP
+          port: 31445
+        - protocol: TCP
+          port: 31444
+---
+{"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": "bundles-spare-harness", labels: {cell.poc.internal/harness: envd}}, "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": [{"apiGroups": ["*"], "apiVersions": ["*"], "operations": ["CREATE", "UPDATE", "DELETE"], "resources": ["*/*"], "scope": "*"}]}, "matchConditions": [{"name": "argocd-controller", "expression": "request.userInfo.username == 'system:serviceaccount:argocd:argocd-application-controller'"}], "validations": [{"expression": "!has(request.namespace) || !(request.namespace in ['envd-system', 'gateway-system', 'cell-controller-system'])", "message": "Argo CD may not change an object in a harness namespace", "reason": "Forbidden"}, {"expression": "oldObject == null || !has(oldObject.metadata.labels) || !('cell.poc.internal/harness' in oldObject.metadata.labels)", "message": "Argo CD may not change or delete an object that carries the harness label", "reason": "Forbidden"}, {"expression": "object == null || !has(object.metadata.labels) || !('cell.poc.internal/harness' in object.metadata.labels)", "message": "Argo CD may not give an object the harness label", "reason": "Forbidden"}]}}
+---
+{"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "bundles-spare-harness", labels: {cell.poc.internal/harness: envd}}, "spec": {"policyName": "bundles-spare-harness", "validationActions": ["Deny"]}}

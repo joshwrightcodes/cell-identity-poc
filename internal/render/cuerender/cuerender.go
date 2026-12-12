@@ -29,6 +29,8 @@ import (
 // immutable, so renders of other clusters do not see each other's facts.
 type Backend struct {
 	Dir string
+	// Only names the components to render. Empty renders every component of the cluster.
+	Only []string
 	// Rounds counts the evaluations of the last Render, for the benchmarks.
 	Rounds int
 
@@ -63,7 +65,7 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 	if err := b.build(); err != nil {
 		return render.Output{}, err
 	}
-	base := b.base.FillPath(cue.ParsePath("target"), cluster)
+	base := b.base.FillPath(cue.ParsePath("target"), cluster).FillPath(cue.ParsePath("only"), strings.Join(b.Only, ","))
 	if err := base.Err(); err != nil {
 		return render.Output{}, fmt.Errorf("target %s: %s", cluster, details(err))
 	}

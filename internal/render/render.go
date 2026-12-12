@@ -1,4 +1,4 @@
-// Package render evaluates the cluster config (config/cue or config/pkl) for one cluster and writes its
+// Package render evaluates the cluster config (config/cue) for one cluster and writes its
 // bundles. A backend returns plain data; this package writes the YAML, so both backends give the same
 // bytes for the same objects, and the bytes do not depend on the language.
 package render

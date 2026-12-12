@@ -1,0 +1,493 @@
+# The cell controller of dev-cp. render.sh fills in the @...@ values, adds the SPIRE agent sidecar
+# (components/lib/spire-sidecar.sh) and the harness label, and prints the ConfigMaps and the
+# NetworkPolicies.
+#
+# The cell controller reads the signed steps that envd keeps in ConfigMap cell-steps, verifies each one
+# under its own pinned copy of the management key, sends it to the host service over mutual TLS and
+# writes the progress to ConfigMap step-status. Its SVID is
+# spiffe://dev.env.poc.internal/cp/cell-controller.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cell-controller-system
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+    cell.poc.internal/harness: cell-controller
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cell-controller
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+automountServiceAccountToken: false
+---
+# The cell controller reads cell-steps and writes step-status. Create cannot name the object, and get and
+# update name only the one that the rule lists.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cell-controller
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [cell-steps]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [step-status]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cell-controller
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cell-controller
+subjects:
+  - kind: ServiceAccount
+    name: cell-controller
+    namespace: cell-controller-system
+---
+# envd writes ConfigMap cell-steps here and reads ConfigMap step-status. The bundle of this component holds the
+# Role, so the namespace exists before envd uses it. envd calls Get, Create and Update on cell-steps, and Get on
+# step-status.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: envd-steps
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [cell-steps]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [step-status]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: envd-steps
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: envd-steps
+subjects:
+  - kind: ServiceAccount
+    name: envd
+    namespace: envd-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cell-controller
+  namespace: cell-controller-system
+  labels:
+    app.kubernetes.io/name: cell-controller
+    cell.poc.internal/harness: cell-controller
+spec:
+  replicas: 1
+  # One host client at a time: the new pod starts after the old one stops.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cell-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cell-controller
+        cell.poc.internal/harness: cell-controller
+      annotations:
+        poc.internal/hostsvc-pin-sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        poc.internal/spec-key-sha256: "b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142"
+        cell.poc.internal/config-checksum: 43e50c652951c0927f7ba6363e744a55c86cf66066c3d93ee068c4bc0ad3265d
+    spec:
+      serviceAccountName: cell-controller
+      # Only the cell-controller container mounts the token, as the projected volume cell-controller-api-token.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
+          args: ["-config", "/run/spire/config/agent.conf"]
+          startupProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-socketPath", "/run/spire/agent/agent.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["/opt/spire/bin/spire-agent", "healthcheck", "-shallow", "-socketPath", "/run/spire/agent/agent.sock"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /run/spire/bundle
+              readOnly: true
+            - name: data
+              mountPath: /run/spire/data
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+            - name: agent-token
+              mountPath: /var/run/secrets/tokens
+              readOnly: true
+        - name: cell-controller
+          image: "localhost:5001/cell-controller@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70"
+          args:
+            - run
+            - --env=dev
+            - --steps-configmap=cell-controller-system/cell-steps
+            - --status-configmap=cell-controller-system/step-status
+            - --spec-key-dir=/run/cell-controller/spec-key
+            - --hostsvc-addr=192.168.5.2:17443
+            - --hostsvc-server-name=host.docker.internal
+            - --hostsvc-pin=/run/cell-controller/hostsvc-pin/hostsvc.crt
+            - --health-listen=:8080
+          env:
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/agent/agent.sock
+            - name: OTEL_SERVICE_NAME
+              value: cell-controller
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+          ports:
+            - name: health
+              containerPort: 8080
+          # The kubelet reaches the health port from the node (flow N23). The pod is Ready after its first
+          # read of cell-steps, also while the host service is down.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/agent
+              readOnly: true
+            - name: spec-key
+              mountPath: /run/cell-controller/spec-key
+              readOnly: true
+            - name: hostsvc-pin
+              mountPath: /run/cell-controller/hostsvc-pin
+              readOnly: true
+            - name: cell-controller-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: spec-key
+          configMap:
+            name: mgmt-spec-key
+        - name: hostsvc-pin
+          configMap:
+            name: hostsvc-pin
+        - name: cell-controller-api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: agent-config
+          configMap:
+            name: spire-agent-cell-controller
+        - name: trust-bundle
+          configMap:
+            name: spire-trust-bundle-cell-controller
+        - name: data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: spire-agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: spire-agent
+                  audience: spire-server
+                  expirationSeconds: 600
+      shareProcessNamespace: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-cell-controller
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+data:
+  agent.conf: |-
+    # SPIRE agent for a plane workload. It runs as a sidecar in the cell-controller pod and attests
+    # to the SPIRE server of its own cluster with k8s_psat. spire-sidecar.sh replaces the @SPIRE_*@ tokens.
+    # The agent checks that the server presents spiffe://dev.env.poc.internal/spire/server, and it
+    # trusts only the roots in the trust bundle file, so it sends its token to no other server.
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      log_format = "json"
+      server_address = "spire-server.spire-system.svc.cluster.local"
+      server_port = 8081
+      socket_path = "/run/spire/agent/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "dev.env.poc.internal"
+    }
+
+    plugins {
+      # The data directory is a memory volume of the pod. A restarted agent container keeps its key
+      # and SVID there. A new pod attests again, and gets a new agent ID from its pod UID.
+      KeyManager "disk" {
+        plugin_data {
+          directory = "/run/spire/data"
+        }
+      }
+
+      # The token has the audience spire-server and lives at most 10 minutes. The server checks it with
+      # TokenReview, and reads the pod and its node.
+      NodeAttestor "k8s_psat" {
+        plugin_data {
+          cluster = "dev-cp"
+          token_path = "/var/run/secrets/tokens/spire-agent"
+        }
+      }
+
+      # The pod shares one process namespace, so the agent reads the uid of each caller from /proc.
+      WorkloadAttestor "unix" {
+        plugin_data {}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-trust-bundle-cell-controller
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+data:
+  bundle.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYTCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIPSh
+    UH2bg7wpZaeBNpuYQW5T53w0KdvZAPhwA2aPywCrStvfCPT1UEhRNs99kcD0d5Wn
+    6gnyVu+k5LHHh45JnKNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFEUYT007Y+kGVRHWBrLZgB0Jm7fUMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2Rldi5lbnYucG9jLmludGVybmFsMAoGCCqGSM49BAMCA0kAMEYC
+    IQDYtgJAzggUS46UCL8OaqS1knXRjRdusFTkUTU4nogsuQIhAPmB3ZJlp741Fwai
+    ixQZqDk7Q2wYpvBTL8TqaJiNL5l0
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hostsvc-pin
+  namespace: cell-controller-system
+  annotations:
+    poc.internal/hostsvc-pin-sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  labels:
+    cell.poc.internal/harness: cell-controller
+data:
+  hostsvc.crt: |-
+    -----BEGIN CERTIFICATE-----
+    MIIBYDCCAQagAwIBAgIBATAKBggqhkjOPQQDAjAAMCAXDTI2MDEwMTAwMDAwMFoY
+    DzIxMjYwMTAxMDAwMDAwWjAAMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE92E+
+    9y46Y6ZzYRTY+vQMFIrrvPtZv6pC1nlSxQeO6qsEyyz6WXcOCMlG35EIr1jpeyht
+    OtqnZOebW/A6395POqNvMG0wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB/wQFMAMB
+    Af8wHQYDVR0OBBYEFMR5OK7KmNg89MhFSspcSDcYojffMCsGA1UdEQEB/wQhMB+G
+    HXNwaWZmZTovL2hvc3QuZG9ja2VyLmludGVybmFsMAoGCCqGSM49BAMCA0gAMEUC
+    IQCrxNJ+aFJbsLqp6yqiTtJGfGz/fXBFl+DxWjhRCGQsOgIgaUwM9fRZHX/dFcAu
+    L76kJFx9CPOWK6IY47njEsg4igY=
+    -----END CERTIFICATE-----
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mgmt-spec-key
+  namespace: cell-controller-system
+  annotations:
+    poc.internal/spec-key-sha256: b01198f80d7523505107539aebd55b08d1923bfd91f72483a644cfdf40c51142
+  labels:
+    cell.poc.internal/harness: cell-controller
+data:
+  spec.pub: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cell-controller
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cell-controller
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 192.168.5.2/32
+      ports:
+        - protocol: TCP
+          port: 17443
+    - to:
+        - ipBlock:
+            cidr: 172.18.0.4/32
+      ports:
+        - protocol: TCP
+          port: 6443
+    - to:
+        - ipBlock:
+            cidr: 10.111.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: spire-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-server
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Flow N44: every pod of the namespace resolves names through the cluster DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: cell-controller-system
+  labels:
+    cell.poc.internal/harness: cell-controller
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: 10.111.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

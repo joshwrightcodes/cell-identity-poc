@@ -8,7 +8,7 @@
 //	bundlectl attach --target <t> --digest <sha256:hex> --bundle <file> --registry <host:port> [--lock <file>] [--lock-wait <d>]
 //	bundlectl projects --role <role> [--root <dir>]
 //	bundlectl pubkey-pem
-//	bundlectl render --target <t> [--backend cue|pkl] [--facts live|lock|<fixture>] (see render.go)
+//	bundlectl render --target <t> [--facts live|lock|<fixture>] (see render.go)
 //
 // Each entry names a hydrated bundle in <build>/<target>/bundles/<component>/manifests.yaml, as in
 // COMPONENTS of scripts/lib.sh. The command parses the render, writes it in the canonical form of
