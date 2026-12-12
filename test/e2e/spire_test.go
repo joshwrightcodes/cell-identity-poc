@@ -22,7 +22,7 @@ import (
 const (
 	spireCluster   = "dev-cp"
 	spireNamespace = "spire-system"
-	spireServerPod = "spire-server-0"
+	mgmtServerPod  = "spire-server-0"
 	spireSocket    = "/run/spire/sockets/api.sock"
 	spireBinary    = "/opt/spire/bin/spire-server"
 	spireApp       = "spire-server"
@@ -61,12 +61,15 @@ func TestM2ServerHealthy(t *testing.T) {
 			s.UpdatedReplicas == sts.Spec.Replicas && s.CurrentRevision == s.UpdateRevision, seen
 	})
 
-	out, err := spireServer(t, "healthcheck", "-socketPath", spireSocket)
-	if err != nil {
-		t.Fatalf("spire-server healthcheck through %s: want success, got %v\noutput: %s", spireSocket, err, out)
-	}
-	if strings.TrimSpace(out) != "Server is healthy." {
-		t.Fatalf("spire-server healthcheck: want %q, got %q", "Server is healthy.", out)
+	for _, pod := range mustSpireServerPods(t) {
+		out, err := spireServerAt(t, spireCluster, pod, "healthcheck", "-socketPath", spireSocket)
+		if err != nil {
+			t.Errorf("spire-server healthcheck in %s through %s: want success, got %v\noutput: %s", pod, spireSocket, err, out)
+			continue
+		}
+		if strings.TrimSpace(out) != "Server is healthy." {
+			t.Errorf("spire-server healthcheck in %s: want %q, got %q", pod, "Server is healthy.", out)
+		}
 	}
 }
 
@@ -206,11 +209,18 @@ func (e spireEntry) String() string {
 	return fmt.Sprintf("%s=spiffe://%s%s", e.ID, e.SPIFFEID.TrustDomain, e.SPIFFEID.Path)
 }
 
-// spireServer runs the spire-server binary in the server container and returns its standard output.
+// spireServer runs the spire-server binary in one Ready SPIRE server pod of dev-cp and returns its standard output. It is for a fact of the
+// shared datastore: entries, agents, bundles and federation.
 func spireServer(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	full := append([]string{"-n", spireNamespace, "exec", spireServerPod, "-c", "spire-server", "--", spireBinary}, args...)
-	return kubectl(t, spireCluster, "", full...)
+	return spireServerIn(t, spireCluster, args...)
+}
+
+// spireServerAt runs the spire-server binary in the server container of one named pod of a cluster, for a per-server fact.
+func spireServerAt(t *testing.T, cluster, pod string, args ...string) (string, error) {
+	t.Helper()
+	full := append([]string{"-n", spireNamespace, "exec", pod, "-c", "spire-server", "--", spireBinary}, args...)
+	return kubectl(t, cluster, "", full...)
 }
 
 // showEntries returns the entries with a SPIFFE ID, or every entry when spiffeID is empty.

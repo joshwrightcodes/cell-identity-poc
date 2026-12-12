@@ -166,7 +166,7 @@ func TestM15EventsShow(t *testing.T) {
 		m15SeriesNow(t, creds, "poc-cell-health", "Revoked cells", time.Minute)
 		var banAt time.Time
 		waitFor(t, "the first agent_banned line of "+cell, m9BanBound+m9PluginBound, func() (bool, string) {
-			logs := m9PodLog(t, spireCluster, spireNamespace, spireServerPod, "agent-ban", start.Add(-logMargin))
+			logs := spireServerLog(t, "agent-ban", start.Add(-logMargin))
 			_, at, ok := m9FirstLine(logs, func(l logLine) bool { return l.str("msg") == "agent_banned" && l.str("cell") == cell })
 			banAt = at
 			return ok, "no line yet"

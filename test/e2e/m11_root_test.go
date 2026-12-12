@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -191,15 +192,19 @@ func m11WaitOwners(t *testing.T, cell string, within time.Duration) {
 	})
 }
 
-// m11ServerBundle returns the digests of the roots in the bundle of the SPIRE server of dev-cp, sorted.
-func m11ServerBundle(t *testing.T) []string {
+// m11ServerBundles returns, for each SPIRE server pod of dev-cp, the digests of the roots in the bundle that it serves, sorted. The bundle
+// lives in the shared datastore, and verify row 12 asks that each server serves the expected roots.
+func m11ServerBundles(t *testing.T) map[string][]string {
 	t.Helper()
-	out, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "exec", spireServerPod, "-c", "spire-server", "--",
-		"/opt/spire/bin/spire-server", "bundle", "show", "-format", "pem", "-socketPath", "/run/spire/sockets/api.sock")
-	if err != nil {
-		t.Fatal(err)
+	bundles := map[string][]string{}
+	for _, pod := range mustSpireServerPods(t) {
+		out, err := spireServerAt(t, spireCluster, pod, "bundle", "show", "-format", "pem", "-socketPath", spireSocket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundles[pod] = m11PEMSums(out)
 	}
-	return m11PEMSums(out)
+	return bundles
 }
 
 // m11RetiredRoots returns the digests that build/pki/retired-roots.env lists, one root per line.
@@ -220,41 +225,42 @@ func m11RetiredRoots(t *testing.T) []string {
 	return sums
 }
 
-// m11CheckServerBundle fails unless the bundle of the SPIRE server holds both roots and no other root except a listed retired one.
-func m11CheckServerBundle(t *testing.T, when string, both []string) {
+// m11CheckServerBundle fails unless the bundle of each SPIRE server holds every root of want and no other root except a listed retired one.
+func m11CheckServerBundle(t *testing.T, when string, want []string) {
 	t.Helper()
-	got := m11ServerBundle(t)
-	for _, r := range both {
-		if !slices.Contains(got, r) {
-			t.Errorf("the bundle of the SPIRE server holds %v after the %s, want both roots %v", got, when, sortedCopy(both))
-			return
-		}
-	}
 	retired := m11RetiredRoots(t)
-	for _, r := range got {
-		if !slices.Contains(both, r) && !slices.Contains(retired, r) {
-			t.Errorf("the bundle of the SPIRE server holds the root %s after the %s, which is neither of %v nor listed in build/pki/retired-roots.env", r, when, sortedCopy(both))
+	bundles := m11ServerBundles(t)
+	for _, pod := range slices.Sorted(maps.Keys(bundles)) {
+		got := bundles[pod]
+		if missing := slices.DeleteFunc(slices.Clone(want), func(r string) bool { return slices.Contains(got, r) }); len(missing) > 0 {
+			t.Errorf("the bundle of the SPIRE server %s holds %v after the %s, want the roots %v", pod, got, when, sortedCopy(want))
+			continue
+		}
+		for _, r := range got {
+			if !slices.Contains(want, r) && !slices.Contains(retired, r) {
+				t.Errorf("the bundle of the SPIRE server %s holds the root %s after the %s, which is neither of %v nor listed in build/pki/retired-roots.env", pod, r, when, sortedCopy(want))
+			}
 		}
 	}
 }
 
-// m11ActiveSKI returns the subject key ID of the upstream authority of the active X.509 authority of the SPIRE server of dev-cp.
-func m11ActiveSKI(t *testing.T) string {
+// m11ActiveSKIs returns, for each SPIRE server pod of dev-cp, the subject key ID of the upstream authority of its active X.509 authority, in
+// the form of m13NormSKI. Each server signs through an intermediate of its own.
+func m11ActiveSKIs(t *testing.T) map[string]string {
 	t.Helper()
-	out, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "exec", spireServerPod, "-c", "spire-server", "--",
-		"/opt/spire/bin/spire-server", "localauthority", "x509", "show", "-output", "json", "-socketPath", "/run/spire/sockets/api.sock")
-	if err != nil {
-		t.Fatal(err)
+	skis := map[string]string{}
+	for _, pod := range mustSpireServerPods(t) {
+		out, err := spireServerAt(t, spireCluster, pod, "localauthority", "x509", "show", "-output", "json", "-socketPath", spireSocket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ski, err := m13AuthoritySKI(out)
+		if err != nil {
+			t.Fatalf("localauthority x509 show in %s: %v", pod, err)
+		}
+		skis[pod] = ski
 	}
-	var v struct {
-		Active struct {
-			SKI string `json:"upstream_authority_subject_key_id"`
-		} `json:"active"`
-	}
-	if err := json.Unmarshal([]byte(out), &v); err != nil {
-		t.Fatalf("localauthority x509 show printed %q: %v", out, err)
-	}
-	return v.Active.SKI
+	return skis
 }
 
 // m11CelldEvent is one line of the celld log of a cell, with the pod that logged it.
@@ -351,12 +357,18 @@ func TestM11RootRotationIsland(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	t.Run("switched", func(t *testing.T) {
-		want := m11EnvField(t, "pki/root.env", "NEXT_INTERMEDIATE_SKI")
-		if want == "" {
-			t.Fatal("build/pki/root.env names no NEXT_INTERMEDIATE_SKI")
-		}
-		if got := m11ActiveSKI(t); got != want {
-			t.Errorf("the active authority has the upstream subject key ID %q, want %q of the staged intermediate that the new root signed", got, want)
+		// pki:rotate-root stages one intermediate for each server pod spire-server-<n>, as NEXT_INTERMEDIATE_SKI_<n>.
+		skis := m11ActiveSKIs(t)
+		for _, pod := range slices.Sorted(maps.Keys(skis)) {
+			key := "NEXT_INTERMEDIATE_SKI_" + strings.TrimPrefix(pod, "spire-server-")
+			want := m13NormSKI(m11EnvField(t, "pki/root.env", key))
+			if want == "" {
+				t.Errorf("build/pki/root.env names no %s for %s", key, pod)
+				continue
+			}
+			if skis[pod] != want {
+				t.Errorf("the active authority of %s has the upstream subject key ID %q, want %q of its staged intermediate that the new root signed", pod, skis[pod], want)
+			}
 		}
 		if got := m11EnvField(t, "pki/root.env", "ROOT_SHA256"); got != newSHA {
 			t.Errorf("build/pki/root.env names the root %q, want the new root %s", got, newSHA)
@@ -476,6 +488,7 @@ func TestM11RootRotationIsland(t *testing.T) {
 	if got := m11EnvField(t, "pki/root.env", "RETIRE_ACKED"); got == "" {
 		t.Fatal("build/pki/root.env holds no RETIRE_ACKED after the retire")
 	}
+	m11CheckServerBundle(t, "acknowledged retire", []string{newSHA})
 	if rootAdded {
 		m10Unmark(t, "m11-root", "mode=planned")
 	}

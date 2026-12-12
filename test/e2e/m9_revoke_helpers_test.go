@@ -485,18 +485,29 @@ func m9GatewayRefuses(t *testing.T, cell, pod string, since time.Time, wait time
 	return ended, m9GatewayHelloRefused(t, cell, since, wait)
 }
 
-// m9RecordInPod waits until the plugin log "records reloaded" shows the revocation since a time, and returns the time of that line:
-// a changed record (connected) or an overlay entry (island). It is the moment at which the pod holds the revocation.
+// m9RecordInPod waits until the plugin log "records reloaded" of each SPIRE server pod shows the revocation since a time: a changed record
+// (connected) or an overlay entry (island). Each server runs its own plugin. It returns the latest of the first such line of each pod, the
+// moment at which every server pod holds the revocation.
 func m9RecordInPod(t *testing.T, since time.Time, wait time.Duration) time.Time {
 	t.Helper()
 	var at time.Time
-	waitFor(t, "the plugin log of the SPIRE server to show a reload with a changed record or an overlay entry", wait, func() (bool, string) {
-		logs := m9PodLog(t, spireCluster, spireNamespace, spireServerPod, "spire-server", since.Add(-logMargin))
-		l, lt, ok := m9FirstLine(logs, func(l logLine) bool {
-			return l.str("msg") == "records reloaded" && (number(l, "changed") >= 1 || number(l, "overlay") >= 1)
-		})
-		at = lt
-		return ok, fmt.Sprintf("%d bytes of log, last reload line %v", len(logs), l)
+	waitFor(t, "the plugin log of each SPIRE server to show a reload with a changed record or an overlay entry", wait, func() (bool, string) {
+		pods, err := spireServerPods(t)
+		if err != nil {
+			return false, err.Error()
+		}
+		first := map[string]time.Time{}
+		for _, pod := range pods {
+			logs := m9PodLog(t, spireCluster, spireNamespace, pod, "spire-server", since.Add(-logMargin))
+			if _, lt, ok := m9FirstLine(logs, func(l logLine) bool {
+				return l.str("msg") == "records reloaded" && (number(l, "changed") >= 1 || number(l, "overlay") >= 1)
+			}); ok {
+				first[pod] = lt
+			}
+		}
+		latest, missing := spireLatest(pods, first)
+		at = latest
+		return len(missing) == 0, fmt.Sprintf("reload lines %v, none yet in %v", first, missing)
 	})
 	return at
 }
@@ -512,7 +523,7 @@ func m9PluginRefuses(t *testing.T, cell, source string, since time.Time, wait ti
 		if res.out != want {
 			return false, "attestprobe printed " + res.out
 		}
-		logs := m9PodLog(t, spireCluster, spireNamespace, spireServerPod, "spire-server", since.Add(-logMargin))
+		logs := spireServerLog(t, "spire-server", since.Add(-logMargin))
 		var sources []string
 		for _, l := range matching(logs, func(l logLine) bool {
 			return l.str("msg") == refusedMsg && l.str("cell") == cell && l.str("reason") == "revoked"
@@ -617,7 +628,8 @@ func m9AgentsBanned(t *testing.T, cell, other, source string, recordAt time.Time
 		}
 		return len(open) == 0, fmt.Sprintf("%d agents not banned: %v", len(open), open)
 	})
-	logs := m9PodLog(t, spireCluster, spireNamespace, spireServerPod, "agent-ban", since.Add(-logMargin))
+	// The agent-ban container of each server pod bans through the shared datastore, so each ban shows in the log of one of them.
+	logs := spireServerLog(t, "agent-ban", since.Add(-logMargin))
 	var last time.Time
 	bans := matching(logs, func(l logLine) bool { return l.str("msg") == "agent_banned" })
 	for _, l := range bans {
@@ -677,31 +689,41 @@ func base64Decode(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-// m9PluginRevision returns the newest spec revision that the plugin log of the SPIRE server shows in "records reloaded". It does not
-// fail the test, so a cleanup can use it. It reads the whole log of the current pod, so a plugin that reloaded nothing in a long time
-// still shows its last line. seen is false when the log holds no such line.
-func m9PluginRevision() (epoch, counter uint64, err error) {
-	epoch, counter, _, err = m9PluginRevisionSeen()
-	return epoch, counter, err
+// m9PluginRev is the newest spec revision that the plugin log of one SPIRE server pod shows in "records reloaded". Seen is false when the
+// log holds no such line.
+type m9PluginRev struct {
+	Epoch, Counter uint64
+	Seen           bool
 }
 
-func m9PluginRevisionSeen() (epoch, counter uint64, seen bool, err error) {
-	out, err := command("", "kubectl", "--context", "kind-"+spireCluster, "-n", spireNamespace, "logs", spireServerPod, "-c", "spire-server")
+func (r m9PluginRev) String() string { return fmt.Sprintf("%d.%d seen %v", r.Epoch, r.Counter, r.Seen) }
+
+// m9PluginRevisions returns the plugin revision of each SPIRE server pod, by pod. Each server runs its own plugin. It does not fail the test,
+// so a cleanup can use it. It reads the whole log of each current pod, so a plugin that reloaded nothing in a long time still shows its last
+// line.
+func m9PluginRevisions(t *testing.T) (map[string]m9PluginRev, error) {
+	t.Helper()
+	logs, err := spireServerLogs(t, "spire-server")
 	if err != nil {
-		return 0, 0, false, err
+		return nil, err
 	}
-	for _, l := range matching(out, func(l logLine) bool { return l.str("msg") == "records reloaded" }) {
-		e, c := uint64(number(l, "spec_epoch")), uint64(number(l, "spec_counter"))
-		seen = true
-		if e > epoch || (e == epoch && c > counter) {
-			epoch, counter = e, c
+	revs := map[string]m9PluginRev{}
+	for pod, out := range logs {
+		var r m9PluginRev
+		for _, l := range matching(out, func(l logLine) bool { return l.str("msg") == "records reloaded" }) {
+			e, c := uint64(number(l, "spec_epoch")), uint64(number(l, "spec_counter"))
+			r.Seen = true
+			if e > r.Epoch || (e == r.Epoch && c > r.Counter) {
+				r.Epoch, r.Counter = e, c
+			}
 		}
+		revs[pod] = r
 	}
-	return epoch, counter, seen, nil
+	return revs, nil
 }
 
-// m9WaitPluginAtSigned waits, without failing the test, until envd applied the revision that mgmtd signed and the plugin holds it.
-// A plugin whose log has no "records reloaded" line never changed its records, so the wait ends once envd applied the signed revision.
+// m9WaitPluginAtSigned waits, without failing the test, until envd applied the revision that mgmtd signed and the plugin of each SPIRE
+// server holds it. A plugin whose log has no "records reloaded" line never changed its records, so it holds the applied revision.
 // A timeout is logged only, because the cleanup goes on with the restart.
 func m9WaitPluginAtSigned(t *testing.T, wait time.Duration) {
 	t.Helper()
@@ -709,24 +731,32 @@ func m9WaitPluginAtSigned(t *testing.T, wait time.Duration) {
 	last := ""
 	for time.Now().Before(end) {
 		if s, err := m9Status(); err == nil {
-			e, c, seen, perr := m9PluginRevisionSeen()
-			last = fmt.Sprintf("signed %v, applied %v, plugin %d.%d seen %v (%v)", s.Signed, s.Applied, e, c, seen, perr)
-			if perr == nil && m9PluginCaughtUp(s.Signed == s.Applied, [2]uint64{s.Signed.Epoch, s.Signed.Counter}, [2]uint64{e, c}, seen) {
+			revs, perr := m9PluginRevisions(t)
+			last = fmt.Sprintf("signed %v, applied %v, plugins %v (%v)", s.Signed, s.Applied, revs, perr)
+			caught := perr == nil
+			for _, r := range revs {
+				caught = caught && m9PluginCaughtUp(s.Signed == s.Applied, [2]uint64{s.Signed.Epoch, s.Signed.Counter}, [2]uint64{r.Epoch, r.Counter}, r.Seen)
+			}
+			if caught {
 				return
 			}
 		}
 		time.Sleep(5 * time.Second)
 	}
-	t.Logf("cleanup: the plugin did not reach the signed revision in %s (%s)", wait, last)
+	t.Logf("cleanup: the plugins did not reach the signed revision in %s (%s)", wait, last)
 }
 
-// m9PluginAtRevision waits until the plugin log "records reloaded" shows a spec at or after rev (row 37: the plugin holds the new
-// revision), and returns the time of the check on the clock of the node.
+// m9PluginAtRevision waits until the plugin log "records reloaded" of each SPIRE server pod shows a spec at or after rev (row 37: the
+// plugin holds the new revision), and returns the time of the check on the clock of the node.
 func m9PluginAtRevision(t *testing.T, rev spec.Revision, wait time.Duration) time.Time {
 	t.Helper()
-	waitFor(t, fmt.Sprintf("the plugin of the SPIRE server to reload records at the spec revision %d.%d or later", rev.Epoch, rev.Counter), wait, func() (bool, string) {
-		e, c, err := m9PluginRevision()
-		return err == nil && (e > rev.Epoch || (e == rev.Epoch && c >= rev.Counter)), fmt.Sprintf("the plugin shows %d.%d (%v)", e, c, err)
+	waitFor(t, fmt.Sprintf("the plugin of each SPIRE server to reload records at the spec revision %d.%d or later", rev.Epoch, rev.Counter), wait, func() (bool, string) {
+		revs, err := m9PluginRevisions(t)
+		at := err == nil
+		for _, r := range revs {
+			at = at && (r.Epoch > rev.Epoch || (r.Epoch == rev.Epoch && r.Counter >= rev.Counter))
+		}
+		return at, fmt.Sprintf("the plugins show %v (%v)", revs, err)
 	})
 	return m9Now(t)
 }

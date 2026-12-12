@@ -601,10 +601,12 @@ func matching(logs string, keep func(logLine) bool) []logLine {
 	return out
 }
 
+// serverLog returns the joined spire-server log of every SPIRE server pod of dev-cp since a time. An attestation lands on one of the servers,
+// so a check for one line reads them all.
 func serverLog(t *testing.T, since time.Time) (string, error) {
 	t.Helper()
-	return kubectl(t, spireCluster, "", "-n", spireNamespace, "logs", spireServerPod, "-c", "spire-server",
-		"--since-time="+since.UTC().Format(time.RFC3339))
+	logs, err := spireServerLogs(t, "spire-server", spireSinceTime(since))
+	return joinSpireLogs(logs), err
 }
 
 func waitServerLog(t *testing.T, what string, since time.Time, keep func(logLine) bool) {

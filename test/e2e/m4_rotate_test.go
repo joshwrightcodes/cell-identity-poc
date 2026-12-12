@@ -33,17 +33,17 @@ var approversLine = regexp.MustCompile(`^\s*(?:export\s+)?POC_ROTATE_APPROVERS=(
 
 var recordKeysLine = regexp.MustCompile(`(?m)^\s*record_public_keys = \[(.*)\]$`)
 
-// serverStart returns the start time of the spire-server container in dev-cp.
-func serverStart(t *testing.T) time.Time {
+// serverStart returns the start time of the spire-server container of one SPIRE server pod of dev-cp.
+func serverStart(t *testing.T, pod string) time.Time {
 	t.Helper()
-	out, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "get", "pod", spireServerPod, "-o",
+	out, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "get", "pod", pod, "-o",
 		`jsonpath={.status.containerStatuses[?(@.name=="spire-server")].state.running.startedAt}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	at, err := time.Parse(time.RFC3339, strings.TrimSpace(out))
 	if err != nil {
-		t.Fatalf("the start time of spire-server is %q: %v", out, err)
+		t.Fatalf("the start time of spire-server in %s is %q: %v", pod, out, err)
 	}
 	return at
 }
@@ -393,30 +393,32 @@ func TestRotationSigningKey(t *testing.T) {
 	cellVerify(t, mgmtCluster)
 	cellVerify(t, spireCluster)
 
-	// The attestation gap.
-	start := serverStart(t)
-	if start.Before(nodeCommitAt) {
-		t.Logf("the SPIRE server container started at %s, before the commit at %s by the clock of the node, so the planes did not restart it and no attestation gap is measured", start.Format(time.RFC3339), nodeCommitAt.Format(time.RFC3339))
-		return
-	}
-	logs, err := serverLog(t, start.Add(-logMargin))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var first time.Time
-	for _, l := range matching(logs, func(l logLine) bool {
-		epoch, _ := l["spec_epoch"].(float64)
-		records, _ := l["records"].(float64)
-		return uint64(epoch) == commit.Epoch && (l.str("msg") == "records reloaded" || (l.str("msg") == "configured" && records > 0))
-	}) {
-		if at, err := time.Parse(time.RFC3339Nano, l.str("time")); err == nil && (first.IsZero() || at.Before(first)) {
-			first = at
+	// The attestation gap of each server: its own container start and the first line of its own plugin with the records of the epoch.
+	for _, pod := range mustSpireServerPods(t) {
+		start := serverStart(t, pod)
+		if start.Before(nodeCommitAt) {
+			t.Logf("the spire-server container of %s started at %s, before the commit at %s by the clock of the node, so the planes did not restart it and no attestation gap is measured", pod, start.Format(time.RFC3339), nodeCommitAt.Format(time.RFC3339))
+			continue
 		}
+		logs, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "logs", pod, "-c", "spire-server", spireSinceTime(start.Add(-logMargin)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var first time.Time
+		for _, l := range matching(logs, func(l logLine) bool {
+			epoch, _ := l["spec_epoch"].(float64)
+			records, _ := l["records"].(float64)
+			return uint64(epoch) == commit.Epoch && (l.str("msg") == "records reloaded" || (l.str("msg") == "configured" && records > 0))
+		}) {
+			if at, err := time.Parse(time.RFC3339Nano, l.str("time")); err == nil && (first.IsZero() || at.Before(first)) {
+				first = at
+			}
+		}
+		if first.IsZero() {
+			t.Errorf("the SPIRE server log of %s holds no line with the records of the epoch %d since %s", pod, commit.Epoch, start.Format(time.RFC3339))
+			continue
+		}
+		t.Logf("ATTESTATION_GAP_SECONDS=%.0f: the spire-server container of %s started at %s and held the records of the epoch %d at %s",
+			first.Sub(start).Seconds(), pod, start.Format(time.RFC3339), commit.Epoch, first.Format(time.RFC3339))
 	}
-	if first.IsZero() {
-		t.Errorf("the SPIRE server log holds no line with the records of the epoch %d since %s", commit.Epoch, start.Format(time.RFC3339))
-		return
-	}
-	t.Logf("ATTESTATION_GAP_SECONDS=%.0f: the SPIRE server container started at %s and held the records of the epoch %d at %s",
-		first.Sub(start).Seconds(), start.Format(time.RFC3339), commit.Epoch, first.Format(time.RFC3339))
 }

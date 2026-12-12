@@ -5,6 +5,7 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -45,14 +46,18 @@ func cellStatusOf(t *testing.T, cell string) mgmt.CellStatus {
 	return mgmt.CellStatus{}
 }
 
-// serverPodUID returns the UID of the SPIRE server pod of dev-cp.
-func serverPodUID(t *testing.T) string {
+// serverPodUIDs returns the UID of each SPIRE server pod of dev-cp, by pod. A pod that does not exist has no UID.
+func serverPodUIDs(t *testing.T) map[string]string {
 	t.Helper()
-	uid, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "get", "pod", spireServerPod, "-o", "jsonpath={.metadata.uid}")
+	pods, err := m13ServerPods(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strings.TrimSpace(uid)
+	uids := map[string]string{}
+	for _, name := range mustSpireServerPods(t) {
+		uids[name] = pods[name].UID
+	}
+	return uids
 }
 
 // waitIssued runs attestprobe in a cell until it prints issued:, within the timeout.
@@ -118,7 +123,7 @@ func keyCheckAfterRotation(t *testing.T, cell, oldKID, newKID string, since time
 // key check first makes the record current and holds the periodic check back. With a record at one key, attestprobe fails with
 // unknown_kid, unless a hint from a celld status report updated the record first (the hint comes about a minute after a rotation).
 // After the update gap, a key check gives keys_updated, or unchanged with both key IDs already in the record, at a new revision.
-// Then attestprobe is issued within five minutes, with a token from the new key, and the SPIRE server pod keeps its UID and
+// Then attestprobe is issued within five minutes, with a token from the new key, and each SPIRE server pod keeps its UID and
 // logs 'records reloaded' since the rotation.
 func TestM4KeyCheckFollowsRotation(t *testing.T) {
 	const cell = rejectCell
@@ -131,7 +136,7 @@ func TestM4KeyCheckFollowsRotation(t *testing.T) {
 	if len(before.Kids) != 1 {
 		t.Fatalf("the record of %s lists the key IDs %v, want one", cell, before.Kids)
 	}
-	uid := serverPodUID(t)
+	uids := serverPodUIDs(t)
 
 	rotatedAt := time.Now().Add(-logMargin)
 	oldKID, newKID := rotateAPIKey(t, cell)
@@ -152,15 +157,22 @@ func TestM4KeyCheckFollowsRotation(t *testing.T) {
 		t.Errorf("after the key check the record of %s lists %v at %+v, want %s and %s at a revision after %+v", cell, after.Kids, after.Record, oldKID, newKID, before.Record)
 	}
 	waitIssued(t, cell, healWait)
-	if got := serverPodUID(t); got != uid {
-		t.Errorf("the pod %s has the UID %s after the update, and had %s before: the server restarted", spireServerPod, got, uid)
+	uidsAfter := serverPodUIDs(t)
+	for _, pod := range slices.Sorted(maps.Keys(uids)) {
+		if uids[pod] == "" || uidsAfter[pod] != uids[pod] {
+			t.Errorf("the pod %s has the UID %q after the update, and had %q before: the server restarted", pod, uidsAfter[pod], uids[pod])
+		}
 	}
-	logs, err := serverLog(t, rotatedAt)
+	// Each server runs its own plugin, so each log must show the reload.
+	logs, err := spireServerLogs(t, "spire-server", spireSinceTime(rotatedAt))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(matching(logs, func(l logLine) bool { return l.str("msg") == "records reloaded" })); n == 0 {
-		t.Errorf("the SPIRE server log holds no 'records reloaded' line since the rotation")
+	reloaded := func(l string) bool {
+		return len(matching(l, func(l logLine) bool { return l.str("msg") == "records reloaded" })) > 0
+	}
+	for _, pod := range spireServersWithout(slices.Sorted(maps.Keys(uids)), logs, reloaded) {
+		t.Errorf("the SPIRE server log of %s holds no 'records reloaded' line since the rotation", pod)
 	}
 }
 
