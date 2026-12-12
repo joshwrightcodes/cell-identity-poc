@@ -6,6 +6,13 @@
     "DNS_SERVICE_IP": "10.111.0.10",
     "NODE_IPS": "172.18.0.4"
   },
+  "cluster/dev-cell-2": {
+    "API_SERVER_IPS": "172.18.0.4",
+    "API_SERVER_PORT": "6443",
+    "API_SERVICE_IP": "10.111.0.1",
+    "DNS_SERVICE_IP": "10.111.0.10",
+    "NODE_IPS": "172.18.0.4"
+  },
   "cluster/dev-cp": {
     "API_SERVER_IPS": "172.18.0.4",
     "API_SERVER_PORT": "6443",

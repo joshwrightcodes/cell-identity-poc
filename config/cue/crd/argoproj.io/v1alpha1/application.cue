@@ -1210,7 +1210,7 @@ import (
 				path!: strings.MinRunes(
 					1,
 				) &
-				=~"^.{2,}|[^./]$"
+					=~"^.{2,}|[^./]$"
 
 				// RepoURL is the URL to the git repository that contains the hydrated
 				// manifests. If not set, defaults to
@@ -3646,7 +3646,7 @@ import (
 						path!: strings.MinRunes(
 							1,
 						) &
-						=~"^.{2,}|[^./]$"
+							=~"^.{2,}|[^./]$"
 
 						// RepoURL is the URL to the git repository that contains the hydrated
 						// manifests. If not set, defaults to
@@ -3932,7 +3932,7 @@ import (
 						path!: strings.MinRunes(
 							1,
 						) &
-						=~"^.{2,}|[^./]$"
+							=~"^.{2,}|[^./]$"
 
 						// RepoURL is the URL to the git repository that contains the hydrated
 						// manifests. If not set, defaults to
