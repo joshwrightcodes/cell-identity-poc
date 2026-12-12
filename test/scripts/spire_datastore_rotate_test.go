@@ -225,7 +225,7 @@ func (r *dsRig) events() []string {
 // only its own restart with the new password brings it back.
 func TestRotateDatastorePasswordOrder(t *testing.T) {
 	t.Parallel()
-	want := []string{"alter logging=off record=yes", "patch record=yes", "delete spire-server-0 secret-matches-role=yes", "ready spire-server-0",
+	want := []string{"signin ok", "alter logging=off record=yes", "patch record=yes", "delete spire-server-0 secret-matches-role=yes", "ready spire-server-0",
 		"delete spire-server-1 secret-matches-role=yes", "ready spire-server-1", "signin ok", "signin refused"}
 	for _, idle := range []string{"30", "0"} {
 		t.Run("idle close after "+idle+"s", func(t *testing.T) {
@@ -371,7 +371,7 @@ func TestRotateDatastorePasswordRefusesUnready(t *testing.T) {
 			if code == 0 || !strings.Contains(out, tc.want) {
 				t.Fatalf("exit %d, stdout %q, want a refusal with %q", code, out, tc.want)
 			}
-			if ev := r.events(); len(ev) != 0 {
+			if ev := r.events(); slices.ContainsFunc(ev, func(e string) bool { return !strings.HasPrefix(e, "signin ") }) {
 				t.Errorf("the refused run changed something: %q", ev)
 			}
 			if _, err := os.Stat(r.record()); err == nil {
@@ -449,6 +449,18 @@ func TestRotateDatastorePasswordRefusesUnready(t *testing.T) {
 		out, errOut, code := r.run([]string{"STUB_UNREADY=spire-server-1", "STUB_IDLE_CLOSE=0"})
 		if code != 0 || !strings.Contains(errOut, "so this run repairs it") {
 			t.Fatalf("exit %d\nstdout %s\nstderr %s", code, out, errOut)
+		}
+	})
+	t.Run("no record and a Secret password that no longer signs in repairs with servers not Ready", func(t *testing.T) {
+		t.Parallel()
+		r := newDsRig(t)
+		r.put("db-pw", "RoleHoldsAnotherPassword0000000000")
+		out, errOut, code := r.run([]string{"STUB_UNREADY=spire-server-0", "STUB_IDLE_CLOSE=0"})
+		if code != 0 || !strings.Contains(errOut, "hold different passwords and no rotation record exists, so this run repairs it") {
+			t.Fatalf("exit %d\nstdout %s\nstderr %s", code, out, errOut)
+		}
+		if r.get("db-pw") != r.get("secret-pw") || r.get("db-pw") == dsOldPassword {
+			t.Error("the rotation did not leave the role and the Secret with one new password")
 		}
 	})
 	t.Run("a repair runs with a server down", func(t *testing.T) {

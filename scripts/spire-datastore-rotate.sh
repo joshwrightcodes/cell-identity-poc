@@ -151,6 +151,15 @@ if [[ -e "$record" ]]; then
       fi ;;
   esac
   ((check_servers)) || log "build/gate/m13-rotation shows that an earlier rotation stopped halfway, so this run repairs it"
+else
+  if [[ -n "$old_pw" ]]; then
+    rc=0
+    printf '%s\n' "$old_pw" | sign_in "$ip" || rc=$?
+    if ((rc == 1)); then
+      check_servers=0
+      log "Secret $ns/spire-datastore and the role spire hold different passwords and no rotation record exists, so this run repairs it"
+    fi
+  fi
 fi
 if ((check_servers)); then
   for pod in $server_pods; do
