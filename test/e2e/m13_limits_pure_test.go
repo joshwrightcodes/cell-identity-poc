@@ -1,8 +1,8 @@
 package e2e
 
-// The pure part of TestM13FailureLimit and TestM13GateRefusals: the failure budget and the gate flags that the tests pin, the log lines of each
-// SPIRE server pod, the state of a drain of a source, the scripts of the gate probes and the judgement of each subtest. This file has no build
-// tag, so its tests run with no cluster.
+// The pure part of TestM13ClusterIPSource, TestM13FailureLimit and TestM13GateRefusals: the failure budget and the gate flags that the
+// tests pin, the log lines of each SPIRE server pod, the state of a drain of a source, the scripts of the gate probes and the judgement of
+// each subtest. This file has no build tag, so its tests run with no cluster.
 
 import (
 	"errors"

@@ -102,7 +102,7 @@ traces() {
     done
     out="$(kubectl --context kind-dev-cp -n spire-system get networkpolicy "$clusterip_policy" --ignore-not-found -o name)" \
       || die "could not read the NetworkPolicies of spire-system in dev-cp"
-    [[ -z "$out" ]] || echo "dev-cp holds the NetworkPolicy spire-system/$clusterip_policy, which TestM13FailureLimit did not remove"
+    [[ -z "$out" ]] || echo "dev-cp holds the NetworkPolicy spire-system/$clusterip_policy, which TestM13ClusterIPSource did not remove"
   fi
   for c in $existing; do
     out="$(m13_namespaces "$c")" || die "could not list the namespaces of $c"

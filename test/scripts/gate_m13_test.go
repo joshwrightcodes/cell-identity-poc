@@ -660,7 +660,7 @@ func TestGateM13RepairProbes(t *testing.T) {
 	})
 }
 
-// TestGateM13ClusterIPPolicyNamed: gate-m13-repair.sh deletes the NetworkPolicy of spire-system by the name that TestM13FailureLimit gives it.
+// TestGateM13ClusterIPPolicyNamed: gate-m13-repair.sh deletes the NetworkPolicy of spire-system by the name that TestM13ClusterIPSource gives it.
 func TestGateM13ClusterIPPolicyNamed(t *testing.T) {
 	t.Parallel()
 	const name = "m13-clusterip-source"
