@@ -267,6 +267,72 @@ func m15FramesHaveValue(resp []byte) (bool, string) {
 // m15Late reports whether a check that passed after elapsed missed its limit.
 func m15Late(elapsed, limit time.Duration) bool { return elapsed > limit }
 
+// m15Check is one condition for m15WithinAll: a log key, a description and a poll function.
+type m15Check struct {
+	Name, What string
+	Poll       func() (bool, string)
+}
+
+// m15Result is the outcome of one check: whether it passed, the time of its first pass from began, and its last message.
+type m15Result struct {
+	Passed  bool
+	Elapsed time.Duration
+	Seen    string
+}
+
+// m15PollAll polls the checks that have not passed in one loop every 5 seconds until all pass or limit has gone from began. Each check
+// keeps the time of its first pass. The clock and the sleep are parameters so that a test can run it with no wait.
+func m15PollAll(now func() time.Time, sleep func(time.Duration), began time.Time, limit time.Duration, checks []m15Check) []m15Result {
+	res := make([]m15Result, len(checks))
+	for {
+		open := 0
+		for i, c := range checks {
+			if res[i].Passed {
+				continue
+			}
+			ok, seen := c.Poll()
+			res[i].Seen = seen
+			if ok {
+				res[i].Passed, res[i].Elapsed = true, now().Sub(began)
+			} else {
+				open++
+			}
+		}
+		if open == 0 || now().Sub(began) > limit {
+			return res
+		}
+		sleep(5 * time.Second)
+	}
+}
+
+func TestM15PollAll(t *testing.T) {
+	began := time.Unix(1000, 0)
+	clock := began
+	now := func() time.Time { return clock }
+	sleep := func(d time.Duration) { clock = clock.Add(d) }
+	polls := 0
+	fast := func() (bool, string) { polls++; return true, "fast" }
+	slow := func() (bool, string) { return !clock.Before(began.Add(20 * time.Second)), "slow" }
+	never := func() (bool, string) { return false, "never" }
+
+	r := m15PollAll(now, sleep, began, time.Minute, []m15Check{{"A", "a", fast}, {"B", "b", slow}})
+	if !r[0].Passed || r[0].Elapsed != 0 || polls != 1 {
+		t.Errorf("fast check: %+v after %d polls, want a pass at 0 s after one poll", r[0], polls)
+	}
+	if !r[1].Passed || r[1].Elapsed != 20*time.Second {
+		t.Errorf("slow check: %+v, want a pass at 20 s", r[1])
+	}
+
+	clock = began
+	r = m15PollAll(now, sleep, began, time.Minute, []m15Check{{"A", "a", never}, {"B", "b", slow}})
+	if r[0].Passed || r[0].Seen != "never" {
+		t.Errorf("never check: %+v, want no pass", r[0])
+	}
+	if !r[1].Passed || r[1].Elapsed != 20*time.Second {
+		t.Errorf("a check that fails must not delay the clock of another: %+v, want a pass at 20 s", r[1])
+	}
+}
+
 func TestM15Late(t *testing.T) {
 	if !m15Late(2*time.Minute, time.Minute) || m15Late(59*time.Second, time.Minute) || m15Late(time.Minute, time.Minute) {
 		t.Error("m15Late must be true over the limit and false at or under it")
