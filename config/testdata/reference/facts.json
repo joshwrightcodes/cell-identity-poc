@@ -433,6 +433,7 @@
   "image/cluster-jwt-agent": "localhost:5001/cluster-jwt-agent@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/cluster-jwt-server": "localhost:5001/cluster-jwt-server@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "image/relay": "localhost:5001/relay@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
+  "image/viewkeys": "localhost:5001/viewkeys@sha256:5025b067d1638b6beaf5aceafd4a5232c1d9480e6a02ff56baf4372f12407a70",
   "keytest/dev-cell-1": [],
   "keytest/dev-cell-2": [],
   "live-cells": [

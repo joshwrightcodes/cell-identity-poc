@@ -62,7 +62,9 @@ func YAML(objects []map[string]any) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// Docs parses a YAML stream into objects, skipping empty documents.
+// Docs parses a YAML stream into objects, skipping empty documents. The split takes the line break before each
+// separator, so each document gets it back: a block scalar that ends a document keeps its final line break, as
+// kubectl reads it.
 func Docs(stream []byte) ([]map[string]any, error) {
 	var out []map[string]any
 	for doc := range strings.SplitSeq("\n"+string(stream), "\n---\n") {
@@ -70,7 +72,7 @@ func Docs(stream []byte) ([]map[string]any, error) {
 			continue
 		}
 		var o map[string]any
-		if err := yaml.Unmarshal([]byte(doc), &o); err != nil {
+		if err := yaml.Unmarshal([]byte(doc+"\n"), &o); err != nil {
 			return nil, err
 		}
 		if o != nil {
