@@ -1044,7 +1044,12 @@ if [[ -n "${SPIRE_LOCAL_WORKLOADS:-}" ]]; then
   check "spire-system holds no ServiceAccount token Secret" check_no_token_secrets
   # Only the local plane workloads reach the server pod, and no pod reaches the metrics port.
   probe_targets+=("$CELL_NAME/default")
-  for server_pod in $(spire_server_pods 2>/dev/null); do
+  if ! server_pods="$(spire_server_pods 2>&1)"; then
+    check "A probe pod in default of $CELL_NAME cannot open TCP to the ports of each SPIRE server pod (steady state)" \
+      bash -c 'printf "%s\n" "$1"; exit 1' _ "$server_pods"
+    server_pods=""
+  fi
+  for server_pod in $server_pods; do
     server_pod_ip="$(k -n spire-system get pod "$server_pod" -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
     for port in 8081 8082; do
       check "A probe pod in default of $CELL_NAME cannot open TCP to port $port of $server_pod on its pod address (steady state)" \

@@ -316,7 +316,7 @@ func TestCellControllerRenderFailsClosed(t *testing.T) {
 		{"a key of the wrong size", "is not the base64 of 32 bytes", []string{"STUB_MGMT_KEY=c2hvcnQ="}},
 		{"a host service that does not start", "the host service does not serve", []string{"STUB_HOSTSVC_FAIL=1"}},
 		{"two host addresses", "gives 2 addresses", []string{"STUB_GETENT=192.168.5.2 STREAM host.docker.internal\\n192.168.5.3 STREAM host.docker.internal\\n"}},
-		{"no dev-cp SPIRE server", "could not read the trust bundle from spire-server-0 in dev-cp", []string{"STUB_NO_SERVER_IN=dev-cp"}},
+		{"no dev-cp SPIRE server", "could not read the trust bundle from spire-server-0 or spire-server-1 in dev-cp", []string{"STUB_NO_SERVER_IN=dev-cp"}},
 		{"a node address list that is blank", "NODE_IPS holds no address", []string{"NODE_IPS= "}},
 		{"an API address that is not IPv4", "is not IPv4", []string{"API_SERVER_IPS=api.example"}},
 		{"another trust domain", "is not dev.env.poc.internal", []string{"SPIRE_TRUST_DOMAIN=rogue.example"}},

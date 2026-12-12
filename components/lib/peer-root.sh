@@ -9,14 +9,29 @@ PEER_ROOT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$PEER_ROOT_ROOT/scripts/ko-image.sh"
 
 # peer_root_pem <server cluster> <trust domain> prints the X.509 roots that spire-server bundle show
-# prints in that cluster, as PEM.
+# prints in that cluster, as PEM. The servers of a cluster share one datastore, so it tries the pods
+# spire-server-0 to spire-server-<n-1> in turn, for the count n of SPIRE_SERVER_REPLICAS in
+# cells/<cluster>.env (default 1), and uses the first that answers.
 peer_root_pem() {
-  local cluster="$1" td="$2" err bundle checked
+  local cluster="$1" td="$2" err bundle="" checked n i got=0 tried=""
+  n="$(sed -n 's/^SPIRE_SERVER_REPLICAS=//p' "$PEER_ROOT_ROOT/cells/$cluster.env" 2>/dev/null | tail -n 1 | tr -d "'\"")"
+  n="${n:-1}"
+  if [[ ! "$n" =~ ^[1-9]$ ]]; then
+    printf 'error: SPIRE_SERVER_REPLICAS %s of %s is not a server count from 1 to 9\n' "'$n'" "$cluster" >&2
+    return 1
+  fi
   err="$(mktemp)"
-  if ! bundle="$(kubectl --context "kind-$cluster" -n spire-system exec spire-server-0 -c spire-server -- \
-    /opt/spire/bin/spire-server bundle show -socketPath /run/spire/sockets/api.sock -format pem 2>"$err")"; then
-    printf 'error: could not read the trust bundle from spire-server-0 in %s. Run CELL=%s mise run cell:up first. kubectl: %s\n' \
-      "$cluster" "$cluster" "$(tail -n 1 "$err")" >&2
+  for ((i = 0; i < n; i++)); do
+    tried+="${tried:+ or }spire-server-$i"
+    if bundle="$(kubectl --context "kind-$cluster" -n spire-system exec "spire-server-$i" -c spire-server -- \
+      /opt/spire/bin/spire-server bundle show -socketPath /run/spire/sockets/api.sock -format pem 2>"$err")"; then
+      got=1
+      break
+    fi
+  done
+  if ((!got)); then
+    printf 'error: could not read the trust bundle from %s in %s. Run CELL=%s mise run cell:up first. kubectl: %s\n' \
+      "$tried" "$cluster" "$cluster" "$(tail -n 1 "$err")" >&2
     rm -f "$err"
     return 1
   fi

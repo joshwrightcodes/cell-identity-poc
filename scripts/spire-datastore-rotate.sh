@@ -1,27 +1,30 @@
 #!/usr/bin/env bash
 # Rotate the password of the role spire of the SPIRE datastore in the cluster $CELL: spire-datastore-rotate.sh [--check | --init].
 # With no flag:
-#   1. Refuse when a SPIRE server pod of SPIRE_SERVER_REPLICAS or spire-datastore-0 is not Ready. When build/gate/m13-rotation shows
-#      that an earlier run stopped halfway, only the datastore must be Ready, because the servers can be down for that reason.
-#   2. Write build/gate/m13-rotation. It holds the start time and the last step, and no password.
-#   3. Read the old password from Secret spire-datastore into memory, and make a new one of 32 letters and digits in memory.
+#   1. Refuse when spire-datastore-0 is not Ready, when Secret spire-datastore does not exist, or when a SPIRE server pod of
+#      SPIRE_SERVER_REPLICAS is not Ready. When build/gate/m13-rotation shows that an earlier run changed the role, the servers can be
+#      down for that reason, so their check is skipped. A record at the step start skips it only when the password of the Secret no
+#      longer signs in.
+#   2. Read the old password from Secret spire-datastore into memory, and make a new one of 32 letters and digits in memory.
+#   3. Write build/gate/m13-rotation. It holds the start time and the last step, and no password.
 #   4. Run ALTER ROLE spire through psql in spire-datastore-0, over the local socket. psql reads the statement on standard input, and
 #      the session turns statement logging off first, so no log line of PostgreSQL holds the password.
 #   5. Replace the password in Secret spire-datastore with a JSON merge patch on the standard input of kubectl patch.
 #   6. Restart spire-server-0 at once and wait until it is Ready, then restart spire-server-1 at once, and so on. SPIRE closes idle
 #      datastore connections after 30 s, so a server that waits loses its pool and cannot open a new connection with the old password.
 #      Each new pod stages the new password from the Secret.
-#   7. Check that a sign-in with the old password over TCP to the pod address fails. The image trusts the socket and the loopback, so
-#      the check uses the pod address, where the password rule applies.
+#   7. Check over TCP to the pod address that the new password signs in and the old one fails. The image trusts the socket and the
+#      loopback, so the check uses the pod address, where the password rule applies. Both results together show that the rule applies.
 #   8. Remove build/gate/m13-rotation, and print one JSON line.
 # A run that stops after step 4 keeps build/gate/m13-rotation. The same command repairs it: the role takes a new password over the
 # socket, which needs no password, and the Secret and the servers follow.
 #   --check  Change nothing. Print one JSON line with the record, the Ready servers, the datastore and whether the password of the Secret
 #            signs in. Exit 1 when a rotation is left halfway, a server or the datastore is not Ready, or the password does not sign in.
 #   --init   Make Secret spire-datastore with a new password when it does not exist, for a cluster whose Password generator cannot run.
-#            PostgreSQL reads it at its first start. When the Secret exists, change nothing.
-# ExternalSecret spire-datastore uses refreshPolicy CreatedOnce and creationPolicy Orphan. It writes the Secret only when the Secret
-# does not exist, so it does not write the old password back over the patch.
+#            PostgreSQL reads it at its first start. When the Secret exists, change nothing. Refuse while ExternalSecret spire-datastore
+#            exists and has not synced, because its first sync writes another password over the Secret.
+# ExternalSecret spire-datastore uses refreshPolicy CreatedOnce and creationPolicy Orphan. It writes the Secret once, at its first sync,
+# so it does not write the old password back over the patch. A new ExternalSecret object writes a new password.
 # No password reaches an argument list, a file, a log line or the output. Each one moves through a shell variable and a pipe. An error
 # line never echoes standard input: the psql and patch errors are not printed. SPIRE_RESTART_WAIT and SPIRE_POLL set the restart wait.
 source "$(dirname "$0")/lib.sh"
@@ -85,6 +88,17 @@ if [[ "$mode" == init ]]; then
     jq -nc '{created: false, secret: "spire-system/spire-datastore"}'
     exit 0
   fi
+  es_rc=0
+  es="$(k -n "$ns" get externalsecret spire-datastore --ignore-not-found -o json 2>&1)" || es_rc=$?
+  if ((es_rc != 0)); then
+    [[ "$es" == *"the server doesn't have a resource type"* ]] \
+      || json_fail "$name" "could not read ExternalSecret $ns/spire-datastore, so nothing changed. Read: mise x -- kubectl --context kind-$CELL_NAME -n $ns get externalsecret spire-datastore"
+  elif [[ -n "$es" ]]; then
+    synced="$(printf '%s' "$es" | jq -r '.status.syncedResourceVersion // ""' 2>/dev/null)" \
+      || json_fail "$name" "could not read ExternalSecret $ns/spire-datastore, so nothing changed"
+    [[ -n "$synced" ]] \
+      || json_fail "$name" "ExternalSecret $ns/spire-datastore exists and has not synced. Its first sync writes another password over the Secret, so --init would leave PostgreSQL and the Secret apart, and nothing changed. Wait for its sync, or delete ExternalSecret $ns/spire-datastore first"
+  fi
   new_pw="$(new_password)"
   [[ "$new_pw" =~ ^[A-Za-z0-9]{32}$ ]] || json_fail "$name" "could not make a random password"
   printf '%s' "$new_pw" | jq -Rc '{apiVersion: "v1", kind: "Secret", type: "Opaque",
@@ -118,17 +132,31 @@ fi
 
 begun=$SECONDS
 datastore_ready || json_fail "$name" "spire-datastore-0 of $CELL_NAME is not Ready, so nothing changed. Read: mise x -- kubectl --context kind-$CELL_NAME -n $ns describe pod spire-datastore-0"
+secret_exists \
+  || json_fail "$name" "Secret $ns/spire-datastore does not exist, so nothing changed. Run: CELL=$CELL_NAME mise run spire:rotate-datastore-password -- --init, then run this command again"
+ip="$(pod_ip)" && [[ -n "$ip" ]] || json_fail "$name" "spire-datastore-0 of $CELL_NAME has no pod address, so nothing changed"
+old_pw="$(secret_password)" || old_pw=""
+[[ -n "$old_pw" ]] || log "Secret $ns/spire-datastore holds no password, so the check of the old password is skipped"
+check_servers=1
 if [[ -e "$record" ]]; then
-  log "build/gate/m13-rotation shows that an earlier rotation stopped halfway, so this run repairs it"
-else
+  last_step="$(sed -n 's/^STEP=//p' "$record" | tail -n 1)"
+  case "$last_step" in
+    altered | patched | restarted-*) check_servers=0 ;;
+    *)
+      if [[ -n "$old_pw" ]] && printf '%s\n' "$old_pw" | sign_in "$ip"; then
+        log "build/gate/m13-rotation shows an earlier rotation that stopped before the role changed, so this run checks the servers"
+      else
+        check_servers=0
+      fi ;;
+  esac
+  ((check_servers)) || log "build/gate/m13-rotation shows that an earlier rotation stopped halfway, so this run repairs it"
+fi
+if ((check_servers)); then
   for pod in $server_pods; do
     spire_server_pod_ready "$pod" \
       || json_fail "$name" "the SPIRE server $pod of $CELL_NAME is not Ready, so a rotation would leave no server to serve, and nothing changed. Run: CELL=$CELL_NAME mise run cell:verify"
   done
 fi
-ip="$(pod_ip)" && [[ -n "$ip" ]] || json_fail "$name" "spire-datastore-0 of $CELL_NAME has no pod address, so nothing changed"
-old_pw="$(secret_password)" || old_pw=""
-[[ -n "$old_pw" ]] || log "Secret $ns/spire-datastore holds no password, so the check of the old password is skipped"
 new_pw="$(new_password)"
 [[ "$new_pw" =~ ^[A-Za-z0-9]{32}$ ]] || json_fail "$name" "could not make a random password, and nothing changed"
 
@@ -155,6 +183,10 @@ for pod in $server_pods; do
   log "restarted $pod with the new password"
 done
 
+rc=0
+printf '%s\n' "$new_pw" | sign_in "$ip" || rc=$?
+((rc == 0)) \
+  || json_fail "$name" "the new password does not sign in over the address of spire-datastore-0, so the role does not hold it or the check path does not check passwords. $record stays" repair="$repair"
 if [[ -n "$old_pw" ]]; then
   rc=0
   printf '%s\n' "$old_pw" | sign_in "$ip" || rc=$?

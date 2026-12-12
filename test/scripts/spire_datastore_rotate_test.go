@@ -27,8 +27,12 @@ const dsOldPassword = "OldPassw0rdOfTheDatastoreRole123"
 //
 // A server pod is Ready when its password signs in. A pod that started with another password than the role holds is Ready only while
 // it keeps the pool it opened before the ALTER: SPIRE closes an idle connection after 30 s, and STUB_IDLE_CLOSE (seconds, default 30)
-// stands for that time. STUB_UNREADY names a server pod that is not Ready before its restart, and STUB_DS_UNREADY makes spire-datastore-0
-// not Ready, and STUB_NEVER_READY names a server pod whose new pod never gets Ready. The ALTER and the sign-in read the statement or the password on standard input. The events log holds the ordered steps.
+// stands for that time. The sign-in reads the host of -h in the shell script that it runs, where "$1" is the last argument. A sign-in to
+// the socket, 127.0.0.1 or ::1 needs no password, as the trust lines of pg_hba.conf of the image
+// allow, and a sign-in to the pod address checks it. STUB_UNREADY names a server pod that is not Ready before its restart, and STUB_DS_UNREADY makes spire-datastore-0
+// not Ready, and STUB_NEVER_READY names a server pod whose new pod never gets Ready. STUB_ALTER_FAIL and STUB_PATCH_FAIL fail the ALTER
+// or the patch, and echo the statement or the body on standard error as psql and kubectl do. attempt-pw holds the password of the last
+// ALTER or patch. STUB_ES sets ExternalSecret spire-datastore: absent (default), nocrd, unsynced or synced. The ALTER and the sign-in read the statement or the password on standard input. The events log holds the ordered steps.
 const dsKubectl = `#!/usr/bin/env bash
 d="$STUB_STATE"
 jq() { "$STUB_JQ" "$@"; }
@@ -58,6 +62,13 @@ case " $* " in
     jq -Rn --rawfile pw "$d/secret-pw" '{metadata: {name: "spire-datastore"}, data: {password: ($pw | @base64)}}' ;;
   *" exec -i spire-datastore-0 -c postgres -- sh -c "*)
     IFS= read -r pw
+    script="" prev=""
+    for a in "$@"; do [[ "$prev" != -c ]] || script="$a"; prev="$a"; done
+    host="$(printf '%s\n' "$script" | sed -n 's/.* -h \([^ ]*\) .*/\1/p')"
+    [[ "$host" != '"$1"' ]] || host="${*: -1}"
+    case "$host" in
+      /var/run/postgresql | 127.0.0.1 | ::1) ev "signin ok trust"; echo 1; exit 0 ;;
+    esac
     if [[ "$pw" == "$(cat "$d/db-pw")" ]]; then ev "signin ok"; echo 1; exit 0; fi
     ev "signin refused"
     echo 'psql: error: connection to server at "10.244.0.9", port 5432 failed: FATAL:  password authentication failed for user "spire"' >&2
@@ -69,14 +80,31 @@ case " $* " in
     [[ "$sql" == "SET log_statement = 'none';"* && "$sql" == *"SET log_min_error_statement = 'panic';"* ]] && logging=off
     new="$(printf '%s\n' "$sql" | sed -n "s/^ALTER ROLE spire PASSWORD '\(.*\)';$/\1/p")"
     [[ -n "$new" ]] || { echo "ERROR: syntax error" >&2; exit 3; }
-    [[ -z "${STUB_ALTER_FAIL:-}" ]] || exit 3
+    printf '%s' "$new" >"$d/attempt-pw"
+    if [[ -n "${STUB_ALTER_FAIL:-}" ]]; then
+      printf 'ERROR:  syntax error at or near "PASSWORD"\nLINE 1: %s\n' "$sql" >&2
+      exit 3
+    fi
     printf '%s' "$new" >"$d/db-pw"
     date +%s >"$d/altered-at"
     ev "alter logging=$logging record=$(rec)" ;;
   *" patch secret spire-datastore "*)
     [[ -f "$d/secret-pw" ]] || exit 1
+    if [[ -n "${STUB_PATCH_FAIL:-}" ]]; then
+      body="$(cat)"
+      printf 'error: unable to parse "%s": yaml: line 1: did not find expected key\n' "$body" >&2
+      printf '%s' "$body" | jq -j '.data.password | @base64d' >"$d/attempt-pw"
+      exit 1
+    fi
     jq -j '.data.password | @base64d' >"$d/secret-pw"
     ev "patch record=$(rec)" ;;
+  *" get externalsecret spire-datastore --ignore-not-found -o json "*)
+    case "${STUB_ES:-absent}" in
+      absent) ;;
+      nocrd) echo 'error: the server doesn'"'"'t have a resource type "externalsecret"' >&2; exit 1 ;;
+      unsynced) echo '{"metadata":{"name":"spire-datastore"},"status":{"conditions":[{"type":"Ready","status":"False"}]}}' ;;
+      synced) echo '{"metadata":{"name":"spire-datastore"},"status":{"syncedResourceVersion":"1-abc"}}' ;;
+    esac ;;
   *" create -f - "*)
     jq -j 'select(.metadata.name == "spire-datastore") | .data.password | @base64d' >"$d/secret-pw"
     ev "create" ;;
@@ -196,7 +224,7 @@ func (r *dsRig) events() []string {
 func TestRotateDatastorePasswordOrder(t *testing.T) {
 	t.Parallel()
 	want := []string{"alter logging=off record=yes", "patch record=yes", "delete spire-server-0 secret-matches-role=yes", "ready spire-server-0",
-		"delete spire-server-1 secret-matches-role=yes", "ready spire-server-1", "signin refused"}
+		"delete spire-server-1 secret-matches-role=yes", "ready spire-server-1", "signin ok", "signin refused"}
 	for _, idle := range []string{"30", "0"} {
 		t.Run("idle close after "+idle+"s", func(t *testing.T) {
 			t.Parallel()
@@ -289,6 +317,29 @@ func TestRotateDatastorePasswordOrder(t *testing.T) {
 			t.Fatalf("a second --init changed the Secret: exit %d, %s", code, out)
 		}
 	})
+	for _, tc := range []struct {
+		es     string
+		create bool
+	}{{"unsynced", false}, {"synced", true}, {"nocrd", true}} {
+		t.Run("--init with ExternalSecret "+tc.es, func(t *testing.T) {
+			t.Parallel()
+			r := newDsRig(t)
+			if err := os.Remove(filepath.Join(r.state, "secret-pw")); err != nil {
+				t.Fatal(err)
+			}
+			out, _, code := r.run([]string{"STUB_ES=" + tc.es}, "--init")
+			_, statErr := os.Stat(filepath.Join(r.state, "secret-pw"))
+			if tc.create {
+				if code != 0 || statErr != nil {
+					t.Fatalf("exit %d, stdout %q, want a new Secret", code, out)
+				}
+				return
+			}
+			if code == 0 || statErr == nil || !strings.Contains(out, "ExternalSecret spire-system/spire-datastore exists and has not synced") {
+				t.Fatalf("exit %d, stdout %q, Secret made %v; want a refusal", code, out, statErr == nil)
+			}
+		})
+	}
 }
 
 // TestRotateDatastorePasswordRefusesUnready: a server pod or the datastore that is not Ready stops the rotation before the record and any
@@ -322,6 +373,75 @@ func TestRotateDatastorePasswordRefusesUnready(t *testing.T) {
 			}
 		})
 	}
+	noChange := func(t *testing.T, r *dsRig, recordWant bool) {
+		t.Helper()
+		for _, e := range r.events() {
+			if !strings.HasPrefix(e, "signin ") {
+				t.Errorf("the refused run changed something: %q", r.events())
+				break
+			}
+		}
+		if _, err := os.Stat(r.record()); (err == nil) != recordWant {
+			t.Errorf("record present %v, want %v", err == nil, recordWant)
+		}
+		if r.get("db-pw") != dsOldPassword {
+			t.Error("the refused run changed the password of the role")
+		}
+	}
+	writeRecord := func(t *testing.T, r *dsRig, step string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(r.record()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(r.record(), []byte("STARTED=2026-12-12T00:00:00Z\nSTEP="+step+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []string{"", "altered"} {
+		label := step
+		if label == "" {
+			label = "none"
+		}
+		t.Run("no Secret, record "+label, func(t *testing.T) {
+			t.Parallel()
+			r := newDsRig(t)
+			if step != "" {
+				writeRecord(t, r, step)
+			}
+			if err := os.Remove(filepath.Join(r.state, "secret-pw")); err != nil {
+				t.Fatal(err)
+			}
+			out, _, code := r.run(nil)
+			if code == 0 || !strings.Contains(out, "Secret spire-system/spire-datastore does not exist, so nothing changed") ||
+				!strings.Contains(out, "mise run spire:rotate-datastore-password -- --init") {
+				t.Fatalf("exit %d, stdout %q, want a refusal that names --init", code, out)
+			}
+			noChange(t, r, step != "")
+		})
+	}
+	t.Run("a record at the step start with a password that signs in checks the servers", func(t *testing.T) {
+		t.Parallel()
+		r := newDsRig(t)
+		writeRecord(t, r, "start")
+		out, errOut, code := r.run([]string{"STUB_UNREADY=spire-server-1"})
+		if code == 0 || !strings.Contains(out, "the SPIRE server spire-server-1 of dev-cp is not Ready") {
+			t.Fatalf("exit %d, stdout %q, stderr %q, want a refusal for spire-server-1", code, out, errOut)
+		}
+		if !strings.Contains(errOut, "stopped before the role changed, so this run checks the servers") {
+			t.Errorf("stderr %q does not say why the servers are checked", errOut)
+		}
+		noChange(t, r, true)
+	})
+	t.Run("a record at the step start with a password that no longer signs in repairs", func(t *testing.T) {
+		t.Parallel()
+		r := newDsRig(t)
+		writeRecord(t, r, "start")
+		r.put("db-pw", "HalfwayPasswordThatNoOneKnows000")
+		out, errOut, code := r.run([]string{"STUB_UNREADY=spire-server-1", "STUB_IDLE_CLOSE=0"})
+		if code != 0 || !strings.Contains(errOut, "so this run repairs it") {
+			t.Fatalf("exit %d\nstdout %s\nstderr %s", code, out, errOut)
+		}
+	})
 	t.Run("a repair runs with a server down", func(t *testing.T) {
 		t.Parallel()
 		r := newDsRig(t)
@@ -441,6 +561,28 @@ func TestRotateDatastorePasswordKeepsSecretInPipes(t *testing.T) {
 				if strings.Contains(text, pw) {
 					t.Errorf("%s hold %s", what, name)
 				}
+			}
+		}
+		// The failure paths of the ALTER and the patch, whose fakes echo the statement and the body on standard error.
+		for _, env := range []string{"STUB_ALTER_FAIL=1", "STUB_PATCH_FAIL=1"} {
+			f := newDsRig(t)
+			out, errOut, code := f.run([]string{env})
+			if code == 0 {
+				t.Fatalf("%s: the rotation passed", env)
+			}
+			attempt := f.get("attempt-pw")
+			if attempt == "" {
+				t.Fatalf("%s: the fake saw no password", env)
+			}
+			for what, text := range map[string]string{"stdout": out, "stderr": errOut, "kubectl arguments": f.get("argv.log"), "jq arguments": f.get("jq-argv.log")} {
+				for _, pw := range []string{attempt, base64.StdEncoding.EncodeToString([]byte(attempt)), dsOldPassword} {
+					if strings.Contains(text, pw) {
+						t.Errorf("%s: %s hold a password", env, what)
+					}
+				}
+			}
+			if b, err := os.ReadFile(f.record()); err != nil || strings.Contains(string(b), attempt) {
+				t.Errorf("%s: the record is missing or holds the password", env)
 			}
 		}
 		err := filepath.WalkDir(r.build, func(p string, d fs.DirEntry, err error) error {

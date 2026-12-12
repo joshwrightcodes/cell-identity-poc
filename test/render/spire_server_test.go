@@ -151,7 +151,8 @@ if [[ "$out" == - ]]; then cat "$src"; else cat "$src" >"$out"; fi
 // makes it fail the way kubectl does when the pod is missing, and STUB_BAD_BUNDLE adds a line
 // that is not PEM. It answers "get statefulset spire-server" with the name, or with nothing under
 // STUB_NO_STS, whatever STUB_NO_SERVER says. STUB_NO_SERVER_IN=<cluster> makes it fail the way
-// STUB_NO_SERVER does, but only in that cluster.
+// STUB_NO_SERVER does, but only in that cluster. STUB_SERVER0_DOWN_IN=<cluster> fails only the exec into spire-server-0 in that
+// cluster, so another server pod answers.
 //
 // It answers "get configmap approvers" with directory.json set to STUB_APPROVERS, an empty ConfigMap under STUB_APPROVERS_EMPTY, an
 // absent one by default, and a failure under STUB_APPROVERS_FAIL.
@@ -254,6 +255,10 @@ fi
 if [[ " $* " == *" get statefulset spire-server "* ]]; then
   [[ -n "${STUB_NO_STS:-}" ]] || echo statefulset.apps/spire-server
   exit 0
+fi
+if [[ -n "${STUB_SERVER0_DOWN_IN:-}" && " $* " == *" --context kind-$STUB_SERVER0_DOWN_IN "* && " $* " == *" exec spire-server-0 "* ]]; then
+  echo 'error: unable to upgrade connection: container not found ("spire-server")' >&2
+  exit 1
 fi
 if [[ -n "${STUB_NO_SERVER_IN:-}" && " $* " == *" --context kind-$STUB_NO_SERVER_IN "* ]]; then
   echo "Error from server (NotFound): pods \"spire-server-0\" not found" >&2
@@ -2357,8 +2362,9 @@ func TestServerLivenessToleratesDatastoreOutage(t *testing.T) {
 		if failures == 0 {
 			failures = 3
 		}
-		if tolerated := time.Duration(period*failures) * time.Second; tolerated < 5*time.Minute {
-			t.Errorf("%s: the liveness probe restarts spire-server after %s of failed checks (%v s x %v), want at least 5m", cluster, tolerated, period, failures)
+		// The first failed probe can come right after the outage starts, so the shortest tolerated outage is one period less.
+		if tolerated := time.Duration(period*(failures-1)) * time.Second; tolerated < 5*time.Minute {
+			t.Errorf("%s: the liveness probe can restart spire-server after %s of outage (%v s x (%v - 1)), want at least 5m", cluster, tolerated, period, failures)
 		}
 	}
 	_, objs := serverObjects(t, "dev-cp")

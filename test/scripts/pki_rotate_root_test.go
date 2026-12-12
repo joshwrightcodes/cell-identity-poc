@@ -1169,3 +1169,57 @@ func TestRotateRootRetireWaitsForIsland(t *testing.T) {
 		}
 	})
 }
+
+// TestRotateRootSwitchRefusesAnotherServerCount: a root-next.env of a rotation of one server (M11) and one of another server count stop
+// switch before any write and before the marker, with a message that names the cause. The M11 message does not tell the owner to delete
+// the file.
+func TestRotateRootSwitchRefusesAnotherServerCount(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, want, deny string
+		edit             func(lines []string) []string
+	}{
+		{name: "M11", want: "comes from a rotation of one server (M11)", deny: "Delete it", edit: func(lines []string) []string {
+			var out []string
+			for _, l := range lines {
+				if v, ok := strings.CutPrefix(l, "NEXT_INTERMEDIATE_SKI_0="); ok {
+					out = append(out, "NEXT_INTERMEDIATE_SKI="+v)
+				} else if !strings.HasPrefix(l, "NEXT_INTERMEDIATE_SKI_") {
+					out = append(out, l)
+				}
+			}
+			return out
+		}},
+		{name: "another count", want: "stages an intermediate for 1 servers, and dev-cp runs 2", edit: func(lines []string) []string {
+			var out []string
+			for _, l := range lines {
+				if !strings.HasPrefix(l, "NEXT_INTERMEDIATE_SKI_1=") {
+					out = append(out, l)
+				}
+			}
+			return out
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRRRig(t)
+			r.runOK(nil, "--step", "add")
+			path := filepath.Join(r.build, "pki", "root-next.env")
+			lines := strings.Split(strings.TrimRight(r.pkiFile("root-next.env"), "\n"), "\n")
+			if err := os.WriteFile(path, []byte(strings.Join(tc.edit(lines), "\n")+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writes := len(callsWith(r.calls(), "secret-write "))
+			out, _, code := r.runRoot(nil, "--step", "switch")
+			if code != 1 || !strings.Contains(out, tc.want) || (tc.deny != "" && strings.Contains(out, tc.deny)) {
+				t.Fatalf("exit %d, stdout %q; want a refusal with %q", code, out, tc.want)
+			}
+			if n := len(callsWith(r.calls(), "secret-write ")); n != writes {
+				t.Errorf("%d writes after the refusal, want none", n-writes)
+			}
+			if _, err := os.Stat(filepath.Join(r.build, "pki", "intermediate-rotating")); err == nil {
+				t.Error("a refused switch left the marker")
+			}
+		})
+	}
+}

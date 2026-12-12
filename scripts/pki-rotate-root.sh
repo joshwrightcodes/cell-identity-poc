@@ -471,7 +471,7 @@ active_ski() {
 }
 
 step_switch() {
-  local st staged staged_ski have end got n pod pending=() staged_certs=() staged_skis=()
+  local st staged staged_ski have end got n pod staged_count replicas pending=() staged_certs=() staged_skis=()
   st="$(state)"
   if [[ "$st" == switched || "$st" == retiring ]]; then SKIPPED+=(switch); log "the root is switched already"; return 0; fi
   if [[ "$st" == fresh ]]; then
@@ -484,9 +484,16 @@ step_switch() {
   NEW_SHA="$(env_field "$next_env" ROOT_SHA256)"
   OLD_SHA="$(env_field "$next_env" OLD_ROOT_SHA256)"
   [[ -n "$NEW_B64" ]] || fail "build/pki/root-next.env is incomplete. Delete it, and run: mise run pki:rotate-root -- --step add"
+  staged_count="$(grep -c '^NEXT_INTERMEDIATE_SKI_[0-9]=' "$next_env" || true)"
+  replicas="$(printf '%s\n' "$ordinals" | wc -l | tr -d ' ')"
+  if ((staged_count == 0)) && [[ -n "$(env_field "$next_env" NEXT_INTERMEDIATE_SKI)" ]]; then
+    fail "build/pki/root-next.env comes from a rotation of one server (M11), and it stages no intermediate for each server, so nothing was written. Finish that rotation with the M11 commit and one server before the move to $replicas servers. Do not delete the file: the env-roots set holds both roots, so --step add refuses without it"
+  fi
+  ((staged_count == replicas)) \
+    || fail "build/pki/root-next.env stages an intermediate for $staged_count servers, and $CELL_NAME runs $replicas (SPIRE_SERVER_REPLICAS), so nothing was written. --step switch needs the server count of --step add. Set SPIRE_SERVER_REPLICAS in cells/$CELL_NAME.env back to $staged_count, and run: mise run pki:rotate-root -- --step switch"
   for n in $ordinals; do
     [[ -n "$(env_field "$next_env" "NEXT_INTERMEDIATE_SKI_$n")" ]] \
-      || fail "build/pki/root-next.env names no staged intermediate for spire-server-$n. Delete it, and run: mise run pki:rotate-root -- --step add"
+      || fail "build/pki/root-next.env names no staged intermediate for spire-server-$n, so nothing was written. --step switch needs the servers of --step add"
   done
   load_view
   held_has "$NEW_B64" || fail "the env-roots set of mgmtd does not hold the new root $NEW_SHA, so no cell trusts it and nothing was written. Run: mise run pki:rotate-root -- --step add"

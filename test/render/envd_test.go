@@ -231,7 +231,7 @@ func TestEnvdRenderFailsClosed(t *testing.T) {
 		{"no signing key", "ConfigMap mgmt-system/mgmt-signing-pub is absent. Run: CELL=management LINK_ONLY=mgmt-api mise run cell:link", []string{"STUB_NO_MGMT_KEY=1"}},
 		{"a key of the wrong size", "is not the base64 of 32 bytes", []string{"STUB_MGMT_KEY=c2hvcnQ="}},
 		{"no management SPIRE server", "could not read the trust bundle from spire-server-0 in management", []string{"STUB_NO_SERVER_IN=management"}},
-		{"no dev-cp SPIRE server", "could not read the trust bundle from spire-server-0 in dev-cp", []string{"STUB_NO_SERVER_IN=dev-cp"}},
+		{"no dev-cp SPIRE server", "could not read the trust bundle from spire-server-0 or spire-server-1 in dev-cp", []string{"STUB_NO_SERVER_IN=dev-cp"}},
 		{"a management bundle of another domain", "want spiffe://mgmt.poc.internal", []string{"STUB_MGMT_BUNDLE_FILE=testdata/dev-env-ca.pem"}},
 		{"no management node", "no host service facts for missing", []string{"RELAY_TARGET=missing"}},
 		{"a node address list that is blank", "NODE_IPS holds no address", []string{"NODE_IPS= "}},
@@ -246,6 +246,25 @@ func TestEnvdRenderFailsClosed(t *testing.T) {
 				t.Fatalf("err %v, stdout %d bytes, stderr %q; want a stop that says %q", r.err, len(r.stdout), r.stderr, tc.want)
 			}
 		})
+	}
+}
+
+// TestEnvdRenderReadsAnotherServerPod: while spire-server-0 of dev-cp does not answer, the render reads the trust bundle from
+// spire-server-1, which serves the same bundle from the shared datastore, and the output is the same.
+func TestEnvdRenderReadsAnotherServerPod(t *testing.T) {
+	t.Parallel()
+	normal, down := renderEnvd(t), renderEnvd(t, "STUB_SERVER0_DOWN_IN=dev-cp")
+	if normal.err != nil || down.err != nil {
+		t.Fatalf("renders failed: %v %v\n%s%s", normal.err, down.err, normal.stderr, down.stderr)
+	}
+	if down.stdout != normal.stdout {
+		t.Error("the render with spire-server-0 down differs from the render with both servers")
+	}
+	if !strings.Contains(down.log, "--context kind-dev-cp -n spire-system exec spire-server-1 -c spire-server -- /opt/spire/bin/spire-server bundle show") {
+		t.Errorf("the render did not read the bundle from spire-server-1:\n%s", down.log)
+	}
+	if strings.Contains(normal.log, "exec spire-server-1") {
+		t.Error("the render read spire-server-1 though spire-server-0 answered")
 	}
 }
 
