@@ -123,8 +123,8 @@ func keyCheckAfterRotation(t *testing.T, cell, oldKID, newKID string, since time
 // key check first makes the record current and holds the periodic check back. With a record at one key, attestprobe fails with
 // unknown_kid, unless a hint from a celld status report updated the record first (the hint comes about a minute after a rotation).
 // After the update gap, a key check gives keys_updated, or unchanged with both key IDs already in the record, at a new revision.
-// Then attestprobe is issued within five minutes, with a token from the new key, and each SPIRE server pod keeps its UID and
-// logs 'records reloaded' since the rotation.
+// Then attestprobe is issued within five minutes, with a token from the new key, and each SPIRE server pod keeps its UID. The
+// test waits up to healWait for each pod to log 'records reloaded' since the rotation, because each pod syncs the records volume on its own schedule.
 func TestM4KeyCheckFollowsRotation(t *testing.T) {
 	const cell = rejectCell
 	if res := keyCheck(t, cell); res != "unchanged" && res != "rate_limited" {
@@ -164,16 +164,18 @@ func TestM4KeyCheckFollowsRotation(t *testing.T) {
 		}
 	}
 	// Each server runs its own plugin, so each log must show the reload.
-	logs, err := spireServerLogs(t, "spire-server", spireSinceTime(rotatedAt))
-	if err != nil {
-		t.Fatal(err)
-	}
 	reloaded := func(l string) bool {
 		return len(matching(l, func(l logLine) bool { return l.str("msg") == "records reloaded" })) > 0
 	}
-	for _, pod := range spireServersWithout(slices.Sorted(maps.Keys(uids)), logs, reloaded) {
-		t.Errorf("the SPIRE server log of %s holds no 'records reloaded' line since the rotation", pod)
-	}
+	pods := slices.Sorted(maps.Keys(uids))
+	waitFor(t, "each SPIRE server to log 'records reloaded' since the rotation", healWait, func() (bool, string) {
+		logs, err := spireServerLogs(t, "spire-server", spireSinceTime(rotatedAt))
+		if err != nil {
+			return false, err.Error()
+		}
+		missing := spireServersWithout(pods, logs, reloaded)
+		return len(missing) == 0, fmt.Sprintf("no 'records reloaded' line yet in %v", missing)
+	})
 }
 
 // mgmtdLogErr returns the log of mgmtd since a time, and the error of the read. A poll uses it and tries again on an error.
