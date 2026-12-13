@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    cell.poc.internal/workloads: "true"
+    istio-injection: enabled
+    pod-security.kubernetes.io/enforce: restricted
+  name: apps-demo
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    istio-injection: enabled
+    pod-security.kubernetes.io/enforce: restricted
+  name: apps-sample
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+  name: argocd
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+  name: cell-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    istio-injection: enabled
+    pod-security.kubernetes.io/enforce: restricted
+  name: istio-egress
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: privileged
+  name: istio-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  labels:
+    istio-injection: disabled
+    pod-security.kubernetes.io/enforce: restricted
+  name: observability-system

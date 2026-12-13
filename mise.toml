@@ -20,6 +20,7 @@ kind = "0.33.0"
 argocd = "3.6.1"
 go = "1.27.5"
 ko = "0.19.1"
+pkl = "0.33.1"
 # Mac-only tools. conftest runs the bundle policy over the renders, and cosign checks a signed bundle set.
 conftest = "0.71.1"
 cosign = "3.1.4"
@@ -138,6 +139,20 @@ description = "Run the Go unit tests, or the packages given after --"
 usage = 'arg "[packages]..." var=#true default="./..."'
 # The go test timeout is 32 minutes for each package. The tests run in parallel, so the time depends on -parallel (the number of cores by default). go test runs the packages at the same time. On 2026-11-23, with -count=1 on an 18-core Mac, test/scripts took 188 s and test/render 162 s. With -parallel 4, which stands for a small CI runner, test/scripts took 1255 s and test/render 408 s. The timeout is the longest of these, 1255 s, plus 50 percent. Before the tests ran in parallel, test/scripts took 2617 s and test/render 604 s on the same Mac. The CI job runs this task, so it has the same timeout.
 run = 'eval go test -timeout 32m ${usage_packages?}'
+
+[tasks."config:pkl:deps"]
+description = "Fetch pkl-k8s at its pinned commit into config/pkl/deps"
+run = "config/pkl/deps.sh"
+
+[tasks."config:policy"]
+description = "Write internal/bundle/allow.json from config/pkl/policy and apps/*/app.pkl"
+depends = ["config:pkl:deps"]
+run = "go run ./cmd/bundlectl policy"
+
+[tasks."config:policy:check"]
+description = "Fail when internal/bundle/allow.json differs from config/pkl/policy and apps/*/app.pkl"
+depends = ["config:pkl:deps"]
+run = "go run ./cmd/bundlectl policy --check"
 
 [tasks.lint]
 description = "Run go vet on every package, and on the end-to-end tests with the e2e build tag. Then check the module rules of each binary in cmd/ with scripts/deps-check.sh"

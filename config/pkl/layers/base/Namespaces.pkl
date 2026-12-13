@@ -1,0 +1,45 @@
+/// The namespaces component of layer 2: every namespace that the base cell owns, with its mesh membership and Pod
+/// Security level, then the namespace of each app. Platform namespaces stay out of the mesh, so Argo CD can repair
+/// Istio and SPIRE does not depend on it.
+module cell.layers.base.Namespaces
+
+import "@k8s/api/core/v1/Namespace.pkl"
+import "../../app/App.pkl"
+import "../../schema/Schema.pkl"
+
+apps: List<App> = List()
+
+class Settings {
+  mesh: Boolean = false
+  podSecurity: "restricted" | "privileged" = "restricted"
+  /// The pods may reach the egress gateway.
+  workloads: Boolean = false
+}
+
+namespaces: Mapping<Schema.DNSLabel, Settings> = new {
+  ["argocd"] {}
+  ["cell-system"] {}
+  // istio-cni installs the CNI plugin on each node, so it needs host access.
+  ["istio-system"] { podSecurity = "privileged" }
+  // Envoy sends traces and access logs to the collector in plaintext, so strict mTLS would reject them.
+  ["observability-system"] {}
+  ["istio-egress"] { mesh = true }
+  ["apps-demo"] { mesh = true; workloads = true }
+  ["apps-sample"] { mesh = true }
+  for (a in apps) { [a.namespace] { mesh = a.mesh; workloads = a.egress } }
+}
+
+objects: Listing<Namespace> = new {
+  for (n, s in namespaces) {
+    new {
+      metadata {
+        name = n
+        labels {
+          ["istio-injection"] = if (s.mesh) "enabled" else "disabled"
+          ["pod-security.kubernetes.io/enforce"] = s.podSecurity
+          when (s.workloads) { ["cell.poc.internal/workloads"] = "true" }
+        }
+      }
+    }
+  }
+}

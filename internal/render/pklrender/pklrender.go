@@ -5,9 +5,9 @@
 // internal/render/facts applies as it does for CUE. Pkl reads lazily and one at a time: a fact is read only when
 // an output needs it, but reads do not run in parallel.
 //
-// The evaluator may read modules only from pkl:, file: (the project) and projectpackage: (pkl-k8s), and
-// resources only from prop: (the target), file: (the embedded config files) and fact:. It sets no environment
-// variable and allows no http, so env: and https: reads fail.
+// The evaluator may read modules only from pkl:, projectpackage: (pkl-k8s) and the files below config/pkl and
+// apps, and resources only from prop: (the target), fact: and the same files. It sets no environment variable and
+// allows no http, so env: and https: reads fail.
 package pklrender
 
 import (
@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -30,7 +31,7 @@ import (
 // Find returns the path of the pkl binary.
 func Find() (string, error) { return exec.LookPath("pkl") }
 
-// Backend evaluates the Pkl project in Dir (config/pkl). The first Render starts one pkl process and loads the
+// Backend evaluates the Pkl project config/pkl of the repository root Dir, and the apps below it. The first Render starts one pkl process and loads the
 // project; later renders reuse both and start only a new evaluator, with its own fact reader. Close stops the
 // process.
 type Backend struct {
@@ -61,10 +62,17 @@ func (b *Backend) Close() error {
 // schemes that the config needs.
 func (b *Backend) options(o *pkl.EvaluatorOptions) {
 	o.RootDir = b.dir
-	o.AllowedModules = []string{"pkl:", "file:", "projectpackage:"}
-	o.AllowedResources = []string{"prop:", "file:", "fact:"}
+	files := []string{b.filesBelow("config", "pkl"), b.filesBelow("apps")}
+	o.AllowedModules = append([]string{"^pkl:", "^projectpackage:"}, files...)
+	o.AllowedResources = append([]string{"^prop:", "^fact:"}, files...)
 	o.Env = map[string]string{}
 	o.Logger = pkl.NoopLogger
+}
+
+// filesBelow is the pattern of the file: URLs below a directory of the repository.
+func (b *Backend) filesBelow(dir ...string) string {
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(append([]string{b.dir}, dir...)...)) + "/"}
+	return "^file:(//)?" + regexp.QuoteMeta(strings.TrimPrefix(u.String(), "file://"))
 }
 
 // start runs pkl and loads PklProject. pkl-go's EvaluatorManager.NewProjectEvaluator starts a second process
@@ -74,6 +82,10 @@ func (b *Backend) start(ctx context.Context) error {
 		if b.dir, b.initErr = filepath.Abs(b.Dir); b.initErr != nil {
 			return
 		}
+		// Pkl compares the real path of each file with the root.
+		if b.dir, b.initErr = filepath.EvalSymlinks(b.dir); b.initErr != nil {
+			return
+		}
 		b.manager = pkl.NewEvaluatorManagerWithCommand([]string{b.Pkl})
 		ev, err := b.manager.NewEvaluator(ctx, b.options)
 		if err != nil {
@@ -81,7 +93,7 @@ func (b *Backend) start(ctx context.Context) error {
 			return
 		}
 		defer ev.Close()
-		b.project, err = pkl.LoadProjectFromEvaluator(ctx, ev, pkl.FileSource(b.dir, "PklProject"))
+		b.project, err = pkl.LoadProjectFromEvaluator(ctx, ev, pkl.FileSource(b.dir, "config", "pkl", "PklProject"))
 		if err != nil {
 			b.initErr = fmt.Errorf("load config/pkl/PklProject: %w", err)
 		}
@@ -104,7 +116,7 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 	}
 	defer ev.Close()
 
-	text, err := ev.EvaluateOutputText(ctx, pkl.FileSource(b.dir, "render", "Render.pkl"))
+	text, err := ev.EvaluateOutputText(ctx, pkl.FileSource(b.dir, "config", "pkl", "render", "Render.pkl"))
 	b.Reads = reader.reads
 	if reader.err != nil {
 		return render.Output{}, reader.err
@@ -117,6 +129,26 @@ func (b *Backend) Render(ctx context.Context, cluster string, rec *facts.Recorde
 		return render.Output{}, fmt.Errorf("output of %s: %w", cluster, err)
 	}
 	return out, render.Finalise(&out)
+}
+
+// AllowPath is the file that Policy gives, below the repository root.
+const AllowPath = "internal/bundle/allow.json"
+
+// Policy evaluates policy/Policy.pkl: the content of AllowPath with the apps of apps/.
+func (b *Backend) Policy(ctx context.Context) ([]byte, error) {
+	if err := b.start(ctx); err != nil {
+		return nil, err
+	}
+	ev, err := b.manager.NewEvaluator(ctx, pkl.WithProject(b.project), b.options)
+	if err != nil {
+		return nil, fmt.Errorf("pkl evaluator: %w", err)
+	}
+	defer ev.Close()
+	text, err := ev.EvaluateOutputText(ctx, pkl.FileSource(b.dir, "config", "pkl", "policy", "Policy.pkl"))
+	if err != nil {
+		return nil, fmt.Errorf("config/pkl/policy: %w", err)
+	}
+	return []byte(strings.TrimRight(text, "\n") + "\n"), nil
 }
 
 // factReader serves fact:<name> from the recorder. The first refusal is kept, because Pkl turns a read error

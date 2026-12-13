@@ -11,6 +11,7 @@
 //	bundlectl controller-role --role <role>
 //	bundlectl pubkey-pem
 //	bundlectl render --target <t> [--backend cue|pkl] [--facts live|lock|<fixture>] (see render.go)
+//	bundlectl policy [--check] [--root <dir>] [--pkl <path>] (see render.go)
 //
 // Each entry names a hydrated bundle in <build>/<target>/bundles/<component>/manifests.yaml, as in
 // COMPONENTS of scripts/lib.sh. The command parses the render, writes it in the canonical form of
@@ -58,7 +59,7 @@ import (
 )
 
 const (
-	usage = "usage: bundlectl render|set|push|bootstrap|push-root|compose|attach|projects|admission|controller-role|pubkey-pem (see the package comment of cmd/bundlectl)"
+	usage = "usage: bundlectl render|policy|set|push|bootstrap|push-root|compose|attach|projects|admission|controller-role|pubkey-pem (see the package comment of cmd/bundlectl)"
 
 	appProjectFile  = "components/argocd/project.yaml"
 	allowAnnotation = "poc.internal/allow-sha256"
@@ -88,8 +89,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 		return errors.New(usage)
 	}
 	cmd, rest := args[0], args[1:]
-	if cmd == "render" {
+	switch cmd {
+	case "render":
 		return cmdRender(ctx, rest, out)
+	case "policy":
+		return cmdPolicy(ctx, rest, out)
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

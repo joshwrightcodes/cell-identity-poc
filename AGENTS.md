@@ -30,6 +30,7 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 | Push to `management`, or break glass in a cluster with a signed state | `CELL=management mise run cell:publish`, `CELL=<cluster> BUNDLE_PUBLISH_UNSIGNED=1 mise run cell:publish` |
 | Publish, get, verify, cosign or repair signed bundle sets (README "Signed bundle sets") | `mise run bundle -- publish --target dev-cp --wait` |
 | Render a cluster with the config language spike (see `docs/design/config-language.md`) | `mise x -- go run ./cmd/bundlectl render --target dev-cp --facts config/testdata/reference/facts.json` |
+| Write `internal/bundle/allow.json` from `config/pkl/policy` and `apps/*/app.pkl` (`:check` only compares; see `apps/README.md`) | `mise run config:policy`, `mise run config:policy:check` |
 | Fetch upstream files for review, or move `dev-cp` to the scoped External Secrets Operator | `mise run vendor:fetch`, `mise run eso:migrate` |
 | Connect the External Secrets Operator to the secret manager (README "Keys") | `mise run secrets:connect` |
 | Replace the intermediate CA of each SPIRE server of `dev-cp` or of one server, or the CA of `management` (README "Keys"). Only the owner replaces an intermediate, because the task reads the root CA key | `CELL=dev-cp mise run pki:rotate-intermediate -- --all`, `CELL=dev-cp mise run pki:rotate-intermediate -- --server 1`, `mise run mgmt:rotate-ca` |
@@ -58,6 +59,7 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 | Need | File |
 | --- | --- |
 | Base cell design and rules | `docs/design/base-cell.md` |
+| Onboard an app in Pkl: the spec, its kinds and its placement | `apps/README.md` |
 | Config language spike: CUE and Pkl backends, facts and lock | `docs/design/config-language.md` |
 | Layout and workflow | `README.md` |
 | Upstream files and their review | `vendor/README.md` |
@@ -75,7 +77,7 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 - Extra Application fields for a component go in `components/<name>/application.yaml`.
 - Each new rule in the design gets a check in `scripts/verify.sh`.
 - Pin every image by digest.
-- Add each new account, node port, host field or writer of harness ConfigMaps to `internal/admission/rules.json` in the same change. A new platform cluster object belongs in `internal/bundle/allow.json`.
+- Add each new account, node port, host field or writer of harness ConfigMaps to `internal/admission/rules.json` in the same change. A new platform cluster object belongs in `config/pkl/policy/base.json`. Then run `mise run config:policy`; do not edit `internal/bundle/allow.json` by hand.
 - Review third-party files before they run, and record the result in `vendor/README.md`.
 - `build/` is generated. Do not edit it or commit it.
 

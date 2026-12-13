@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,7 +31,7 @@ func backends(t *testing.T) []render.Backend {
 	out := []render.Backend{&cuerender.Backend{Dir: root + "/config/cue"}}
 	if p, err := pklrender.Find(); err == nil {
 		if os.Getenv("SPIKE_PKL") == "1" {
-			b := &pklrender.Backend{Dir: root + "/config/pkl", Pkl: p}
+			b := &pklrender.Backend{Dir: root, Pkl: p}
 			t.Cleanup(func() { _ = b.Close() })
 			out = append(out, b)
 		}
@@ -48,6 +49,9 @@ func fixture(t *testing.T) *facts.Recorder {
 	}
 	return facts.NewRecorder(f)
 }
+
+// cuePorts are the components that config/cue ports. config/pkl also ports those that an app changes.
+var cuePorts = []string{"network-policy", "spire-server"}
 
 var checksumRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -106,11 +110,19 @@ func TestBundlesMatchRenderScripts(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if b.Name() == "cue" && !slices.Contains(cuePorts, component) {
+					t.Skip("config/cue does not port it")
+				}
 				got, ok := out.Bundles[component]
 				if !ok {
 					t.Fatalf("no bundle %s; bundles: %v", component, slices.Sorted(mapsKeys(out.Bundles)))
 				}
-				if d := render.Diff(want, got, normalise); len(d) > 0 {
+				d := render.Diff(want, got, normalise)
+				if !slices.Contains(cuePorts, component) {
+					// kustomize sorts the objects of its output. Argo CD orders those of a bundle itself.
+					d = slices.DeleteFunc(d, func(s string) bool { return strings.HasPrefix(s, "order differs") })
+				}
+				if len(d) > 0 {
 					t.Errorf("%d differences:\n%s", len(d), strings.Join(d, "\n"))
 				}
 			})
@@ -354,6 +366,7 @@ func TestBackendsAgree(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s %s: %v", b.Name(), cluster, err)
 			}
+			maps.DeleteFunc(out.Bundles, func(n string, _ []map[string]any) bool { return !slices.Contains(cuePorts, n) })
 			got, err := json.Marshal(out)
 			if err != nil {
 				t.Fatal(err)

@@ -1,0 +1,51 @@
+/// The apps of apps/<name>/app.pkl, and the clusters that run each.
+module cell.apps.Apps
+
+import "../app/App.pkl"
+import "../clusters/Clusters.pkl"
+import "../layers/base/Base.pkl"
+import "../layers/platform/Platform.pkl"
+import "../schema/Schema.pkl"
+
+local files: Map<String, App> = import*("../../../apps/*/app.pkl").toMap().mapKeys((path, _) -> path.split("/").dropLast(1).last)
+
+registry: Mapping<Schema.DNSLabel, App> = new {
+  for (n in files.keys.toList().sort()) { [n] = (files[n]) { name = n } }
+}
+
+/// The apps that cluster runs, in name order.
+function on(cluster: Schema.Cluster): List<App> = registry.toMap().values.filter((a) -> placed(a, cluster))
+
+local function placed(a: App, c: Schema.Cluster): Boolean =
+  c.sets.contains("base-cell")
+    && (a.placement.clusters.contains(c.name) || a.placement.roles.contains(c.role))
+    && !a.placement.exclude.contains(c.name)
+
+local components: List<Schema.Component | Schema.HarnessComponent | Schema.LinkComponent> =
+  Base.set.toList() + Platform.sets.toMap().values.flatMap((s) -> s.components.toList() + s.harness.toList() + s.link.toList())
+
+/// The namespaces that the clusters own already. apps-sample is the namespace of the app class that the gates use, and
+/// cell-ops-system the harness namespace of the cell operations.
+local reserved: Set<String> =
+  Set("default", "kube-system", "kube-public", "kube-node-lease", "local-path-storage", "apps-sample", "cell-ops-system")
+    + components.map((c) -> c.namespace).toSet()
+
+/// The rules across apps and clusters. An app that no cluster runs yet is checked too.
+hidden checks: Listing<Boolean> = new {
+  for (n, a in registry) {
+    !components.any((c) -> c.name == n) || throw("app \(n) takes the name of a component")
+    !reserved.contains(a.namespace) || throw("app \(n): namespace \(a.namespace) belongs to the platform")
+    for (m, b in registry) {
+      m == n || a.namespace != b.namespace || throw("apps \(n) and \(m) share the namespace \(a.namespace)")
+    }
+    for (c in a.placement.clusters.toList() + a.placement.exclude.toList()) {
+      Clusters.clusters.containsKey(c) || throw("app \(n): placement names \(c), which is not a cluster")
+    }
+    for (c in a.placement.clusters) {
+      Clusters.clusters[c].sets.contains("base-cell") || throw("app \(n): cluster \(c) does not run the base cell")
+    }
+    for (c in Clusters.clusters) {
+      a.kind == "platform" || c.role == "cell" || !placed(a, c) || throw("app \(n): a tenant runs in cells only, and \(c.name) has the role \(c.role)")
+    }
+  }
+}

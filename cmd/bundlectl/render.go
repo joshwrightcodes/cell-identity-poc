@@ -11,6 +11,8 @@ package main
 //   - bootstrap.json: layer 1,
 //   - facts.lock.json: every fact that the render read, with its value.
 //
+//	bundlectl policy [--check] [--root <dir>] [--pkl <path>]
+//
 // --facts live reads the clusters through the helpers of scripts/lib.sh; lock reads only the lock of the last
 // render, so the same config gives the same bytes without a cluster; a path reads a fixture. Before it writes,
 // render compares the security facts with the last lock, and stops when one changed, unless --accept names it.
@@ -136,16 +138,63 @@ func renderBackend(f renderFlags) (cfgrender.Backend, error) {
 	case "cue":
 		return &cuerender.Backend{Dir: filepath.Join(f.root, "config", "cue")}, nil
 	case "pkl":
-		p := f.pkl
-		if p == "" {
-			var err error
-			if p, err = pklrender.Find(); err != nil {
-				return nil, fmt.Errorf("render: no pkl binary: %w", err)
-			}
+		b, err := pklBackend(f.root, f.pkl)
+		if err != nil {
+			return nil, fmt.Errorf("render: %w", err)
 		}
-		return &pklrender.Backend{Dir: filepath.Join(f.root, "config", "pkl"), Pkl: p}, nil
+		return b, nil
 	}
 	return nil, fmt.Errorf("render: unknown backend %q: cue or pkl", f.backend)
+}
+
+func pklBackend(root, bin string) (*pklrender.Backend, error) {
+	if bin == "" {
+		var err error
+		if bin, err = pklrender.Find(); err != nil {
+			return nil, fmt.Errorf("no pkl binary: %w", err)
+		}
+	}
+	return &pklrender.Backend{Dir: root, Pkl: bin}, nil
+}
+
+// cmdPolicy writes, or with --check compares, internal/bundle/allow.json from config/pkl/policy and apps/. It prints
+// {"path": ..., "current": bool}.
+func cmdPolicy(ctx context.Context, args []string, out io.Writer) error {
+	fset := flag.NewFlagSet("policy", flag.ContinueOnError)
+	fset.SetOutput(io.Discard)
+	root := fset.String("root", ".", "repository root")
+	check := fset.Bool("check", false, "fail when the file differs, and write nothing")
+	bin := fset.String("pkl", "", "pkl binary (default: pkl on PATH)")
+	if err := fset.Parse(args); err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	if fset.NArg() != 0 {
+		return fmt.Errorf("policy takes no arguments, got %q", fset.Args())
+	}
+	b, err := pklBackend(*root, *bin)
+	if err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	defer b.Close()
+	want, err := b.Policy(ctx)
+	if err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	path := filepath.Join(*root, filepath.FromSlash(pklrender.AllowPath))
+	got, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("policy: %w", err)
+	}
+	same := string(got) == string(want)
+	if *check && !same {
+		return fmt.Errorf("policy: %s differs from config/pkl/policy and apps/; run mise run config:policy", pklrender.AllowPath)
+	}
+	if !same {
+		if err := os.WriteFile(path, want, 0o644); err != nil {
+			return fmt.Errorf("policy: %w", err)
+		}
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"path": pklrender.AllowPath, "current": same})
 }
 
 // writeRender writes the output into a fresh directory next to dir and renames it into place, so a reader sees

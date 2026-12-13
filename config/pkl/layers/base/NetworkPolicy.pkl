@@ -6,10 +6,12 @@ module cell.layers.base.NetworkPolicy
 
 import "@k8s/api/networking/v1/NetworkPolicy.pkl"
 import "@k8s/apimachinery/pkg/apis/meta/v1/LabelSelector.pkl"
+import "../../app/App.pkl"
 import "../../schema/Schema.pkl"
 import "../../facts/Facts.pkl"
 
 cluster: Schema.Cluster
+apps: List<App> = List()
 
 local f: Mapping<String, String> = Facts.get("cluster/\(cluster.name)")
 local nodeIPs: List<Schema.IPv4> = f["NODE_IPS"].split(" ").filter((it) -> !it.isEmpty)
@@ -18,7 +20,7 @@ local apiPort: Schema.Port = f["API_SERVER_PORT"].toInt()
 local apiServiceIP: Schema.IPv4 = f["API_SERVICE_IP"]
 local dnsServiceIP: Schema.IPv4 = f["DNS_SERVICE_IP"]
 
-namespaces: Listing<Schema.DNSLabel> = new { "argocd"; "cell-system"; "istio-system"; "istio-egress"; "apps-demo"; "apps-sample" }
+namespaces: Listing<Schema.DNSLabel> = new { "argocd"; "cell-system"; "istio-system"; "istio-egress"; "apps-demo"; "apps-sample"; ...apps.map((a) -> a.namespace) }
 
 /// Private and link-local ranges. The egress gateway may reach any public address on 443, but no private
 /// address, so it cannot reach other clusters or the host network.
@@ -168,6 +170,37 @@ objects: Listing<NetworkPolicy> = new {
       egress {
         new { to { new { podSelector = everyPod } } }
         new { to { ns("istio-system") }; ports { tcp(15012) } }
+      }
+    }
+  }
+  // Each app has the flows of apps-sample. An app with egress also reaches the egress gateway, and an app with telemetry
+  // the collector. A caller in the namespace of another app reaches the ports of the allow entry that names it.
+  for (a in apps) {
+    (policy(a.namespace, "workloads")) {
+      spec {
+        podSelector = everyPod
+        policyTypes { "Ingress"; "Egress" }
+        ingress {
+          new { from { new { podSelector = everyPod } } }
+          when (a.mesh) { ...envoyMetrics }
+          for (x in a.allow) {
+            when (!a.callerNamespaces(x).isEmpty) {
+              new {
+                from { for (n in a.callerNamespaces(x)) { ns(n) } }
+                when (!x.ports.isEmpty) { ports { for (p in x.ports) { tcp(p) } } }
+              }
+            }
+          }
+        }
+        egress {
+          new { to { new { podSelector = everyPod } } }
+          when (a.mesh) { new { to { ns("istio-system") }; ports { tcp(15012) } } }
+          when (a.egress) { new { to { ns("istio-egress") }; ports { tcp(443) } } }
+          when (a.telemetry) { new { to { ns("observability-system") }; ports { tcp(4317) tcp(4318) } } }
+          for (b in apps) {
+            when (b.allow.toMap().values.any((x) -> b.callerNamespaces(x).contains(a.namespace))) { new { to { ns(b.namespace) } } }
+          }
+        }
       }
     }
   }
