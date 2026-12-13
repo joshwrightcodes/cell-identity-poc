@@ -292,25 +292,21 @@ write_env() {
   printf '%s\n' "${@:2}" >"$1.new" && mv "$1.new" "$1" || fail "could not write $1"
 }
 
-# write_locked <name> <value> writes the value to the remote key while it holds the lock directory, so that the secret store sees one write
-# at a time. It releases the lock on every path, and fails after PKI_ROTATE_WRITE_WAIT seconds without the lock.
-write_locked() {
-  local name="$1" value="$2" lock="$WORK/write.lock" rc end=$((SECONDS + ${PKI_ROTATE_WRITE_WAIT:-120}))
-  until mkdir "$lock" 2>/dev/null; do
-    if ((SECONDS >= end)); then echo "no write lock for $name after ${PKI_ROTATE_WRITE_WAIT:-120} seconds" >&2; return 1; fi
-    sleep 0.05
-  done
-  printf '%s\n' "$value" | bash -c "$POC_SECRET_WRITE_CMD" _ "$name" && rc=0 || rc=$?
-  rmdir "$lock"
+# fan_value <in fifo> <out fifo> <pki subcommand> [public file] captures one value from the fan-out into memory, and then hands it to the
+# main shell through the out fifo. It opens the out fifo after the capture, on every path, and prints the value only when the capture worked.
+fan_value() {
+  local v rc=0
+  if [[ -n "${4:-}" ]]; then v="$(pki "$3" <"$1" | tee "$4")" || rc=$?; else v="$(pki "$3" <"$1")" || rc=$?; fi
+  if ((rc == 0)); then printf '%s\n' "$v" >"$2"; else : >"$2"; fi
   return "$rc"
 }
 
 # create_root makes the new root and the staged intermediate in one fan-out. The root bundle goes from pkigen through tee into fifos, and
-# each branch reads one fifo into memory. The four writes then run one at a time, and the exit status of each branch is checked. It sets
-# NEW_B64 and NEXT_SKI, and leaves the public certificates in $WORK.
+# each branch reads one fifo into memory. The main shell then takes each value from the output fifo of its branch, and writes the four
+# values one at a time. It checks the exit status of each branch. It sets NEW_B64 and NEXT_SKI, and leaves the public certificates in $WORK.
 create_root() {
-  local stamp item section d="$WORK/fan" b pid
-  local pids=() ok=() bad=() written=()
+  local stamp item section d="$WORK/fan" i
+  local pids=() bad=() written=()
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   item="${POC_ROOT_CA_ITEM:-}"
   if [[ -z "$item" ]]; then
@@ -323,22 +319,24 @@ create_root() {
   root_key_name="$(secret_name "$item" "$section" key)"
   root_cert_name="$(secret_name "$item" "$section" cert)"
   local targets=("$root_key_name" "$root_cert_name" "$next_key_name" "$next_cert_name")
-  mkdir -m 700 "$d" && mkfifo -m 600 "$d/rk" "$d/rc" "$d/ri" "$d/ik" "$d/ic" || fail "could not make the fifos in $WORK"
-  ( set +x; set -o pipefail; v="$(pki key <"$d/rk")" && write_locked "$root_key_name" "$v" ) & pids+=($!)
-  ( set +x; set -o pipefail; v="$(pki cert <"$d/rc" | tee "$WORK/root.crt")" && write_locked "$root_cert_name" "$v" ) & pids+=($!)
-  ( set +x; set -o pipefail; v="$(pki key <"$d/ik")" && write_locked "$next_key_name" "$v" ) & pids+=($!)
-  ( set +x; set -o pipefail; v="$(pki cert <"$d/ic" | tee "$WORK/next.crt")" && write_locked "$next_cert_name" "$v" ) & pids+=($!)
+  mkdir -m 700 "$d" && mkfifo -m 600 "$d/rk" "$d/rc" "$d/ri" "$d/ik" "$d/ic" "$d/o0" "$d/o1" "$d/o2" "$d/o3" || fail "could not make the fifos in $WORK"
+  ( set +x; set -o pipefail; fan_value "$d/rk" "$d/o0" key ) & pids+=($!)
+  ( set +x; set -o pipefail; fan_value "$d/rc" "$d/o1" cert "$WORK/root.crt" ) & pids+=($!)
+  ( set +x; set -o pipefail; fan_value "$d/ik" "$d/o2" key ) & pids+=($!)
+  ( set +x; set -o pipefail; fan_value "$d/ic" "$d/o3" cert "$WORK/next.crt" ) & pids+=($!)
   ( set -o pipefail; pki intermediate --trust-domain "$SPIRE_TRUST_DOMAIN" --days "$inter_days" <"$d/ri" | tee "$d/ik" >"$d/ic" ) & pids+=($!)
   local gen=0
   pki root --trust-domain "$SPIRE_TRUST_DOMAIN" --days "$root_days" | tee "$d/rk" "$d/rc" >"$d/ri" || gen=$?
-  local i=0
-  for pid in "${pids[@]}"; do
-    if wait "$pid"; then ok+=("$i"); else bad+=("$i"); fi
-    i=$((i + 1))
+  for i in "${!targets[@]}"; do
+    if ( set +x; v="$(cat "$d/o$i")"; [[ -n "$v" ]] && printf '%s\n' "$v" | bash -c "$POC_SECRET_WRITE_CMD" _ "${targets[i]}" ) \
+      && wait "${pids[i]}"; then
+      written+=("${targets[i]}")
+    else
+      wait "${pids[i]}" || :
+      bad+=("$i")
+    fi
   done
-  for b in "${ok[@]+"${ok[@]}"}"; do
-    if ((b < 4)); then written+=("${targets[b]}"); fi
-  done
+  wait "${pids[4]}" || bad+=(4)
   if ((gen != 0 || ${#bad[@]} > 0)); then
     local msg="the fan-out of the new root failed (pkigen exit $gen, failed branches: ${bad[*]:-none})."
     if ((${#written[@]} > 0)); then

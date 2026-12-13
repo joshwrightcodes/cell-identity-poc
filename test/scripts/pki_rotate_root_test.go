@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 )
@@ -34,7 +35,9 @@ task="$2"; shift 2
 case "$task" in
   keysetctl) exec "$STUB_KEYSETCTL" "$@" ;;
   mgmt) KEYSETS_FAKE_MGMT=1 exec "$STUB_TESTBIN" "$@" ;;
-  pki) exec "$STUB_PKIGEN" "$@" ;;
+  pki)
+    if [[ -n "${STUB_PKI_FAIL:-}" && "${1:-}" == "$STUB_PKI_FAIL" ]]; then cat >/dev/null; echo "pkigen $1 failed" >&2; exit 1; fi
+    exec "$STUB_PKIGEN" "$@" ;;
   gw)
     [[ -z "${STUB_GW_FAIL:-}" ]] || { echo '{"error":"gateway down"}'; exit 1; }
     if [[ -n "${STUB_GW_STATUS:-}" ]]; then printf '%s\n' "$STUB_GW_STATUS"; else echo '{"streams":{"dev-cell-1":1}}'; fi ;;
@@ -686,6 +689,48 @@ func TestRotateRootAddFailureNamesWrittenKeys(t *testing.T) {
 	}
 	if slices.Contains(r.events(), "propose") {
 		t.Error("a proposal followed a failed write")
+	}
+}
+
+// TestRotateRootAddBranchFailureDoesNotHang: a value branch that fails still opens its output fifo, so add stops with exit 1 inside the
+// bound, names the keys that hold a value, and leaves no root-next.env and no proposal.
+func TestRotateRootAddBranchFailureDoesNotHang(t *testing.T) {
+	t.Parallel()
+	r := newRRRig(t)
+	type result struct {
+		out, errOut string
+		code        int
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, errOut, code := r.runRoot([]string{"STUB_PKI_FAIL=key"}, "--step", "add")
+		done <- result{out, errOut, code}
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("add did not stop within 60 seconds")
+	}
+	var line struct {
+		Error string `json:"error"`
+	}
+	if res.code != 1 || json.Unmarshal([]byte(res.out), &line) != nil {
+		t.Fatalf("exit %d, stdout %q, stderr %q", res.code, res.out, res.errOut)
+	}
+	for _, want := range []string{"the owner can delete them", "/cert", "dev-cp/spire-server/next-intermediate-cert"} {
+		if !strings.Contains(line.Error, want) {
+			t.Errorf("error %q lacks %q", line.Error, want)
+		}
+	}
+	if strings.Contains(line.Error, "/key") || strings.Contains(line.Error, "next-intermediate-key") {
+		t.Errorf("error %q names a key as written", line.Error)
+	}
+	if r.pkiFile("root-next.env") != "" {
+		t.Error("root-next.env stays after a failed add")
+	}
+	if slices.Contains(r.events(), "propose") {
+		t.Error("a proposal followed a failed branch")
 	}
 }
 
