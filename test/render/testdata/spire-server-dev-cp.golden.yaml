@@ -36,12 +36,18 @@ spec:
         labels:
           app.kubernetes.io/name: spire-server
   data:
-    - secretKey: intermediate-key
+    - secretKey: intermediate-key-0
       remoteRef:
-        key: "@CELL_NAME@/spire-server/intermediate-key"
-    - secretKey: intermediate-cert
+        key: "@CELL_NAME@/spire-server-0/intermediate-key"
+    - secretKey: intermediate-cert-0
       remoteRef:
-        key: "@CELL_NAME@/spire-server/intermediate-cert"
+        key: "@CELL_NAME@/spire-server-0/intermediate-cert"
+    - secretKey: intermediate-key-1
+      remoteRef:
+        key: "@CELL_NAME@/spire-server-1/intermediate-key"
+    - secretKey: intermediate-cert-1
+      remoteRef:
+        key: "@CELL_NAME@/spire-server-1/intermediate-cert"
     - secretKey: root-cert
       remoteRef:
         key: "@CELL_NAME@/spire-server/root-cert"
@@ -105,7 +111,7 @@ metadata:
     app.kubernetes.io/name: spire-server
 spec:
   serviceName: spire-server
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: spire-server
@@ -146,6 +152,34 @@ spec:
           volumeMounts:
             - name: plugins
               mountPath: /run/spire/plugins
+        - name: stage
+          image: "localhost:5001/cluster-jwt-server@sha256:stub"
+          args: ["stage", "--pod", "$(POD_NAME)", "--pod-prefix", "spire-server", "--upstream", "/run/spire/upstream-all", "--to", "/run/spire/staged", "--datastore", "/run/spire/datastore", "--db-host", "spire-datastore.spire-system.svc.cluster.local", "--db-port", "5432", "--db-name", "spire", "--db-user", "spire"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: upstream-all
+              mountPath: /run/spire/upstream-all
+              readOnly: true
+            - name: datastore
+              mountPath: /run/spire/datastore
+              readOnly: true
+            - name: staged
+              mountPath: /run/spire/staged
       containers:
         - name: spire-server
           image: ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384
@@ -157,14 +191,16 @@ spec:
           readinessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/run/spire/sockets/api.sock"]
-            periodSeconds: 10
+            periodSeconds: 5
             timeoutSeconds: 5
+            failureThreshold: 2
           livenessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-shallow", "-socketPath", "/run/spire/sockets/api.sock"]
             initialDelaySeconds: 15
             periodSeconds: 30
             timeoutSeconds: 5
+            failureThreshold: 12
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -187,8 +223,8 @@ spec:
             - name: plugins
               mountPath: /run/spire/plugins
               readOnly: true
-            - name: upstream
-              mountPath: /run/spire/upstream
+            - name: staged
+              mountPath: /run/spire/staged
               readOnly: true
             - name: records
               mountPath: /run/spire/records
@@ -219,6 +255,40 @@ spec:
               readOnly: true
             - name: sockets
               mountPath: /run/spire/sockets
+        - name: attest-gate
+          image: "localhost:5001/cluster-jwt-server@sha256:stub"
+          args: ["attest-gate", "--listen", "0.0.0.0:8082", "--upstream", "127.0.0.1:8081", "--max-conns", "256", "--source-conns", "16", "--source-rate", "5", "--source-burst", "20", "--first-record", "5s", "--health", "127.0.0.1:8088"]
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "15000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
+          ports:
+            - name: gate
+              containerPort: 8082
+          readinessProbe:
+            exec:
+              command: ["/ko-app/cluster-jwt-server", "attest-gate-probe", "--health", "127.0.0.1:8088", "--timeout", "2s"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
       volumes:
         - name: config
           configMap:
@@ -240,18 +310,21 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
-        # The disk UpstreamAuthority reads the intermediate key, the intermediate certificate and the root.
-        - name: upstream
+        - name: upstream-all
           secret:
             secretName: spire-upstream
             defaultMode: 0440
+        - name: datastore
+          secret:
+            secretName: spire-datastore
+            defaultMode: 0440
             items:
-              - key: intermediate-key
-                path: intermediate.key
-              - key: intermediate-cert
-                path: intermediate.crt
-              - key: root-cert
-                path: root.crt
+              - key: password
+                path: password
+        - name: staged
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         # envd writes ConfigMap cell-records: the signed spec and the signed record of each cell. The
         # ConfigMap does not exist until envd has pulled the first spec, and the plugin accepts no cell
         # until then.
@@ -285,7 +358,7 @@ spec:
   ports:
     - name: grpc
       port: 8081
-      targetPort: grpc
+      targetPort: gate
       nodePort: 30081
 ---
 apiVersion: networking.k8s.io/v1
@@ -331,7 +404,8 @@ data:
     # The server API listens on 8081 for agents. Local clients, health checks and
     # spire-controller-manager use the admin socket.
     server {
-      bind_address = "0.0.0.0"
+      bind_address = "127.0.0.1"
+      proxy_protocol_trusted_cidrs = ["127.0.0.1/32"]
       bind_port = 8081
       socket_path = "/run/spire/sockets/api.sock"
       trust_domain = "dev.env.poc.internal"
@@ -358,8 +432,10 @@ data:
     plugins {
       DataStore "sql" {
         plugin_data {
-          database_type = "sqlite3"
-          connection_string = "/run/spire/data/datastore.sqlite3"
+          database_type = "postgres"
+          connection_string = "host=spire-datastore.spire-system.svc.cluster.local port=5432 dbname=spire user=spire sslmode=disable passfile=/run/spire/staged/pgpass connect_timeout=5"
+          max_open_conns = 10
+          max_idle_conns = 10
         }
       }
 
@@ -382,15 +458,24 @@ data:
           # the larger of 10s and three times that time.
           challenge_timeout = "10s"
           hint_configmap = "spire-system/attest-hints"
+          per_cell_inflight = 4
+          per_cell_rate = 1.0
+          per_cell_burst = 5
+          per_source_inflight = 2
+          per_source_failures = 10
+          per_source_refill = "6s"
+          require_source = true
+          limits_file = "/run/spire/data/cluster_jwt-limits.json"
+          max_sources = 4096
         }
       }
 
       # The intermediate CA from Secret spire-upstream signs the server CA.
       UpstreamAuthority "disk" {
         plugin_data {
-          key_file_path = "/run/spire/upstream/intermediate.key"
-          cert_file_path = "/run/spire/upstream/intermediate.crt"
-          bundle_file_path = "/run/spire/upstream/root.crt"
+          key_file_path = "/run/spire/staged/intermediate.key"
+          cert_file_path = "/run/spire/staged/intermediate.crt"
+          bundle_file_path = "/run/spire/staged/root.crt"
         }
       }
     }

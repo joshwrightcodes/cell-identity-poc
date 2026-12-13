@@ -41,6 +41,7 @@ source "$root/components/lib/mgmt-key.sh"
 source "$root/components/lib/operator-key.sh"
 source "$root/components/lib/spire-sidecar.sh"
 source "$root/components/lib/live-cells.sh"
+source "$root/components/lib/spire-api-port.sh"
 
 [[ "$POC_ENV" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "POC_ENV '$POC_ENV' is not a short DNS label"
 [[ "$SPIRE_TRUST_DOMAIN" == dev.env.poc.internal ]] || die "SPIRE_TRUST_DOMAIN '$SPIRE_TRUST_DOMAIN' is not dev.env.poc.internal, the domain of the gateway ID"
@@ -49,6 +50,7 @@ ipv4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 node_ips="$(ipv4_list NODE_IPS)" || exit 1
 
 cells="$(live_cells)" || die "could not list the live cells"
+spire_port="$(spire_api_port)" || die "could not list the live cells"
 cell_ips=() cell_args=""
 for cell in $cells; do
   # A live cell has a cluster, so its facts must read. A read error stops the render, and no cell drops out of the admit list.
@@ -91,7 +93,7 @@ statefulset="$(yq 'select(.kind == "StatefulSet")' <<<"$manifests" \
 # health port for the kubelet probes. Flow N8 reaches the SPIRE server for the sidecar, and N11 the collector.
 # Flow N40 is allow-dns, which the namespace has apart from this policy.
 peers() { for ip in "$@"; do printf '{"ipBlock":{"cidr":"%s/32"}}\n' "$ip"; done | jq -cs .; }
-policy="$(jq -n --arg ns "$namespace" --argjson cells "$(peers ${cell_ips[@]+"${cell_ips[@]}"})" --argjson nodes "$(peers $node_ips)" '
+policy="$(jq -n --arg ns "$namespace" --argjson cells "$(peers ${cell_ips[@]+"${cell_ips[@]}"})" --argjson nodes "$(peers $node_ips)" --argjson spire "$spire_port" '
   {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "cell-gateway", namespace: $ns},
    spec: {podSelector: {matchLabels: {"app.kubernetes.io/name": "cell-gateway"}}, policyTypes: ["Ingress", "Egress"],
      ingress: ([
@@ -104,7 +106,7 @@ policy="$(jq -n --arg ns "$namespace" --argjson cells "$(peers ${cell_ips[@]+"${
      egress: [
        {to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "spire-system"}},
               podSelector: {matchLabels: {"app.kubernetes.io/name": "spire-server"}}}],
-        ports: [{protocol: "TCP", port: 8081}]},
+        ports: [{protocol: "TCP", port: $spire}]},
        {to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "observability-system"}},
               podSelector: {matchLabels: {"app.kubernetes.io/name": "otel-collector"}}}],
         ports: [{protocol: "TCP", port: 4317}]}]}}' | yq -P '.')"

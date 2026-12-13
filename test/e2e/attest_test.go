@@ -5,7 +5,9 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,14 +36,18 @@ func TestM2CelldGetsSVID(t *testing.T) {
 			agentID := regexp.MustCompile(`spiffe://` + regexp.QuoteMeta(spireTD) + `/spire/agent/cluster_jwt/` +
 				regexp.QuoteMeta(cell) + `/` + regexp.QuoteMeta(pod.Metadata.UID) + `/[0-9a-f]{32}`)
 			waitFor(t, "SPIRE server line "+attestDone+" for an agent ID like "+agentID.String(), forwardWait, func() (bool, string) {
-				logs, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "logs", spireServerPod, "-c", "spire-server", "--since=10m")
+				// The attestation lands on one of the servers, so the logs of all of them count.
+				byPod, err := spireServerLogs(t, "spire-server", "--since=10m")
 				if err != nil {
 					return false, err.Error()
 				}
 				// A server container restart moves the earlier lines to the previous log.
-				if prev, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "logs", spireServerPod, "-c", "spire-server", "--previous", "--since=10m"); err == nil {
-					logs = prev + logs
+				for _, pod := range slices.Sorted(maps.Keys(byPod)) {
+					if prev, err := kubectl(t, spireCluster, "", "-n", spireNamespace, "logs", pod, "-c", "spire-server", "--previous", "--since=10m"); err == nil {
+						byPod[pod+"/previous"] = prev
+					}
 				}
+				logs := joinSpireLogs(byPod)
 				if id := attestedAgentID(logs, agentID); id != "" {
 					t.Logf("server issued agent ID %s", id)
 					return true, ""

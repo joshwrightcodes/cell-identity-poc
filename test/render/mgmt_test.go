@@ -305,7 +305,7 @@ func TestMgmtAPIPeerRootRequiredWhenServerExists(t *testing.T) {
 	if r.err == nil || r.stdout != "" {
 		t.Fatalf("err %v, stdout %d bytes; want a failed render with no output", r.err, len(r.stdout))
 	}
-	if !strings.Contains(r.stderr, "could not read the trust bundle from spire-server-0 in dev-cp. Run CELL=dev-cp mise run cell:up first") {
+	if !strings.Contains(r.stderr, "could not read the trust bundle from spire-server-0 or spire-server-1 in dev-cp. Run CELL=dev-cp mise run cell:up first") {
 		t.Errorf("stderr %q does not give the M3 hint", r.stderr)
 	}
 }

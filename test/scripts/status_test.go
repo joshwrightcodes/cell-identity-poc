@@ -215,6 +215,7 @@ default_pin='{"data":{"keys.pub":"KEYA\n"}}'
 default_records='{"data":{}}'
 default_conf='      agent_ttl = "1m"'
 default_pod='{"status":{"containerStatuses":[{"name":"spire-server","ready":true,"restartCount":0},{"name":"agent-ban","ready":true,"restartCount":0}]}}'
+default_ds='{"metadata":{"name":"spire-datastore-0"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}'
 case "$args" in
   *" -n argocd get applications -o json "*)
     [[ "$ctx" == "kind-${STUB_APPS_GARBAGE:-none}" ]] && { echo "not json"; exit 0; }
@@ -233,6 +234,7 @@ case "$args" in
     var="STUB_NETPOL_${ctx#kind-}"; var="${var//-/_}"
     if [[ -n "${!var+x}" ]]; then printf '%s' "${!var}"; else echo '{"items":[]}'; fi ;;
   *" logs deploy/argocd-agent-principal "*) printf '%s\n' "${STUB_PRINCIPAL:-}" ;;
+  *" exec lgtm-0 "*"cluster_jwt_sources_limited"*) printf '%s' "${STUB_LIMITED:-}" ;;
   *" exec lgtm-0 "*) printf '%s' "${STUB_SAMPLES:-}" ;;
   *" get deployment kiali "*) printf '%s' "${STUB_KIALI_READY-1}" ;;
   *" get --raw /readyz "*) [[ " ${STUB_CELL_DOWN:-} " == *" ${ctx#kind-} "* ]] && { echo "no answer" >&2; exit 1; }; echo ok ;;
@@ -255,7 +257,13 @@ case "$args" in
   *" -n envd-system get configmap operator-key "*) printf '%s' "${STUB_ENVD_PIN-$default_pin}" ;;
   *" -n spire-system get configmap cell-records "*) printf '%s' "${STUB_CELL_RECORDS-$default_records}" ;;
   *" -n spire-system get configmap spire-server "*) printf '%s' "${STUB_SERVER_CONF-$default_conf}" ;;
-  *" -n spire-system get pod spire-server-0 "*) printf '%s' "${STUB_SPIRE_POD-$default_pod}" ;;
+  *" -n spire-system get pods -l app.kubernetes.io/name=spire-server -o json "*)
+    [[ -z "${STUB_SPIRE_PODS_FAIL:-}" ]] || { echo "error: the connection to the server was refused" >&2; exit 1; }
+    [[ -z "${STUB_SPIRE_PODS:-}" ]] || { printf '%s' "$STUB_SPIRE_PODS"; exit 0; }
+    jq -c '. as $p | {items: [range(2) | "spire-server-\(.)" as $n | $p | .metadata.name = $n
+      | .status.conditions //= [{type: "Ready", status: "True"}]]}' <<<"${STUB_SPIRE_POD-$default_pod}" ;;
+  *" -n spire-system get pod spire-datastore-0 "*)
+    printf '%s' "${STUB_DATASTORE_POD-$default_ds}" ;;
   *" get configmap hostsvc-pin "*) printf '%s' "${STUB_CM_PIN:-$STUB_PIN_PEM}" ;;
   *" get pod mgmtd-0 "*) printf '%s' "${STUB_POD_PIN:-}" ;;
   *" exec spire-server-0 "*) printf '%s\n' "${STUB_ROOT_PEM:-}" ;;

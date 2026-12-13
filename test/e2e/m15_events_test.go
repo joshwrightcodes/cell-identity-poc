@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,13 +28,25 @@ func m15FindTarget(t *testing.T, dashboard, panel, ref string) m15Target {
 	return m15Target{}
 }
 
-// m15Read runs the bare query of a target as an instant query and returns its series. An instant query has no step of 15 seconds, which
-// a range query adds to each bound of this test.
+// m15Read runs the bare query of a target as an instant query over the last hour and returns its series. An instant query has no step of
+// 15 seconds, which a range query adds to each bound of this test.
 func m15Read(t *testing.T, dashboard, panel, ref string) []sample {
+	t.Helper()
+	return m15ReadRange(t, dashboard, panel, ref, "now-1h")
+}
+
+// m15ReadFrom is m15Read over the range from the given time to now, so that $__range holds only the events since that time. Use it for a
+// counter panel that a sliding window can make fall.
+func m15ReadFrom(t *testing.T, dashboard, panel, ref string, from time.Time) []sample {
+	t.Helper()
+	return m15ReadRange(t, dashboard, panel, ref, strconv.FormatInt(from.UnixMilli(), 10))
+}
+
+func m15ReadRange(t *testing.T, dashboard, panel, ref, from string) []sample {
 	t.Helper()
 	q := map[string]any{"refId": "A", "datasource": map[string]string{"uid": "prometheus", "type": "prometheus"},
 		"expr": m15FindTarget(t, dashboard, panel, ref).Expr, "instant": true, "range": false}
-	body, err := json.Marshal(map[string]any{"queries": []any{q}, "from": "now-1h", "to": "now"})
+	body, err := json.Marshal(map[string]any{"queries": []any{q}, "from": from, "to": "now"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +146,24 @@ func m15Within(t *testing.T, name, what string, began time.Time, limit time.Dura
 	}
 }
 
+// m15WithinAll polls every check in one loop from began and reports each one on its own clock. It logs name=seconds at the first pass of a
+// check. It fails a check that never passes within limit, or that first passes after it.
+func m15WithinAll(t *testing.T, began time.Time, limit time.Duration, checks ...m15Check) {
+	t.Helper()
+	for i, r := range m15PollAll(time.Now, time.Sleep, began, limit, checks) {
+		c := checks[i]
+		switch {
+		case !r.Passed:
+			t.Errorf("%s did not show within %s: %s", c.What, limit, r.Seen)
+		default:
+			t.Logf("%s=%.0f", c.Name, r.Elapsed.Seconds())
+			if m15Late(r.Elapsed, limit) {
+				t.Errorf("%s showed after %s, over the limit of %s", c.What, r.Elapsed.Round(time.Second), limit)
+			}
+		}
+	}
+}
+
 // TestM15EventsShow makes a revoke, a cut and a key rotation, one at a time, and checks that each shows on its dashboard within a minute.
 // It logs each measured delay. After the subtests it checks that the event targets of the panels they touched return a series.
 func TestM15EventsShow(t *testing.T) {
@@ -150,7 +181,6 @@ func TestM15EventsShow(t *testing.T) {
 		})
 		m9RestoreCell(t, cell, false)
 		validBefore := m15Total(m15Read(t, "poc-cell-health", "Cells valid", "A"))
-		bansBefore := m15Total(m15Read(t, "poc-spiffe", "Agent bans", "A"))
 		start := m9Now(t)
 		revokedAt := time.Now()
 		m9Revoke(t, cell)
@@ -166,14 +196,14 @@ func TestM15EventsShow(t *testing.T) {
 		m15SeriesNow(t, creds, "poc-cell-health", "Revoked cells", time.Minute)
 		var banAt time.Time
 		waitFor(t, "the first agent_banned line of "+cell, m9BanBound+m9PluginBound, func() (bool, string) {
-			logs := m9PodLog(t, spireCluster, spireNamespace, spireServerPod, "agent-ban", start.Add(-logMargin))
+			logs := spireServerLog(t, "agent-ban", start.Add(-logMargin))
 			_, at, ok := m9FirstLine(logs, func(l logLine) bool { return l.str("msg") == "agent_banned" && l.str("cell") == cell })
 			banAt = at
 			return ok, "no line yet"
 		})
 		m15Within(t, "AGENT_BANS_RISE_SECONDS", `"Agent bans" to rise after the first ban line`, banAt, m15Show, func() (bool, string) {
-			now := m15Total(m15Read(t, "poc-spiffe", "Agent bans", "A"))
-			return now > bansBefore, fmt.Sprintf("%v, was %v", now, bansBefore)
+			now := m15Total(m15ReadFrom(t, "poc-spiffe", "Agent bans", "A", revokedAt))
+			return now > 0, fmt.Sprintf("%v bans since the revoke", now)
 		})
 	})
 
@@ -239,29 +269,33 @@ func TestM15EventsShow(t *testing.T) {
 			v, _ := m15ByLabel(promSamples(t, `sum by (via) (last_over_time(mgmtd_keycheck_results_total{k8s_cluster_name="management", service_name!="m15-synthetic"}[1h]))`), "via", "hint")
 			return v
 		}
-		reasonNow := func() float64 {
-			v, _ := m15ByLabel(m15Read(t, "poc-spiffe", "Attestation refusals by reason", "A"), "reason", "unknown_kid")
+		// The reason panel is read from the rotation start, because its 1 h window loses older refusals while the check runs.
+		var rotStart time.Time
+		reasonSince := func() float64 {
+			v, _ := m15ByLabel(m15ReadFrom(t, "poc-spiffe", "Attestation refusals by reason", "A", rotStart), "reason", "unknown_kid")
 			return v
 		}
-		reasonBefore, hintsBefore := reasonNow(), hint()
+		hintsBefore := hint()
 		retriesBefore := m15Total(m15Read(t, "poc-spiffe", "unknown_kid hints per hour", "A"))
 
+		rotStart = time.Now()
 		_, newKID := rotateAPIKey(t, cell)
 		waitUpdateGap(t, checked)
 		res := runAttestProbe(t, probe{cell: cell, namespace: celldNamespace, account: celldAccount, variant: "good"})
 		expectRefusal(t, res, cell, "unknown_kid", []string{newKID})
 		refusedAt := firstRefusalAt(t, res.start, cell, newKID)
 
-		m15Within(t, "UNKNOWN_KID_REASON_SECONDS", `"Attestation refusals by reason" to show unknown_kid`, refusedAt, m15Show, func() (bool, string) {
-			now := reasonNow()
-			return now > reasonBefore, fmt.Sprintf("unknown_kid %v, was %v", now, reasonBefore)
-		})
 		// The panel "unknown_kid hints per hour" reads the retry counter of mgmtd. A hint check does not always retry a report item, so
 		// the test asserts the counter of the hint checks and logs the panel value.
-		m15Within(t, "KEYCHECK_HINT_SECONDS", "the counter of hint key checks to rise", refusedAt, m15Show, func() (bool, string) {
-			now := hint()
-			return now > hintsBefore, fmt.Sprintf("hint checks %v, was %v", now, hintsBefore)
-		})
+		m15WithinAll(t, refusedAt, m15Show,
+			m15Check{"UNKNOWN_KID_REASON_SECONDS", `"Attestation refusals by reason" to show unknown_kid`, func() (bool, string) {
+				now := reasonSince()
+				return now > 0, fmt.Sprintf("unknown_kid %v since the rotation", now)
+			}},
+			m15Check{"KEYCHECK_HINT_SECONDS", "the counter of hint key checks to rise", func() (bool, string) {
+				now := hint()
+				return now > hintsBefore, fmt.Sprintf("hint checks %v, was %v", now, hintsBefore)
+			}})
 		t.Logf("HINTS_PANEL_RETRIES before=%v after=%v", retriesBefore, m15Total(m15Read(t, "poc-spiffe", "unknown_kid hints per hour", "A")))
 	})
 

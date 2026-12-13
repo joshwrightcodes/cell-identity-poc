@@ -31,10 +31,12 @@ Each gate that leaves state has a `gate:mN:repair` task. The option `gate:mN:rep
 | Publish, get, verify, cosign or repair signed bundle sets (README "Signed bundle sets") | `mise run bundle -- publish --target dev-cp --wait` |
 | Fetch upstream files for review, or move `dev-cp` to the scoped External Secrets Operator | `mise run vendor:fetch`, `mise run eso:migrate` |
 | Connect the External Secrets Operator to the secret manager (README "Keys") | `mise run secrets:connect` |
-| Replace the intermediate CA (owner only, because it reads the root CA key), or the CA of `management` (README "Keys") | `CELL=dev-cp mise run pki:rotate-intermediate`, `mise run mgmt:rotate-ca` |
+| Replace the intermediate CA of each SPIRE server of `dev-cp` or of one server, or the CA of `management` (README "Keys"). Only the owner replaces an intermediate, because the task reads the root CA key | `CELL=dev-cp mise run pki:rotate-intermediate -- --all`, `CELL=dev-cp mise run pki:rotate-intermediate -- --server 1`, `mise run mgmt:rotate-ca` |
+| Rotate the password of the SPIRE datastore of `dev-cp`, or only report its state (README "SPIRE high availability") | `mise run spire:rotate-datastore-password`, `mise run spire:rotate-datastore-password -- --check` |
 | Run the Go tests, or check the Go code | `mise run test -- ./internal/topology/...`, `mise run lint` |
-| Run one gate (README "Gate of M<n>"). M10 to M12 need `POC_APPROVER`. `GATE_M8_LONG=1`, the `GATE_M11_*` flags and `GATE_M12_ROTATE=1` add long tests | `mise run gate:m1`, `mise run gate:m11` |
-| Run the gates as tiers: `fast` (M1 to M8, M10, M12, M15), `slow` (M9, then M11) or `all` | `mise run poc:gate -- fast` |
+| Run one gate (README "Gate of M<n>"). M8 to M13 and M15 need `POC_APPROVER`. `GATE_M8_LONG=1`, the `GATE_M11_*` flags and `GATE_M12_ROTATE=1` add long tests | `mise run gate:m1`, `mise run gate:m11` |
+| Run the M13 gate of SPIRE high availability and the attestation limits, or check what it left (README "Gate of M13") | `mise run gate:m13`, `mise run gate:m13:repair -- --check` |
+| Run the gates as tiers: `fast` (M1 to M8, M10, M12, M15, M13), `slow` (M9, then M11) or `all` | `mise run poc:gate -- fast` |
 | Run the manual drills of M4 and M5 and the provision run of M6, each alone after its gate | `mise run gate:m4:rotate`, `mise run gate:m5:soak`, `mise run gate:m5:drill`, `mise run gate:m6:provision` |
 | Run the key service `kmsd`, make and rotate the KEKs, encrypt a cluster, or restart a node (README "Encryption at rest") | `mise run kms:serve -- start`, `mise run kms:create-kek -- --all`, `mise run kms:rotate-kek -- --cluster dev-cell-2`, `mise run kms:rotate-tls -- --all`, `mise run kms:encrypt -- status --cluster dev-cp`, `mise run kms:node-restart -- --cluster dev-cell-2` |
 | Apply the admission policies again after a change of `internal/admission/rules.json`, in warn mode when a policy refuses a system object (README "Least privilege") | `HARNESS_ONLY=admission CELL=dev-cell-1 mise run cell:up`, `ADMISSION_WARN_ONLY=1 HARNESS_ONLY=admission CELL=dev-cell-1 mise run cell:up` |

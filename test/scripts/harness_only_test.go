@@ -51,6 +51,8 @@ case "$args" in
   *" get deployments,statefulsets "*"harness=envd "*) echo deployment.apps/envd ;;
   *" get deployment.apps/envd -o json "*) echo '{"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"envd"}}}}' ;;
   *" get statefulset.apps/spire-server -o json "*) echo '{"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"spire-server"}}}}' ;;
+  *" get pod spire-server-"*" -o jsonpath"*) echo "old-uid" ;;
+  *" get pod spire-server-"*" -o json "*) echo '{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}' ;;
   *" get pods -l "*" -o jsonpath"*) echo "old-uid" ;;
   *" get pods -l "*" -o json "*) echo '{"items":[{"metadata":{"uid":"new-uid"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
   *" -A -l "*" -o json "*) echo '{"items":[]}' ;;
@@ -146,7 +148,7 @@ func TestHarnessOnly(t *testing.T) {
 		if strings.Contains(log, "spire-system") || strings.Contains(out, "SPIRE server") {
 			t.Errorf("HARNESS_ONLY=envd touched the SPIRE server:\n%s\n%s", out, log)
 		}
-		// Without HARNESS_ONLY, the same run restarts the SPIRE server first.
+		// Without HARNESS_ONLY, the same run restarts the SPIRE server pods first, one at a time.
 		root, calls = harnessOnlyRoot(t)
 		if err := os.MkdirAll(filepath.Join(root, "build", "dev-cp", "bundles", "envd"), 0o755); err != nil {
 			t.Fatal(err)
@@ -155,8 +157,13 @@ func TestHarnessOnly(t *testing.T) {
 			[]byte("apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: envd, namespace: envd-system}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, log, _ = runHarnessOnly(t, root, calls, "restart.sh"); !strings.Contains(log, "-n spire-system delete pods -l app.kubernetes.io/name=spire-server") {
-			t.Errorf("a full restart skips the SPIRE server:\n%s", log)
+		_, log, _ = runHarnessOnly(t, root, calls, "restart.sh")
+		i, j := strings.Index(log, "-n spire-system delete pod spire-server-0 "), strings.Index(log, "-n spire-system delete pod spire-server-1 ")
+		if i < 0 || j < i {
+			t.Errorf("a full restart does not restart spire-server-0 and then spire-server-1:\n%s", log)
+		}
+		if strings.Contains(log, "delete pods -l app.kubernetes.io/name=spire-server") {
+			t.Errorf("a full restart deletes every SPIRE server pod at once:\n%s", log)
 		}
 	})
 

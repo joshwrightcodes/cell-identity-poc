@@ -126,7 +126,7 @@ func TestUplinkRender(t *testing.T) {
 			}
 			wantPorts := []string{"4317", tc.port + ",30081", "6443", "443"}
 			if tc.cluster == "dev-cp" {
-				wantPorts = []string{"4317", "8081", tc.port}
+				wantPorts = []string{"4317", "8082", tc.port}
 			}
 			if got := eg[0].String(); got != "[map[podSelector:map[matchLabels:map[app.kubernetes.io/name:otel-collector]]]] 4317" {
 				t.Errorf("the first egress rule is %q, want the collector pod on 4317", got)
@@ -141,5 +141,21 @@ func TestUplinkRender(t *testing.T) {
 				t.Errorf("the gateway rule %q does not name %s", eg[2], upstream)
 			}
 		})
+	}
+}
+
+// TestUplinkSpireEgressFollowsGate: in dev-cp, the egress rule of the uplink to the SPIRE server follows the gate rule. In a cell
+// the uplink dials the node port 30081, which does not change.
+func TestUplinkSpireEgressFollowsGate(t *testing.T) {
+	t.Parallel()
+	for _, v := range gateVariants {
+		r := renderScript(t, "otel-uplink", "/ko-app/stub", append(append([]string{"STUB_CELL=dev-cp"}, bundleFacts...), v.kind)...)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		np := objectsIn(t, r.stdout)["NetworkPolicy observability-system/otel-uplink"]
+		if got := spireEgressPorts(t, np); !slices.Equal(got, []int{v.port}) {
+			t.Errorf("%s: the uplink reaches the server on %v, want %d", v.name, got, v.port)
+		}
 	}
 }

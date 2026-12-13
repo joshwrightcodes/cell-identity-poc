@@ -195,7 +195,7 @@
       "id": 3,
       "type": "stat",
       "title": "Agents per cell",
-      "description": "Unbanned agents of each cell. A series that stops reporting leaves the panel within a minute. Reads agentban_agents.",
+      "description": "Unbanned agents of each cell (agentban_agents). Each SPIRE server replica reports every cell, so the panel takes the largest value. A series that stops reporting leaves the panel within a minute. Reads agentban_agents.",
       "gridPos": {
         "h": 4,
         "w": 4,
@@ -209,7 +209,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (cell) (last_over_time(agentban_agents{k8s_cluster_name=\"dev-cp\", cell=~\"$cell\", service_name!=\"m15-synthetic\"}[1m]))",
+          "expr": "max by (cell) (last_over_time(agentban_agents{k8s_cluster_name=\"dev-cp\", cell=~\"$cell\", service_name!=\"m15-synthetic\"}[1m]))",
           "instant": true,
           "legendFormat": "{{cell}}"
         }
@@ -1043,6 +1043,238 @@
         },
         "showUnfilled": true,
         "valueMode": "color"
+      }
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "SPIRE servers up",
+      "description": "SPIRE servers of dev-cp that the collector scrapes with up equal to 1 (up). Green at 2, the replica count. The panel shows 0 when the collector scrapes no server. Reads up.",
+      "gridPos": {
+        "h": 4,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(count(last_over_time(up{k8s_cluster_name=\"dev-cp\", job=\"spire-server\", service_name!=\"m15-synthetic\"}[2m]) == 1)) or vector(0)",
+          "instant": true,
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#d03b3b",
+                "value": null
+              },
+              {
+                "color": "#fab219",
+                "value": 1
+              },
+              {
+                "color": "#0ca30c",
+                "value": 2
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 16,
+      "type": "stat",
+      "title": "Sources over the failure limit",
+      "description": "Sources whose failure bucket in the cluster_jwt plugin is empty (cluster_jwt_sources_limited). The largest value of any server. Reads cluster_jwt_sources_limited.",
+      "gridPos": {
+        "h": 4,
+        "w": 12,
+        "x": 0,
+        "y": 44
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(last_over_time(cluster_jwt_sources_limited{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[2m]))",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#0ca30c",
+                "value": null
+              },
+              {
+                "color": "#fab219",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Gate refusals by reason",
+      "description": "Connections that the attest gate refused (attestgate_refusals_total), in each 10 minutes, by reason. Reads attestgate_refusals_total.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (reason) (((attestgate_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless attestgate_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset 10m) or increase(attestgate_refusals_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[10m])))) or on() vector(0)",
+          "range": true,
+          "legendFormat": "{{reason}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Gate connections open",
+      "description": "Connections that each attest gate holds open (attestgate_connections_open). At the cap of 256 a new connection waits until a slot frees. Reads attestgate_connections_open.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (instance) (last_over_time(attestgate_connections_open{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[1m]))",
+          "range": true,
+          "legendFormat": "{{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "0 * max(last_over_time(attestgate_connections_open{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[1m])) + 256",
+          "range": true,
+          "legendFormat": "cap"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       }
     }
   ]

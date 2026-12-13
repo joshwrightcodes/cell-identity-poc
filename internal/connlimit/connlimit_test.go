@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -805,4 +806,49 @@ func TestListenPerSourceRefusesBadLimits(t *testing.T) {
 		})
 	}
 	ListenPerSource(l, 1, 1, 0, 0, nil)
+}
+
+func TestListenPerSourceRefuseHook(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var refused []netip.Addr
+	l := ListenPerSourceRefuse(inner, 8, 1, 0, 0, nil, func(src netip.Addr) {
+		mu.Lock()
+		refused = append(refused, src)
+		mu.Unlock()
+	})
+	defer l.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	first, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	<-accepted
+	second, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	_ = second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := second.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the connection above the cap received data")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(refused) != 1 || refused[0] != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("refused %v, want one refusal of 127.0.0.1", refused)
+	}
 }

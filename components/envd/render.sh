@@ -19,10 +19,11 @@
 # The bundle also holds the harness plane policies of role cp. Each one admits a plane flow for every pod of its
 # namespace, so a bundle cannot move a pod out of the policy by a label:
 #   - cell-system/plane-envd-store: envd to the bundle store, TCP 5000 (flow N46).
-#   - spire-system/plane-envd: envd to the SPIRE server, TCP 8081.
+#   - spire-system/plane-envd: envd to the SPIRE server, on the port of spire_api_port (components/lib/spire-api-port.sh):
+#     8082, the attest gate, with a live cell, and 8081 with none. The egress rule of envd to the server uses the same port.
 #   - spire-system/plane-workloads: the other local plane workloads of SPIRE_LOCAL_WORKLOADS (the pods of each service
-#     account) to the SPIRE server, TCP 8081.
-#   - spire-system/plane-cells: the node address of each live cell to the SPIRE server, TCP 8081.
+#     account) to the SPIRE server, on that port.
+#   - spire-system/plane-cells: the node address of each live cell to the SPIRE server, on that port.
 #   - relay-system/plane-cells: the node address of each live cell to the relay routes, TCP on each container port of
 #     RELAY_VIEW_ROUTES and RELAY_TELEMETRY_ROUTES.
 #   - relay-system/plane-upstream: the relay to the node of RELAY_TARGET, TCP on each target port of those routes.
@@ -82,6 +83,7 @@ source "$root/components/lib/keysets.sh"
 source "$root/components/lib/operator-key.sh"
 source "$root/components/lib/spire-sidecar.sh"
 source "$root/components/lib/live-cells.sh"
+source "$root/components/lib/spire-api-port.sh"
 source "$root/components/lib/bundle-apps.sh"
 guard="$root/components/lib/bundle-guard.sh"
 
@@ -114,6 +116,7 @@ for cell in "${catalog[@]}"; do
   [[ "$cell" != "$RELAY_TARGET" ]] || die "SPIRE_AGENT_CELLS names the relay target $RELAY_TARGET"
 done
 live_all="$(live_cells)" || die "could not list the live cells"
+spire_port="$(spire_api_port)" || die "could not list the live cells"
 cell_ips=()
 for cell in $live_all; do
   [[ " ${catalog[*]} " == *" $cell "* ]] || continue
@@ -220,7 +223,7 @@ deployment="$(yq 'select(.kind == "Deployment")' <<<"$manifests" \
 peers() { for ip in "$@"; do printf '{"ipBlock":{"cidr":"%s/32"}}\n' "$ip"; done | jq -cs .; }
 policy="$(jq -n --arg ns "$namespace" --argjson mgmt "$(peers "$mgmt_ip")" --argjson mgmtport "$api_port" \
   --argjson api "$(peers $api_ips)" --argjson apiport "$API_SERVER_PORT" --argjson apisvc "$(peers "$API_SERVICE_IP")" \
-  --argjson nodes "$(peers $node_ips)" --argjson mirror "$(peers "$registry_ip")" '
+  --argjson nodes "$(peers $node_ips)" --argjson mirror "$(peers "$registry_ip")" --argjson spire "$spire_port" '
   {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "envd", namespace: $ns},
    spec: {podSelector: {matchLabels: {"app.kubernetes.io/name": "envd"}}, policyTypes: ["Ingress", "Egress"],
      ingress: [{from: $nodes, ports: [{protocol: "TCP", port: 8080}]}],
@@ -230,7 +233,7 @@ policy="$(jq -n --arg ns "$namespace" --argjson mgmt "$(peers "$mgmt_ip")" --arg
        {to: $apisvc, ports: [{protocol: "TCP", port: 443}]},
        {to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "spire-system"}},
               podSelector: {matchLabels: {"app.kubernetes.io/name": "spire-server"}}}],
-        ports: [{protocol: "TCP", port: 8081}]},
+        ports: [{protocol: "TCP", port: $spire}]},
        {to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "gateway-system"}},
               podSelector: {matchLabels: {"app.kubernetes.io/name": "cell-gateway"}}}],
         ports: [{protocol: "TCP", port: 8452}]},
@@ -246,17 +249,17 @@ policy="$(jq -n --arg ns "$namespace" --argjson mgmt "$(peers "$mgmt_ip")" --arg
 # rules of the SPIRE server and relay bundles held before these policies took the flows.
 envd_peer='{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"envd-system"}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"envd"}}}'
 planes="$(jq -n --argjson envd "[$envd_peer]" --argjson cells "$(peers ${cell_ips[@]+"${cell_ips[@]}"})" --argjson routes "$route_ports" \
-  --argjson mgmt "$(peers "$mgmt_ip")" --argjson targets "$target_ports" --argjson workloads "$workload_peers" '
+  --argjson mgmt "$(peers "$mgmt_ip")" --argjson targets "$target_ports" --argjson workloads "$workload_peers" --argjson spire "$spire_port" '
   def plane($ns; $name; $types; $rules):
     {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: $name, namespace: $ns},
      spec: ({podSelector: {}, policyTypes: $types} + (if $types == ["Ingress"] then {ingress: $rules} else {egress: $rules} end))};
   [plane("cell-system"; "plane-envd-store"; ["Ingress"]; [{from: $envd, ports: [{protocol: "TCP", port: 5000}]}]),
-   plane("spire-system"; "plane-envd"; ["Ingress"]; [{from: $envd, ports: [{protocol: "TCP", port: 8081}]}]),
+   plane("spire-system"; "plane-envd"; ["Ingress"]; [{from: $envd, ports: [{protocol: "TCP", port: $spire}]}]),
    (if ($workloads | length) > 0 then
-     plane("spire-system"; "plane-workloads"; ["Ingress"]; [{from: $workloads, ports: [{protocol: "TCP", port: 8081}]}])
+     plane("spire-system"; "plane-workloads"; ["Ingress"]; [{from: $workloads, ports: [{protocol: "TCP", port: $spire}]}])
    else empty end),
    (if ($cells | length) > 0 then
-     plane("spire-system"; "plane-cells"; ["Ingress"]; [{from: $cells, ports: [{protocol: "TCP", port: 8081}]}]),
+     plane("spire-system"; "plane-cells"; ["Ingress"]; [{from: $cells, ports: [{protocol: "TCP", port: $spire}]}]),
      plane("relay-system"; "plane-cells"; ["Ingress"]; [{from: $cells, ports: $routes}])
    else empty end),
    plane("relay-system"; "plane-upstream"; ["Egress"]; [{to: $mgmt, ports: $targets}])]' | yq -P '.[] | split_doc')"

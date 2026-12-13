@@ -394,7 +394,7 @@ func TestOpenEgressHelpersNamed(t *testing.T) {
 	for _, v := range callers {
 		slices.Sort(v)
 	}
-	want := map[string][]string{"true": {"createNamespaceAt"}, "false": {"m12Namespace", "m7NamespaceDenied"}}
+	want := map[string][]string{"true": {"createNamespaceAt"}, "false": {"m12Namespace", "m13Namespace", "m7NamespaceDenied"}}
 	if !reflect.DeepEqual(callers, want) {
 		t.Errorf("callers of createNamespaceWith by openEgress: %v, want %v", callers, want)
 	}

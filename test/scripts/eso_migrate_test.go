@@ -34,7 +34,7 @@ case " $* " in
     else echo "spire-server:/Namespace:spire-system/spire-system"; fi ;;
   *" get namespace spire-system -o jsonpath={.metadata.uid} "*)
     if [[ -n "${STUB_NS_UID_CHANGES:-}" ]] && ((connected)); then echo uid-new; else echo uid-ns; fi ;;
-  *" get pvc data-spire-server-0 "*) echo uid-pvc ;;
+  *" get pvc data-spire-server-"[0-9]" "*) echo uid-pvc ;;
   *" get externalsecret spire-upstream -o json "*)
     kind=ClusterSecretStore; ((connected)) && kind=SecretStore
     echo "{\"spec\":{\"secretStoreRef\":{\"kind\":\"$kind\",\"name\":\"poc-secrets\"}},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}" ;;
@@ -50,7 +50,7 @@ case " $* " in
     ((published)) || echo clusterrole.rbac.authorization.k8s.io/external-secrets-controller ;;
   *" auth can-i list secrets -A "*) if ((published)); then echo no; else echo yes; fi ;;
   *" auth can-i get secrets -n spire-system "*) echo yes ;;
-  *" get pod spire-server-0 -o jsonpath={.status.phase} "*) echo Running ;;
+  *" get pod spire-server-"[0-9]" -o jsonpath={.status.phase} "*) echo Running ;;
   *" get crd clustersecretstores.external-secrets.io "*) [[ ! -e "$STUB_DIR/crd-deleted" ]] ;;
   *" delete crd clustersecretstores.external-secrets.io "*) touch "$STUB_DIR/crd-deleted"; echo deleted ;;
   *" delete "*) echo deleted ;;

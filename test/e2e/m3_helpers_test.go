@@ -31,12 +31,18 @@ const (
 	spireServerAccount = "system:serviceaccount:spire-system:spire-server"
 )
 
-// spireServerIn runs the spire-server binary in the server container of a cluster and returns its
-// standard output.
+// spireServerIn runs the spire-server binary in the server container of a cluster and returns its standard output. In dev-cp it runs in one
+// Ready server pod, so it is for a fact of the shared datastore or for a mint. Management has one server pod.
 func spireServerIn(t *testing.T, cluster string, args ...string) (string, error) {
 	t.Helper()
-	full := append([]string{"-n", spireNamespace, "exec", spireServerPod, "-c", "spire-server", "--", spireBinary}, args...)
-	return kubectl(t, cluster, "", full...)
+	pod := mgmtServerPod
+	if cluster == spireCluster {
+		var err error
+		if pod, err = m13ReadyServer(t); err != nil {
+			return "", err
+		}
+	}
+	return spireServerAt(t, cluster, pod, args...)
 }
 
 // mintSVID runs spire-server x509 mint in the server pod of a cluster. The key stays in memory: the

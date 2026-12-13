@@ -60,6 +60,9 @@ func (p *Plugin) Close() error {
 		if p.ticker != nil {
 			p.ticker.Stop()
 		}
+		if st := p.st.Load(); st != nil {
+			st.sources.close()
+		}
 	})
 	return nil
 }

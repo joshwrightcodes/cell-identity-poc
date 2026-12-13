@@ -202,7 +202,11 @@ func TestBundleTracesReadArgocd(t *testing.T) {
 	snippet := `store_forward_start() { STORE_ADDR=x; }; store_forward_stop() { :; }
 oras() { echo "$(sed -n "s/^$(basename "${@: -1}" | sed 's/:current//')=//p" "$BUILD_ROOT/dev-cp/published.env")"; }
 published_digest() { sed -n "s/^$2=//p" "$BUILD_ROOT/$1/published.env"; }
-kubectl() { if [[ " $* " == *" exec "* ]]; then echo '{"entries":[]}'; else command kubectl "$@"; fi; }
+kubectl() {
+  if [[ " $* " == *" exec "* ]]; then echo '{"entries":[]}'
+  elif [[ " $* " == *" get pods -l app.kubernetes.io/name=spire-server "* ]]; then echo '{"items":[{"metadata":{"name":"spire-server-0"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'
+  else command kubectl "$@"; fi
+}
 mkdir -p "$BUILD_ROOT/dev-cp"; cp "$PUBLISHED" "$BUILD_ROOT/dev-cp/published.env"
 printf 'spire-server=sha256:s\n' >>"$BUILD_ROOT/dev-cp/published.env"
 bundle_traces dev-cp`
@@ -407,7 +411,11 @@ func TestBundleTracesIgnoreComponentTags(t *testing.T) {
 	snippet := `store_forward_start() { STORE_ADDR=x; }; store_forward_stop() { :; }
 oras() { case "${@: -1}" in *spire-server*) echo "$STUB_SPIRE_TAG" ;; *) echo sha256:r ;; esac; }
 published_digest() { sed -n "s/^$2=//p" "$BUILD_ROOT/$1/published.env"; }
-kubectl() { if [[ " $* " == *" exec "* ]]; then echo '{"entries":[]}'; else command kubectl "$@"; fi; }
+kubectl() {
+  if [[ " $* " == *" exec "* ]]; then echo '{"entries":[]}'
+  elif [[ " $* " == *" get pods -l app.kubernetes.io/name=spire-server "* ]]; then echo '{"items":[{"metadata":{"name":"spire-server-0"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'
+  else command kubectl "$@"; fi
+}
 mkdir -p "$BUILD_ROOT/dev-cp"; cp "$PUBLISHED" "$BUILD_ROOT/dev-cp/published.env"
 printf 'spire-server=sha256:s\n' >>"$BUILD_ROOT/dev-cp/published.env"
 bundle_traces dev-cp`

@@ -124,8 +124,9 @@ die() { printf 'error: %s. Run: mise run gate:m2:repair again\n' "$*" >&2; exit 
 # Step 1: the bundles and the test entry in dev-cp.
 apps_at_published() { cp_apps_at_published "$cp"; }
 no_test_entries() {
-  local entries
-  entries="$(kcp -n spire-system exec spire-server-0 -c spire-server -- \
+  local entries server
+  server="$(spire_server_ready_pod "$cp" 2>/dev/null)" || return 1
+  entries="$(kcp -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server entry show -socketPath /run/spire/sockets/api.sock -output json)" || return 1
   jq -e --arg p "$BUNDLE_TEST_PATH" '[.entries[] | select(.spiffe_id.path | startswith($p))] | length == 0' <<<"$entries"
 }

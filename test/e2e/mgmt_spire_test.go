@@ -132,7 +132,7 @@ func TestM3MgmtServerHealthy(t *testing.T) {
 	}
 
 	// The collector of Task 10 scrapes the metrics port on the pod address.
-	listeners := listenAddrs(t, mgmtCluster, spireNamespace, spireServerPod, "spire-server")
+	listeners := listenAddrs(t, mgmtCluster, spireNamespace, mgmtServerPod, "spire-server")
 	for _, want := range []string{"0.0.0.0:8081", "0.0.0.0:9988"} {
 		if !slices.Contains(listeners, want) && !slices.Contains(listeners, strings.Replace(want, "0.0.0.0", "*", 1)) {
 			t.Errorf("the management server listens on %v, want %s", listeners, want)
@@ -149,7 +149,7 @@ func TestM3MgmtServerClosedToOtherPods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	podIP, err := kubectl(t, mgmtCluster, "", "-n", spireNamespace, "get", "pod", spireServerPod, "-o", "jsonpath={.status.podIP}")
+	podIP, err := kubectl(t, mgmtCluster, "", "-n", spireNamespace, "get", "pod", mgmtServerPod, "-o", "jsonpath={.status.podIP}")
 	if err != nil {
 		t.Fatal(err)
 	}

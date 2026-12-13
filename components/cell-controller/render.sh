@@ -37,6 +37,7 @@ source "$root/components/lib/peer-root.sh"
 source "$root/components/lib/mgmt-key.sh"
 source "$root/components/lib/hostsvc-pin.sh"
 source "$root/components/lib/spire-sidecar.sh"
+source "$root/components/lib/spire-api-port.sh"
 
 [[ "$POC_ENV" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "POC_ENV '$POC_ENV' is not a short DNS label"
 [[ "$SPIRE_TRUST_DOMAIN" == dev.env.poc.internal ]] || die "SPIRE_TRUST_DOMAIN '$SPIRE_TRUST_DOMAIN' is not dev.env.poc.internal, the domain of the cell controller ID"
@@ -63,6 +64,7 @@ spec_key="$(NS="$namespace" PUB="$spec_pub" NEXT="$next_pub" SUM="$spec_sum" yq 
   | (select(strenv(NEXT) != "") | .data["next.pub"]) = strenv(NEXT)')"
 own_bundle="$(peer_root_pem "$CELL_NAME" "$SPIRE_TRUST_DOMAIN")" || exit 1
 image="$(ko_image cell-controller)" || die "no cell-controller image"
+spire_port="$(spire_api_port)" || die "could not list the live cells"
 
 manifests="$(sed -e "s|@CELL_CONTROLLER_IMAGE@|$image|" -e "s|@HOSTSVC_PIN_SHA256@|$pin_sum|" -e "s|@SPEC_KEY_SHA256@|$spec_sum|" \
   -e "s|@HOSTSVC_ADDR@|$host_ip:$HOSTSVC_PORT|" -e "s|@POC_ENV@|$POC_ENV|" "$here/manifests.yaml")"
@@ -81,7 +83,7 @@ deployment="$(yq 'select(.kind == "Deployment")' <<<"$manifests" \
 peers() { for ip in "$@"; do printf '{"ipBlock":{"cidr":"%s/32"}}\n' "$ip"; done | jq -cs .; }
 policy="$(jq -n --arg ns "$namespace" --argjson host "$(peers "$host_ip")" --argjson hostport "$HOSTSVC_PORT" \
   --argjson api "$(peers $api_ips)" --argjson apiport "$API_SERVER_PORT" --argjson apisvc "$(peers "$API_SERVICE_IP")" \
-  --argjson nodes "$(peers $node_ips)" '
+  --argjson nodes "$(peers $node_ips)" --argjson spire "$spire_port" '
   {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: {name: "cell-controller", namespace: $ns},
    spec: {podSelector: {matchLabels: {"app.kubernetes.io/name": "cell-controller"}}, policyTypes: ["Ingress", "Egress"],
      ingress: [{from: $nodes, ports: [{protocol: "TCP", port: 8080}]}],
@@ -91,7 +93,7 @@ policy="$(jq -n --arg ns "$namespace" --argjson host "$(peers "$host_ip")" --arg
        {to: $apisvc, ports: [{protocol: "TCP", port: 443}]},
        {to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "spire-system"}},
               podSelector: {matchLabels: {"app.kubernetes.io/name": "spire-server"}}}],
-        ports: [{protocol: "TCP", port: 8081}]},
+        ports: [{protocol: "TCP", port: $spire}]},
        {to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "observability-system"}},
               podSelector: {matchLabels: {"app.kubernetes.io/name": "otel-collector"}}}],
         ports: [{protocol: "TCP", port: 4317}]}]}}' | yq -P '.')"

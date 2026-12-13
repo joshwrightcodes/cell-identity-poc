@@ -45,6 +45,7 @@ source "$root/components/lib/addresses.sh"
 source "$root/components/lib/peer-root.sh"
 source "$root/components/lib/keysets.sh"
 source "$root/components/lib/spire-sidecar.sh"
+source "$root/components/lib/spire-api-port.sh"
 
 [[ "$POC_ENV" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "POC_ENV '$POC_ENV' is not a short DNS label"
 ipv4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
@@ -86,6 +87,7 @@ case "$COLLECTOR_PLANE" in
     peer_configmap=peer-root
     sidecar_mode=k8s_psat
     sidecar_bundle="$(peer_root_pem "$CELL_NAME" "$SPIRE_TRUST_DOMAIN")" || exit 1
+    spire_port="$(spire_api_port)" || die "could not list the live cells"
     ;;
   *) die "COLLECTOR_PLANE '$COLLECTOR_PLANE' is not cell or environment, so the cluster has no uplink" ;;
 esac
@@ -211,7 +213,7 @@ EOF
               app.kubernetes.io/name: spire-server
       ports:
         - protocol: TCP
-          port: 8081
+          port: $spire_port
     - to:
         - ipBlock:
             cidr: $upstream_ip/32

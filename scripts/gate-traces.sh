@@ -139,7 +139,7 @@ published_digest() {
 # bundles are pushed by digest only, so a tag on a component bundle is no trace, and the Application
 # pin of spire-server is the check.
 bundle_traces() {
-  local cluster="$1" name want got apps entries
+  local cluster="$1" name want got apps entries server
   [[ -f "$BUILD_ROOT/$cluster/published.env" ]] || { echo "no build/$cluster/published.env. Run: CELL=$cluster mise run cell:up"; return 1; }
   store_forward_start "$cluster" || { echo "cannot reach the bundle store of $cluster"; return 1; }
   want="$(published_digest "$cluster" root)"
@@ -157,7 +157,8 @@ bundle_traces() {
       else select(.spec.source.targetRevision != $spire or .status.sync.revision != $spire)
         | "Application spire-server pins \(.spec.source.targetRevision) and synced \(.status.sync.revision), and published.env has \($spire)"
       end' <<<"$apps"
-  entries="$(kubectl --context "kind-$cluster" -n spire-system exec spire-server-0 -c spire-server -- \
+  server="$(spire_server_ready_pod "$cluster")" || { echo "cannot read the entries of the SPIRE server in $cluster, because no server pod is Ready"; return 1; }
+  entries="$(kubectl --context "kind-$cluster" -n spire-system exec "$server" -c spire-server -- \
     /opt/spire/bin/spire-server entry show -socketPath /run/spire/sockets/api.sock -output json 2>/dev/null)" || {
     echo "cannot read the entries of the SPIRE server in $cluster"; return 1; }
   jq -r --arg p "$BUNDLE_TEST_PATH" '.entries[] | select(.spiffe_id.path | startswith($p))

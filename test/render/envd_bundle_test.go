@@ -217,10 +217,11 @@ func TestCpPlanePolicies(t *testing.T) {
 	variants := []struct {
 		name, kind string
 		cells      []string
+		spire      int
 	}{
-		{"no live cell", "STUB_KIND_CLUSTERS=management dev-cp rogue", nil},
-		{"one live cell", "STUB_KIND_CLUSTERS=management dev-cp rogue dev-cell-2", []string{"10.9.0.2/32"}},
-		{"two live cells", "STUB_KIND_CLUSTERS=management dev-cp rogue dev-cell-1 dev-cell-2", []string{"10.9.0.1/32", "10.9.0.2/32"}},
+		{"no live cell", "STUB_KIND_CLUSTERS=management dev-cp rogue", nil, 8081},
+		{"one live cell", "STUB_KIND_CLUSTERS=management dev-cp rogue dev-cell-2", []string{"10.9.0.2/32"}, 8082},
+		{"two live cells", "STUB_KIND_CLUSTERS=management dev-cp rogue dev-cell-1 dev-cell-2", []string{"10.9.0.1/32", "10.9.0.2/32"}, 8082},
 	}
 	for _, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
@@ -245,14 +246,14 @@ func TestCpPlanePolicies(t *testing.T) {
 				}
 			}
 			wantFromEnvd(store, 5000)
-			wantFromEnvd(planePolicy(t, objs, "spire-system", "plane-envd"), 8081)
+			wantFromEnvd(planePolicy(t, objs, "spire-system", "plane-envd"), v.spire)
 
 			workloads := planePolicy(t, objs, "spire-system", "plane-workloads")
 			wIngress := get[[]any](t, workloads, "ingress")
 			if fmt.Sprint(workloads["policyTypes"]) != "[Ingress]" || len(workloads) != 3 || len(wIngress) != 1 ||
 				peerList(t, wIngress[0], "from") != "observability-system/otel-uplink,gateway-system/cell-gateway,cell-controller-system/cell-controller" ||
-				!slices.Equal(portList(t, wIngress[0]), []int{8081}) {
-				t.Errorf("plane-workloads spec is %v, want one ingress rule from otel-uplink, cell-gateway and cell-controller on 8081", workloads)
+				!slices.Equal(portList(t, wIngress[0]), []int{v.spire}) {
+				t.Errorf("plane-workloads spec is %v, want one ingress rule from otel-uplink, cell-gateway and cell-controller on %d", workloads, v.spire)
 			}
 
 			upstream := planePolicy(t, objs, "relay-system", "plane-upstream")
@@ -262,7 +263,7 @@ func TestCpPlanePolicies(t *testing.T) {
 				t.Errorf("plane-upstream spec is %v, want one egress rule to 10.9.0.10/32 on 31443 31445 31444", upstream)
 			}
 
-			wantCells := map[string][]int{"spire-system": {8081}, "relay-system": {8443, 8445, 8444}}
+			wantCells := map[string][]int{"spire-system": {v.spire}, "relay-system": {8443, 8445, 8444}}
 			for ns, ports := range wantCells {
 				key := "NetworkPolicy " + ns + "/plane-cells"
 				if len(v.cells) == 0 {
@@ -487,8 +488,9 @@ func admits(t *testing.T, objs map[string]object, ns, dir, peer string, port int
 // TestPlaneFlowsHarnessOnly checks that each plane flow of the M7 renders has a rule in a harness policy with an empty pod
 // selector, and that the bundle renders of spire-server and relay-system hold no policy for any of them. The evaluator reads
 // only the harness renders, so a bundle that drops every NetworkPolicy leaves each flow open. The flows are the M7 rules: the
-// cell nodes to the SPIRE server (8081) and to the relay routes, the relay to the management routes, envd to the SPIRE
-// server, and the applier of each role to the bundle store (5000).
+// cell nodes to the SPIRE server and to the relay routes, the relay to the management routes, envd to the SPIRE
+// server, and the applier of each role to the bundle store (5000). Since M13 the SPIRE server flows reach the attest gate on
+// 8082, because the server binds the loopback while a cell is live.
 func TestPlaneFlowsHarnessOnly(t *testing.T) {
 	t.Parallel()
 	cp := envdObjects(t)
@@ -496,10 +498,10 @@ func TestPlaneFlowsHarnessOnly(t *testing.T) {
 		ns, dir, peer string
 		port          int
 	}{
-		{"spire-system", "ingress", "10.9.0.1", 8081}, {"spire-system", "ingress", "10.9.0.2", 8081},
-		{"spire-system", "ingress", envdPeer, 8081},
-		{"spire-system", "ingress", "observability-system/otel-uplink", 8081}, {"spire-system", "ingress", "gateway-system/cell-gateway", 8081},
-		{"spire-system", "ingress", "cell-controller-system/cell-controller", 8081},
+		{"spire-system", "ingress", "10.9.0.1", 8082}, {"spire-system", "ingress", "10.9.0.2", 8082},
+		{"spire-system", "ingress", envdPeer, 8082},
+		{"spire-system", "ingress", "observability-system/otel-uplink", 8082}, {"spire-system", "ingress", "gateway-system/cell-gateway", 8082},
+		{"spire-system", "ingress", "cell-controller-system/cell-controller", 8082},
 		{"relay-system", "ingress", "10.9.0.1", 8443}, {"relay-system", "ingress", "10.9.0.1", 8445}, {"relay-system", "ingress", "10.9.0.1", 8444},
 		{"relay-system", "ingress", "10.9.0.2", 8443}, {"relay-system", "ingress", "10.9.0.2", 8445}, {"relay-system", "ingress", "10.9.0.2", 8444},
 		{"relay-system", "egress", "10.9.0.10", 31443}, {"relay-system", "egress", "10.9.0.10", 31445}, {"relay-system", "egress", "10.9.0.10", 31444},
@@ -514,7 +516,7 @@ func TestPlaneFlowsHarnessOnly(t *testing.T) {
 		ns, dir, peer string
 		port          int
 	}{
-		{"spire-system", "ingress", "10.9.0.3", 8081}, {"spire-system", "ingress", "10.9.0.1", 8082}, {"cell-system", "ingress", "10.9.0.1", 5000},
+		{"spire-system", "ingress", "10.9.0.3", 8082}, {"spire-system", "ingress", "10.9.0.1", 8081}, {"cell-system", "ingress", "10.9.0.1", 5000},
 	} {
 		if admits(t, cp, f.ns, f.dir, f.peer, f.port) {
 			t.Errorf("role cp: a harness policy admits %s %s of %s on %d, which M7 never had", f.ns, f.dir, f.peer, f.port)
@@ -537,8 +539,8 @@ func TestPlaneFlowsHarnessOnly(t *testing.T) {
 			rules, _ := lookupOr(o, "spec", "ingress").([]any)
 			for _, rule := range rules {
 				for _, port := range portList(t, rule) {
-					if port == 8081 {
-						t.Errorf("%s of the %s bundle has an ingress rule on the SPIRE server port %d", key, name, port)
+					if port == 8081 || port == 8082 {
+						t.Errorf("%s of the %s bundle has an ingress rule on the SPIRE server or gate port %d", key, name, port)
 					}
 				}
 			}

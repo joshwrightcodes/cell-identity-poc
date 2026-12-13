@@ -37,8 +37,16 @@
 # SPIRE_UPSTREAM=disk signs the server CA with the intermediate CA from Secret spire-upstream, and
 # the CA keys stay in memory. Without it, the CA is a self-signed root, and its key lives on the
 # data volume, so a restart keeps the root.
+# SPIRE_DATASTORE=postgres adds datastore.yaml, the PostgreSQL StatefulSet that the servers share, with
+# its Service, settings, password generator and the policies of flow N55. The default sqlite3 adds none.
+# SPIRE_SERVER_REPLICAS (default 1) sets the server count. More than one needs postgres. Each server
+# pod stages its own intermediate, intermediate-key-<n> and intermediate-cert-<n> of Secret
+# spire-upstream for ordinal n, and the datastore password, through the init container stage. Each
+# server takes 1/n of the per-cell budgets of the cluster_jwt plugin.
+# With a live cell, the server binds the loopback, and container attest-gate takes the API on 8082 and
+# passes the source address in a PROXY header. Service spire-server targets the gate.
 # Inputs come from cells/<cluster>.env: SPIRE_TRUST_DOMAIN, SPIRE_SVID_TTL, SPIRE_CA_TTL (default
-# 24h), SPIRE_UPSTREAM, SPIRE_AGENT_CELLS, SPIRE_CELL_SUBJECTS and SPIRE_LOCAL_WORKLOADS. POC_ENV
+# 24h), SPIRE_UPSTREAM, SPIRE_DATASTORE, SPIRE_SERVER_REPLICAS, SPIRE_AGENT_CELLS, SPIRE_CELL_SUBJECTS and SPIRE_LOCAL_WORKLOADS. POC_ENV
 # comes from cells/common.env, CELL_NAME names the cluster whose bundle role decides the workload policy, and the API server facts from build/<cluster>/facts.env. The
 # external-secrets bundle holds Namespace spire-system when it is the namespace of the operator,
 # EXTERNAL_SECRETS_NAMESPACE or SECRET_STORE_NAMESPACES. hydrate replaces @CELL_NAME@, the cluster
@@ -88,8 +96,19 @@ ca_seconds="$(seconds "$ca_ttl")"
 (($(seconds "$SPIRE_SVID_TTL") * 6 <= ca_seconds)) || die "SPIRE_SVID_TTL $SPIRE_SVID_TTL is above ca_ttl / 6 for ca_ttl $ca_ttl"
 ((300 * 6 <= ca_seconds)) || die "ca_ttl $ca_ttl is below 30m, the floor for the default JWT SVID lifetime of 5m"
 
+datastore="${SPIRE_DATASTORE:-sqlite3}"
+[[ "$datastore" == sqlite3 || "$datastore" == postgres ]] || die "SPIRE_DATASTORE '$datastore' is not sqlite3 or postgres"
 upstream="${SPIRE_UPSTREAM:-}"
 [[ -z "$upstream" || "$upstream" == disk ]] || die "SPIRE_UPSTREAM '$upstream' is not disk, and not unset"
+[[ "$datastore" != postgres || "$upstream" == disk ]] || die "SPIRE_DATASTORE=postgres needs SPIRE_UPSTREAM=disk, because the init container stage stages the password with the intermediate"
+replicas="${SPIRE_SERVER_REPLICAS:-1}"
+[[ "$replicas" =~ ^[1-9]$ ]] || die "SPIRE_SERVER_REPLICAS '$replicas' is not a server count from 1 to 9"
+((replicas == 1)) || [[ "$datastore" == postgres ]] || die "SPIRE_SERVER_REPLICAS $replicas needs SPIRE_DATASTORE=postgres, because SQLite serves one server only"
+# Each server takes its share of the per-cell budgets: ceil(8 / n) in flight, 2 / n each second and a burst of ceil(10 / n).
+per_cell_inflight=$(((8 + replicas - 1) / replicas))
+per_cell_burst=$(((10 + replicas - 1) / replicas))
+per_cell_rate="$(awk -v r="$replicas" 'BEGIN { s = sprintf("%.6f", 2 / r); sub(/0+$/, "", s); sub(/\.$/, ".0", s); print s }')"
+db_host=spire-datastore.spire-system.svc.cluster.local db_port=5432 db_name=spire db_user=spire
 read -r -a cells <<<"${SPIRE_AGENT_CELLS:-}"
 read -r -a subjects <<<"${SPIRE_CELL_SUBJECTS:-}"
 read -r -a local_workloads <<<"${SPIRE_LOCAL_WORKLOADS:-}"
@@ -99,7 +118,7 @@ fi
 ((${#cells[@]} > 0 || ${#local_workloads[@]} > 0)) || die "cells/<cluster>.env names no agent cell and no local workload, so no agent can attest"
 
 # The config sections to keep, from server.conf.
-sections=()
+sections=("datastore_$datastore")
 if [[ "$upstream" == disk ]]; then sections+=(keys_memory upstream_disk); else sections+=(keys_disk); fi
 
 entries='{}'
@@ -157,6 +176,7 @@ if ((${#live[@]} > 0)); then
   # The plugin image and the checksum of the binary in it.
   plugin_image="$(ko_image cluster-jwt-server)" || die "no plugin image"
   checksum="$(ko_binary_sha256 "$plugin_image" "$plugin_binary")" || die "no plugin checksum"
+  sections+=(bind_gate)
 
   for cell in "${live[@]}"; do
     # While the M2 key rotation test has changed the cell, its API server publishes the test key, so
@@ -164,6 +184,12 @@ if ((${#live[@]} > 0)); then
     traces="$(keytest_leftover "$cell")" || die "cannot check the node of $cell for the M2 key rotation test: $traces. Run: mise run gate:m2:repair"
     [[ -z "$traces" ]] || die "the node of $cell holds traces of the M2 key rotation test: ${traces//$'\n'/; }. Run: mise run gate:m2:repair"
   done
+else
+  sections+=(bind_open)
+fi
+# The init container stage runs from the plugin image too.
+if [[ "$upstream" == disk && -z "$plugin_image" ]]; then
+  plugin_image="$(ko_image cluster-jwt-server)" || die "no plugin image"
 fi
 
 psat_accounts='[]'
@@ -222,7 +248,9 @@ server_conf="$(awk -v keep=" ${sections[*]} " '
     !drop' "$here/server.conf" | cat -s \
   | sed -e "s|@SPIRE_TRUST_DOMAIN@|$td|g" -e "s|@SPIRE_CA_TTL@|$ca_ttl|" -e "s|@SPIRE_PLUGIN_CHECKSUM@|$checksum|" \
     -e "s|@SPIRE_RECORD_PUBLIC_KEYS@|$key_list|" -e "s|@SPIRE_OPERATOR_PUBLIC_KEYS@|$operator_list|" -e "s|@SPIRE_PSAT_ACCOUNTS@|$account_list|" \
-    -e "s|@SPIRE_SVID_TTL@|$SPIRE_SVID_TTL|g" -e "s|@POC_ENV@|$POC_ENV|g")"
+    -e "s|@SPIRE_SVID_TTL@|$SPIRE_SVID_TTL|g" -e "s|@POC_ENV@|$POC_ENV|g" \
+    -e "s|@SPIRE_PER_CELL_INFLIGHT@|$per_cell_inflight|" -e "s|@SPIRE_PER_CELL_RATE@|$per_cell_rate|" -e "s|@SPIRE_PER_CELL_BURST@|$per_cell_burst|" \
+    -e "s|@SPIRE_DB_HOST@|$db_host|" -e "s|@SPIRE_DB_PORT@|$db_port|" -e "s|@SPIRE_DB_NAME@|$db_name|" -e "s|@SPIRE_DB_USER@|$db_user|")"
 if ((${#live[@]} == 0 || ${#local_workloads[@]} == 0)); then
   server_conf="$(sed -e '/^ *hint_configmap = /d' <<<"$server_conf")"
 fi
@@ -242,17 +270,24 @@ drop_objects=()
 drop_volumes=()
 pod='select(.kind == "StatefulSet" and .metadata.name == "spire-server") | .spec.template.spec'
 service='select(.kind == "Service" and .metadata.name == "spire-server") | .spec'
-edits=""
+edits=" | (select(.kind == \"StatefulSet\" and .metadata.name == \"spire-server\") | .spec.replicas) = $replicas"
+server_port=8082
 if ((${#live[@]} == 0)); then
+  server_port=8081
   drop_volumes+=(plugins records)
-  edits+=" | del($pod.initContainers) | del($pod.containers[] | select(.name == \"agent-ban\"))"
+  edits+=" | del($pod.initContainers[] | select(.name == \"install-plugin\"))"
+  edits+=" | del($pod.containers[] | select(.name == \"agent-ban\" or .name == \"attest-gate\"))"
   drop_objects+=("NetworkPolicy/spire-server-otlp")
   edits+=" | del($pod.containers[] | select(.name == \"spire-server\") | .env)"
-  edits+=" | ($service.type) = \"ClusterIP\" | del($service.externalTrafficPolicy) | del($service.ports[].nodePort)"
+  edits+=" | ($service.type) = \"ClusterIP\" | del($service.externalTrafficPolicy) | del($service.ports[].nodePort) | ($service.ports[].targetPort) = \"grpc\""
 fi
+edits+=" | (select(.kind == \"NetworkPolicy\" and .metadata.name == \"spire-server-workloads\") | .spec.ingress[0].ports[0].port) = $server_port"
 if [[ "$upstream" != disk ]]; then
   drop_objects+=("ExternalSecret/spire-upstream")
-  drop_volumes+=(upstream)
+  drop_volumes+=(upstream-all staged datastore)
+  edits+=" | del($pod.initContainers[] | select(.name == \"stage\"))"
+elif [[ "$datastore" != postgres ]]; then
+  drop_volumes+=(datastore)
 fi
 if ((${#local_workloads[@]} == 0)); then
   drop_objects+=("ClusterRole/spire-server-psat" "ClusterRoleBinding/spire-server-psat" "NetworkPolicy/spire-server-workloads" "NetworkPolicy/spire-server-api")
@@ -269,20 +304,44 @@ if [[ "$role" == cp ]]; then
 fi
 for v in ${drop_volumes[@]+"${drop_volumes[@]}"}; do
   edits+=" | del($pod.volumes[] | select(.name == \"$v\")) | del($pod.containers[].volumeMounts[] | select(.name == \"$v\"))"
+  edits+=" | del($pod.initContainers[].volumeMounts[] | select(.name == \"$v\"))"
 done
+edits+=" | del($pod | select((.initContainers // []) | length == 0) | .initContainers)"
 keep_objects='select(.kind != null)'
 for o in ${drop_objects[@]+"${drop_objects[@]}"}; do
   keep_objects+=" | select(.kind != \"${o%%/*}\" or .metadata.name != \"${o#*/}\")"
 done
 
+sources=("$here/manifests.yaml")
+datastore_checksum=""
+if [[ "$datastore" == postgres ]]; then
+  : "${DNS_SERVICE_IP:?}"
+  [[ "$DNS_SERVICE_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "DNS_SERVICE_IP '$DNS_SERVICE_IP' is not an IPv4 address"
+  datastore_checksum="$(sha256 <"$here/datastore.yaml")"
+  sources+=("$here/datastore.yaml")
+fi
+combined="$(for f in "${sources[@]}"; do cat "$f"; printf '\n---\n'; done)"
+
+# The remote keys of the intermediate pair of each ordinal, and the root.
+upstream_data="$(jq -cn --argjson n "$replicas" '[range(0; $n) as $i
+  | ({secretKey: "intermediate-key-\($i)", remoteRef: {key: "@CELL_NAME@/spire-server-\($i)/intermediate-key"}},
+     {secretKey: "intermediate-cert-\($i)", remoteRef: {key: "@CELL_NAME@/spire-server-\($i)/intermediate-cert"}})]
+  + [{secretKey: "root-cert", remoteRef: {key: "@CELL_NAME@/spire-server/root-cert"}}]')"
+stage_args="$(jq -cn --arg postgres "$datastore" --arg host "$db_host" --arg port "$db_port" --arg name "$db_name" --arg user "$db_user" '
+  ["stage", "--pod", "$(POD_NAME)", "--pod-prefix", "spire-server", "--upstream", "/run/spire/upstream-all", "--to", "/run/spire/staged"]
+  + (if $postgres == "postgres" then ["--datastore", "/run/spire/datastore", "--db-host", $host, "--db-port", $port, "--db-name", $name, "--db-user", $user] else [] end)')"
+
 # Each entry becomes one YAML file in the ConfigMap, as spire-controller-manager expects.
-ENTRIES="$entries" WORKLOAD_PEERS="$workload_peers" API_PEERS="$api_peers" API_PORT="${API_SERVER_PORT:-0}" yq "
+ENTRIES="$entries" WORKLOAD_PEERS="$workload_peers" API_PEERS="$api_peers" API_PORT="${API_SERVER_PORT:-0}" \
+  UPSTREAM_DATA="$upstream_data" STAGE_ARGS="$stage_args" yq "
   (select(.kind == \"NetworkPolicy\" and .metadata.name == \"spire-server-workloads\") | .spec.ingress[0].from) = (env(WORKLOAD_PEERS) | ... style=\"\")
+  | (select(.kind == \"ExternalSecret\" and .metadata.name == \"spire-upstream\") | .spec.data) = (env(UPSTREAM_DATA) | ... style=\"\")
+  | ($pod.initContainers[] | select(.name == \"stage\") | .args) = env(STAGE_ARGS)
   | (select(.kind == \"NetworkPolicy\" and .metadata.name == \"spire-server-api\") | .spec.egress[0]) |= (.to = (env(API_PEERS) | ... style=\"\") | .ports[0].port = env(API_PORT))
   | (select(.kind == \"ConfigMap\" and .metadata.name == \"spire-entries\") | .data) = (env(ENTRIES) | ... style=\"\" | map_values(to_yaml) | .[] style=\"literal\")
   $edits
-" "$here/manifests.yaml" \
+" - <<<"$combined" \
   | yq "$keep_objects" \
-  | sed -e "s|@SPIRE_PLUGIN_IMAGE@|$plugin_image|" -e "s|@SPIRE_CONFIG_CHECKSUM@|$config_checksum|" -e "s|@API_SERVICE_IP@|${API_SERVICE_IP:-}|" -e "s|@DNS_SERVICE_IP@|${DNS_SERVICE_IP:-}|"
+  | sed -e "s|@SPIRE_PLUGIN_IMAGE@|$plugin_image|" -e "s|@SPIRE_CONFIG_CHECKSUM@|$config_checksum|" -e "s|@SPIRE_DATASTORE_CHECKSUM@|$datastore_checksum|" -e "s|@API_SERVICE_IP@|${API_SERVICE_IP:-}|" -e "s|@DNS_SERVICE_IP@|${DNS_SERVICE_IP:-}|"
 echo "---"
 echo "$config_maps"

@@ -53,13 +53,13 @@ func TestM9ConnectedRevocation(t *testing.T) {
 	start := m9Now(t)
 	res := m9Revoke(t, m9Cell)
 	t.Logf("mgmt -- revoke --cell %s: %+v", m9Cell, res)
-	var recordAt time.Time
-	inPod := func(t *testing.T) time.Time {
+	var recordFirst, recordAt time.Time
+	inPod := func(t *testing.T) (first, last time.Time) {
 		if recordAt.IsZero() {
-			recordAt = m9RecordInPod(t, start, m9RecordBound)
-			t.Logf("RECORD_IN_POD_SECONDS=%.0f", recordAt.Sub(start).Seconds())
+			recordFirst, recordAt = m9RecordInPod(t, start, m9RecordBound)
+			t.Logf("RECORD_IN_POD_SECONDS=%.0f RECORD_IN_ALL_PODS_SECONDS=%.0f", recordFirst.Sub(start).Seconds(), recordAt.Sub(start).Seconds())
 		}
-		return recordAt
+		return recordFirst, recordAt
 	}
 
 	t.Run("gateway_refuses", func(t *testing.T) {
@@ -73,14 +73,16 @@ func TestM9ConnectedRevocation(t *testing.T) {
 	})
 
 	t.Run("plugin_refuses", func(t *testing.T) {
-		if d := inPod(t).Sub(start); d > m9PluginBound {
+		_, last := inPod(t)
+		if d := last.Sub(start); d > m9PluginBound {
 			t.Errorf("the record reached the pod of the SPIRE server %s after the revocation, want at most %s", d.Round(time.Second), m9PluginBound)
 		}
 		m9PluginRefuses(t, m9Cell, clusterjwt.SourceRecord, start, max(m9Until(t, start.Add(m9PluginBound)), 30*time.Second))
 	})
 
 	t.Run("agents_banned", func(t *testing.T) {
-		m9AgentsBanned(t, m9Cell, m9Witness, clusterjwt.SourceRecord, inPod(t), start, otherBefore)
+		first, _ := inPod(t)
+		m9AgentsBanned(t, m9Cell, m9Witness, clusterjwt.SourceRecord, first, start, otherBefore)
 	})
 
 	t.Run("streams_closed", func(t *testing.T) { m9StreamsClosed(t, m9Cell, start) })
@@ -376,13 +378,13 @@ func TestM9LocalRevocationDuringIsland(t *testing.T) {
 	m9NoteRevocation(t, m9Cell, "entry:"+id)
 	envelope := m9InputEnvelope(t, id)
 	t.Logf("entry %s signed for %s at the record %v", id, m9Cell, local["record"])
-	var recordAt time.Time
-	inPod := func(t *testing.T) time.Time {
+	var recordFirst, recordAt time.Time
+	inPod := func(t *testing.T) (first, last time.Time) {
 		if recordAt.IsZero() {
-			recordAt = m9RecordInPod(t, start, m9RecordBound)
-			t.Logf("OVERLAY_IN_POD_SECONDS=%.0f", recordAt.Sub(start).Seconds())
+			recordFirst, recordAt = m9RecordInPod(t, start, m9RecordBound)
+			t.Logf("OVERLAY_IN_POD_SECONDS=%.0f OVERLAY_IN_ALL_PODS_SECONDS=%.0f", recordFirst.Sub(start).Seconds(), recordAt.Sub(start).Seconds())
 		}
-		return recordAt
+		return recordFirst, recordAt
 	}
 
 	t.Run("held", func(t *testing.T) {
@@ -407,14 +409,16 @@ func TestM9LocalRevocationDuringIsland(t *testing.T) {
 	})
 
 	t.Run("plugin_refuses", func(t *testing.T) {
-		if d := inPod(t).Sub(start); d > m9IslandRefuseBound {
+		_, last := inPod(t)
+		if d := last.Sub(start); d > m9IslandRefuseBound {
 			t.Errorf("the overlay reached the pod of the SPIRE server %s after revoke -- local, want at most %s (verify row 8)", d.Round(time.Second), m9IslandRefuseBound)
 		}
 		m9PluginRefuses(t, m9Cell, clusterjwt.SourceOverlay, start, max(m9Until(t, start.Add(m9IslandRefuseBound)), 30*time.Second))
 	})
 
 	t.Run("agents_banned", func(t *testing.T) {
-		m9AgentsBanned(t, m9Cell, m9Witness, clusterjwt.SourceOverlay, inPod(t), start, otherBefore)
+		first, _ := inPod(t)
+		m9AgentsBanned(t, m9Cell, m9Witness, clusterjwt.SourceOverlay, first, start, otherBefore)
 	})
 
 	t.Run("forged_refused", func(t *testing.T) {

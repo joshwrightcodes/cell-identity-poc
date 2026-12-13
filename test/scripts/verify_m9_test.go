@@ -132,26 +132,35 @@ func TestVerifyOperatorPinsNamesOnlyTheDifferingPins(t *testing.T) {
 	}
 }
 
+// writePod writes the pod of each SPIRE server of dev-cp, spire-server-0 and spire-server-1.
 func writePod(r *revokeRig, body string) {
+	r.t.Helper()
+	for _, pod := range []string{"spire-server-0", "spire-server-1"} {
+		writeNamedPod(r, pod, body)
+	}
+}
+
+func writeNamedPod(r *revokeRig, pod, body string) {
 	r.t.Helper()
 	dir := filepath.Join(r.stub, "k", "kind-dev-cp", "spire-system")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		r.t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "pod-spire-server-0.json"), []byte(body), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "pod-"+pod+".json"), []byte(body), 0o644); err != nil {
 		r.t.Fatal(err)
 	}
 }
 
-// TestVerifyAgentBan: with a live cell, the container agent-ban in spire-server-0 of dev-cp must be present, Ready and at restart count 0. With
-// no live cell the render leaves the container out, and a present container must still be Ready.
+// TestVerifyAgentBan: with a live cell, the container agent-ban in each SPIRE server pod of dev-cp must be present, Ready and at restart
+// count 0. With no live cell the render leaves the container out, and a present container must still be Ready.
 func TestVerifyAgentBan(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		pod  string // empty: no pod
-		env  []string
-		want []string
+		name   string
+		pod    string // empty: no pod
+		second string // the pod spire-server-1 when it differs
+		env    []string
+		want   []string
 	}{
 		{name: "ready with no restart", pod: statusPod(true, 0)},
 		{name: "not ready", pod: statusPod(false, 0), want: []string{"ready=false", "restart count 0", "logs spire-server-0 -c agent-ban"}},
@@ -161,13 +170,17 @@ func TestVerifyAgentBan(t *testing.T) {
 		{name: "absent container when kind fails", pod: `{"status":{"containerStatuses":[{"name":"spire-server","ready":true,"restartCount":0}]}}`, env: []string{"STUB_KIND_FAIL=1", "KIND_CLUSTERS_PAUSE=0"}, want: []string{"cluster"}},
 		{name: "not ready with no live cell", pod: statusPod(false, 0), env: []string{"STUB_KIND=management dev-cp rogue"}, want: []string{"ready=false", "restart count 0"}},
 		{name: "another container that restarted", pod: `{"status":{"containerStatuses":[{"name":"spire-server","ready":true,"restartCount":4},{"name":"agent-ban","ready":true,"restartCount":0}]}}`},
-		{name: "no pod", want: []string{"could not read pod spire-server-0"}},
+		{name: "no pod", want: []string{"could not read pod spire-server-0", "could not read pod spire-server-1"}},
+		{name: "the second server not ready", pod: statusPod(true, 0), second: statusPod(false, 0), want: []string{"in spire-server-1 of dev-cp reports ready=false", "logs spire-server-1 -c agent-ban"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRevokeRig(t)
 			if tc.pod != "" {
 				writePod(r, tc.pod)
+			}
+			if tc.second != "" {
+				writeNamedPod(r, "spire-server-1", tc.second)
 			}
 			out, code := r.runCheck("check_agent_ban", tc.env...)
 			if len(tc.want) == 0 {

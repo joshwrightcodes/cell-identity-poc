@@ -18,12 +18,14 @@ echo "kubectl $*" >>"$d/calls"
 case " $* " in
   *" get configmap cell-records "*) [[ -f "$d/cell-records.json" ]] || exit 1
     if [[ " $* " == *" --show-managed-fields "* ]]; then cat "$d/cell-records.json"; else jq -c 'del(.metadata.managedFields)' "$d/cell-records.json"; fi ;;
-  *" logs spire-server-0 "*)
+  *" logs spire-server-"[0-9]" "*)
+    pod="$(sed -n 's/.* logs \(spire-server-[0-9]\) .*/\1/p' <<<"$*")"
+    f="$d/server.log"; [[ ! -f "$d/server-$pod.log" ]] || f="$d/server-$pod.log"
     n="$(sed -n 's/.*--tail=\([0-9]*\).*/\1/p' <<<"$*")"
-    if [[ -n "$n" ]]; then tail -n "$n" "$d/server.log"; else cat "$d/server.log"; fi ;;
+    if [[ -n "$n" ]]; then tail -n "$n" "$f"; else cat "$f"; fi ;;
   *" logs deploy/celld "*) cat "$d/celld.log" ;;
   *" logs deploy/envd "*) cat "$d/envd.log" 2>/dev/null || true ;;
-  *" get pod spire-server-0 "*) [[ -f "$d/server-pod.json" ]] || exit 1; cat "$d/server-pod.json" ;;
+  *" get pod spire-server-"[0-9]" "*) [[ -f "$d/server-pod.json" ]] || exit 1; cat "$d/server-pod.json" ;;
   *" get configmap peer-root "*) [[ -f "$d/no-peer-root" ]] || echo configmap/peer-root ;;
   *" get pods -l app.kubernetes.io/name=celld "*) cat "$d/pods.json" ;;
   *" delete pod "*) echo "delete $*" >>"$d/deleted" ;;
@@ -194,6 +196,12 @@ func TestAttestWaitStages(t *testing.T) {
 			want: []string{"stage reloaded failed", "carries no revision"}},
 		{name: "not reloaded", change: map[string]string{"server.log": `{"msg":"records reloaded","cells":["dev-cell-2"]}` + "\n"}, code: 1,
 			want: []string{"stage reloaded failed", "kubelet syncs the ConfigMap volume", "verify row 1", "CELL=dev-cp mise run cell:restart"}},
+		{name: "the second server pod has not reloaded", change: map[string]string{"server-spire-server-1.log": `{"msg":"records reloaded","spec_epoch":1,"spec_counter":3,"cells":["dev-cell-1"]}` + "\n"}, code: 1,
+			want: []string{"stage reloaded failed", "logs -l app.kubernetes.io/name=spire-server"}, check: func(t *testing.T, calls, _ string) {
+				if !strings.Contains(calls, "logs spire-server-1 ") {
+					t.Errorf("the script did not read the log of spire-server-1:\n%s", calls)
+				}
+			}},
 		{name: "not ready", env: []string{"STUB_ROLLOUT_RC=1"}, code: 1, want: []string{"stage ready failed", "did not finish its rollout"}},
 		{name: "a crash-looping agent", change: map[string]string{"pods.json": `{"items":[{"metadata":{"name":"celld-abc"},"status":{"containerStatuses":[{"name":"spire-agent","state":{"waiting":{"reason":"CrashLoopBackOff"}}},{"name":"celld","state":{"running":{}}}]}}]}`},
 			want: []string{"CrashLoopBackOff, so the pod is deleted once (verify row 2)", "stage ready took"}, check: func(t *testing.T, _, deleted string) {
@@ -219,7 +227,7 @@ func TestAttestWaitStages(t *testing.T) {
 			for k, v := range tc.change {
 				files[k] = strings.ReplaceAll(v, "@290S_AGO@", time.Now().Add(-290*time.Second).UTC().Format(time.RFC3339))
 			}
-			for _, f := range []string{"calls", "deleted", "no-peer-root", "envd.log"} {
+			for _, f := range []string{"calls", "deleted", "no-peer-root", "envd.log", "server-spire-server-1.log"} {
 				_ = os.Remove(filepath.Join(stub, f))
 			}
 			for k, v := range files {

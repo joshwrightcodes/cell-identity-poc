@@ -82,7 +82,7 @@ func waitCounts(t *testing.T, r *sdkmetric.ManualReader, want map[attestKey]int6
 func (f *fixture) sendPayload(cell string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		return err
 	}
@@ -114,7 +114,7 @@ func TestAttestationsCounted(t *testing.T) {
 	// A silent client times out the challenge.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestAttestationsCellLabelBounded(t *testing.T) {
 func (f *fixture) sendMalformed() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		return err
 	}
@@ -184,7 +184,7 @@ func TestAttestationsCountInflightCapAndAbandon(t *testing.T) {
 	// A client that closes its side after the challenge is abandoned too.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := f.client.Attest(ctx)
+	stream, err := f.client.Attest(f.srcCtx(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}

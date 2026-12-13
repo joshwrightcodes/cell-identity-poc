@@ -1846,3 +1846,30 @@ The module is the plugin contract of the API server, from the Kubernetes project
   `NewGRPCService(addr, timeout, svc).ListenAndServe()` serves `apis/v2` on the socket with `grpc.ConnectionTimeout` only. It does not
   remove a stale socket file, and it takes no server option or interceptor. The plugin unlinks the socket before it starts, and counts
   `kms_plugin.requests` inside its own `Service`.
+
+## PostgreSQL image (2026-12-12)
+
+The image `docker.io/library/postgres:18.7-alpine3.23@sha256:339a86bf416979bb4d3d2e30a1f9e096e7302564faff4151b804cf53463059d5`
+runs the datastore that the two SPIRE servers of `dev-cp` share. PostgreSQL 18.7 came out on 2026-11-12. The index digest was pushed
+on 2026-11-21, and the image was created on 2026-11-18, so both are more than two weeks old. The tag `18.7-alpine` moved to Alpine 3.25
+on 2026-12-10 and is not used. The review pulled the image by digest and read its configuration, history, `/etc/passwd` and file
+list through `docker image inspect`, `docker history`, `docker create`, `docker cp` and `docker export`. It started no container.
+
+- Config: no `User`, entrypoint `docker-entrypoint.sh`, command `postgres`, `PGDATA=/var/lib/postgresql/18/docker`,
+  `VOLUME /var/lib/postgresql`, port 5432, `StopSignal SIGINT`. The image has 8 layers and no `HEALTHCHECK`.
+- Users: `postgres` has uid 70 and gid 70, home `/var/lib/postgresql`, shell `/bin/sh`, in `/etc/passwd` and `/etc/group`. The render
+  runs the pod as uid 70 and gid 70, so the entrypoint skips its `gosu` and `chown` branch, which needs root.
+- Entrypoint: `docker-entrypoint.sh` (14565 bytes, SHA-256 `48647812e68165e2943abe82a1a7cb8364d6e9f8b6b6aefc179868b66a327c46`).
+  No hidden Unicode and no non-ASCII byte. No bidirectional or zero-width character. No encoded string, and no line over 200
+  characters except one comment URL. No `curl`, `wget`, `nc`, `ssh`, `sudo` or `su`, and no `/dev/tcp`. The URLs are PostgreSQL and
+  `docker-library` documentation links in comments and messages. The script reads only `POSTGRES_*`, `PG*` and `*_FILE` variables
+  and the files that they name. It calls `gosu` only when it runs as root. Its one `eval` runs `initdb` with `POSTGRES_INITDB_ARGS`,
+  which the render does not set. The temporary server for the init scripts listens on no TCP address. `docker-ensure-initdb.sh` has
+  no network call either.
+- Writable paths: `PGDATA` under `/var/lib/postgresql`, the socket directory `/var/run/postgresql` (`/var/run` links to `/run`)
+  and `/tmp`. The render mounts the volume at `/var/lib/postgresql` and an `emptyDir` on each of the other two, under a read-only
+  root file system. The entrypoint ignores a failed `chmod` of the socket directory.
+- Layers: Alpine 3.23.8 root file system, a user and group step, `gosu` 1.20 and the PostgreSQL 18.7 build (source from
+  `ftp.postgresql.org` with a SHA-256 check), the sample `postgresql.conf` and the two entrypoint scripts. No file has the setuid or
+  setgid bit. `gosu` stays in the image and is not used.
+- Not done: no scan of the Alpine packages for advisories, and no read of the PostgreSQL source.

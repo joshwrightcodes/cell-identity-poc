@@ -362,6 +362,12 @@ type probe struct {
 	tokenSecret string
 	// claimCell is the cell that the attestation payload names, when it differs from cell, the cluster that runs the Job.
 	claimCell string
+	// extra holds more arguments of attestprobe, such as --repeat.
+	extra []string
+	// deadline is the activeDeadlineSeconds of the Job. Zero means probeDeadlineSeconds.
+	deadline int
+	// run is the value of probeLabel on the Job, its pods and its NetworkPolicy. Empty means a new random value.
+	run string
 }
 
 type probeResult struct {
@@ -370,74 +376,17 @@ type probeResult struct {
 	start  time.Time
 }
 
-// runAttestProbe runs attestprobe as a Job and returns the line that it printed. In
-// cell-identity-system the Job gets the egress of celld through its own NetworkPolicy, because the
-// namespace denies all traffic by default.
+// attestProbeJob is an attestprobe Job that startAttestProbe created. Its pods carry the label probeLabel=run.
+type attestProbeJob struct {
+	name, run string
+	start     time.Time
+}
+
+// runAttestProbe runs attestprobe as a Job and returns the line that it printed.
 func runAttestProbe(t *testing.T, p probe) probeResult {
 	t.Helper()
-	needAttestprobeImage(t)
-	run := randomHex(t, 4)
-	name := "attestprobe-" + p.variant + "-" + run
-	if p.namespace == celldNamespace {
-		allowProbeEgress(t, p.cell, run)
-	}
-	claim := p.cell
-	if p.claimCell != "" {
-		claim = p.claimCell
-	}
-	args := []string{"--variant", p.variant, "--cell", claim, "--env", pocEnv,
-		"--server", fmt.Sprintf("%s:%d", clusterFacts(t, spireCluster).NodeIP, spireNodePort)}
-	volumes := []map[string]any{{"name": "bundle", "configMap": map[string]any{"name": trustBundleMap}}}
-	mounts := []map[string]any{{"name": "bundle", "mountPath": "/run/spire/bundle", "readOnly": true}}
-	if p.tokenSecret != "" {
-		args = append(args, "--token-file", "/run/attestprobe/token")
-		volumes = append(volumes, map[string]any{"name": "token", "secret": map[string]any{"secretName": p.tokenSecret}})
-		mounts = append(mounts, map[string]any{"name": "token", "mountPath": "/run/attestprobe", "readOnly": true})
-	}
-	fieldEnv := func(name, path string) map[string]any {
-		return map[string]any{"name": name, "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": path}}}
-	}
-	labels := map[string]string{probeLabel: run}
-	job := map[string]any{
-		"apiVersion": "batch/v1", "kind": "Job",
-		"metadata": map[string]any{"name": name, "namespace": p.namespace, "labels": labels},
-		"spec": map[string]any{
-			"backoffLimit": 0, "activeDeadlineSeconds": probeDeadlineSeconds,
-			"template": map[string]any{
-				"metadata": map[string]any{"labels": labels, "annotations": map[string]string{"sidecar.istio.io/inject": "false"}},
-				"spec": map[string]any{
-					"serviceAccountName": p.account, "automountServiceAccountToken": true, "restartPolicy": "Never",
-					"securityContext": map[string]any{"runAsNonRoot": true, "seccompProfile": map[string]any{"type": "RuntimeDefault"}},
-					"containers": []map[string]any{{
-						"name": "attestprobe", "image": attestprobeImage, "args": args,
-						"env": []map[string]any{
-							fieldEnv("POD_NAME", "metadata.name"), fieldEnv("POD_UID", "metadata.uid"),
-							fieldEnv("POD_NAMESPACE", "metadata.namespace"), fieldEnv("SERVICE_ACCOUNT", "spec.serviceAccountName"),
-						},
-						"securityContext": map[string]any{
-							"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
-							"capabilities": map[string]any{"drop": []string{"ALL"}},
-						},
-						"volumeMounts": mounts,
-					}},
-					"volumes": volumes,
-				},
-			},
-		},
-	}
-	manifest, err := json.Marshal(job)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now().Add(-logMargin)
-	if _, err := kubectl(t, p.cell, string(manifest), "create", "-f", "-"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := kubectl(t, p.cell, "", "-n", p.namespace, "delete", "job", name, "--cascade=foreground", "--ignore-not-found", "--wait=true", "--timeout=120s"); err != nil {
-			t.Errorf("cleanup of Job %s: %v", name, err)
-		}
-	})
+	job := startAttestProbe(t, p)
+	name, run := job.name, job.run
 
 	var failed bool
 	waitFor(t, "Job "+name+" in "+p.cell+" to finish", probeJobWait, func() (bool, string) {
@@ -475,7 +424,86 @@ func runAttestProbe(t *testing.T, p probe) probeResult {
 	if id, ok := strings.CutPrefix(out, "issued:"); ok && strings.HasPrefix(id, "spiffe://") {
 		t.Cleanup(func() { evictAgent(t, id) })
 	}
-	return probeResult{out: out, podUID: uid, start: start}
+	return probeResult{out: out, podUID: uid, start: job.start}
+}
+
+// startAttestProbe creates the attestprobe Job of p and deletes it when the test ends. In
+// cell-identity-system the Job gets the egress of celld through its own NetworkPolicy, because the
+// namespace denies all traffic by default.
+func startAttestProbe(t *testing.T, p probe) attestProbeJob {
+	t.Helper()
+	needAttestprobeImage(t)
+	run := p.run
+	if run == "" {
+		run = randomHex(t, 4)
+	}
+	name := "attestprobe-" + p.variant + "-" + run
+	if p.namespace == celldNamespace {
+		allowProbeEgress(t, p.cell, run)
+	}
+	claim := p.cell
+	if p.claimCell != "" {
+		claim = p.claimCell
+	}
+	args := []string{"--variant", p.variant, "--cell", claim, "--env", pocEnv,
+		"--server", fmt.Sprintf("%s:%d", clusterFacts(t, spireCluster).NodeIP, spireNodePort)}
+	args = append(args, p.extra...)
+	deadline := p.deadline
+	if deadline == 0 {
+		deadline = probeDeadlineSeconds
+	}
+	volumes := []map[string]any{{"name": "bundle", "configMap": map[string]any{"name": trustBundleMap}}}
+	mounts := []map[string]any{{"name": "bundle", "mountPath": "/run/spire/bundle", "readOnly": true}}
+	if p.tokenSecret != "" {
+		args = append(args, "--token-file", "/run/attestprobe/token")
+		volumes = append(volumes, map[string]any{"name": "token", "secret": map[string]any{"secretName": p.tokenSecret}})
+		mounts = append(mounts, map[string]any{"name": "token", "mountPath": "/run/attestprobe", "readOnly": true})
+	}
+	fieldEnv := func(name, path string) map[string]any {
+		return map[string]any{"name": name, "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": path}}}
+	}
+	labels := map[string]string{probeLabel: run}
+	job := map[string]any{
+		"apiVersion": "batch/v1", "kind": "Job",
+		"metadata": map[string]any{"name": name, "namespace": p.namespace, "labels": labels},
+		"spec": map[string]any{
+			"backoffLimit": 0, "activeDeadlineSeconds": deadline,
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": labels, "annotations": map[string]string{"sidecar.istio.io/inject": "false"}},
+				"spec": map[string]any{
+					"serviceAccountName": p.account, "automountServiceAccountToken": true, "restartPolicy": "Never",
+					"securityContext": map[string]any{"runAsNonRoot": true, "seccompProfile": map[string]any{"type": "RuntimeDefault"}},
+					"containers": []map[string]any{{
+						"name": "attestprobe", "image": attestprobeImage, "args": args,
+						"env": []map[string]any{
+							fieldEnv("POD_NAME", "metadata.name"), fieldEnv("POD_UID", "metadata.uid"),
+							fieldEnv("POD_NAMESPACE", "metadata.namespace"), fieldEnv("SERVICE_ACCOUNT", "spec.serviceAccountName"),
+						},
+						"securityContext": map[string]any{
+							"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
+							"capabilities": map[string]any{"drop": []string{"ALL"}},
+						},
+						"volumeMounts": mounts,
+					}},
+					"volumes": volumes,
+				},
+			},
+		},
+	}
+	manifest, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-logMargin)
+	if _, err := kubectl(t, p.cell, string(manifest), "create", "-f", "-"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := kubectl(t, p.cell, "", "-n", p.namespace, "delete", "job", name, "--cascade=foreground", "--ignore-not-found", "--wait=true", "--timeout=120s"); err != nil {
+			t.Errorf("cleanup of Job %s: %v", name, err)
+		}
+	})
+	return attestProbeJob{name: name, run: run, start: start}
 }
 
 // allowProbeEgress gives the probe pods of one run the egress rules of the live celld NetworkPolicy.
@@ -573,10 +601,12 @@ func matching(logs string, keep func(logLine) bool) []logLine {
 	return out
 }
 
+// serverLog returns the joined spire-server log of every SPIRE server pod of dev-cp since a time. An attestation lands on one of the servers,
+// so a check for one line reads them all.
 func serverLog(t *testing.T, since time.Time) (string, error) {
 	t.Helper()
-	return kubectl(t, spireCluster, "", "-n", spireNamespace, "logs", spireServerPod, "-c", "spire-server",
-		"--since-time="+since.UTC().Format(time.RFC3339))
+	logs, err := spireServerLogs(t, "spire-server", spireSinceTime(since))
+	return joinSpireLogs(logs), err
 }
 
 func waitServerLog(t *testing.T, what string, since time.Time, keep func(logLine) bool) {

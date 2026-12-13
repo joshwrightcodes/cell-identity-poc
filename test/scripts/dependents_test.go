@@ -342,8 +342,7 @@ EOF2
 args=" $* "
 echo "kubectl $*" >>"$STUB_LOG"
 case "$args" in
-  *" get pod spire-server-0 "*) echo Running ;;
-  *" apply "*) for a in "$@"; do f="$a"; done
+`+spireServerPodsCase+`  *" apply "*) for a in "$@"; do f="$a"; done
     [[ -z "${STUB_FAIL_APPLY:-}" ]] || ! grep -q "$STUB_FAIL_APPLY" "$f" || exit 1 ;;
   *" get -f "*) echo '{"kind":"List","items":[]}' ;;
   *" get deployments,statefulsets "*"harness=mgmt-api "*) echo statefulset.apps/mgmtd ;;
@@ -386,7 +385,7 @@ func TestLinkOnly(t *testing.T) {
 		if !strings.Contains(log, "rollout status statefulset.apps/mgmtd") || strings.Contains(log, "central-view-system") {
 			t.Fatalf("calls:\n%s\nwant the wait for statefulset.apps/mgmtd and nothing of central-view", log)
 		}
-		if strings.Contains(log, "spire-server-0") {
+		if strings.Contains(log, "name=spire-server") {
 			t.Fatalf("calls:\n%s\nLINK_ONLY=mgmt-api must not check the SPIRE server of dev-cp", log)
 		}
 	})

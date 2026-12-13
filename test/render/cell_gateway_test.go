@@ -201,7 +201,7 @@ func TestCellGatewayRender(t *testing.T) {
 		for _, rule := range get[[]any](t, np, "spec", "egress") {
 			egress = append(egress, fmt.Sprintf("%s %v", peerList(t, rule, "to"), portList(t, rule)))
 		}
-		wantOut := []string{"spire-system/spire-server [8081]", "observability-system/otel-collector [4317]"}
+		wantOut := []string{"spire-system/spire-server [8082]", "observability-system/otel-collector [4317]"}
 		if !slices.Equal(egress, wantOut) {
 			t.Errorf("egress rules are %v, want %v", egress, wantOut)
 		}
@@ -352,5 +352,20 @@ func TestCellGatewayOperatorPin(t *testing.T) {
 	}
 	if sums["one key"] == sums["a rotation"] {
 		t.Error("a rotation leaves the pod annotation as it was, so cellgw would keep the old keys")
+	}
+}
+
+// TestCellGatewaySpireEgressFollowsGate: the egress rule of the cell gateway to the SPIRE server follows the gate rule.
+func TestCellGatewaySpireEgressFollowsGate(t *testing.T) {
+	t.Parallel()
+	for _, v := range gateVariants {
+		r := renderGateway(t, v.kind)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		np := objectsIn(t, r.stdout)["NetworkPolicy gateway-system/cell-gateway"]
+		if got := spireEgressPorts(t, np); !slices.Equal(got, []int{v.port}) {
+			t.Errorf("%s: the cell gateway reaches the server on %v, want %d", v.name, got, v.port)
+		}
 	}
 }

@@ -16,6 +16,24 @@
 // to be readable at the same path in this container. Without it the container does not apply the
 // rollback marks of the plugin: after a restore to an older spec it can ban a cell that the plugin
 // admits. The deployment mounts the data directory read-only.
+//
+// With the argument "attest-gate" it runs the gate in front of the SPIRE server. It caps the open and the new
+// connections of each source, refuses a connection whose first byte is not a TLS handshake record within a
+// time limit, and passes the source address to the server in a PROXY protocol version 2 header:
+//
+//	cluster-jwt-server attest-gate [--listen 0.0.0.0:8082] [--upstream 127.0.0.1:8081] [--max-conns 256]
+//	  [--source-conns 16] [--source-rate 5] [--source-burst 20] [--first-record 5s] [--health 127.0.0.1:8088]
+//
+// The health endpoint answers 200 while a dial of the upstream works. The argument "attest-gate-probe" asks
+// that endpoint and exits 0 or 1, for an exec probe: cluster-jwt-server attest-gate-probe [--health addr].
+//
+// With the argument "stage" it runs as an init step in each SPIRE server pod. It copies the intermediate key and
+// certificate of that server, picked by the ordinal at the end of the pod name, and the root certificate to
+// intermediate.key, intermediate.crt and root.crt in the target directory. With --datastore it also writes a pgpass
+// file (mode 0600) from the password file of that directory. Without --datastore it removes any pgpass file in the target:
+//
+//	cluster-jwt-server stage --pod spire-server-1 --upstream dir --to dir [--pod-prefix spire-server] [--datastore dir]
+//	  [--db-host h] [--db-port p] [--db-name n] [--db-user u]
 package main
 
 import (
@@ -46,6 +64,18 @@ func main() {
 		code := banAgents(ctx, os.Args[2:], os.Stdout, realBanDeps())
 		stop()
 		os.Exit(code)
+	}
+	if len(os.Args) > 1 && os.Args[1] == gateMode {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := attestGate(ctx, os.Args[2:], os.Stdout, realGateDeps())
+		stop()
+		os.Exit(code)
+	}
+	if len(os.Args) > 1 && os.Args[1] == gateProbeMode {
+		os.Exit(gateProbe(context.Background(), os.Args[2:], os.Stdout))
+	}
+	if len(os.Args) > 1 && os.Args[1] == stageMode {
+		os.Exit(stage(os.Args[2:], os.Stdout))
 	}
 	if len(os.Args) > 1 {
 		os.Exit(install.Run(binaryName, os.Args[1:], os.Stdout, os.Executable))

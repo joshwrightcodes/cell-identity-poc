@@ -230,7 +230,7 @@ func TestCellControllerRender(t *testing.T) {
 			egress = append(egress, fmt.Sprintf("%s %v", peerList(t, rule, "to"), portList(t, rule)))
 		}
 		// N42 names the one host address and one port. N43 is the API server. N8 and N11 follow.
-		want := []string{"192.168.5.2/32 [17443]", "172.18.0.4/32 [6443]", "10.111.0.1/32 [443]", "spire-system/spire-server [8081]", "observability-system/otel-collector [4317]"}
+		want := []string{"192.168.5.2/32 [17443]", "172.18.0.4/32 [6443]", "10.111.0.1/32 [443]", "spire-system/spire-server [8082]", "observability-system/otel-collector [4317]"}
 		if !slices.Equal(egress, want) {
 			t.Errorf("egress rules are %v, want %v", egress, want)
 		}
@@ -316,7 +316,7 @@ func TestCellControllerRenderFailsClosed(t *testing.T) {
 		{"a key of the wrong size", "is not the base64 of 32 bytes", []string{"STUB_MGMT_KEY=c2hvcnQ="}},
 		{"a host service that does not start", "the host service does not serve", []string{"STUB_HOSTSVC_FAIL=1"}},
 		{"two host addresses", "gives 2 addresses", []string{"STUB_GETENT=192.168.5.2 STREAM host.docker.internal\\n192.168.5.3 STREAM host.docker.internal\\n"}},
-		{"no dev-cp SPIRE server", "could not read the trust bundle from spire-server-0 in dev-cp", []string{"STUB_NO_SERVER_IN=dev-cp"}},
+		{"no dev-cp SPIRE server", "could not read the trust bundle from spire-server-0 or spire-server-1 in dev-cp", []string{"STUB_NO_SERVER_IN=dev-cp"}},
 		{"a node address list that is blank", "NODE_IPS holds no address", []string{"NODE_IPS= "}},
 		{"an API address that is not IPv4", "is not IPv4", []string{"API_SERVER_IPS=api.example"}},
 		{"another trust domain", "is not dev.env.poc.internal", []string{"SPIRE_TRUST_DOMAIN=rogue.example"}},
@@ -342,5 +342,20 @@ func TestCellControllerSettingsOfDevCP(t *testing.T) {
 	}
 	if !slices.Contains(strings.Fields(cellEnv(t, "dev-cp", "COLLECTOR_SENDERS")), "cell-controller-system") {
 		t.Errorf("COLLECTOR_SENDERS of dev-cp is %q, want cell-controller-system", cellEnv(t, "dev-cp", "COLLECTOR_SENDERS"))
+	}
+}
+
+// TestCellControllerSpireEgressFollowsGate: the egress rule of the cell controller to the SPIRE server follows the gate rule.
+func TestCellControllerSpireEgressFollowsGate(t *testing.T) {
+	t.Parallel()
+	for _, v := range gateVariants {
+		r := renderCellController(t, v.kind)
+		if r.err != nil {
+			t.Fatalf("render failed: %v\n%s", r.err, r.stderr)
+		}
+		np := objectsIn(t, r.stdout)["NetworkPolicy cell-controller-system/cell-controller"]
+		if got := spireEgressPorts(t, np); !slices.Equal(got, []int{v.port}) {
+			t.Errorf("%s: the cell controller reaches the server on %v, want %d", v.name, got, v.port)
+		}
 	}
 }
