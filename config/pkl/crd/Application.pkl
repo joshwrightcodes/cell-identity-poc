@@ -1,0 +1,40 @@
+/// The fields of an Argo CD Application (argoproj.io/v1alpha1) that the config writes. Written by hand: the
+/// pkl-pantry CRD generator is third-party code that the spike did not review, so it did not run.
+module cell.crd.Application
+
+extends "@k8s/K8sResource.pkl"
+
+import "@k8s/apimachinery/pkg/apis/meta/v1/ObjectMeta.pkl"
+
+fixed apiVersion: "argoproj.io/v1alpha1"
+fixed kind: "Application"
+metadata: ObjectMeta?
+spec: Spec?
+
+class Spec {
+  project: String
+  source: Source
+  destination: Destination
+  syncPolicy: SyncPolicy?
+}
+
+class Source {
+  repoURL: String
+  targetRevision: String
+  path: String
+}
+
+class Destination {
+  server: String
+  namespace: String
+}
+
+class SyncPolicy {
+  automated: Automated?
+  syncOptions: Listing<String>?
+}
+
+class Automated {
+  prune: Boolean?
+  selfHeal: Boolean?
+}

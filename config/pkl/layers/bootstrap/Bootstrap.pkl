@@ -1,0 +1,36 @@
+/// Layer 1: what a new cluster gets before Argo CD runs. scripts/up.sh creates the kind cluster through the host
+/// service, applies these components directly, waits for Argo CD, and then applies the root Application.
+module cell.layers.bootstrap.Bootstrap
+
+import "../../schema/Schema.pkl"
+import "../../crd/Application.pkl"
+
+cluster: Schema.Cluster
+
+/// The kind cluster, from the topology.
+kind {
+  name = cluster.name
+  podSubnet = cluster.podSubnet
+  serviceSubnet = cluster.serviceSubnet
+  issuer = cluster.issuer
+}
+
+/// The components that cell:up applies itself (BOOTSTRAP in scripts/lib.sh). They are also in the base cell
+/// set, so Argo CD takes them over at the first sync.
+apply: Listing<String> = new { "namespaces"; "argocd"; "cell-system" }
+
+/// The root Application follows the tag current of the root bundle. The label keeps the Argo CD Agent from
+/// mirroring it to the central view.
+root: Application = new {
+  metadata {
+    name = "root"
+    namespace = "argocd"
+    labels { ["argocd-agent.argoproj-labs.io/ignore-sync"] = "true" }
+  }
+  spec {
+    project = "cell"
+    source { repoURL = "oci://127.0.0.1:5000/bundles/root"; targetRevision = "current"; path = "." }
+    destination { server = "https://kubernetes.default.svc"; namespace = "argocd" }
+    syncPolicy { automated { prune = true; selfHeal = true } }
+  }
+}
