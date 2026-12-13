@@ -1,9 +1,9 @@
 # The SPIRE server of one trust domain. render.sh fills in the plugin image, the config checksum,
 # the agent node addresses and the local workload peers. It drops each object,
 # container and volume that the cluster does not need:
-#   - with no agent cell: the plugin installer, the record volume, the node port and the policy
-#     for the agent nodes.
-#   - with no upstream authority: ExternalSecret spire-upstream and its volume.
+#   - with no agent cell: the plugin installer, the attest gate, the record volume, the node port and
+#     the policy for the agent nodes.
+#   - with no upstream authority: ExternalSecret spire-upstream, the init container stage and its volumes.
 #   - with no local workload: the API token, the k8s_psat RBAC and the policies of flows N8 and N9.
 #   - when the external-secrets bundle holds Namespace spire-system as its store namespace: the
 #     Namespace below.
@@ -193,14 +193,16 @@ spec:
           readinessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/run/spire/sockets/api.sock"]
-            periodSeconds: 10
+            periodSeconds: 5
             timeoutSeconds: 5
+            failureThreshold: 2
           livenessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-shallow", "-socketPath", "/run/spire/sockets/api.sock"]
             initialDelaySeconds: 15
             periodSeconds: 30
             timeoutSeconds: 5
+            failureThreshold: 12
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

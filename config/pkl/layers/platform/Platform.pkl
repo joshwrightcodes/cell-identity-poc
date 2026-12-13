@@ -31,6 +31,8 @@ sets: Mapping<Schema.SetName, Set> = new {
   ["cell-controller"] { harness { new { name = "cell-controller"; namespace = "cell-controller-system"; late = true } } }
   ["envd"] { harness { new { name = "envd"; namespace = "envd-system"; late = true } } }
   ["cell-gateway"] { harness { new { name = "cell-gateway"; namespace = "gateway-system"; late = true } } }
+  // The admission policies of the bundle role, and the default deny of the namespaces of the cluster itself.
+  ["admission"] { harness { new { name = "admission"; namespace = "kube-system" } } }
 
   ["mgmt-plane"] { link { new { name = "mgmt-api"; namespace = "mgmt-system" } } }
   ["central-view"] { link { new { name = "central-view"; namespace = "central-view-system" } } }

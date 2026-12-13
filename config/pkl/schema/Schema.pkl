@@ -17,7 +17,7 @@ typealias Role = "cell" | "cp" | "open"
 /// The set names of harness/topology.yaml.
 typealias SetName = "base-cell" | "external-secrets" | "spire-server" | "relay-system" | "observability-store"
   | "cell-identity" | "argocd-agent" | "mesh-view" | "otel-uplink" | "telemetry-uplink" | "cell-controller"
-  | "envd" | "cell-gateway" | "mgmt-plane" | "central-view" | "telemetry-gateway" | "mesh-view-hub"
+  | "envd" | "cell-gateway" | "mgmt-plane" | "central-view" | "telemetry-gateway" | "mesh-view-hub" | "admission"
 
 /// The seconds of a lifetime.
 const function seconds(d: Lifetime): Int =
@@ -67,6 +67,11 @@ class Spire {
   caTTL: Lifetime(seconds(this) >= 300 * 6) = "24h"
   svidTTL: Lifetime(seconds(this) >= 60, seconds(this) * 6 <= seconds(caTTL))
   upstream: "none" | "disk" = "none"
+  /// The servers of the cluster share one PostgreSQL, or one server keeps SQLite on its data volume. The init
+  /// container stage stages the password with the intermediate.
+  datastore: ("sqlite3" | "postgres")(this == "sqlite3" || upstream == "disk") = "sqlite3"
+  /// SQLite serves one server only.
+  replicas: Int(isBetween(1, 9), this == 1 || datastore == "postgres") = 1
   agentCells: Listing<DNSLabel>
   cellSubjects: Listing<Subject>(
     isDistinctBy((it) -> it.role),

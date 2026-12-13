@@ -31,6 +31,8 @@ sets: "telemetry-uplink": sets["otel-uplink"]
 sets: "cell-controller": harness: [{name: "cell-controller", namespace: "cell-controller-system", late: true}]
 sets: envd: harness:              [{name: "envd", namespace: "envd-system", late: true}]
 sets: "cell-gateway": harness:    [{name: "cell-gateway", namespace: "gateway-system", late: true}]
+// The admission policies of the bundle role, and the default deny of the namespaces of the cluster itself.
+sets: admission: harness: [{name: "admission", namespace: "kube-system"}]
 
 sets: "mgmt-plane": link:        [{name: "mgmt-api", namespace: "mgmt-system"}]
 sets: "central-view": link:      [{name: "central-view", namespace: "central-view-system"}]

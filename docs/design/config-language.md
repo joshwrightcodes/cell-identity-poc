@@ -105,7 +105,7 @@ and so different checksums. With it, both backends give the same bytes for all f
   - `TestRenderRefusesKeytestTraces`, `TestReplayIsByteIdentical`, `TestManagementReadsNoCellFacts`.
   - `TestBackendsAgree`: both backends give the same bytes and read the same facts.
   - `TestEmbeddedFilesMatchComponents`: CUE embeds only files of its module, and Pkl reads only below its root,
-    so each config holds a copy of `server.conf` and `controller-manager.yaml`, checked against the original.
+    so each config holds a copy of `server.conf`, `controller-manager.yaml` and `datastore.yaml`, checked against the original.
 - `deps-check.sh`: only `bundlectl` may compile `cuelang.org/go` or `pkl-go`, and only the two backend packages
   may import them.
 

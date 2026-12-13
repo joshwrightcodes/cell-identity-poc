@@ -3,16 +3,20 @@
 // Package spireserver is the spire-server component of layer 3: the SPIRE server of one trust domain.
 // It ports components/spire-server/render.sh. Each object, container and volume that a cluster does not
 // need is left out with a condition, instead of deleted afterwards:
-//   - with no live agent cell: the plugin installer, the ban container, the record and plugin volumes,
-//     the node port and the OTLP policy.
-//   - with no upstream authority: ExternalSecret spire-upstream and its volume.
+//   - with no live agent cell: the plugin installer, the ban container, the attest gate, the record and
+//     plugin volumes, the node port and the OTLP policy.
+//   - with no upstream authority: ExternalSecret spire-upstream, the init container stage and its volumes.
+//   - with SQLite: the objects of datastore.yaml.
 //   - with no local workload: the API token, the k8s_psat RBAC and the policies of flows N8 and N9.
 //   - when the external-secrets bundle holds Namespace spire-system: the Namespace.
-// server.conf and controller-manager.yaml are the files of components/spire-server, embedded as text.
+// server.conf, controller-manager.yaml and datastore.yaml are the files of components/spire-server, embedded as text.
 package spireserver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/yaml"
 	"list"
 	"regexp"
 	"strconv"
@@ -30,6 +34,7 @@ import (
 
 _serverConf:     _ @embed(file="server.conf", type=text)
 _controllerConf: _ @embed(file="controller-manager.yaml", type=text)
+_datastoreYAML:  _ @embed(file="datastore.yaml", type=text)
 
 // Every ko image runs as this user, the nonroot user of the distroless base image in .ko.yaml.
 _workloadUID: 65532
@@ -37,7 +42,11 @@ _namespace:   "spire-system"
 _otelEnv: [
 	{name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "http://otel-collector.observability-system.svc.cluster.local:4317"},
 	{name: "OTEL_METRIC_EXPORT_INTERVAL", value: "15000"},
+	_podName,
+	{name: "OTEL_RESOURCE_ATTRIBUTES", value: "service.instance.id=$(POD_NAME)"},
 ]
+_podName: {name: "POD_NAME", valueFrom: fieldRef: fieldPath: "metadata.name"}
+_db:      {host: "spire-datastore.spire-system.svc.cluster.local", port: "5432", name: "spire", user: "spire"}
 _restricted: {
 	allowPrivilegeEscalation: false
 	readOnlyRootFilesystem:   true
@@ -61,10 +70,16 @@ _collectorPeer: {
 	let s = cluster.spire
 	let td = s.trustDomain
 	let disk = s.upstream == "disk"
+	let postgres = s.datastore == "postgres"
 	let psat = len(s.localWorkloads) > 0
 
-	// Stage 1: the cluster facts, and the live cells when the catalog names any.
-	facts: need: "spire-server": list.Concat([["cluster/\(cluster.name)"], [if len(s.agentCells) > 0 {"live-cells"}]])
+	// Stage 1: the cluster facts, the live cells when the catalog names any, and the plugin image for the
+	// init container stage.
+	facts: need: "spire-server": list.Concat([
+		["cluster/\(cluster.name)"],
+		[if len(s.agentCells) > 0 {"live-cells"}],
+		[if disk {"image/cluster-jwt-server"}],
+	])
 	let f = facts.value["cluster/\(cluster.name)"]
 
 	// Only a live cell attests, so the cluster_jwt section follows the live cells of the catalog.
@@ -73,13 +88,24 @@ _collectorPeer: {
 	if len(s.agentCells) > 0 {live: [for c in s.agentCells if list.Contains(facts.value["live-cells"], c) {c}]}
 	let hasLive = len(live) > 0
 
+	// With a live cell the server binds the loopback, and container attest-gate takes the API on 8082.
+	let apiPort = [if hasLive {8082}, 8081][0]
+
+	// Each server takes its share of the per-cell budgets of the cluster_jwt plugin: ceil(8 / n) in flight,
+	// 2 / n each second and a burst of ceil(10 / n).
+	let perCell = {
+		inflight: div(8+s.replicas-1, s.replicas)
+		burst:    div(10+s.replicas-1, s.replicas)
+		rate:     regexp.ReplaceAll("\\.$", regexp.ReplaceAll("0+$", strconv.FormatFloat(2/s.replicas, 102, 6, 64), ""), ".0")
+	}
+
 	// Stage 2, which needs the live cells: the signing key of mgmtd, the operator keys, the plugin image
 	// and the node of each live cell, checked for traces of the M2 key rotation test.
 	facts: need: "spire-server/live": [if hasLive for n in list.Concat([
 		["mgmt-signing-pub", "operator-keys/\(cluster.name)", "image/cluster-jwt-server"],
 		[for c in live {"keytest/\(c)"}],
 	]) {n}]
-	let pluginImage = [if hasLive {facts.value["image/cluster-jwt-server"]}, {ref: "", sha256: ""}][0]
+	let pluginImage = [if hasLive || disk {facts.value["image/cluster-jwt-server"]}, {ref: "", sha256: ""}][0]
 
 	// checks holds the refusals of render.sh. The render package exports it, so every check runs.
 	checks: {
@@ -155,11 +181,15 @@ _collectorPeer: {
 
 	// server.conf keeps the sections of this cluster, without their marker lines, as the awk of render.sh does.
 	sections: {
-		keys_memory:   disk
-		upstream_disk: disk
-		keys_disk:     !disk
-		cluster_jwt:   hasLive
-		k8s_psat:      psat
+		keys_memory:        disk
+		upstream_disk:      disk
+		keys_disk:          !disk
+		cluster_jwt:        hasLive
+		k8s_psat:           psat
+		bind_gate:          hasLive
+		bind_open:          !hasLive
+		datastore_sqlite3:  !postgres
+		datastore_postgres: postgres
 	}
 	let conf0 = _serverConf
 	let conf1 = (#section & {in: conf0, name: "keys_memory", keep: sections.keys_memory}).out
@@ -167,12 +197,16 @@ _collectorPeer: {
 	let conf3 = (#section & {in: conf2, name: "cluster_jwt", keep: sections.cluster_jwt}).out
 	let conf4 = (#section & {in: conf3, name: "k8s_psat", keep: sections.k8s_psat}).out
 	let conf5 = (#section & {in: conf4, name: "upstream_disk", keep: sections.upstream_disk}).out
+	let conf6 = (#section & {in: conf5, name: "bind_gate", keep: sections.bind_gate}).out
+	let conf7 = (#section & {in: conf6, name: "bind_open", keep: sections.bind_open}).out
+	let conf8 = (#section & {in: conf7, name: "datastore_sqlite3", keep: sections.datastore_sqlite3}).out
+	let conf9 = (#section & {in: conf8, name: "datastore_postgres", keep: sections.datastore_postgres}).out
 	let quoted = {
 		#in: [...string]
 		out: "[" + strings.Join([for k in #in {"\"\(k)\""}], ", ") + "]"
 	}
-	let conf6 = strings.TrimRight(regexp.ReplaceAll("\n{3,}", conf5, "\n\n"), "\n")
-	let conf7 = (#replace & {in: conf6, pairs: [
+	let conf10 = strings.TrimRight(regexp.ReplaceAll("\n{3,}", conf9, "\n\n"), "\n")
+	let conf11 = (#replace & {in: conf10, pairs: [
 		["@SPIRE_TRUST_DOMAIN@", td],
 		["@SPIRE_CA_TTL@", s.caTTL],
 		["@SPIRE_PLUGIN_CHECKSUM@", pluginImage.sha256],
@@ -181,13 +215,20 @@ _collectorPeer: {
 		["@SPIRE_PSAT_ACCOUNTS@", (quoted & {#in: accounts}).out],
 		["@SPIRE_SVID_TTL@", s.svidTTL],
 		["@POC_ENV@", env],
+		["@SPIRE_PER_CELL_INFLIGHT@", "\(perCell.inflight)"],
+		["@SPIRE_PER_CELL_RATE@", perCell.rate],
+		["@SPIRE_PER_CELL_BURST@", "\(perCell.burst)"],
+		["@SPIRE_DB_HOST@", _db.host],
+		["@SPIRE_DB_PORT@", _db.port],
+		["@SPIRE_DB_NAME@", _db.name],
+		["@SPIRE_DB_USER@", _db.user],
 		["@CELL_NAME@", cluster.name],
 	]}).out
 
 	// The key hint needs the API token, so the line stays only with live cells and local workloads.
 	serverConf: [
-		if hasLive && psat {conf7},
-		regexp.ReplaceAll("(?m)^ *hint_configmap = .*\n", conf7, ""),
+		if hasLive && psat {conf11},
+		regexp.ReplaceAll("(?m)^ *hint_configmap = .*\n", conf11, ""),
 	][0]
 	controllerConf: strings.TrimRight((#replace & {in: _controllerConf, pairs: [
 		["@SPIRE_TRUST_DOMAIN@", td],
@@ -216,13 +257,20 @@ _collectorPeer: {
 	// The volumes that this cluster leaves out, with their mounts.
 	let dropped = list.Concat([
 		[if !hasLive for v in ["plugins", "records"] {v}],
-		[if !disk {"upstream"}],
+		[if !disk for v in ["upstream-all", "staged"] {v}],
+		[if !postgres {"datastore"}],
 		[if !psat {"api-token"}],
 	])
 	let mounts = {
 		#in: [...]
 		out: [for m in #in if !list.Contains(dropped, m.name) {m}]
 	}
+
+	// The PostgreSQL that the servers share. The sum is the one of the file, as render.sh takes it.
+	let datastoreObjects = [if postgres for o in yaml.UnmarshalStream((#replace & {in: _datastoreYAML, pairs: [
+		["@SPIRE_DATASTORE_CHECKSUM@", hex.Encode(sha256.Sum256(_datastoreYAML))],
+		["@DNS_SERVICE_IP@", f.DNS_SERVICE_IP & schema.#IPv4],
+	]}).out) {o}]
 
 	objects: list.Concat([[
 		if esoNamespace != _namespace {
@@ -272,10 +320,14 @@ _collectorPeer: {
 							metadata: labels: "app.kubernetes.io/name": "spire-server"
 						}
 					}
-					data: [for k in ["intermediate-key", "intermediate-cert", "root-cert"] {
-						secretKey: k
-						remoteRef: key: "\(cluster.name)/spire-server/\(k)"
-					}]
+					// Each server signs through an intermediate of its own, under the one root.
+					data: list.Concat([
+						[for i in list.Range(0, s.replicas, 1) for k in ["intermediate-key", "intermediate-cert"] {
+							secretKey: "\(k)-\(i)"
+							remoteRef: key: "\(cluster.name)/spire-server-\(i)/\(k)"
+						}],
+						[{secretKey: "root-cert", remoteRef: key: "\(cluster.name)/spire-server/root-cert"}],
+					])
 				}
 			}
 		},
@@ -337,7 +389,7 @@ _collectorPeer: {
 			}
 			spec: {
 				serviceName: "spire-server"
-				replicas:    1
+				replicas:    s.replicas
 				selector: matchLabels: "app.kubernetes.io/name": "spire-server"
 				template: {
 					metadata: {
@@ -354,16 +406,37 @@ _collectorPeer: {
 							fsGroup:      1000
 							seccompProfile: type: "RuntimeDefault"
 						}
-						if hasLive {
-							// The plugin image copies its static binary into the shared plugin volume.
-							initContainers: [{
-								name:            "install-plugin"
-								image:           pluginImage.ref
-								args:            ["install", "/run/spire/plugins"]
-								securityContext: _restricted
-								resources:       {requests: {cpu: "10m", memory: "16Mi"}, limits: memory: "64Mi"}
-								volumeMounts:    [{name: "plugins", mountPath: "/run/spire/plugins"}]
-							}]
+						if hasLive || disk {
+							initContainers: list.Concat([
+								// The plugin image copies its static binary into the shared plugin volume.
+								[if hasLive {
+									name:            "install-plugin"
+									image:           pluginImage.ref
+									args:            ["install", "/run/spire/plugins"]
+									securityContext: _restricted
+									resources:       {requests: {cpu: "10m", memory: "16Mi"}, limits: memory: "64Mi"}
+									volumeMounts:    [{name: "plugins", mountPath: "/run/spire/plugins"}]
+								}],
+								// The pod stages the intermediate of its own ordinal, and the datastore password.
+								[if disk {
+									name:  "stage"
+									image: pluginImage.ref
+									args: list.Concat([
+										["stage", "--pod", "$(POD_NAME)", "--pod-prefix", "spire-server", "--upstream", "/run/spire/upstream-all", "--to", "/run/spire/staged"],
+										[if postgres for a in ["--datastore", "/run/spire/datastore", "--db-host", _db.host, "--db-port", _db.port, "--db-name", _db.name, "--db-user", _db.user] {a}],
+									])
+									env:             [_podName]
+									securityContext: _restricted
+									resources:       {requests: {cpu: "10m", memory: "16Mi"}, limits: memory: "64Mi"}
+									volumeMounts: (mounts & {
+										#in: [
+											{name: "upstream-all", mountPath: "/run/spire/upstream-all", readOnly: true},
+											{name: "datastore", mountPath: "/run/spire/datastore", readOnly: true},
+											{name: "staged", mountPath: "/run/spire/staged"},
+										]
+									}).out
+								}],
+							])
 						}
 						containers: list.Concat([[
 								{
@@ -376,14 +449,16 @@ _collectorPeer: {
 									// The image has no shell. The probes run the server binary against the admin socket.
 									readinessProbe: {
 										exec: command: ["/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/run/spire/sockets/api.sock"]
-										periodSeconds:  10
-										timeoutSeconds: 5
+										periodSeconds:    5
+										timeoutSeconds:   5
+										failureThreshold: 2
 									}
 									livenessProbe: {
 										exec: command: ["/opt/spire/bin/spire-server", "healthcheck", "-shallow", "-socketPath", "/run/spire/sockets/api.sock"]
 										initialDelaySeconds: 15
 										periodSeconds:       30
 										timeoutSeconds:      5
+										failureThreshold:    12
 									}
 									securityContext: _restricted
 									resources:       {requests: {cpu: "50m", memory: "64Mi"}, limits: memory: "256Mi"}
@@ -393,7 +468,7 @@ _collectorPeer: {
 											{name: "data", mountPath: "/run/spire/data"},
 											{name: "sockets", mountPath: "/run/spire/sockets"},
 											{name: "plugins", mountPath: "/run/spire/plugins", readOnly: true},
-											{name: "upstream", mountPath: "/run/spire/upstream", readOnly: true},
+											{name: "staged", mountPath: "/run/spire/staged", readOnly: true},
 											{name: "records", mountPath: "/run/spire/records", readOnly: true},
 											// go-plugin creates the plugin socket in the temporary directory.
 											{name: "tmp", mountPath: "/tmp"},
@@ -431,6 +506,23 @@ _collectorPeer: {
 									{name: "sockets", mountPath: "/run/spire/sockets", readOnly: true},
 								]
 							}],
+							// The gate limits the connections of each source before TLS, and passes the source address in a
+							// PROXY header.
+							[if hasLive {
+								name:  "attest-gate"
+								image: pluginImage.ref
+								args:  ["attest-gate", "--listen", "0.0.0.0:8082", "--upstream", "127.0.0.1:8081", "--max-conns", "256", "--source-conns", "16", "--source-rate", "5", "--source-burst", "20", "--first-record", "5s", "--health", "127.0.0.1:8088"]
+								env:   _otelEnv
+								ports: [{name: "gate", containerPort: 8082}]
+								readinessProbe: {
+									exec: command: ["/ko-app/cluster-jwt-server", "attest-gate-probe", "--health", "127.0.0.1:8088", "--timeout", "2s"]
+									periodSeconds:    5
+									timeoutSeconds:   3
+									failureThreshold: 2
+								}
+								securityContext: _restricted
+								resources:       {requests: {cpu: "10m", memory: "16Mi"}, limits: memory: "64Mi"}
+							}],
 						])
 						volumes: (mounts & {
 							#in: [
@@ -440,16 +532,14 @@ _collectorPeer: {
 								{name: "sockets", emptyDir: {medium: "Memory", sizeLimit: "1Mi"}},
 								{name: "plugins", emptyDir: sizeLimit: "128Mi"},
 								{name: "tmp", emptyDir: {medium: "Memory", sizeLimit: "16Mi"}},
-								// The disk UpstreamAuthority reads the intermediate key, the intermediate certificate and the root.
-								{name: "upstream", secret: {
-									secretName:  "spire-upstream"
+								{name: "upstream-all", secret: {secretName: "spire-upstream", defaultMode: 0o440}},
+								{name: "datastore", secret: {
+									secretName:  "spire-datastore"
 									defaultMode: 0o440
-									items: [
-										{key: "intermediate-key", path: "intermediate.key"},
-										{key: "intermediate-cert", path: "intermediate.crt"},
-										{key: "root-cert", path: "root.crt"},
-									]
+									items:       [{key: "password", path: "password"}]
 								}},
+								// The disk UpstreamAuthority reads the key, the certificate and the root that stage puts here.
+								{name: "staged", emptyDir: {medium: "Memory", sizeLimit: "1Mi"}},
 								// envd writes ConfigMap cell-records. The plugin accepts no cell until it exists.
 								{name: "records", configMap: {name: "cell-records", optional: true}},
 								// The same files as the automatic token mount, for the server container only.
@@ -492,7 +582,7 @@ _collectorPeer: {
 				ports: [{
 					name:       "grpc"
 					port:       8081
-					targetPort: "grpc"
+					targetPort: [if hasLive {"gate"}, "grpc"][0]
 					if hasLive {nodePort: 30081}
 				}]
 			}
@@ -509,7 +599,7 @@ _collectorPeer: {
 				spec: {
 					podSelector: matchLabels: "app.kubernetes.io/name": "spire-server"
 					policyTypes: ["Ingress"]
-					ingress:     [{from: peers, ports: [{protocol: "TCP", port: 8081}]}]
+					ingress:     [{from: peers, ports: [{protocol: "TCP", port: apiPort}]}]
 				}
 			}
 		},
@@ -566,7 +656,7 @@ _collectorPeer: {
 				}
 			}
 		},
-	], configMaps])
+	], datastoreObjects, configMaps])
 }
 
 _policy: netv1.#NetworkPolicy & {

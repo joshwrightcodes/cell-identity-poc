@@ -1,14 +1,16 @@
 /// The spire-server component of layer 3: the SPIRE server of one trust domain. It ports
 /// components/spire-server/render.sh. Each object, container and volume that a cluster does not need is left
 /// out with a condition, instead of deleted afterwards:
-///   - with no live agent cell: the plugin installer, the ban container, the record and plugin volumes, the node
-///     port and the OTLP policy.
-///   - with no upstream authority: ExternalSecret spire-upstream and its volume.
+///   - with no live agent cell: the plugin installer, the ban container, the attest gate, the record and plugin
+///     volumes, the node port and the OTLP policy.
+///   - with no upstream authority: ExternalSecret spire-upstream, the init container stage and its volumes.
+///   - with SQLite: the objects of datastore.yaml.
 ///   - with no local workload: the API token, the k8s_psat RBAC and the policies of flows N8 and N9.
 ///   - when the external-secrets bundle holds Namespace spire-system: the Namespace.
-/// server.conf and controller-manager.yaml are the files of components/spire-server, read as text.
+/// server.conf, controller-manager.yaml and datastore.yaml are the files of components/spire-server, read as text.
 module cell.layers.platform.spireserver.SpireServer
 
+import "pkl:yaml"
 import "@k8s/K8sResource.pkl"
 import "@k8s/api/apps/v1/StatefulSet.pkl"
 import "@k8s/api/core/v1/ConfigMap.pkl"
@@ -38,6 +40,7 @@ env: String
 local s: Schema.Spire = cluster.spire
 local td = s.trustDomain
 local disk = s.upstream == "disk"
+local postgres = s.datastore == "postgres"
 local psat = !s.localWorkloads.isEmpty
 local spireNs = "spire-system"
 /// Every ko image runs as this user, the nonroot user of the distroless base image in .ko.yaml.
@@ -53,7 +56,14 @@ live: List<String> =
   if (s.agentCells.isEmpty) List()
   else let (alive: List<String> = Facts.get("live-cells").toList()) s.agentCells.toList().filter((c) -> alive.contains(c))
 local hasLive = !live.isEmpty
-local pluginImage: Mapping<String, String>? = if (hasLive) Facts.get("image/cluster-jwt-server") else null
+local pluginImage: Mapping<String, String>? = if (hasLive || disk) Facts.get("image/cluster-jwt-server") else null
+/// With a live cell the server binds the loopback, and container attest-gate takes the API on 8082.
+local apiPort = if (hasLive) 8082 else 8081
+/// The datastore address that server.conf and the init container stage share.
+local dbHost = "spire-datastore.spire-system.svc.cluster.local"
+/// Each server takes its share of a per-cell budget of the cluster_jwt plugin.
+local function share(budget: Int): String = ((budget + s.replicas - 1) ~/ s.replicas).toString()
+local perCellRate: String = (2 / s.replicas).toFixed(6).replaceFirst(Regex("0+$"), "").replaceFirst(Regex(#"\.$"#), ".0")
 
 /// The refusals of render.sh. Render.pkl renders this list, so every check runs.
 checks: Listing<Boolean> = new {
@@ -100,6 +110,10 @@ sections: Mapping<String, Boolean> = new {
   ["cluster_jwt"] = hasLive
   ["k8s_psat"] = psat
   ["upstream_disk"] = disk
+  ["bind_gate"] = hasLive
+  ["bind_open"] = !hasLive
+  ["datastore_sqlite3"] = !postgres
+  ["datastore_postgres"] = postgres
 }
 local function section(conf: String, name: String, keep: Boolean): String =
   if (keep) conf.replaceAll(Regex("(?m)^ *# (section|end): \(name)\n"), "")
@@ -118,6 +132,13 @@ local substituted: String = filtered
   .replaceAll("@SPIRE_PSAT_ACCOUNTS@", quoted(accounts))
   .replaceAll("@SPIRE_SVID_TTL@", s.svidTTL)
   .replaceAll("@POC_ENV@", env)
+  .replaceAll("@SPIRE_PER_CELL_INFLIGHT@", share(8))
+  .replaceAll("@SPIRE_PER_CELL_RATE@", perCellRate)
+  .replaceAll("@SPIRE_PER_CELL_BURST@", share(10))
+  .replaceAll("@SPIRE_DB_HOST@", dbHost)
+  .replaceAll("@SPIRE_DB_PORT@", "5432")
+  .replaceAll("@SPIRE_DB_NAME@", "spire")
+  .replaceAll("@SPIRE_DB_USER@", "spire")
   .replaceAll("@CELL_NAME@", cluster.name)
 /// The key hint needs the API token, so the line stays only with live cells and local workloads.
 serverConf: String =
@@ -138,7 +159,8 @@ local configChecksum: String = "$checksum:\(spireNs)/spire-server,\(spireNs)/spi
 /// The volumes that this cluster leaves out, with their mounts.
 local dropped: List<String> = List()
   + (if (hasLive) List() else List("plugins", "records"))
-  + (if (disk) List() else List("upstream"))
+  + (if (disk) List() else List("upstream-all", "staged"))
+  + (if (postgres) List() else List("datastore"))
   + (if (psat) List() else List("api-token"))
 local function mounts(l: Listing<VolumeMount>): Listing<VolumeMount> = l.toList().filter((m) -> !dropped.contains(m.name)).toListing()
 local function volumes(l: Listing<Volume>): Listing<Volume> = l.toList().filter((v) -> !dropped.contains(v.name)).toListing()
@@ -151,7 +173,10 @@ local restricted: SecurityContext = new {
 local otelEnv: Listing<EnvVar> = new {
   new { name = "OTEL_EXPORTER_OTLP_ENDPOINT"; value = "http://otel-collector.observability-system.svc.cluster.local:4317" }
   new { name = "OTEL_METRIC_EXPORT_INTERVAL"; value = "15000" }
+  podName
+  new { name = "OTEL_RESOURCE_ATTRIBUTES"; value = "service.instance.id=$(POD_NAME)" }
 }
+local podName: EnvVar = new { name = "POD_NAME"; valueFrom { fieldRef { fieldPath = "metadata.name" } } }
 local serverSelector = new Mapping { ["app.kubernetes.io/name"] = "spire-server" }
 local collectorPeer: NetworkPolicy.NetworkPolicyPeer = new {
   namespaceSelector { matchLabels { ["kubernetes.io/metadata.name"] = "observability-system" } }
@@ -160,7 +185,17 @@ local collectorPeer: NetworkPolicy.NetworkPolicyPeer = new {
 local function policy(policyName: String): NetworkPolicy = new { metadata { name = policyName; namespace = spireNs } }
 local sa = new Listing { new Subject { kind = "ServiceAccount"; name = "spire-server"; namespace = spireNs } }
 
-objects: Listing<K8sResource> = new {
+/// The PostgreSQL that the servers share. The sum is the one of the file, as render.sh takes it.
+local datastoreText: String = read("datastore.yaml").text
+local datastoreObjects: List<Dynamic> =
+  if (postgres)
+    new yaml.Parser {}.parseAll(datastoreText
+      .replaceAll("@SPIRE_DATASTORE_CHECKSUM@", datastoreText.sha256)
+      .replaceAll("@DNS_SERVICE_IP@", f["DNS_SERVICE_IP"] as Schema.IPv4))
+      .filter((o) -> o != null)
+  else List()
+
+objects: Listing<K8sResource|Dynamic> = new {
   when (esoNamespace != spireNs) {
     new Namespace {
       metadata {
@@ -194,9 +229,13 @@ objects: Listing<K8sResource> = new {
           template { type = "Opaque"; metadata { labels { ["app.kubernetes.io/name"] = "spire-server" } } }
         }
         data {
-          for (k in List("intermediate-key", "intermediate-cert", "root-cert")) {
-            new { secretKey = k; remoteRef { key = "\(cluster.name)/spire-server/\(k)" } }
+          // Each server signs through an intermediate of its own, under the one root.
+          for (i in IntSeq(0, s.replicas - 1)) {
+            for (k in List("intermediate-key", "intermediate-cert")) {
+              new { secretKey = "\(k)-\(i)"; remoteRef { key = "\(cluster.name)/spire-server-\(i)/\(k)" } }
+            }
           }
+          new { secretKey = "root-cert"; remoteRef { key = "\(cluster.name)/spire-server/root-cert" } }
         }
       }
     }
@@ -239,7 +278,7 @@ objects: Listing<K8sResource> = new {
     metadata { name = "spire-server"; namespace = spireNs; labels = serverSelector }
     spec {
       serviceName = "spire-server"
-      replicas = 1
+      replicas = s.replicas
       selector { matchLabels = serverSelector }
       template {
         metadata {
@@ -256,16 +295,39 @@ objects: Listing<K8sResource> = new {
             fsGroup = 1000
             seccompProfile { type = "RuntimeDefault" }
           }
-          when (hasLive) {
-            // The plugin image copies its static binary into the shared plugin volume.
+          when (hasLive || disk) {
             initContainers {
-              new {
-                name = "install-plugin"
-                image = pluginImage["ref"]
-                args { "install"; "/run/spire/plugins" }
-                securityContext = restricted
-                resources { requests { ["cpu"] = "10m"; ["memory"] = "16Mi" }; limits { ["memory"] = "64Mi" } }
-                volumeMounts { new { name = "plugins"; mountPath = "/run/spire/plugins" } }
+              // The plugin image copies its static binary into the shared plugin volume.
+              when (hasLive) {
+                new {
+                  name = "install-plugin"
+                  image = pluginImage["ref"]
+                  args { "install"; "/run/spire/plugins" }
+                  securityContext = restricted
+                  resources { requests { ["cpu"] = "10m"; ["memory"] = "16Mi" }; limits { ["memory"] = "64Mi" } }
+                  volumeMounts { new { name = "plugins"; mountPath = "/run/spire/plugins" } }
+                }
+              }
+              // The pod stages the intermediate of its own ordinal, and the datastore password.
+              when (disk) {
+                new {
+                  name = "stage"
+                  image = pluginImage["ref"]
+                  args {
+                    "stage"; "--pod"; "$(POD_NAME)"; "--pod-prefix"; "spire-server"; "--upstream"; "/run/spire/upstream-all"; "--to"; "/run/spire/staged"
+                    when (postgres) {
+                      "--datastore"; "/run/spire/datastore"; "--db-host"; dbHost; "--db-port"; "5432"; "--db-name"; "spire"; "--db-user"; "spire"
+                    }
+                  }
+                  env { podName }
+                  securityContext = restricted
+                  resources { requests { ["cpu"] = "10m"; ["memory"] = "16Mi" }; limits { ["memory"] = "64Mi" } }
+                  volumeMounts = mounts(new {
+                    new { name = "upstream-all"; mountPath = "/run/spire/upstream-all"; readOnly = true }
+                    new { name = "datastore"; mountPath = "/run/spire/datastore"; readOnly = true }
+                    new { name = "staged"; mountPath = "/run/spire/staged" }
+                  })
+                }
               }
             }
           }
@@ -280,14 +342,16 @@ objects: Listing<K8sResource> = new {
               // The image has no shell. The probes run the server binary against the admin socket.
               readinessProbe {
                 exec { command { "/opt/spire/bin/spire-server"; "healthcheck"; "-socketPath"; "/run/spire/sockets/api.sock" } }
-                periodSeconds = 10
+                periodSeconds = 5
                 timeoutSeconds = 5
+                failureThreshold = 2
               }
               livenessProbe {
                 exec { command { "/opt/spire/bin/spire-server"; "healthcheck"; "-shallow"; "-socketPath"; "/run/spire/sockets/api.sock" } }
                 initialDelaySeconds = 15
                 periodSeconds = 30
                 timeoutSeconds = 5
+                failureThreshold = 12
               }
               securityContext = restricted
               resources { requests { ["cpu"] = "50m"; ["memory"] = "64Mi" }; limits { ["memory"] = "256Mi" } }
@@ -296,7 +360,7 @@ objects: Listing<K8sResource> = new {
                 new { name = "data"; mountPath = "/run/spire/data" }
                 new { name = "sockets"; mountPath = "/run/spire/sockets" }
                 new { name = "plugins"; mountPath = "/run/spire/plugins"; readOnly = true }
-                new { name = "upstream"; mountPath = "/run/spire/upstream"; readOnly = true }
+                new { name = "staged"; mountPath = "/run/spire/staged"; readOnly = true }
                 new { name = "records"; mountPath = "/run/spire/records"; readOnly = true }
                 // go-plugin creates the plugin socket in the temporary directory.
                 new { name = "tmp"; mountPath = "/tmp" }
@@ -333,6 +397,23 @@ objects: Listing<K8sResource> = new {
                   new { name = "sockets"; mountPath = "/run/spire/sockets"; readOnly = true }
                 }
               }
+              // The gate limits the connections of each source before TLS, and passes the source address in a PROXY
+              // header.
+              new {
+                name = "attest-gate"
+                image = pluginImage["ref"]
+                args { "attest-gate"; "--listen"; "0.0.0.0:8082"; "--upstream"; "127.0.0.1:8081"; "--max-conns"; "256"; "--source-conns"; "16"; "--source-rate"; "5"; "--source-burst"; "20"; "--first-record"; "5s"; "--health"; "127.0.0.1:8088" }
+                env = otelEnv
+                ports { new { name = "gate"; containerPort = 8082 } }
+                readinessProbe {
+                  exec { command { "/ko-app/cluster-jwt-server"; "attest-gate-probe"; "--health"; "127.0.0.1:8088"; "--timeout"; "2s" } }
+                  periodSeconds = 5
+                  timeoutSeconds = 3
+                  failureThreshold = 2
+                }
+                securityContext = restricted
+                resources { requests { ["cpu"] = "10m"; ["memory"] = "16Mi" }; limits { ["memory"] = "64Mi" } }
+              }
             }
           }
           volumes = volumes(new {
@@ -342,19 +423,13 @@ objects: Listing<K8sResource> = new {
             new { name = "sockets"; emptyDir { medium = "Memory"; sizeLimit = "1Mi" } }
             new { name = "plugins"; emptyDir { sizeLimit = "128Mi" } }
             new { name = "tmp"; emptyDir { medium = "Memory"; sizeLimit = "16Mi" } }
-            // The disk UpstreamAuthority reads the intermediate key, the intermediate certificate and the root.
+            new { name = "upstream-all"; secret { secretName = "spire-upstream"; defaultMode = 0o440 } }
             new {
-              name = "upstream"
-              secret {
-                secretName = "spire-upstream"
-                defaultMode = 0o440
-                items {
-                  new { key = "intermediate-key"; path = "intermediate.key" }
-                  new { key = "intermediate-cert"; path = "intermediate.crt" }
-                  new { key = "root-cert"; path = "root.crt" }
-                }
-              }
+              name = "datastore"
+              secret { secretName = "spire-datastore"; defaultMode = 0o440; items { new { key = "password"; path = "password" } } }
             }
+            // The disk UpstreamAuthority reads the key, the certificate and the root that stage puts here.
+            new { name = "staged"; emptyDir { medium = "Memory"; sizeLimit = "1Mi" } }
             // envd writes ConfigMap cell-records. The plugin accepts no cell until it exists.
             new { name = "records"; configMap { name = "cell-records"; optional = true } }
             // The same files as the automatic token mount, for the server container only.
@@ -388,7 +463,7 @@ objects: Listing<K8sResource> = new {
       type = if (hasLive) "NodePort" else "ClusterIP"
       externalTrafficPolicy = if (hasLive) "Local" else null
       selector = serverSelector
-      ports { new { name = "grpc"; port = 8081; targetPort = "grpc"; nodePort = if (hasLive) 30081 else null } }
+      ports { new { name = "grpc"; port = 8081; targetPort = if (hasLive) "gate" else "grpc"; nodePort = if (hasLive) 30081 else null } }
     }
   }
   (policy("default-deny")) { spec { podSelector {}; policyTypes { "Ingress"; "Egress" } } }
@@ -410,7 +485,7 @@ objects: Listing<K8sResource> = new {
                   }
               }
             }
-            ports { new { protocol = "TCP"; port = 8081 } }
+            ports { new { protocol = "TCP"; port = apiPort } }
           }
         }
       }
@@ -470,5 +545,6 @@ objects: Listing<K8sResource> = new {
       }
     }
   }
+  ...datastoreObjects
   ...configMaps
 }

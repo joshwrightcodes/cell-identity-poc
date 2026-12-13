@@ -25,7 +25,7 @@ import (
 // The set names of harness/topology.yaml.
 #SetName: "base-cell" | "external-secrets" | "spire-server" | "relay-system" | "observability-store" |
 	"cell-identity" | "argocd-agent" | "mesh-view" | "otel-uplink" | "telemetry-uplink" | "cell-controller" |
-	"envd" | "cell-gateway" | "mgmt-plane" | "central-view" | "telemetry-gateway" | "mesh-view-hub"
+	"envd" | "cell-gateway" | "mgmt-plane" | "central-view" | "telemetry-gateway" | "mesh-view-hub" | "admission"
 
 // #Common holds the settings of cells/common.env.
 #Common: {
@@ -56,10 +56,13 @@ import (
 
 // #Spire holds the settings of the SPIRE server of a cluster (SPIRE_*).
 #Spire: {
-	trustDomain:    #TrustDomain
-	svidTTL:        #Duration
-	caTTL:          #Duration | *"24h"
-	upstream:       *"none" | "disk"
+	trustDomain: #TrustDomain
+	svidTTL:     #Duration
+	caTTL:       #Duration | *"24h"
+	upstream:    *"none" | "disk"
+	// The servers of the cluster share one PostgreSQL, or one server keeps SQLite on its data volume.
+	datastore:      *"sqlite3" | "postgres"
+	replicas:       int & >=1 & <=9 | *1
 	agentCells:     [...#DNSLabel]
 	cellSubjects:   [...#Subject]
 	localWorkloads: [...#LocalWorkload]
@@ -72,10 +75,14 @@ import (
 		svidAtMostCAOverSix:      true & svid*6 <= ca
 		caCoversDefaultJWTSVID:   true & 300*time.Second*6 <= ca
 		cellsAndSubjectsTogether: true & ((len(agentCells) > 0) == (len(cellSubjects) > 0))
-		someAgentCanAttest:       true & (len(agentCells) > 0 || len(localWorkloads) > 0)
-		uniqueSubjectRoles:       true & list.UniqueItems([for s in cellSubjects {s.role}])
-		uniqueSubjectAccounts:    true & list.UniqueItems([for s in cellSubjects {s.namespace + "/" + s.serviceAccount}])
-		uniqueWorkloadPaths:      true & list.UniqueItems([for w in localWorkloads {strings.Replace(w.path, "/", "-", -1)}])
+		// The init container stage stages the password with the intermediate.
+		postgresNeedsUpstream: true & (datastore == "sqlite3" || upstream == "disk")
+		// SQLite serves one server only.
+		replicasNeedPostgres:  true & (replicas == 1 || datastore == "postgres")
+		someAgentCanAttest:    true & (len(agentCells) > 0 || len(localWorkloads) > 0)
+		uniqueSubjectRoles:    true & list.UniqueItems([for s in cellSubjects {s.role}])
+		uniqueSubjectAccounts: true & list.UniqueItems([for s in cellSubjects {s.namespace + "/" + s.serviceAccount}])
+		uniqueWorkloadPaths:   true & list.UniqueItems([for w in localWorkloads {strings.Replace(w.path, "/", "-", -1)}])
 	}
 }
 

@@ -67,7 +67,7 @@ func Docs(stream []byte) ([]map[string]any, error) {
 			continue
 		}
 		var o map[string]any
-		if err := yaml.Unmarshal([]byte(doc), &o); err != nil {
+		if err := yaml.Unmarshal([]byte(doc+"\n"), &o); err != nil {
 			return nil, err
 		}
 		if o != nil {

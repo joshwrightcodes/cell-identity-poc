@@ -45,7 +45,7 @@ clusters: [string]~(Name,_): schema.#Cluster & {name: Name}
 clusters: management: {
 	podSubnet:       "10.10.0.0/16"
 	serviceSubnet:   "10.110.0.0/16"
-	sets:            ["base-cell", "external-secrets", "spire-server", "observability-store", "mgmt-plane", "central-view", "telemetry-gateway", "mesh-view-hub"]
+	sets:            ["base-cell", "external-secrets", "spire-server", "observability-store", "mgmt-plane", "central-view", "telemetry-gateway", "mesh-view-hub", "admission"]
 	meshTrustDomain: _
 	bundleStorePort: 5050
 	spire: {
@@ -79,12 +79,14 @@ clusters: management: {
 clusters: "dev-cp": {
 	podSubnet:       "10.11.0.0/16"
 	serviceSubnet:   "10.111.0.0/16"
-	sets:            ["base-cell", "external-secrets", "spire-server", "relay-system", "telemetry-uplink", "cell-controller", "envd", "cell-gateway"]
+	sets:            ["base-cell", "external-secrets", "spire-server", "relay-system", "telemetry-uplink", "cell-controller", "envd", "cell-gateway", "admission"]
 	meshTrustDomain: _
 	bundleStorePort: 5051
 	spire: {
 		trustDomain: "dev.env.poc.internal"
 		upstream:    "disk"
+		datastore:   "postgres"
+		replicas:    2
 		// 1m lets a gate see two renewals in about a minute.
 		svidTTL:        "1m"
 		agentCells:     ["dev-cell-1", "dev-cell-2"]
@@ -111,7 +113,7 @@ clusters: "dev-cp": {
 
 // The two cells differ only in name, subnets and store port.
 #Cell: schema.#Cluster & {
-	sets:               ["base-cell", "cell-identity", "argocd-agent", "otel-uplink", "mesh-view"]
+	sets:               ["base-cell", "cell-identity", "argocd-agent", "otel-uplink", "mesh-view", "admission"]
 	meshTrustDomain:    _
 	spireServerCluster: "dev-cp"
 	collector: {

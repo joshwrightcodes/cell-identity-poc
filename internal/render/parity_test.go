@@ -376,10 +376,10 @@ func TestBackendsAgree(t *testing.T) {
 }
 
 // TestEmbeddedFilesMatchComponents: CUE embeds only files of its module and Pkl reads only below its root
-// directory, so each config holds a copy of server.conf and controller-manager.yaml. The copies must stay
+// directory, so each config holds a copy of server.conf, controller-manager.yaml and datastore.yaml. The copies must stay
 // equal to components/spire-server.
 func TestEmbeddedFilesMatchComponents(t *testing.T) {
-	for _, name := range []string{"server.conf", "controller-manager.yaml"} {
+	for _, name := range []string{"server.conf", "controller-manager.yaml", "datastore.yaml"} {
 		want, err := os.ReadFile(filepath.Join(root, "components/spire-server", name))
 		if err != nil {
 			t.Fatal(err)

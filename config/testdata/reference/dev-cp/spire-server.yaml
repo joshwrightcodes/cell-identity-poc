@@ -33,15 +33,21 @@ spec:
         labels:
           app.kubernetes.io/name: spire-server
   data:
-    - secretKey: intermediate-key
+    - secretKey: intermediate-key-0
       remoteRef:
-        key: "dev-cp/spire-server/intermediate-key"
-    - secretKey: intermediate-cert
+        key: 'dev-cp/spire-server-0/intermediate-key'
+    - secretKey: intermediate-cert-0
       remoteRef:
-        key: "dev-cp/spire-server/intermediate-cert"
+        key: 'dev-cp/spire-server-0/intermediate-cert'
+    - secretKey: intermediate-key-1
+      remoteRef:
+        key: 'dev-cp/spire-server-1/intermediate-key'
+    - secretKey: intermediate-cert-1
+      remoteRef:
+        key: 'dev-cp/spire-server-1/intermediate-cert'
     - secretKey: root-cert
       remoteRef:
-        key: "dev-cp/spire-server/root-cert"
+        key: 'dev-cp/spire-server/root-cert'
 ---
 # The k8s_psat plugin reviews each agent token, and reads the pod and the node of the agent.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -372,7 +378,7 @@ metadata:
     app.kubernetes.io/name: spire-server
 spec:
   serviceName: spire-server
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: spire-server
@@ -383,7 +389,7 @@ spec:
       annotations:
         # SPIRE reads its configuration only at start, and a change restarts the pod. The cluster_jwt plugin
         # reloads the cell records from the volume records while the server runs.
-        cell.poc.internal/config-checksum: "1d74f23169b094e38ceffc04f0eae40c19742849d6d823586ee061dc3e70aa61"
+        cell.poc.internal/config-checksum: "6365e2ba49b9df6c34c87d41c233e4ecb77ecd4537a74a001a5a6b7975a143e9"
     spec:
       serviceAccountName: spire-server
       automountServiceAccountToken: false
@@ -413,6 +419,34 @@ spec:
           volumeMounts:
             - name: plugins
               mountPath: /run/spire/plugins
+        - name: stage
+          image: "localhost:5001/cluster-jwt-server@sha256:cf8a6f24fff694e2b63ee8629011c6a341b866c079cee7ebf703922dbf115636"
+          args: ["stage", "--pod", "$(POD_NAME)", "--pod-prefix", "spire-server", "--upstream", "/run/spire/upstream-all", "--to", "/run/spire/staged", "--datastore", "/run/spire/datastore", "--db-host", "spire-datastore.spire-system.svc.cluster.local", "--db-port", "5432", "--db-name", "spire", "--db-user", "spire"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: upstream-all
+              mountPath: /run/spire/upstream-all
+              readOnly: true
+            - name: datastore
+              mountPath: /run/spire/datastore
+              readOnly: true
+            - name: staged
+              mountPath: /run/spire/staged
       containers:
         - name: spire-server
           image: ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384
@@ -423,6 +457,12 @@ spec:
               value: http://otel-collector.observability-system.svc.cluster.local:4317
             - name: OTEL_METRIC_EXPORT_INTERVAL
               value: "15000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
           ports:
             - name: grpc
               containerPort: 8081
@@ -430,14 +470,16 @@ spec:
           readinessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-socketPath", "/run/spire/sockets/api.sock"]
-            periodSeconds: 10
+            periodSeconds: 5
             timeoutSeconds: 5
+            failureThreshold: 2
           livenessProbe:
             exec:
               command: ["/opt/spire/bin/spire-server", "healthcheck", "-shallow", "-socketPath", "/run/spire/sockets/api.sock"]
             initialDelaySeconds: 15
             periodSeconds: 30
             timeoutSeconds: 5
+            failureThreshold: 12
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -460,8 +502,8 @@ spec:
             - name: plugins
               mountPath: /run/spire/plugins
               readOnly: true
-            - name: upstream
-              mountPath: /run/spire/upstream
+            - name: staged
+              mountPath: /run/spire/staged
               readOnly: true
             - name: records
               mountPath: /run/spire/records
@@ -508,6 +550,12 @@ spec:
               value: http://otel-collector.observability-system.svc.cluster.local:4317
             - name: OTEL_METRIC_EXPORT_INTERVAL
               value: "15000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -532,6 +580,40 @@ spec:
             - name: sockets
               mountPath: /run/spire/sockets
               readOnly: true
+        - name: attest-gate
+          image: "localhost:5001/cluster-jwt-server@sha256:cf8a6f24fff694e2b63ee8629011c6a341b866c079cee7ebf703922dbf115636"
+          args: ["attest-gate", "--listen", "0.0.0.0:8082", "--upstream", "127.0.0.1:8081", "--max-conns", "256", "--source-conns", "16", "--source-rate", "5", "--source-burst", "20", "--first-record", "5s", "--health", "127.0.0.1:8088"]
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.observability-system.svc.cluster.local:4317
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "15000"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
+          ports:
+            - name: gate
+              containerPort: 8082
+          readinessProbe:
+            exec:
+              command: ["/ko-app/cluster-jwt-server", "attest-gate-probe", "--health", "127.0.0.1:8088", "--timeout", "2s"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
       volumes:
         - name: config
           configMap:
@@ -553,18 +635,21 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
-        # The disk UpstreamAuthority reads the intermediate key, the intermediate certificate and the root.
-        - name: upstream
+        - name: upstream-all
           secret:
             secretName: spire-upstream
             defaultMode: 0440
+        - name: datastore
+          secret:
+            secretName: spire-datastore
+            defaultMode: 0440
             items:
-              - key: intermediate-key
-                path: intermediate.key
-              - key: intermediate-cert
-                path: intermediate.crt
-              - key: root-cert
-                path: root.crt
+              - key: password
+                path: password
+        - name: staged
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         # envd writes ConfigMap cell-records: the signed spec and the signed record of each cell. The
         # ConfigMap does not exist until envd has pulled the first spec, and the plugin accepts no cell
         # until then.
@@ -616,7 +701,7 @@ spec:
   ports:
     - name: grpc
       port: 8081
-      targetPort: grpc
+      targetPort: gate
       nodePort: 30081
 ---
 apiVersion: networking.k8s.io/v1
@@ -715,6 +800,262 @@ spec:
         - protocol: TCP
           port: 443
 ---
+# The PostgreSQL datastore that the SPIRE servers of one cluster share. render.sh prints these
+# objects only with SPIRE_DATASTORE=postgres.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-datastore
+  namespace: spire-system
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-datastore-settings
+  namespace: spire-system
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  postgresql.conf: |
+    listen_addresses = '*'
+    unix_socket_directories = '/var/run/postgresql'
+    password_encryption = 'scram-sha-256'
+    max_connections = 40
+    shared_buffers = 32MB
+---
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: Password
+metadata:
+  name: spire-datastore
+  namespace: spire-system
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  length: 32
+  symbols: 0
+  noUpper: false
+  allowRepeat: true
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: spire-datastore
+  namespace: spire-system
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  refreshPolicy: CreatedOnce
+  target:
+    name: spire-datastore
+    creationPolicy: Orphan
+    template:
+      type: Opaque
+      metadata:
+        labels:
+          app.kubernetes.io/name: spire-datastore
+  dataFrom:
+    - sourceRef:
+        generatorRef:
+          apiVersion: generators.external-secrets.io/v1alpha1
+          kind: Password
+          name: spire-datastore
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: spire-datastore
+  namespace: spire-system
+  labels:
+    app.kubernetes.io/name: spire-datastore
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  serviceName: spire-datastore
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spire-datastore
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spire-datastore
+      annotations:
+        cell.poc.internal/config-checksum: "69fafbb2143021d2ff349f0208046e4ca57c67e3fd83ba37c6ddeaea54fd03c6"
+    spec:
+      serviceAccountName: spire-datastore
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:18.7-alpine3.23@sha256:339a86bf416979bb4d3d2e30a1f9e096e7302564faff4151b804cf53463059d5
+          args: ["postgres", "-c", "config_file=/etc/spire-datastore/postgresql.conf"]
+          env:
+            - name: POSTGRES_USER
+              value: spire
+            - name: POSTGRES_DB
+              value: spire
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/spire-datastore/password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "spire", "-d", "spire"]
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "spire", "-d", "spire"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "spire", "-d", "spire"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              exec:
+                command: ["pg_ctl", "stop", "-D", "/var/lib/postgresql/18/docker", "-m", "fast", "-w", "-t", "45"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: settings
+              mountPath: /etc/spire-datastore
+              readOnly: true
+            - name: password
+              mountPath: /run/spire-datastore
+              readOnly: true
+            - name: socket
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: settings
+          configMap:
+            name: spire-datastore-settings
+        - name: password
+          secret:
+            secretName: spire-datastore
+            defaultMode: 0440
+        - name: socket
+          emptyDir:
+            sizeLimit: 8Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spire-datastore
+  namespace: spire-system
+  labels:
+    app.kubernetes.io/name: spire-datastore
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spire-datastore
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+# Flow N55, ingress side: only the server pods reach the datastore on 5432. The pod has no egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-datastore
+  namespace: spire-system
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-datastore
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-server
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+# Flow N55, egress side: the server pods reach the datastore on 5432 and resolve its name.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spire-server-datastore
+  namespace: spire-system
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spire-server
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: spire-datastore
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - ipBlock:
+            cidr: "10.111.0.10/32"
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -727,7 +1068,8 @@ data:
     # The server API listens on 8081 for agents. Local clients, health checks and
     # spire-controller-manager use the admin socket.
     server {
-      bind_address = "0.0.0.0"
+      bind_address = "127.0.0.1"
+      proxy_protocol_trusted_cidrs = ["127.0.0.1/32"]
       bind_port = 8081
       socket_path = "/run/spire/sockets/api.sock"
       trust_domain = "dev.env.poc.internal"
@@ -757,8 +1099,10 @@ data:
     plugins {
       DataStore "sql" {
         plugin_data {
-          database_type = "sqlite3"
-          connection_string = "/run/spire/data/datastore.sqlite3"
+          database_type = "postgres"
+          connection_string = "host=spire-datastore.spire-system.svc.cluster.local port=5432 dbname=spire user=spire sslmode=disable passfile=/run/spire/staged/pgpass connect_timeout=5"
+          max_open_conns = 10
+          max_idle_conns = 10
         }
       }
 
@@ -790,6 +1134,15 @@ data:
           # On unknown_kid for a cell with a record, the plugin patches this ConfigMap, which envd creates. envd carries the hint to
           # mgmtd, which checks the keys of the cell at once. The render keeps this line only when the server has an API token.
           hint_configmap = "spire-system/attest-hints"
+          per_cell_inflight = 4
+          per_cell_rate = 1.0
+          per_cell_burst = 5
+          per_source_inflight = 2
+          per_source_failures = 10
+          per_source_refill = "6s"
+          require_source = true
+          limits_file = "/run/spire/data/cluster_jwt-limits.json"
+          max_sources = 4096
         }
       }
 
@@ -810,9 +1163,9 @@ data:
       # The intermediate CA from Secret spire-upstream signs the server CA.
       UpstreamAuthority "disk" {
         plugin_data {
-          key_file_path = "/run/spire/upstream/intermediate.key"
-          cert_file_path = "/run/spire/upstream/intermediate.crt"
-          bundle_file_path = "/run/spire/upstream/root.crt"
+          key_file_path = "/run/spire/staged/intermediate.key"
+          cert_file_path = "/run/spire/staged/intermediate.crt"
+          bundle_file_path = "/run/spire/staged/root.crt"
         }
       }
     }
