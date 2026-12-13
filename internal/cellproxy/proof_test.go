@@ -58,6 +58,13 @@ func proofFor(t testing.TB, id string) ProofFunc {
 // proofServer runs a server with the proof check and returns its address and logs, and the two CAs.
 func proofServer(t *testing.T, cfg ServerConfig, b Backend, reg RegistrySource) (string, *syncBuffer, *testCA, *testCA) {
 	t.Helper()
+	_, addr, out, env, mgmt := proofServerOf(t, cfg, b, reg)
+	return addr, out, env, mgmt
+}
+
+// proofServerOf is proofServer, and also returns the server.
+func proofServerOf(t *testing.T, cfg ServerConfig, b Backend, reg RegistrySource) (*Server, string, *syncBuffer, *testCA, *testCA) {
+	t.Helper()
 	mgmt, env := newCA(t, mgmtTD), newCA(t, envTD)
 	out := &syncBuffer{}
 	log := slog.New(slog.NewJSONHandler(out, nil))
@@ -65,8 +72,9 @@ func proofServer(t *testing.T, cfg ServerConfig, b Backend, reg RegistrySource) 
 	if cfg.Proof == nil {
 		cfg.Proof = testProofCheck(reg)
 	}
-	addr, _, _ := serveOn(t, NewServer(cfg, b, log), out, env)
-	return addr, out, env, mgmt
+	srv := NewServer(cfg, b, log)
+	addr, _, _ := serveOn(t, srv, out, env)
+	return srv, addr, out, env, mgmt
 }
 
 // dialWithProof dials addr as id and sends the frame that frameFor returns for the connection.
@@ -248,17 +256,23 @@ func TestProofRotatedKeyAfterReload(t *testing.T) {
 func TestProofReadDeadline(t *testing.T) {
 	b := &holdBackend{sources: make(chan Source, 8)}
 	reg := testRegistry(t)
-	addr, out, env, _ := proofServer(t, ServerConfig{MaxHandshakes: 2, MaxConnsPerSource: 2}, b, reg)
+	srv, addr, out, env, _ := proofServerOf(t, ServerConfig{MaxHandshakes: 2, MaxConnsPerSource: 2}, b, reg)
 	// Two clients of one source finish the TLS handshake and send no proof, so they hold the slots of the source.
 	silentTLS := []*tls.Conn{dialHeld(t, addr, clientConfig(t, env, cellID("otel"))), dialHeld(t, addr, clientConfig(t, env, cellID("otel")))}
+	handshaken := time.Now()
 	time.Sleep(200 * time.Millisecond)
-	// Two more connections hold every handshake slot.
+	// Two more connections hold every handshake slot. The server takes a slot in the goroutine of each connection, so wait until it holds both.
 	silentTCP := []net.Conn{dialTCP(t, addr), dialTCP(t, addr)}
 	t.Cleanup(func() {
 		for _, c := range silentTCP {
 			_ = c.Close()
 		}
 	})
+	for held := time.Now(); len(srv.handshakes) < cap(srv.handshakes); time.Sleep(5 * time.Millisecond) {
+		if time.Since(held) > 2*time.Second {
+			t.Fatalf("the server holds %d of %d handshake slots 2 s after the dials", len(srv.handshakes), cap(srv.handshakes))
+		}
+	}
 	start := time.Now()
 	good := func(t *testing.T) bool {
 		t.Helper()
@@ -288,9 +302,11 @@ func TestProofReadDeadline(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	// The proof read deadline starts at the handshake of each silent client.
+	bound := handshaken.Add(proof.FrameTimeout + time.Second)
 	for i, c := range silentTLS {
-		if !closedWithin(c, 4*time.Second) {
-			t.Fatalf("silent client %d still holds its connection %s after the start", i, time.Since(start))
+		if !closedWithin(c, time.Until(bound)) {
+			t.Fatalf("silent client %d still holds its connection %s after its handshake, over the proof timeout of %s", i, time.Since(handshaken), proof.FrameTimeout)
 		}
 	}
 }
