@@ -8,8 +8,8 @@
 #   3. Delete the Job and scale mgmtd to 1.
 #   4. Wait until mgmtd-0 is Ready.
 # A fresh state starts with a new key, so the plugin of the SPIRE server of dev-cp starts its marks again.
-# The script prints one JSON line with the moved files and the next commands: the cell:up of dev-cp, the cell:up of each live
-# cell, the portal request and the portal wait for the live cells, and the full link of management. A failure prints one JSON
+# The script prints one JSON line with the moved files and the next commands: mgmt:resume, the envd and cell-controller renders of dev-cp
+# (no signature), the full cell:up of dev-cp, the cell:up of each live cell, the portal request and the portal wait for the live cells, and the full link of management. A failure prints one JSON
 # error line on standard output. A new state holds no request, so each bind gets cell_unknown until the portal requests the cell again.
 # After a failure in step 2, and after an interrupt, the script scales mgmtd back to 1. The Job can have moved one file before it failed,
 # so the files can be partly moved. Read the moved list in the Job output, or run: mise run mgmt -- status.
@@ -22,8 +22,9 @@ wait_seconds="${MGMT_RESET_WAIT:-180}"
 ns=mgmt-system
 job="mgmtd-reset-state-$(date +%s)"
 # After a reset the signing key is new, and the ConfigMap mgmt-op-key of each cell holds the old one. Each cell:up pins the
-# new key. They come after the cell:up of dev-cp, which pins the key in the gateway, and before the full link.
-next=("CELL=dev-cp mise run cell:up")
+# new key. They come after the full cell:up of dev-cp, which pins the key in the gateway, and before the full link.
+# The full cell:up of dev-cp signs a set, and mgmtd refuses that while it is behind, so the resume and the renders of envd and of the cell controller come first.
+next=("mise run mgmt:resume" "CELL=dev-cp HARNESS_ONLY=envd mise run cell:up" "CELL=dev-cp HARNESS_ONLY=cell-controller mise run cell:up" "CELL=dev-cp mise run cell:up")
 # The cells are the live cells, as dependents_of reads them. A request for a cell whose cluster exists skips the creation.
 live="$(live_cells)" || json_fail mgmt-reset-state "kind does not answer, so the live cells are unknown" step=read-live-cells next=""
 portal_cells=""

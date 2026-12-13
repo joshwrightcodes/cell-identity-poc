@@ -3,6 +3,7 @@
 package spec
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -85,6 +86,9 @@ type Spec struct {
 	Retired  []Retired   `json:"retired"`
 	Steps    []StepEntry `json:"steps,omitempty"`
 	Closed   []string    `json:"closed,omitempty"`
+	// EpochProof is the envelope of the statement of the current epoch, and is absent while no
+	// statement exists.
+	EpochProof json.RawMessage `json:"epochProof,omitempty"`
 }
 
 // Sign returns a DSSE envelope that holds the spec signed with key. It runs Validate first, so it
@@ -122,6 +126,9 @@ func Verify(envelope []byte, keys []ed25519.PublicKey) (Spec, []byte, error) {
 	}
 	if s.Cells == nil || s.Retired == nil {
 		return Spec{}, nil, fmt.Errorf("%w spec: cells and retired must be lists", record.ErrDecode)
+	}
+	if string(bytes.TrimSpace(s.EpochProof)) == "null" {
+		s.EpochProof = nil
 	}
 	if err := s.Validate(); err != nil {
 		return Spec{}, nil, fmt.Errorf("%w spec: %v", record.ErrDecode, err)

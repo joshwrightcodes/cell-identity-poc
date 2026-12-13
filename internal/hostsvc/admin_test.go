@@ -282,3 +282,29 @@ func TestAdminClientError(t *testing.T) {
 		t.Errorf("cancel of nothing: %v", err)
 	}
 }
+
+func TestAdminResetSpecRefusesWhileAStageRuns(t *testing.T) {
+	ae := newActorEnv(t, nil)
+	block, release := ae.blocker("rel")
+	ae.setScript("creating", block)
+	s, env := ae.indexed("dev-cell-1", nil)
+	ae.start()
+	ae.submit(s, env)
+	ae.waitState(s.ID, mgmtapi.StepCreating)
+	h := ae.adminHandler()
+	if rec := adminDo(h, "POST", "/reset-spec"); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "stage") {
+		t.Fatalf("reset-spec while a stage runs: %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if _, ok := ae.spec.Current(); !ok {
+		t.Error("a refused reset removed the spec")
+	}
+	release()
+	ae.waitState(s.ID, mgmtapi.StepDone)
+	rec := adminDo(h, "POST", "/reset-spec")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "spec.json.") {
+		t.Fatalf("reset-spec with no stage open: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := ae.spec.Current(); ok {
+		t.Error("the spec stays after the reset")
+	}
+}

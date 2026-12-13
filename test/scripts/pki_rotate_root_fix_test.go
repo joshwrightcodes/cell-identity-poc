@@ -1,0 +1,241 @@
+package scripts
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func (r *rrRig) wroteIntermediate() bool {
+	return slices.Contains(r.events(), "write dev-cp/spire-server/intermediate-key") || slices.Contains(r.events(), "write dev-cp/spire-server/intermediate-cert")
+}
+
+// TestRotateRootSwitchRequiresAckedSet: switch refuses before the marker and any write when the held set lacks the new root, and, unless
+// --emergency, when a cell did not acknowledge the set.
+func TestRotateRootSwitchRequiresAckedSet(t *testing.T) {
+	t.Parallel()
+	t.Run("add timed out on acks", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.cellsOwe(100000)
+		if _, _, code := r.runRoot([]string{"PKI_ROTATE_ACK_WAIT=1"}, "--step", "add"); code != 1 {
+			t.Fatalf("add: exit %d, want the ack wait to fail", code)
+		}
+		out, _, code := r.runRoot(nil, "--step", "switch")
+		if code != 1 || !strings.Contains(out, "did not all acknowledge") {
+			t.Fatalf("switch: exit %d, stdout %q; want a refusal that names the acknowledgements", code, out)
+		}
+		if r.wroteIntermediate() || r.pkiFile("root.env") != "" || r.pkiFile("root-next.env") == "" {
+			t.Error("switch wrote the intermediate or moved the staged root")
+		}
+		if _, err := os.Stat(filepath.Join(r.build, "pki", "intermediate-rotating")); err == nil {
+			t.Error("the marker exists")
+		}
+	})
+	t.Run("the set never adopted the new root", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		genesis := mustRead(t, r.mgmtPath("held-env-roots.env"))
+		r.runOK(nil, "--step", "add")
+		r.putMgmt("held-env-roots.env", genesis)
+		out, _, code := r.runRoot(nil, "--step", "switch")
+		if code != 1 || !strings.Contains(out, "does not hold the new root") {
+			t.Fatalf("switch: exit %d, stdout %q; want a refusal that names the held set", code, out)
+		}
+		if r.wroteIntermediate() || r.pkiFile("root.env") != "" {
+			t.Error("switch wrote the intermediate or moved the staged root")
+		}
+		if _, err := os.Stat(filepath.Join(r.build, "pki", "intermediate-rotating")); err == nil {
+			t.Error("the marker exists")
+		}
+	})
+	t.Run("an emergency run skips the acknowledgements", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.cellsOwe(100000)
+		r.runOK(nil, "--step", "add", "--emergency")
+		r.runOK(nil, "--step", "switch", "--emergency")
+		if r.pkiFile("root.env") == "" {
+			t.Error("root.env does not name the new root")
+		}
+	})
+}
+
+// TestRotateRootRetireResumesRenders: retire records RETIRE_ACKED after the acknowledgements. A run that stops at the renders leaves it
+// out, and the next run redoes the renders and the wait. A completed retire is skipped.
+func TestRotateRootRetireResumesRenders(t *testing.T) {
+	t.Parallel()
+	r := newRRRig(t)
+	r.runOK(nil, "--step", "add")
+	r.runOK(nil, "--step", "switch")
+	if _, _, code := r.runRoot([]string{"STUB_RENDER_FAIL=1"}, "--step", "retire"); code != 1 {
+		t.Fatalf("exit %d, want the render to fail the step", code)
+	}
+	if got := envValue(r.pkiFile("root.env"), "RETIRE_ACKED"); got != "" {
+		t.Fatalf("RETIRE_ACKED is %q after a failed render", got)
+	}
+	renders := len(callsWith(r.calls(), "render "))
+	r.cellsOwe(3)
+	res := r.runOK(nil, "--step", "retire")
+	if sk, _ := res["skipped"].([]any); len(sk) != 0 {
+		t.Errorf("skipped %v, want none: the retire is not done", sk)
+	}
+	if n := len(callsWith(r.calls(), "render ")); n != renders+2 {
+		t.Errorf("%d renders after the resume, want 2 more than %d", n, renders)
+	}
+	if got := envValue(r.pkiFile("root.env"), "RETIRE_ACKED"); got == "" {
+		t.Error("RETIRE_ACKED is missing after a complete retire")
+	}
+	res = r.runOK(nil, "--step", "retire")
+	if sk, _ := res["skipped"].([]any); len(sk) != 1 || sk[0] != "retire" {
+		t.Errorf("skipped %v, want retire", sk)
+	}
+}
+
+// TestRotateRootRetireWaitsForSvidLifetime: retire waits until the lifetime of an SVID has passed since the switch, unless --emergency.
+func TestRotateRootRetireWaitsForSvidLifetime(t *testing.T) {
+	t.Parallel()
+	t.Run("waits", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		if envValue(r.pkiFile("root.env"), "SWITCHED_AT") == "" {
+			t.Fatal("root.env holds no SWITCHED_AT")
+		}
+		start := time.Now()
+		_, errOut, code := r.runRoot([]string{"PKI_ROTATE_SVID_TTL=4"}, "--step", "retire")
+		if code != 0 || !strings.Contains(errOut, "the old root stays until the SVIDs that it signed expire") || time.Since(start) < 2*time.Second {
+			t.Errorf("exit %d after %s, stderr %q; want a wait of about 4 s from the switch", code, time.Since(start), errOut)
+		}
+	})
+	t.Run("the lifetime has passed", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		root := r.pkiFile("root.env")
+		root = strings.Replace(root, "SWITCHED_AT="+envValue(root, "SWITCHED_AT"), "SWITCHED_AT=1000", 1)
+		if err := os.WriteFile(filepath.Join(r.build, "pki", "root.env"), []byte(root), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, errOut, code := r.runRoot([]string{"PKI_ROTATE_SVID_TTL=3600"}, "--step", "retire"); code != 0 || strings.Contains(errOut, "the old root stays") {
+			t.Errorf("exit %d, stderr %q; want no wait", code, errOut)
+		}
+	})
+	t.Run("an emergency run does not wait", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add", "--emergency")
+		r.runOK(nil, "--step", "switch", "--emergency")
+		if _, errOut, code := r.runRoot([]string{"PKI_ROTATE_SVID_TTL=3600"}, "--step", "retire", "--emergency"); code != 0 || strings.Contains(errOut, "the old root stays") {
+			t.Errorf("exit %d, stderr %q; want no wait", code, errOut)
+		}
+	})
+	t.Run("a bad lifetime", func(t *testing.T) {
+		t.Parallel()
+		r := newRRRig(t)
+		r.runOK(nil, "--step", "add")
+		r.runOK(nil, "--step", "switch")
+		if out, _, code := r.runRoot([]string{"PKI_ROTATE_SVID_TTL=soon"}, "--step", "retire"); code != 1 || !strings.Contains(out, "PKI_ROTATE_SVID_TTL") {
+			t.Errorf("exit %d, stdout %q; want a refusal", code, out)
+		}
+	})
+}
+
+// TestRotateRootFinishesHarnessRestart: a switch that stops after root.env moved and before the harness restart ended leaves
+// HARNESS_RESTART=pending. The next run redoes the restart, or fails with the cell:restart command while the bundles are absent.
+func TestRotateRootFinishesHarnessRestart(t *testing.T) {
+	t.Parallel()
+	r := newRRRig(t)
+	r.runOK(nil, "--step", "add")
+	if err := os.RemoveAll(filepath.Join(r.build, "dev-cp")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code := r.runRoot(nil, "--step", "switch"); code != 1 {
+		t.Fatalf("exit %d, want the harness restart to fail", code)
+	}
+	if envValue(r.pkiFile("root.env"), "HARNESS_RESTART") != "pending" {
+		t.Fatalf("root.env is %q, want HARNESS_RESTART=pending", r.pkiFile("root.env"))
+	}
+	out, _, code := r.runRoot(nil, "--step", "retire")
+	if code != 1 || !strings.Contains(out, "CELL=dev-cp mise run cell:restart") {
+		t.Fatalf("exit %d, stdout %q; want the restart command", code, out)
+	}
+	r.bundles()
+	before := len(callsWith(r.calls(), "harness-restart"))
+	r.runOK(nil, "--step", "retire")
+	if n := len(callsWith(r.calls(), "harness-restart")); n <= before {
+		t.Errorf("the harness did not restart on the next run (%d, then %d)", before, n)
+	}
+	if envValue(r.pkiFile("root.env"), "HARNESS_RESTART") != "" {
+		t.Error("HARNESS_RESTART stays after the restart")
+	}
+}
+
+// TestRotateRootSvidLifetimeSources: with no override, the wait is the larger of SPIRE_SVID_TTL (here the slow-tier marker of the test's own
+// build root) and the live agent_ttl, and the rendered value alone when the live read fails.
+func TestRotateRootSvidLifetimeSources(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, marker string, env ...string) (errOut string, elapsed time.Duration) {
+		t.Helper()
+		r := newRRRig(t)
+		if err := os.MkdirAll(filepath.Join(r.build, "gate"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.build, "gate", "m9-svid-ttl"), []byte(marker+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r.runOK([]string{"PKI_ROTATE_SVID_TTL=1"}, "--step", "add")
+		r.runOK([]string{"PKI_ROTATE_SVID_TTL=1"}, "--step", "switch")
+		start := time.Now()
+		_, errOut, code := r.runRoot(append([]string{"PKI_ROTATE_SVID_TTL="}, env...), "--step", "retire")
+		if code != 0 {
+			t.Fatalf("exit %d, stderr %s", code, errOut)
+		}
+		return errOut, time.Since(start)
+	}
+	t.Run("the slow-tier marker raises the wait", func(t *testing.T) {
+		t.Parallel()
+		errOut, d := run(t, "5s", "STUB_LIVE_FAIL=1")
+		if d < 3*time.Second || !strings.Contains(errOut, "the old root stays") {
+			t.Errorf("waited %s, stderr %q; want about 5 s from the switch", d, errOut)
+		}
+	})
+	t.Run("a live value above the rendered one wins", func(t *testing.T) {
+		t.Parallel()
+		errOut, d := run(t, "1s", "STUB_LIVE_TTL=6s")
+		if d < 4*time.Second || strings.Contains(errOut, "could not be read") {
+			t.Errorf("waited %s, stderr %q; want about 6 s from the switch", d, errOut)
+		}
+	})
+	t.Run("a failed live read falls back", func(t *testing.T) {
+		t.Parallel()
+		errOut, d := run(t, "3s", "STUB_LIVE_FAIL=1")
+		if d < time.Second || !strings.Contains(errOut, "could not be read, so the wait uses SPIRE_SVID_TTL") {
+			t.Errorf("waited %s, stderr %q; want the fallback line and the rendered wait", d, errOut)
+		}
+	})
+}
+
+// TestRotateRootRendersAllowIslands: the renders of retire run the link phase of management with LINK_ISLANDS_OK=1, so a cell in an island
+// does not stop it. The render of dev-cp gets no flag.
+func TestRotateRootRendersAllowIslands(t *testing.T) {
+	t.Parallel()
+	r := newRRRig(t)
+	r.runOK(nil, "--step", "add")
+	r.runOK(nil, "--step", "switch")
+	r.runOK(nil, "--step", "retire")
+	b, err := os.ReadFile(filepath.Join(r.stub, "link-islands"))
+	if err != nil {
+		t.Fatalf("no management link ran: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line != "management 1" {
+			t.Errorf("link run %q, want %q", line, "management 1")
+		}
+	}
+}

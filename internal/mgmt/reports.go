@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"time"
@@ -87,6 +88,9 @@ type cellRuntime struct {
 	invalidSince       time.Time
 	bundle             *op.BundleStatus
 	approvers          bundle.Version
+	// keysets is the version of each key set class that the cell reported, and epoch its epoch.
+	keysets map[string]bundle.Version
+	epoch   uint64
 }
 
 type liveState struct {
@@ -125,6 +129,7 @@ func (cs *CellStatus) fill(live cellRuntime, st *State, now time.Time) {
 	}
 	cs.BundleStatus = live.bundle
 	cs.Approvers = live.approvers
+	cs.KeySets, cs.Epoch = live.keysets, live.epoch
 	cs.LastStatusAt, cs.LastStatusPod = live.lastStatusAt, live.lastStatusPod
 	cs.Unreported, cs.OldestUnreportedAt, cs.Records = live.unreported, live.oldestUnreportedAt, live.records
 	cs.LastRefusal, cs.ForgedSeen = live.refusal, live.forgedTotal
@@ -388,6 +393,7 @@ func (p *Plane) reportStatus(it mgmtapi.ReportItem, claims clusterjwt.Claims, no
 	c.lastStatusAt, c.lastStatusPod = s.At, s.Pod
 	c.unreported, c.oldestUnreportedAt, c.records = s.Unreported, s.OldestUnreportedAt, s.Records
 	c.approvers = s.Approvers
+	c.keysets, c.epoch = maps.Clone(s.KeySets), s.Epoch
 	c.bundle = nil
 	if s.Bundle != nil {
 		b := *s.Bundle
@@ -489,6 +495,8 @@ func (p *Plane) reportBind(ctx context.Context, it mgmtapi.ReportItem, b *bindBa
 	case e.Reason == mgmtapi.ReasonIssuerUnavailable || ictx.Err() != nil:
 		b.failed[it.Cell] = true
 		return retry(e.Detail)
+	case e.Reason == mgmtapi.ReasonStateBehind:
+		return mgmtapi.ItemOutcome{ID: it.ID, OpID: it.OpID, Outcome: mgmtapi.OutcomeRetry, Reason: mgmtapi.ReasonStateBehind, Detail: e.Detail}
 	case e.Reason == mgmtapi.ReasonNonceInvalid && e.Detail == "consumed":
 		if resp, ok := p.storedBind(key); ok {
 			return mgmtapi.ItemOutcome{ID: it.ID, OpID: it.OpID, Outcome: mgmtapi.OutcomeAccepted, Bind: &resp}

@@ -193,6 +193,18 @@ if [[ " $* " == *" get configmap approvers "* ]]; then
   [[ -z "${STUB_APPROVERS_EMPTY:-}" ]] || echo '{"data":{}}'
   exit 0
 fi
+if [[ " $* " == *" get configmap keysets "* ]]; then
+  # STUB_KEYSETS is the data object of ConfigMap mgmt-system/keysets as JSON. Without it the ConfigMap is absent.
+  [[ -z "${STUB_KEYSETS_FAIL:-}" ]] || { echo 'error: the server is currently unable to handle the request' >&2; exit 1; }
+  [[ -z "${STUB_KEYSETS:-}" ]] || jq -cn --argjson d "$STUB_KEYSETS" '{data: $d}'
+  exit 0
+fi
+if [[ " $* " == *" get configmap keyset-state "* ]]; then
+  # STUB_KEYSET_STATE is the exact value of key keysets.json of ConfigMap cell-ops-system/keyset-state of the cell.
+  [[ -z "${STUB_KEYSET_STATE_FAIL:-}" ]] || { echo 'error: the server is currently unable to handle the request' >&2; exit 1; }
+  [[ -z "${STUB_KEYSET_STATE:-}" ]] || jq -cn --arg d "$STUB_KEYSET_STATE" '{data: {"keysets.json": $d}}'
+  exit 0
+fi
 if [[ " $* " == *" get configmap mgmt-signing-pub "* ]]; then
   if [[ -n "${STUB_NO_MGMT_KEY:-}" ]]; then
     echo 'Error from server (NotFound): configmaps "mgmt-signing-pub" not found' >&2

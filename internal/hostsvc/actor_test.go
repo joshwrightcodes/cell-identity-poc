@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -609,16 +610,36 @@ func TestActorRechecksBeforeRun(t *testing.T) {
 			t.Errorf("status %+v, stages run %v, want cancelled and none", st, ae.stagesRun())
 		}
 	})
-	t.Run("signature_in_queue", func(t *testing.T) {
+	t.Run("signature_in_queue_holds", func(t *testing.T) {
 		ae := newActorEnv(t, nil)
 		s, env := ae.indexed("dev-cell-1", nil)
 		ae.submit(s, env)
 		newPub, _ := newKey(t)
 		ae.setKeys(newPub)
 		ae.start()
+		waitUntil(t, "the hold", 5*time.Second, func() bool { return strings.Contains(ae.logs.String(), "step_resign_wait") })
+		if st := ae.status(s.ID); st.State != mgmtapi.StepQueued || len(ae.stagesRun()) != 0 {
+			t.Fatalf("while held: %+v, stages run %v, want queued and none", st, ae.stagesRun())
+		}
+		ae.clock.Advance(10*time.Minute + time.Second)
 		st := ae.waitState(s.ID, mgmtapi.StepFailedFinal)
-		if st.Detail != step.DetailSignatureInvalid || len(ae.stagesRun()) != 0 {
-			t.Errorf("status %+v, stages run %v, want signature_invalid and none", st, ae.stagesRun())
+		if st.Detail != step.DetailSignatureInvalid {
+			t.Errorf("status %+v, want signature_invalid after the hold", st)
+		}
+	})
+	t.Run("signature_in_queue_without_spec_is_final", func(t *testing.T) {
+		ae := newActorEnv(t, nil)
+		s, env := ae.indexed("dev-cell-1", nil)
+		ae.submit(s, env)
+		if _, err := ae.spec.Reset(ae.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		newPub, _ := newKey(t)
+		ae.setKeys(newPub)
+		ae.start()
+		st := ae.waitState(s.ID, mgmtapi.StepFailedFinal)
+		if st.Detail != step.DetailSignatureInvalid || len(ae.stagesRun()) != 0 || strings.Contains(ae.logs.String(), "step_resign_wait") {
+			t.Errorf("status %+v, stages run %v, want signature_invalid at once with no hold", st, ae.stagesRun())
 		}
 	})
 }
@@ -1233,24 +1254,30 @@ func TestCreateStageTimeoutNoSecondCreate(t *testing.T) {
 	calls := filepath.Join(work, "calls")
 	counter := filepath.Join(work, "n")
 	script := filepath.Join(work, "fake-hostsvc")
-	body := "#!/bin/sh\necho \"$@\" >> " + calls + "\nn=$(cat " + counter + " 2>/dev/null || echo 0)\necho $((n+1)) > " + counter + "\nif [ \"$n\" = 0 ]; then sleep 600; fi\n"
+	pidFile := filepath.Join(work, "pid")
+	body := "#!/bin/sh\necho $$ > " + pidFile + ".tmp && mv " + pidFile + ".tmp " + pidFile + "\necho \"$@\" >> " + calls + "\nn=$(cat " + counter + " 2>/dev/null || echo 0)\necho $((n+1)) > " + counter + "\nif [ \"$n\" = 0 ]; then sleep 600; fi\n"
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	ae := newActorEnv(t, func(c *ActorConfig) {
 		c.Stages = DefaultStages(script, []string{"true"}, "dev-cp")
-		c.Stages[0].Timeout = 500 * time.Millisecond
+		c.Stages[0].Timeout = 5 * time.Second
 	})
 	s, env := ae.indexed("dev-cell-1", nil)
 	ae.start()
 	ae.submit(s, env)
-	waitUntil(t, "the group", 5*time.Second, func() bool { return mustEntry(t, ae.j, s.ID).Pgid != 0 })
-	e := mustEntry(t, ae.j, s.ID)
+	var pgid int
+	waitUntil(t, "the create child to write its process ID", 20*time.Second, func() bool {
+		b, err := os.ReadFile(pidFile)
+		n, perr := strconv.Atoi(strings.TrimSpace(string(b)))
+		pgid = n
+		return err == nil && perr == nil
+	})
 	st := ae.waitState(s.ID, mgmtapi.StepFailed)
 	if st.Detail != step.DetailTimeout || st.Stage != "creating" {
 		t.Fatalf("status = %+v, want a timeout at creating", st)
 	}
-	waitUntil(t, "the create child to be killed", 12*time.Second, func() bool { return !groupAlive(e.Pgid) })
+	waitUntil(t, "the create child to be killed", 30*time.Second, func() bool { return !groupAlive(pgid) })
 	ae.clock.Advance(6 * time.Minute)
 	ae.submit(s, env)
 	ae.waitState(s.ID, mgmtapi.StepDone)

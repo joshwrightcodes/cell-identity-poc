@@ -66,7 +66,7 @@ func TestKeyEpochIsLastEpochOfTheState(t *testing.T) {
 		t.Fatal(err)
 	}
 	o2, _ := r.newOp(cell1)
-	if o2.KeyEpoch != 2 || r.plane.snap.Load().st.Last.Epoch != 2 {
+	if o2.KeyEpoch != 1 || r.plane.snap.Load().st.Last.Epoch != 1 {
 		t.Fatalf("keyEpoch %d after a rotation", o2.KeyEpoch)
 	}
 	// A lost state starts at epoch 1 under a new key and holds no operation.
@@ -452,13 +452,13 @@ func TestRotateKeyResignsOpenOps(t *testing.T) {
 		if err != nil || got.ID != a.ID || !got.ExpiresAt.Equal(a.ExpiresAt) || !got.IssuedAt.Equal(a.IssuedAt) {
 			t.Fatalf("op %d under the new key: %+v, %v", i, got, err)
 		}
-		if got.KeyEpoch != 2 || got.KeyEpoch <= a.KeyEpoch {
+		if got.KeyEpoch != 1 || got.KeyEpoch != a.KeyEpoch {
 			t.Fatalf("keyEpoch %d after %d", got.KeyEpoch, a.KeyEpoch)
 		}
 		if _, _, err := op.Verify(bundle.Ops[i], []ed25519.PublicKey{oldPub}); err == nil {
 			t.Fatal("the re-signed envelope verifies under the old key")
 		}
-		if st := r.opState(a.ID); len(st.Envelopes) != 2 || st.KeyEpoch != 2 {
+		if st := r.opState(a.ID); len(st.Envelopes) != 2 || st.KeyEpoch != 1 {
 			t.Fatalf("op state %+v", st)
 		}
 	}

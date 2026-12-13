@@ -7,11 +7,14 @@
 #       mgmtd refuses the genesis while it holds a directory. The cache holds the envelope that this run built.
 #   show
 #       Print the directory that mgmtd holds, and the pending change with its diff, if any. It changes nothing.
-#   propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role>
+#   propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> [--quorum [--signers a,b,c]]
 #       Propose the next directory. The roles are platform and app, and <pub> is the standard base64 public key. The proposal is signed
 #       by POC_APPROVER and by one other approver of the directory with a key in keys.env. The removed approver never signs its own
 #       removal. The script refuses while a change is pending, and it checks that before any seed read.
-#       The approvers sign only the pending directory whose payload equals the proposal. The script writes the adopted directory to
+#       A removal needs no signature of mgmtd: two approvers of the directory are enough, so it also works while the key of mgmtd
+#       is outside the held mgmt-keys set. With --quorum, three recovery keys sign instead of two approvers (POC_RECOVERY_SIGNERS, or
+#       --signers a,b,c). mgmtd takes that change with no approver, and with no signature of mgmtd. POC_APPROVER then signs nothing.
+#       The signers sign only the pending directory whose payload equals the proposal. The script writes the adopted directory to
 #       build/approvers/directory.json only when its payload equals the proposal too.
 #   restore
 #       Put the newest adopted directory back into a mgmtd that lost its state: from build/approvers/directory.json, else from the
@@ -22,6 +25,8 @@
 # output of the read command. The files in build/approvers hold public data only.
 export CELL=management
 source "$(dirname "$0")/lib.sh"
+source "$ROOT/scripts/recovery-seed.sh"
+source "$ROOT/scripts/keysets-lib.sh"
 source "$ROOT/scripts/approver-seed.sh"
 source "$ROOT/scripts/approver-lib.sh"
 cd "$ROOT"
@@ -88,16 +93,19 @@ cmd_show() {
 }
 
 cmd_propose() {
-  local change="" kind="" arg="" id roles pub
+  local change="" kind="" arg="" id roles pub quorum=0 signer_list=""
   while (($#)); do
     case "$1" in
       --add | --remove | --role)
         [[ -z "$kind" ]] || fail "propose takes one of --add, --remove and --role"
         kind="${1#--}"; arg="${2:-}"; shift 2 || fail "$1 needs a value" ;;
-      *) fail "usage: approvers.sh propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role>" ;;
+      --quorum) quorum=1; shift ;;
+      --signers) signer_list="${2:-}"; shift 2 || fail "--signers needs a value" ;;
+      *) fail "usage: approvers.sh propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> [--quorum [--signers a,b,c]]" ;;
     esac
   done
-  [[ -n "$kind" ]] || fail "usage: approvers.sh propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role>"
+  [[ -n "$kind" ]] || fail "usage: approvers.sh propose --add <id>:<role>:<pub> | --remove <id> | --role <id>:<role> [--quorum [--signers a,b,c]]"
+  ((quorum)) || [[ -z "$signer_list" ]] || fail "--signers goes with --quorum"
   case "$kind" in
     add)
       IFS=: read -r id roles pub < <(printf '%s\n' "$arg")
@@ -112,8 +120,12 @@ cmd_propose() {
       id_valid "$id" && roles_valid "$roles" || fail "--role is <id>:<role>, with the roles platform and app"
       change="--role" ;;
   esac
-  need_settings POC_SECRET_READ_CMD POC_APPROVER
-  id_valid "$POC_APPROVER" || fail "POC_APPROVER '$POC_APPROVER' is not a valid ID"
+  if ((quorum)); then
+    need_settings POC_SECRET_READ_CMD
+  else
+    need_settings POC_SECRET_READ_CMD POC_APPROVER
+    id_valid "$POC_APPROVER" || fail "POC_APPROVER '$POC_APPROVER' is not a valid ID"
+  fi
   read_view
   [[ "$NO_DIRECTORY" == false ]] || fail "mgmtd holds no directory. Make one with: mise run approvers -- init"
   # Every refusal comes before the first read of the secret manager.
@@ -126,20 +138,25 @@ cmd_propose() {
     add) [[ "$held_ids" != *" $id "* ]] || fail "the directory holds the approver $id already" ;;
     *) [[ "$held_ids" == *" $id "* ]] || fail "the directory holds no approver $id" ;;
   esac
-  local signers=("$POC_APPROVER") other
-  [[ "$held_ids" == *" $POC_APPROVER "* ]] || fail "POC_APPROVER '$POC_APPROVER' is no approver of the directory"
-  [[ "$kind" == add || "$POC_APPROVER" != "$id" ]] || fail "an approver does not sign its own removal or role change. Set POC_APPROVER to another approver"
-  for other in $held_ids; do
-    [[ "$other" != "$POC_APPROVER" && ( "$kind" == add || "$other" != "$id" ) ]] || continue
-    [[ -n "$(env_value "$other" NAME)" ]] || continue
-    signers+=("$other")
-    break
-  done
-  ((${#signers[@]} == 2)) || fail "the change needs two approvers that sign, and build/approvers/keys.env holds a key for no other approver of the directory"
-  local s
-  for s in "${signers[@]}"; do
-    [[ -n "$(env_value "$s" NAME)" ]] || fail "build/approvers/keys.env holds no key of $s"
-  done
+  local signers=() other s
+  if ((quorum)); then
+    pick_signers "$signer_list"
+    for s in "${SIGNERS[@]}"; do signers+=("recovery-$s"); done
+  else
+    signers=("$POC_APPROVER")
+    [[ "$held_ids" == *" $POC_APPROVER "* ]] || fail "POC_APPROVER '$POC_APPROVER' is no approver of the directory"
+    [[ "$kind" == add || "$POC_APPROVER" != "$id" ]] || fail "an approver does not sign its own removal or role change. Set POC_APPROVER to another approver"
+    for other in $held_ids; do
+      [[ "$other" != "$POC_APPROVER" && ( "$kind" == add || "$other" != "$id" ) ]] || continue
+      [[ -n "$(env_value "$other" NAME)" ]] || continue
+      signers+=("$other")
+      break
+    done
+    ((${#signers[@]} == 2)) || fail "the change needs two approvers that sign, and build/approvers/keys.env holds a key for no other approver of the directory"
+    for s in "${signers[@]}"; do
+      [[ -n "$(env_value "$s" NAME)" ]] || fail "build/approvers/keys.env holds no key of $s"
+    done
+  fi
   make_work
   printf '%s' "$VIEW" | jq -c '.envelope' >"$WORK/held.env"
   case "$kind" in
@@ -164,8 +181,13 @@ cmd_propose() {
   [[ "$(jq -r '.payload | @base64d' "$WORK/pending.env" | jq -cS .)" == "$(jq -cS . "$WORK/change.json")" ]] \
     || step "the pending directory is not the directory that this run proposed, so nobody signed it"
   for s in "${signers[@]}"; do
-    sig="$(approver_seed_sign "$(env_value "$s" NAME)" directory sign --id "$s" --envelope "$WORK/pending.env" --expect "$WORK/change.json")" \
-      || step "approver $s could not sign ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true))"
+    if ((quorum)); then
+      sig="$(recovery_seed_sign "$(rk_value "${s#recovery-}" NAME)" --id "$s" --envelope "$WORK/pending.env" --expect "$WORK/change.json")" \
+        || step "$s could not sign ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true))"
+    else
+      sig="$(approver_seed_sign "$(env_value "$s" NAME)" directory sign --id "$s" --envelope "$WORK/pending.env" --expect "$WORK/change.json")" \
+        || step "approver $s could not sign ($(printf '%s' "$sig" | jq -r '.error // empty' 2>/dev/null || true))"
+    fi
     mise run approverctl -- directory assemble --envelope "$WORK/pending.env" --sig "$s=$(printf '%s' "$sig" | jq -er '.sig')" >"$WORK/approve-$s.env" \
       || step "the approval of $s could not be assembled"
     answer="$(mise run mgmt -- approvers approve --id "$s" <"$WORK/approve-$s.env")" \
@@ -173,7 +195,7 @@ cmd_propose() {
   done
   read_view
   if [[ "$(printf '%s' "$VIEW" | jq -r '(.pending // null) | if . == null then "none" else "pending" end')" == pending ]]; then
-    step "the directory is still pending after both approvals"
+    step "the directory is still pending after the signatures"
   fi
   # The cache takes only the directory that the approvers signed in this run. A payload that differs from the proposal is not cached.
   [[ "$(printf '%s' "$VIEW" | jq -r '.envelope.payload | @base64d')" == "$(cat "$WORK/change.json")" ]] \

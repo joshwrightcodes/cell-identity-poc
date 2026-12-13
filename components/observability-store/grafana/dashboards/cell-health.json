@@ -422,7 +422,7 @@
       "id": 7,
       "type": "table",
       "title": "Cells",
-      "description": "One row for each cluster. A column that does not apply shows n/a. Reads mgmtd_cell_state, celld_svid_remaining_seconds, celld_upstream_age_seconds, envd_upstream_age_seconds, cellgw_streams, argocd_app_info, bundle_set_applied_seconds, cellproxy_gateway_last_export_time_seconds, celld_approvers_version, mgmtd_approvers_version, cell_proxy_tunnel_up.",
+      "description": "One row for each cluster. A column that does not apply shows n/a. Reads mgmtd_cell_state, celld_svid_remaining_seconds, celld_upstream_age_seconds, envd_upstream_age_seconds, cellgw_streams, argocd_app_info, bundle_set_applied_seconds, cellproxy_gateway_last_export_time_seconds, celld_approvers_version, mgmtd_approvers_version, celld_keysets_version, mgmtd_keysets_version, cell_proxy_tunnel_up.",
       "gridPos": {
         "h": 9,
         "w": 24,
@@ -496,6 +496,12 @@
         },
         {
           "refId": "K",
+          "expr": "max by (cluster) (label_replace(count by (platform_cell) (max by (platform_cell, class) (last_over_time(celld_keysets_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m])) < on(class) group_left() max by (class) (last_over_time(mgmtd_keysets_version{k8s_cluster_name=\"management\", service_name!=\"m15-synthetic\"}[1m]))) or 0 * max by (platform_cell) (max by (platform_cell, class) (last_over_time(celld_keysets_version{platform_cell=~\"$cell\", service_name!=\"m15-synthetic\"}[2m]))), \"cluster\", \"$1\", \"platform_cell\", \"(.+)\"))",
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "L",
           "expr": "max by (cluster) (label_replace(cell_proxy_tunnel_up{k8s_cluster_name=\"management\", side=\"hub\", cell=~\"$cell\", service_name!=\"m15-synthetic\"}, \"cluster\", \"$1\", \"cell\", \"(.+)\"))",
           "instant": true,
           "format": "table"
@@ -687,6 +693,40 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Key sets"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "0": {
+                        "color": "#0ca30c",
+                        "index": 0,
+                        "text": "current"
+                      }
+                    },
+                    "type": "value"
+                  },
+                  {
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "color": "#6e7f96",
+                        "index": 99,
+                        "text": "n/a"
+                      }
+                    },
+                    "type": "special"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Mesh tunnel"
             },
             "properties": [
@@ -822,6 +862,18 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "Key sets"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "Last telemetry"
             },
             "properties": [
@@ -928,7 +980,8 @@
                 "Value #H",
                 "Value #I",
                 "Value #J",
-                "Value #K"
+                "Value #K",
+                "Value #L"
               ]
             }
           }
@@ -949,6 +1002,7 @@
               "Value #I": 11,
               "Value #J": 12,
               "Value #K": 13,
+              "Value #L": 14,
               "cluster": 0,
               "root_digest": 8,
               "version": 7
@@ -964,7 +1018,8 @@
               "Value #H": "Last telemetry",
               "Value #I": "Approvers",
               "Value #J": "Approvers lag",
-              "Value #K": "Mesh tunnel",
+              "Value #K": "Key sets",
+              "Value #L": "Mesh tunnel",
               "cluster": "Cell",
               "root_digest": "Bundle digest",
               "version": "Bundle version"

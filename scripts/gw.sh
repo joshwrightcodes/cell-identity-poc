@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run cellgw ctl in the pod cell-gateway-0 of dev-cp: mise run gw -- status|queue --cell <c>|enqueue --cell <c> [--replay]|inject|outbox.
+# Run cellgw ctl in the pod cell-gateway-0 of dev-cp: mise run gw -- status|queue --cell <c>|enqueue --cell <c> [--replay]|inject|outbox|backup|backups.
+# The commands backup and backups copy the store to queue.db.backup-<UTC time> on the volume and list the copies. mise run gw:restore restores one.
 # The admin socket of the gateway is a unix socket in the pod, so the command runs there, as the user of the
 # container. Standard input reaches the command, for enqueue and inject. The binary prints one JSON line. When
 # cell-gateway-0 is absent or not Ready, the script prints one JSON error line and exits with status 1. A failed
@@ -18,7 +19,7 @@ if [[ "$ready" != True ]]; then
 fi
 # The reads that harness:status and the tests make carry a request timeout, so a pod that hangs cannot stall them.
 timeout=()
-case "${1:-}" in status | queue | outbox) timeout=(--request-timeout=60s) ;; esac
+case "${1:-}" in status | queue | outbox | backups) timeout=(--request-timeout=60s) ;; esac
 # The output is captured, so a kubectl failure that prints nothing on standard output still ends with one JSON error line.
 rc=0
 out="$(kubectl --context "kind-$CELL_NAME" ${timeout[@]+"${timeout[@]}"} -n gateway-system exec -i cell-gateway-0 -c cellgw -- /ko-app/cellgw ctl "$@")" || rc=$?

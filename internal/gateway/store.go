@@ -4,12 +4,14 @@ package gateway
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,12 +55,41 @@ type Store struct {
 	raiseMu sync.Mutex
 	storeID string
 	ov      overlay
+	// path is the file of the database.
+	path string
+	// backupMu orders the choice of a backup name and the rename to it.
+	backupMu sync.Mutex
+
+	// restoring is true from the open of a restored copy until the first accepted envd sync.
+	restoring  atomic.Bool
+	restoredAt atomic.Int64
+	restores   atomic.Int64
+	// restoreOldEpoch and restoreNewEpoch hold the epochs around the last restore.
+	restoreOldEpoch, restoreNewEpoch atomic.Uint64
 
 	// failure is the last store failure that a handler noted. Stats reports it once and clears it.
 	failMu  sync.Mutex
 	failure string
 
+	// frameRefused holds the record frames that passed the frame limit, by cell.
+	frameMu      sync.Mutex
+	frameRefused map[string]mgmtapi.FrameRefusal
+
+	// pin holds the spec keys that decide which envelope a queue row may swap to.
+	pin atomic.Pointer[[]ed25519.PublicKey]
+
 	maxItems, maxBytes, perCell, perCellBytes, maxBinds int
+}
+
+// SetPin sets the keys that an envelope must verify under to replace a stored one. NewEnvdHandler
+// sets it to the pinned spec keys.
+func (s *Store) SetPin(keys []ed25519.PublicKey) { s.pin.Store(&keys) }
+
+func (s *Store) pinned() []ed25519.PublicKey {
+	if p := s.pin.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 const schema = `
@@ -125,7 +156,7 @@ func Open(ctx context.Context, path string, n *gwapi.Notifier, now func() time.T
 		return nil, fmt.Errorf("open queue: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, n: n, now: now, log: log,
+	s := &Store{db: db, n: n, now: now, log: log, path: path,
 		maxItems: MaxOutboxItems, maxBytes: MaxOutboxBytes, perCell: MaxItemsPerCell, perCellBytes: MaxBytesPerCell, maxBinds: MaxPendingBinds}
 	if err := s.tx(ctx, s.initSchema); err != nil {
 		_ = db.Close()
@@ -174,7 +205,93 @@ func (s *Store) initSchema(tx *sql.Tx) error {
 	if s.storeID, err = metaString(tx, "store_id"); err != nil {
 		return err
 	}
+	return s.initRestore(tx, uint64(e))
+}
+
+// initRestore applies the rules of a restored copy. A copy carries meta backup_of. The store
+// raises its epoch above the stored one and above the clock, takes a new random store_id so that
+// no lease ID of the copy parses, drops backup_of, and starts in the restoring state. A restart
+// before the first accepted envd sync keeps that state.
+func (s *Store) initRestore(tx *sql.Tx, stored uint64) error {
+	from, err := metaString(tx, "backup_of")
+	if err != nil {
+		return err
+	}
+	if from != "" {
+		now := s.now()
+		next := max(stored+1, uint64(max(now.Unix(), 0)))
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		id := hex.EncodeToString(rnd[:])
+		for k, v := range map[string]any{"epoch": next, "epoch_changed_at": now.UnixNano(), "store_id": id,
+			"restoring": 1, "restored_at": now.UnixNano(), "restore_old_epoch": stored, "restore_new_epoch": next} {
+			if err := setMeta(tx, k, v); err != nil {
+				return err
+			}
+		}
+		if err := addMeta(tx, "restores", 1); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM meta WHERE key = 'backup_of'`); err != nil {
+			return err
+		}
+		s.epoch.Store(next)
+		s.storeID = id
+		s.log.Info("queue_restore_opened", "backupOf", from, "oldEpoch", stored, "newEpoch", next)
+	}
+	flag, err := metaInt(tx, "restoring")
+	if err != nil {
+		return err
+	}
+	s.restoring.Store(flag != 0)
+	for key, dst := range map[string]*atomic.Int64{"restored_at": &s.restoredAt, "restores": &s.restores} {
+		v, err := metaInt(tx, key)
+		if err != nil {
+			return err
+		}
+		dst.Store(v)
+	}
+	for key, dst := range map[string]*atomic.Uint64{"restore_old_epoch": &s.restoreOldEpoch, "restore_new_epoch": &s.restoreNewEpoch} {
+		v, err := metaInt(tx, key)
+		if err != nil {
+			return err
+		}
+		dst.Store(uint64(v)) //nolint:gosec // stored from a uint64 epoch
+	}
 	return nil
+}
+
+// Restoring reports whether the store is a restored copy that no envd sync has confirmed yet.
+func (s *Store) Restoring() bool { return s.restoring.Load() }
+
+// Restores returns how many times this file opened as a restored copy.
+func (s *Store) Restores() int64 { return s.restores.Load() }
+
+// Restore describes a restore that an envd sync ended.
+type Restore struct {
+	OldEpoch, NewEpoch uint64
+	Revocations        int
+}
+
+// EndRestoring ends the restoring state after an accepted envd sync. It returns the facts of the
+// restore when this call ended the state, and false when the store was not restoring.
+func (s *Store) EndRestoring(ctx context.Context) (Restore, bool, error) {
+	if !s.restoring.Load() {
+		return Restore{}, false, nil
+	}
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`DELETE FROM meta WHERE key = 'restoring'`)
+		return err
+	})
+	if err != nil {
+		return Restore{}, false, err
+	}
+	if !s.restoring.Swap(false) {
+		return Restore{}, false, nil
+	}
+	return Restore{OldEpoch: s.restoreOldEpoch.Load(), NewEpoch: s.restoreNewEpoch.Load(), Revocations: s.OverlayCount()}, true, nil
 }
 
 // Close closes the database.
@@ -268,6 +385,23 @@ func (s *Store) NoteFailure(what string, err error) {
 	s.failMu.Unlock()
 }
 
+// noteFrameRefusal keeps the record frame of cell that the gateway did not send.
+func (s *Store) noteFrameRefusal(cell string, r mgmtapi.FrameRefusal) {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	if s.frameRefused == nil {
+		s.frameRefused = map[string]mgmtapi.FrameRefusal{}
+	}
+	s.frameRefused[cell] = r
+}
+
+// clearFrameRefusal drops the refusal of cell after a frame of the cell fits.
+func (s *Store) clearFrameRefusal(cell string) {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	delete(s.frameRefused, cell)
+}
+
 func (s *Store) takeFailure() string {
 	s.failMu.Lock()
 	defer s.failMu.Unlock()
@@ -286,8 +420,9 @@ func (s *Store) Stats(ctx context.Context) (mgmtapi.GatewayStatus, error) {
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var err error
 		st.Epoch = s.Epoch()
+		st.Restoring = s.Restoring()
 		for key, dst := range map[string]*time.Time{"synced_at": &st.SyncedAt, "epoch_changed_at": &st.EpochChangedAt,
-			"dropped_at": &st.DroppedAt, "record_old_at": &st.RecordOldAt} {
+			"dropped_at": &st.DroppedAt, "record_old_at": &st.RecordOldAt, "restored_at": &st.RestoredAt} {
 			v, err := metaInt(tx, key)
 			if err != nil {
 				return err
@@ -342,6 +477,11 @@ func (s *Store) Stats(ctx context.Context) (mgmtapi.GatewayStatus, error) {
 	})
 	if err == nil {
 		st.StoreError = s.takeFailure()
+		s.frameMu.Lock()
+		if len(s.frameRefused) > 0 {
+			st.RecordFramesRefused = maps.Clone(s.frameRefused)
+		}
+		s.frameMu.Unlock()
 	}
 	return st, err
 }

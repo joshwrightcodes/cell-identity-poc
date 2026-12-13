@@ -83,12 +83,14 @@ type envdHandler struct {
 // of each request. POST SyncPath applies the spec and the records, enqueues each operation, takes
 // the cell nonces when the list is not empty, and answers the oldest outbox items with the status.
 // An empty operation list or cell list is no information: it never withdraws anything. POST AckPath
-// stores the outcomes of the management plane.
+// stores the outcomes of the management plane. It also sets the store pin to keys, which Store.Enqueue
+// needs to swap a queue row.
 func NewEnvdHandler(st *Store, keys []ed25519.PublicKey, envd spiffeid.ID, streams func() map[string]int,
 	lastRefusals func() map[string]mgmtapi.BindRefusal, log *slog.Logger, opts ...EnvdOption) http.Handler {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	st.SetPin(keys)
 	h := &envdHandler{st: st, keys: keys, envd: envd, streams: streams, lastRefusals: lastRefusals, log: log, mux: http.NewServeMux()}
 	for _, o := range opts {
 		o(h)
@@ -221,6 +223,12 @@ func (h *envdHandler) sync(w http.ResponseWriter, r *http.Request) {
 		h.storeFailed(ctx, w, "mark_synced", err)
 		return
 	}
+	if r, ended, err := h.st.EndRestoring(ctx); err != nil {
+		h.storeFailed(ctx, w, "end_restoring", err)
+		return
+	} else if ended {
+		h.log.InfoContext(ctx, "queue_restored", "oldEpoch", r.OldEpoch, "newEpoch", r.NewEpoch, "revocations", r.Revocations)
+	}
 	items, err := h.st.Peek(ctx, peekItems, peekBytes)
 	if err != nil {
 		h.storeFailed(ctx, w, "peek", err)
@@ -288,7 +296,8 @@ func refusalReason(err error) string {
 }
 
 // enqueue adds one envelope. An envelope that cannot be read, or that names no cell, is logged and
-// skipped. A done row that meets a re-signed envelope is an expected event after a key rotation.
+// skipped. A row swaps only to an envelope that verifies under the pinned spec key, as Store.Enqueue
+// describes. A done row that meets a re-signed envelope is an expected event after a key rotation.
 // Only a store failure is returned.
 func (h *envdHandler) enqueue(ctx context.Context, env json.RawMessage) error {
 	if len(env) > maxEnvelopeBytes {

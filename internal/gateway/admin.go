@@ -11,13 +11,14 @@ import (
 	"time"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/gwapi"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/op"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
 )
 
 // QueueEntry is one row of the operation queue as the admin socket shows it. The envelope stays
-// out.
+// out, and EnvelopeSHA256 stands for it.
 type QueueEntry struct {
 	OpID       string    `json:"opId"`
 	State      string    `json:"state"`
@@ -26,6 +27,8 @@ type QueueEntry struct {
 	LeaseUntil time.Time `json:"leaseUntil,omitzero"`
 	Claims     int       `json:"claims"`
 	KeyEpoch   uint64    `json:"keyEpoch"`
+	// EnvelopeSHA256 is the digest of the stored envelope, as op.EnvelopeSHA256 gives it.
+	EnvelopeSHA256 string `json:"envelopeSHA256"`
 }
 
 // The states of a queue row.
@@ -44,14 +47,16 @@ func (s *Store) QueueEntries(ctx context.Context, cell string) ([]QueueEntry, er
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		out = out[:0]
 		now := s.now().UnixNano()
-		return scanRows(tx, `SELECT op_id, done, holder, lease_until, fence_epoch, fence_counter, claims, key_epoch
+		return scanRows(tx, `SELECT op_id, done, holder, lease_until, fence_epoch, fence_counter, claims, key_epoch, envelope
 			FROM queue WHERE cell = ? ORDER BY seq LIMIT ?`, func(r *sql.Rows) error {
 			var e QueueEntry
 			var done bool
 			var until int64
-			if err := r.Scan(&e.OpID, &done, &e.Holder, &until, &e.Fence.Epoch, &e.Fence.Counter, &e.Claims, &e.KeyEpoch); err != nil {
+			var env []byte
+			if err := r.Scan(&e.OpID, &done, &e.Holder, &until, &e.Fence.Epoch, &e.Fence.Counter, &e.Claims, &e.KeyEpoch, &env); err != nil {
 				return err
 			}
+			e.EnvelopeSHA256 = op.EnvelopeSHA256(env)
 			switch {
 			case done:
 				e.State = StateDone
@@ -148,6 +153,8 @@ func NewAdminHandler(st *Store, status func() any) http.Handler {
 	h.mux.HandleFunc("POST /enqueue", h.enqueue)
 	h.mux.HandleFunc("POST /inject", h.inject)
 	h.mux.HandleFunc("GET /outbox", h.outbox)
+	h.mux.HandleFunc("POST /backup", h.backup)
+	h.mux.HandleFunc("GET /backups", h.backups)
 	return h.mux
 }
 
@@ -267,4 +274,25 @@ func (h *adminHandler) outbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": rows})
+}
+
+func (h *adminHandler) backup(w http.ResponseWriter, r *http.Request) {
+	name, n, err := h.st.Backup(r.Context(), h.st.Dir(), time.Now())
+	switch {
+	case errors.Is(err, ErrNoSpace):
+		adminFail(w, http.StatusInsufficientStorage, ReasonNoSpace, err.Error())
+	case err != nil:
+		adminFail(w, http.StatusInternalServerError, "", err.Error())
+	default:
+		writeJSON(w, http.StatusOK, mgmtapi.BackupResult{Name: name, Bytes: n})
+	}
+}
+
+func (h *adminHandler) backups(w http.ResponseWriter, _ *http.Request) {
+	list, err := Backups(h.st.Dir())
+	if err != nil {
+		adminFail(w, http.StatusInternalServerError, "", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }

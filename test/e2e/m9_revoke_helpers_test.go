@@ -48,6 +48,8 @@ const (
 	m9RestartBound = 10 * time.Minute
 	// m9ConnectedWithin is how recent the status report of envd must be for mgmtd to count as connected.
 	m9ConnectedWithin = 2 * time.Minute
+	// m9ConnectWait is how long m9RequireStart waits for envd to apply a spec that mgmtd signed just before the test.
+	m9ConnectWait = 2 * time.Minute
 )
 
 // m9Marked reports whether build/gate/m9-revoked lists the cell.
@@ -211,16 +213,25 @@ func m9Connected(s mgmt.Status) (bool, string) {
 }
 
 // m9RequireStart makes sure that the cell can be revoked: the image of attestprobe is known, mgmtd counts the environment as
-// connected, the cell is valid and not revoked, and the gateway holds a stream of the cell.
+// connected within m9ConnectWait, the cell is valid and not revoked, and the gateway holds a stream of the cell.
 func m9RequireStart(t *testing.T, cell string) {
 	t.Helper()
 	needAttestprobeImage(t)
-	s, err := m9Status()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, seen := m9Connected(s); !ok {
-		t.Fatalf("mgmtd does not count the environment as connected (%s). Run: mise run gate:m9:repair", seen)
+	var s mgmt.Status
+	deadline := time.Now().Add(m9ConnectWait)
+	for {
+		var err error
+		if s, err = m9Status(); err != nil {
+			t.Fatal(err)
+		}
+		ok, seen := m9Connected(s)
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mgmtd does not count the environment as connected after %s (%s). Run: mise run gate:m9:repair", m9ConnectWait, seen)
+		}
+		time.Sleep(5 * time.Second)
 	}
 	c, ok := m9CellStatus(s, cell)
 	switch {

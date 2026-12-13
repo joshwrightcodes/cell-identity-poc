@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/bundle"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/lograte"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/spec"
@@ -63,6 +64,15 @@ type Config struct {
 	// OnApprovers is called with the envelope of the held approver directory after each adoption and
 	// once after NewPlane while the plane holds a directory. It must not block.
 	OnApprovers func(envelope []byte)
+	// OnKeysets is called with the newest adopted envelope of each class after each adoption and once
+	// after NewPlane while the plane holds a key set. It must not block.
+	OnKeysets func(envelopes map[string][]byte)
+	// OnSigningKey is called after a change of the signing key that no admin call made: the switch
+	// that follows the adoption of a quorum set. It runs outside the commit mutex and must not block.
+	OnSigningKey func()
+	// StatePath is the file of the state, and its directory holds the backups. Without it Backup
+	// and Backups refuse.
+	StatePath string
 	// SpecPushState returns the time and the error of the last spec push to the host service. A nil
 	// func leaves both empty in the status.
 	SpecPushState func() (time.Time, string)
@@ -74,6 +84,9 @@ type Config struct {
 	// zero value takes bundle.DefaultPolicy. No flag sets it: mgmtd must sign against the list that
 	// the appliers embed.
 	bundlePolicy bundle.Policy
+	// AssumeReport counts the plane as having had its first report from envd. Only a test sets it:
+	// no flag of mgmtd does, because the plane signs nothing before that report.
+	AssumeReport bool
 
 	NonceTTL, CheckEvery, KeyUpdateGap, KeyCacheTTL, NonceKeyEvery time.Duration
 	HistoryLen                                                     int
@@ -133,12 +146,16 @@ type Plane struct {
 	// betweenLoads runs in notifyRecords after the snapshot load. Tests use it.
 	betweenLoads func()
 	ready        atomic.Bool
-	bg           sync.WaitGroup // background hint checks
+	// blocked is set when the held mgmt-keys set holds no key that the plane can read. The plane signs nothing.
+	blocked atomic.Bool
+	bg      sync.WaitGroup // background hint checks
 	// keysAbsentLogged is set after the one operator_keys_absent line.
 	keysAbsentLogged atomic.Bool
 
 	bindResults, checkResults, reportItems, retryUnknownKID metric.Int64Counter
 	cellsValid, cellState                                   metric.Int64ObservableGauge
+	keysetsVersion, keysetsUnacked                          metric.Int64ObservableGauge
+	stateBehind, epochGauge                                 metric.Int64ObservableGauge
 }
 
 // NewPlane loads the key and the state, signs the first spec of a fresh store, re-signs after a key
@@ -189,6 +206,24 @@ func NewPlane(cfg Config) (*Plane, error) {
 		return nil, err
 	}
 	var gerr error
+	if p.keysetsVersion, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.keysets.version"); gerr != nil {
+		return nil, gerr
+	}
+	if p.keysetsUnacked, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.keysets.unacked"); gerr != nil {
+		return nil, gerr
+	}
+	if _, gerr = cfg.Meter.RegisterCallback(p.observeKeysets, p.keysetsVersion, p.keysetsUnacked); gerr != nil {
+		return nil, gerr
+	}
+	if p.stateBehind, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.state.behind"); gerr != nil {
+		return nil, gerr
+	}
+	if p.epochGauge, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.epoch"); gerr != nil {
+		return nil, gerr
+	}
+	if _, gerr = cfg.Meter.RegisterCallback(p.observeBehind, p.stateBehind, p.epochGauge); gerr != nil {
+		return nil, gerr
+	}
 	if p.cellsValid, gerr = cfg.Meter.Int64ObservableGauge("mgmtd.cells.valid"); gerr != nil {
 		return nil, gerr
 	}
@@ -199,12 +234,26 @@ func NewPlane(cfg Config) (*Plane, error) {
 		return nil, gerr
 	}
 
-	pub := key.Public().(ed25519.PublicKey)
-	fp := fingerprint(pub)
 	st, err := cfg.Store.Load()
 	if err != nil {
 		return nil, err
 	}
+	if st != nil && cfg.Key == nil {
+		chosen, ok, err := p.pickSigningKey(st, key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			p.blocked.Store(true)
+			cfg.Log.Error("signing_key_not_in_set", "reason", mgmtapi.ReasonSigningKeyNotInSet)
+			p.snap.Store(&snapshot{st: st, pub: key.Public().(ed25519.PublicKey)})
+			p.ready.Store(true)
+			return p, nil
+		}
+		key, p.key = chosen, chosen
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	fp := fingerprint(pub)
 	if st == nil && !created && cfg.Key == nil {
 		// A fresh state over an old key would sign revisions that the key signed before. A new key makes
 		// the plugin start its marks again.
@@ -248,6 +297,7 @@ func NewPlane(cfg Config) (*Plane, error) {
 	p.notifyRecords()
 	p.notifySpec()
 	p.notifyApprovers()
+	p.notifyKeysets()
 	return p, nil
 }
 
@@ -295,8 +345,10 @@ func (p *Plane) checkStored(st *State, pub ed25519.PublicKey) error {
 }
 
 // RotateKey makes the staged signing key the signing key, or a new key when none is staged. It
-// writes the key, and re-signs every record, the spec and every open operation at the first
-// revision of the next epoch. A failed change puts the old key file back.
+// writes the key, and re-signs every record, the spec and every open operation at the next counter
+// of the same epoch. A failed change puts the old key file back. It refuses with keyset_held while
+// the plane holds a mgmt-keys set, because a key outside the set would make each cell refuse the
+// records.
 func (p *Plane) RotateKey(ctx context.Context) (ed25519.PublicKey, error) {
 	return p.rotate(ctx, nil, rotateAuto)
 }
@@ -346,6 +398,10 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 		return nil, err
 	}
 	if mode == rotateFresh {
+		// A refusal of the guard leaves the stage as it is.
+		if err := p.guardNow(); err != nil {
+			return nil, err
+		}
 		// The stage is cleared in a save of its own, before the new key reaches the disk. A crash
 		// between the key write and the save of the rotation then cannot leave a stage that the
 		// emergency meant to discard.
@@ -359,9 +415,17 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 			expect = &next
 		}
 	}
+	var bySet bool
 	err := p.commit(func(t *txn) error {
 		if err := t.expectSeq(expect); err != nil {
 			return err
+		}
+		if _, held := t.st.heldKeyset(keyset.ClassMgmtKeys); held {
+			if mode == rotateAuto {
+				return refuse(mgmtapi.ReasonKeysetInvalid, detailKeysetHeld)
+			}
+			bySet = true
+			return p.rotateBySet(t, mode)
 		}
 		next, staged := p.stagedKey(t.st)
 		if mode == rotateFresh {
@@ -376,36 +440,49 @@ func (p *Plane) rotate(ctx context.Context, expect *uint64, mode int) (ed25519.P
 				return fmt.Errorf("make signing key: %w", err)
 			}
 		}
-		old := t.key
-		t.onFail = append(t.onFail, func() {
-			if err := WriteKey(p.cfg.KeyPath, old); err != nil {
-				p.cfg.Log.Error("signing_key_rollback_failed", "error", err.Error())
-			}
-		})
-		if err := WriteKey(p.cfg.KeyPath, next); err != nil {
-			return err
-		}
-		t.key = next
-		if err := p.resignAll(fingerprint(next.Public().(ed25519.PublicKey)))(t); err != nil {
-			return err
-		}
-		if staged {
-			t.st.StagedKeySHA256 = ""
-			t.after = append(t.after, func() {
-				if err := os.Remove(p.nextKeyPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-					p.cfg.Log.Error("staged_key_remove_failed", "error", err.Error())
-				}
-			})
-		}
-		return nil
+		return p.switchKey(t, next, staged)
 	})
 	if err != nil {
 		return nil, err
 	}
-	p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch)
+	if bySet {
+		p.cfg.Log.Info("keyset_proposed", "class", keyset.ClassMgmtKeys, "version", p.pendingLabel())
+	}
+	if bySet && mode == rotateFresh {
+		pub, _ := p.StagedPublicKey()
+		return pub, nil
+	}
+	p.cfg.Log.Warn("signing_key_rotated", "epoch", p.snap.Load().st.Last.Epoch, "keyset", p.keysetLabel())
 	// The rotation signed the held directory again, so the pin source gets the new envelope.
 	p.notifyApprovers()
 	return p.PublicKey(), nil
+}
+
+// switchKey makes next the signing key and signs everything again at the next counter. A failed
+// change puts the old key file back. The staged key file goes when next is the staged key.
+func (p *Plane) switchKey(t *txn, next ed25519.PrivateKey, staged bool) error {
+	old := t.key
+	t.onFail = append(t.onFail, func() {
+		if err := WriteKey(p.cfg.KeyPath, old); err != nil {
+			p.cfg.Log.Error("signing_key_rollback_failed", "error", err.Error())
+		}
+	})
+	if err := WriteKey(p.cfg.KeyPath, next); err != nil {
+		return err
+	}
+	t.key = next
+	if err := p.resignAll(fingerprint(next.Public().(ed25519.PublicKey)))(t); err != nil {
+		return err
+	}
+	if staged {
+		t.st.StagedKeySHA256 = ""
+		t.after = append(t.after, func() {
+			if err := os.Remove(p.nextKeyPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				p.cfg.Log.Error("staged_key_remove_failed", "error", err.Error())
+			}
+		})
+	}
+	return nil
 }
 
 // moveStagedAside renames the staged key file to <name>.stale-<unix time>. An absent file is fine.
@@ -460,21 +537,17 @@ func (p *Plane) stage(ctx context.Context, expect *uint64) (ed25519.PublicKey, e
 		if err := t.expectSeq(expect); err != nil {
 			return err
 		}
-		if key, ok := p.stagedKey(t.st); ok {
-			pub = key.Public().(ed25519.PublicKey)
-			return nil
+		if ks := t.st.KeySets[keyset.ClassMgmtKeys]; ks != nil && ks.Emergency && len(ks.Pending) > 0 {
+			return refuse(mgmtapi.ReasonConflict, detailEmergencyPending)
 		}
-		_, key, err := ed25519.GenerateKey(rand.Reader)
+		key, err := p.stageIn(t)
 		if err != nil {
-			return fmt.Errorf("make signing key: %w", err)
-		}
-		if err := WriteKey(p.nextKeyPath(), key); err != nil {
 			return err
 		}
-		t.onFail = append(t.onFail, func() { _ = os.Remove(p.nextKeyPath()) })
 		pub = key.Public().(ed25519.PublicKey)
-		t.st.StagedKeySHA256 = fingerprint(pub)
-		t.dirty = true
+		if _, held := t.st.heldKeyset(keyset.ClassMgmtKeys); held {
+			return p.proposeStaged(t, pub)
+		}
 		return nil
 	})
 	if err != nil {

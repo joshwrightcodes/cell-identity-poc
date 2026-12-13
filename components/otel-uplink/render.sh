@@ -19,7 +19,8 @@
 #   - the roots of the management trust domain, from the live SPIRE server of management, for the
 #     peer root ConfigMap (components/lib/peer-root.sh). The pod template carries their SHA-256.
 #   - the roots of the environment trust domain, from the live SPIRE server of the environment
-#     control plane, for the trust bundle of the sidecar.
+#     control plane, for the trust bundle of the sidecar. In a cell, the held env-roots set of the cell replaces them while
+#     keyset-state holds one, and Role celld-trust-bundle lets celld write the bundle and restart the uplink.
 #   - the cell-proxy and cluster-jwt-agent images that `mise run images` built, by digest.
 # Inputs: COLLECTOR_PLANE, SPIRE_SERVER_CLUSTER (cell) or SPIRE_TRUST_DOMAIN, RELAY_TARGET and
 # RELAY_TELEMETRY_ROUTES (dev-cp) from cells/<cluster>.env, POC_ENV from cells/common.env, and the
@@ -42,6 +43,7 @@ die() { printf 'error: otel-uplink render: %s\n' "$*" >&2; exit 1; }
 source "$root/scripts/ko-image.sh"
 source "$root/components/lib/addresses.sh"
 source "$root/components/lib/peer-root.sh"
+source "$root/components/lib/keysets.sh"
 source "$root/components/lib/spire-sidecar.sh"
 
 [[ "$POC_ENV" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "POC_ENV '$POC_ENV' is not a short DNS label"
@@ -69,7 +71,8 @@ case "$COLLECTOR_PLANE" in
     upstream="$upstream_ip:$relay_port"
     peer_configmap=mgmt-root
     sidecar_mode=cluster_jwt
-    sidecar_bundle="$(peer_root_pem "$SPIRE_SERVER_CLUSTER" "$env_td")" || exit 1
+    cell_trust_bundle "$CELL_NAME" "$SPIRE_SERVER_CLUSTER" "$env_td" || exit 1
+    sidecar_bundle="$CELL_TRUST_BUNDLE"
     ;;
   environment)
     : "${SPIRE_TRUST_DOMAIN:?}" "${RELAY_TARGET:?}" "${RELAY_TELEMETRY_ROUTES:?}"
@@ -229,6 +232,10 @@ EOF
   echo "$peer_root"
   echo "---"
   policy
+  if [[ "$COLLECTOR_PLANE" == cell ]]; then
+    echo "---"
+    trust_bundle_role spire-trust-bundle-otel-uplink otel-uplink "$namespace"
+  fi
 } | COMP="$component" yq 'select(.kind != null)
     | .metadata.labels["cell.poc.internal/harness"] = strenv(COMP)
     | with(select(.spec.template.metadata != null); .spec.template.metadata.labels["cell.poc.internal/harness"] = strenv(COMP))'

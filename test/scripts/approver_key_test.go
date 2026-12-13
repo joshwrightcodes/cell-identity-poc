@@ -16,12 +16,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/joshwrightcodes/cell-identity-poc/internal/approve"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/keyseed"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/record"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/testtool"
@@ -80,6 +82,9 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 	if len(args) >= 2 && args[0] == "bundle" {
 		return fakeBundle(dir, args, in, out)
 	}
+	if len(args) >= 2 && args[0] == "keys" {
+		return fakeKeys(dir, args, in, out)
+	}
 	key, err := fakeMgmtKey(dir)
 	if err != nil || len(args) < 2 || args[0] != "approvers" {
 		return fakeFail(out, "unexpected mgmt call")
@@ -114,6 +119,7 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		return fakeFail(out, "approvers: no_directory")
 	}
 	pending, _ := os.ReadFile(filepath.Join(dir, "pending.env"))
+	recovery := fakeRecoveryKeys(dir)
 	view := func() int {
 		h, _, err := approve.ParseDirectory(held)
 		if err != nil {
@@ -187,14 +193,26 @@ func fakeMgmt(args []string, in io.Reader, out io.Writer) int {
 		}
 		i := slices.IndexFunc(asigs, func(s record.Signature) bool { return s.KeyID == id })
 		j := slices.IndexFunc(cur.Directory.Approvers, func(a approve.Approver) bool { return a.ID == id })
-		if i < 0 || j < 0 || !record.VerifySignature(approve.DirectoryPayloadType, abody, asigs[i], cur.Directory.Approvers[j].PublicKey) {
+		var signerKey ed25519.PublicKey
+		if j >= 0 {
+			signerKey = cur.Directory.Approvers[j].PublicKey
+		} else if k, ok := recovery[id]; ok {
+			signerKey = k
+		}
+		if i < 0 || signerKey == nil || !record.VerifySignature(approve.DirectoryPayloadType, abody, asigs[i], signerKey) {
 			return fakeFail(out, "approvers_invalid signature")
 		}
 		merged, err := record.AppendSignature(pending, approve.DirectoryPayloadType, asigs[i])
 		if err != nil {
 			return fakeFail(out, "too_many_approvals")
 		}
-		if _, changed, err := approve.Adopt(&cur, merged, fakeEnv, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}); err == nil && changed {
+		signers := approve.Signers{MgmtKeys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, Recovery: recovery}
+		if os.Getenv("STUB_MGMT_KEY_OUTSIDE") != "" {
+			// The key of mgmtd is not in the held mgmt-keys set, so its signature counts for nothing.
+			other, _, _ := ed25519.GenerateKey(rand.Reader)
+			signers.MgmtKeys = []ed25519.PublicKey{other}
+		}
+		if _, changed, err := approve.Adopt(&cur, merged, fakeEnv, signers); err == nil && changed {
 			held, pending = merged, nil
 			if os.Getenv("STUB_ADOPT_REORDER") != "" {
 				held = fakeReorder(merged, key)
@@ -244,6 +262,7 @@ task="$2"; shift 2
 [[ "${1:-}" != -- ]] || shift
 case "$task" in
   approverctl) exec "$STUB_APPROVERCTL" "$@" ;;
+  keysetctl) exec "$STUB_KEYSETCTL" "$@" ;;
   mgmt) APPROVER_FAKE_MGMT=1 exec "$STUB_TESTBIN" "$@" ;;
   *) echo "unexpected mise task: $task" >&2; exit 2 ;;
 esac
@@ -369,7 +388,7 @@ func (r *apRig) env(extra ...string) []string {
 	}
 	return append([]string{"PATH=" + r.bin + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
 		"POC_BUILD_ROOT=" + r.build, "TMPDIR=" + r.tmp, "POC_ENVRC_LOCAL=/dev/null", "STUB_DIR=" + r.stub, "STUB_TESTBIN=" + exe,
-		"STUB_APPROVERCTL=" + approverctlBinary(r.t), `POC_SECRET_READ_CMD=secret-read "$1"`, `POC_SECRET_WRITE_CMD=secret-write "$1"`,
+		"STUB_APPROVERCTL=" + approverctlBinary(r.t), "STUB_KEYSETCTL=" + keysetctlBinary(r.t), `POC_SECRET_READ_CMD=secret-read "$1"`, `POC_SECRET_WRITE_CMD=secret-write "$1"`,
 		"POC_APPROVER_KEY=poc/approver"}, extra...)
 }
 
@@ -947,4 +966,83 @@ func TestApproverKeyRotateNeedsTwoSigners(t *testing.T) {
 			t.Fatalf("the refused rotation reached %q", c)
 		}
 	}
+}
+
+// fakeRecoveryKeys returns the keys of the recovery set that the test put into recovery.env, by recovery-<n> ID, or none.
+func fakeRecoveryKeys(dir string) map[string]ed25519.PublicKey {
+	b, err := os.ReadFile(filepath.Join(dir, "recovery.env"))
+	if err != nil {
+		return nil
+	}
+	h, _, err := keyset.Parse(b)
+	if err != nil {
+		return nil
+	}
+	return keyset.RecoveryKeys(h)
+}
+
+// fakeKeys answers `keys held` and `keys approve --cell <c> --id <id>` as mgmtd does. The test writes keys-held.json, a list of
+// {"cell","statement"}. STUB_HELD_SWAP makes the second answer of keys held name another hold. An approval needs the signature of a
+// platform approver of the held directory over the exact statement bytes.
+func fakeKeys(dir string, args []string, in io.Reader, out io.Writer) int {
+	raw, err := os.ReadFile(filepath.Join(dir, "keys-held.json"))
+	if err != nil {
+		return fakeFail(out, "keys: no keys-held.json")
+	}
+	var held []struct {
+		Cell      string          `json:"cell"`
+		Statement json.RawMessage `json:"statement"`
+	}
+	if json.Unmarshal(raw, &held) != nil {
+		return fakeFail(out, "keys: keys-held.json is no list")
+	}
+	switch args[1] {
+	case "held":
+		n := 0
+		if b, err := os.ReadFile(filepath.Join(dir, "keys-held-calls")); err == nil {
+			n, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		}
+		_ = os.WriteFile(filepath.Join(dir, "keys-held-calls"), []byte(strconv.Itoa(n+1)), 0o644)
+		if os.Getenv("STUB_HELD_SWAP") != "" && n >= 1 {
+			for i := range held {
+				held[i].Statement = bytes.Replace(held[i].Statement, []byte(`"added":[`), []byte(`"added":["swapped",`), 1)
+			}
+		}
+		b, _ := json.Marshal(held)
+		fmt.Fprintf(out, "%s\n", b)
+		return 0
+	case "approve":
+		if len(args) != 6 || args[2] != "--cell" || args[4] != "--id" {
+			return fakeFail(out, "keys approve needs --cell and --id")
+		}
+		body, _ := io.ReadAll(in)
+		sig, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(body)))
+		if err != nil {
+			return fakeFail(out, "payload_invalid signature")
+		}
+		i := slices.IndexFunc(held, func(h struct {
+			Cell      string          `json:"cell"`
+			Statement json.RawMessage `json:"statement"`
+		}) bool {
+			return h.Cell == args[3]
+		})
+		cur, _, perr := approve.ParseDirectory(mustReadFile(filepath.Join(dir, "held.env")))
+		if i < 0 || perr != nil {
+			return fakeFail(out, "conflict not_held")
+		}
+		j := slices.IndexFunc(cur.Directory.Approvers, func(a approve.Approver) bool { return a.ID == args[5] })
+		if j < 0 || !slices.Contains(cur.Directory.Approvers[j].Roles, approve.RolePlatform) ||
+			!record.VerifySignature(approve.KeyChangePayloadType, held[i].Statement, record.Signature{KeyID: args[5], Sig: sig}, cur.Directory.Approvers[j].PublicKey) {
+			return fakeFail(out, "approval_missing signature")
+		}
+		_ = os.WriteFile(filepath.Join(dir, "keys-approved"), []byte(args[3]+" "+args[5]+"\n"), 0o644)
+		fmt.Fprintf(out, "{\"cell\":%q,\"result\":\"keys_updated\"}\n", args[3])
+		return 0
+	}
+	return fakeFail(out, "unexpected keys call")
+}
+
+func mustReadFile(p string) []byte {
+	b, _ := os.ReadFile(p)
+	return b
 }

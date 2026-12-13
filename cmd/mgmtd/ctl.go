@@ -33,7 +33,9 @@ const (
 	maxBundleInput = 256 << 10
 	// maxApproversInput matches the body limit of the admin socket for an approvers route.
 	maxApproversInput = 32 << 10
-	ctlUsage          = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--author <a>] [--raise-floor] [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | bundle pending --target <t> | bundle approve --target <t> --id <id> [--no-check] (the signature as base64 on standard input) | bundle serve --target <t> [--force] [--envelope -] (an attestation on standard input with --envelope) | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input)"
+	// maxKeysetsInput matches the body limit of the admin socket for a key set route.
+	maxKeysetsInput = 256 << 10
+	ctlUsage        = "usage: mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keys held | keys approve --cell <c> --id <id> (the signature as base64 on standard input) | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key [--stage|--commit|--emergency] | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign (the step as JSON on standard input) | bundle sign --target <t> [--author <a>] [--raise-floor] [--no-serve] [--ttl <d>] (the components as JSON on standard input) | bundle get --target <t> | bundle cosign --target <t> | bundle pending --target <t> | bundle approve --target <t> --id <id> [--no-check] (the signature as base64 on standard input) | bundle serve --target <t> [--force] [--envelope -] (an attestation on standard input with --envelope) | approvers get | approvers init|approve --id <id>|restore (an envelope on standard input) | approvers propose [--force] (the directory as JSON on standard input) | keysets get | keysets init|restore (JSON on standard input) | keysets propose --class <c> [--planned|--emergency] (the set as JSON on standard input) | keysets sign --class <c> --id <id> (the signature as base64 on standard input) | keysets serve --class <c> --force (an envelope on standard input) | epoch get | epoch propose --epoch <n> | epoch sign --id <id> (the signature as base64 on standard input) | epoch serve --force (a statement on standard input) | backup | backups"
 )
 
 // Hooks that tests replace.
@@ -130,6 +132,31 @@ func serveAdmin(ctx context.Context, ln net.Listener, h http.Handler) error {
 	return nil
 }
 
+// keysApproveRequest returns the admin request of `ctl keys approve`. The signature comes from in as
+// standard base64.
+func keysApproveRequest(cell, id string, in io.Reader) (method, path string, body io.Reader, err error) {
+	const need = "keys approve needs the signature as standard base64 on standard input"
+	if cell == "" || id == "" {
+		return "", "", nil, errors.New("keys approve needs --cell and --id")
+	}
+	if in == nil {
+		return "", "", nil, errors.New(need)
+	}
+	b, err := io.ReadAll(io.LimitReader(in, maxKeysetsInput+1))
+	if err != nil || len(b) > maxKeysetsInput {
+		return "", "", nil, errors.New(need)
+	}
+	sig, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(sig) == 0 {
+		return "", "", nil, errors.New(need)
+	}
+	req, err := json.Marshal(mgmtapi.KeysApprove{Signature: sig})
+	if err != nil {
+		return "", "", nil, err
+	}
+	return http.MethodPost, "/keys/" + url.PathEscape(cell) + "/approve/" + url.PathEscape(id), bytes.NewReader(req), nil
+}
+
 // ctlCommand runs one command against the admin socket and prints its answer as one JSON line.
 func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) int {
 	fs := newFlags("ctl")
@@ -153,13 +180,16 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	revision := sub.String("revision", "", "revision counter or latest")
 	stage := sub.Bool("stage", false, "rotate-key: make the next signing key")
 	commit := sub.Bool("commit", false, "rotate-key: make the staged key the signing key")
-	emergency := sub.Bool("emergency", false, "rotate-key: rotate to a new key at once")
+	emergency := sub.Bool("emergency", false, "rotate-key: stage a new key and propose the quorum set that holds it alone, or with no key set held rotate at once; keysets propose: skip the change gate for a change that the quorum signs")
 	line := sub.String("line", "", "op create, op sign: the line of a demo.append operation")
 	ttl := sub.String("ttl", "", "op create, op sign: the lifetime of the operation, for example 10m")
 	kind := sub.String("kind", "demo.append", "op create, op sign: the kind of the operation")
-	id := sub.String("id", "", "op get, op close, bundle approve: the operation ID, or the approver ID")
+	id := sub.String("id", "", "op get, op close, bundle approve, keysets sign: the operation ID, the approver ID or the recovery key ID")
+	epochN := sub.Uint64("epoch", 0, "epoch propose: the epoch of the statement")
+	class := sub.String("class", "", "keysets propose, sign, serve: the key set class")
+	planned := sub.Bool("planned", false, "keysets propose: the planned rule of a mgmt-keys change")
 	target := sub.String("target", "", "bundle sign, get, cosign, pending, approve, serve: the cell or the control plane")
-	force := sub.Bool("force", false, "approvers propose: adopt the directory at once, with no approval; bundle serve: serve the pending set with no check")
+	force := sub.Bool("force", false, "approvers propose: adopt the directory at once, with no approval; bundle serve: serve the pending set with no check; keysets serve: put the envelope into every record with no check; epoch serve: sign a spec at the epoch of the statement with no check")
 	noServe := sub.Bool("no-serve", false, "bundle sign: sign the set and never offer it")
 	author := sub.String("author", "", "bundle sign: the label of the party that asked for the set")
 	raiseFloor := sub.Bool("raise-floor", false, "bundle sign: set the floor of the statement to the set version")
@@ -168,11 +198,14 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	digest := sub.String("bootstrap-sha256", "", "portal request, recreate, retry: the SHA-256 of the bootstrap bundle, as 64 lowercase hex characters")
 	subArgs := rest[1:]
 	opSub := ""
-	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get, cosign, pending, approve or serve", "approvers": "get, init, propose, approve or restore"}[rest[0]]; ok {
+	if verbs, ok := map[string]string{"op": "create, sign, get, list or close", "portal": "request, withdraw, recreate, retry or cancel", "step": "sign", "bundle": "sign, get, cosign, pending, approve or serve", "approvers": "get, init, propose, approve or restore", "keysets": "get, init, propose, sign, restore or serve", "epoch": "get, propose, sign or serve"}[rest[0]]; ok {
 		if len(subArgs) == 0 {
 			cli.Fail(stdout, name, fmt.Errorf("%s needs %s; %s", rest[0], verbs, ctlUsage))
 			return exitConfig
 		}
+		opSub, subArgs = subArgs[0], subArgs[1:]
+	}
+	if rest[0] == "keys" && len(subArgs) > 0 && (subArgs[0] == "held" || subArgs[0] == "approve") {
 		opSub, subArgs = subArgs[0], subArgs[1:]
 	}
 	if err := sub.Parse(subArgs); err != nil {
@@ -228,11 +261,22 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 	case "pubkey":
 		method, path = http.MethodGet, "/pubkey"
 	case "keys":
-		if cell == "" {
-			cli.Fail(stdout, name, errors.New("keys needs --cell"))
-			return exitConfig
+		switch opSub {
+		case "held":
+			method, path = http.MethodGet, "/keys/held"
+		case "approve":
+			var err error
+			if method, path, body, err = keysApproveRequest(cell, *id, stdin); err != nil {
+				cli.Fail(stdout, name, err)
+				return exitConfig
+			}
+		default:
+			if cell == "" {
+				cli.Fail(stdout, name, errors.New("keys needs --cell"))
+				return exitConfig
+			}
+			method, path = http.MethodGet, "/keys/"+url.PathEscape(cell)
 		}
-		method, path = http.MethodGet, "/keys/"+url.PathEscape(cell)
 	case "keycheck":
 		if cell == "" {
 			cli.Fail(stdout, name, errors.New("keycheck needs --cell"))
@@ -295,6 +339,22 @@ func ctlCommand(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 			cli.Fail(stdout, name, err)
 			return exitConfig
 		}
+	case "keysets":
+		var err error
+		if method, path, body, err = keysetsRequest(opSub, keysetsArgs{class: *class, id: *id, planned: *planned, emergency: *emergency, force: *force}, stdin); err != nil {
+			cli.Fail(stdout, name, err)
+			return exitConfig
+		}
+	case "epoch":
+		var err error
+		if method, path, body, err = epochRequest(opSub, epochArgs{epoch: *epochN, id: *id, force: *force}, stdin); err != nil {
+			cli.Fail(stdout, name, err)
+			return exitConfig
+		}
+	case "backup":
+		method, path = http.MethodPost, "/backup"
+	case "backups":
+		method, path = http.MethodGet, "/backups"
 	case "step":
 		if opSub != "sign" {
 			cli.Fail(stdout, name, fmt.Errorf("unknown step command %q; %s", opSub, ctlUsage))
@@ -366,7 +426,15 @@ func ctlRequest(ctx context.Context, socket, method, path string, body io.Reader
 // flagApplies reports whether the subcommand flag applies to the command (and the op subcommand).
 func flagApplies(command, opSub, flagName string) bool {
 	switch command {
-	case "keys", "keycheck", "revoke", "unrevoke":
+	case "keys":
+		switch opSub {
+		case "held":
+			return false
+		case "approve":
+			return flagName == "cell" || flagName == "id"
+		}
+		return flagName == "cell"
+	case "keycheck", "revoke", "unrevoke":
 		return flagName == "cell"
 	case "restore":
 		return flagName == "revision"
@@ -396,6 +464,24 @@ func flagApplies(command, opSub, flagName string) bool {
 			return flagName == "force"
 		case "approve":
 			return flagName == "id"
+		}
+	case "keysets":
+		switch opSub {
+		case "propose":
+			return flagName == "class" || flagName == "planned" || flagName == "emergency"
+		case "sign":
+			return flagName == "class" || flagName == "id"
+		case "serve":
+			return flagName == "class" || flagName == "force"
+		}
+	case "epoch":
+		switch opSub {
+		case "propose":
+			return flagName == "epoch"
+		case "sign":
+			return flagName == "id"
+		case "serve":
+			return flagName == "force"
 		}
 	case "op":
 		switch opSub {
@@ -552,6 +638,132 @@ func approversRequest(sub, id string, force bool, in io.Reader) (method, path st
 		path += "/" + url.PathEscape(id)
 	case sub == "propose" && force:
 		path += "?force=1"
+	}
+	return http.MethodPost, path, bytes.NewReader(b), nil
+}
+
+// keysetsArgs holds the flags of `ctl keysets`.
+type keysetsArgs struct {
+	class, id                 string
+	planned, emergency, force bool
+}
+
+// keysetsRequest returns the admin request of `ctl keysets <sub>`. get reads the held sets. init and
+// restore read a JSON body from in, and propose reads the unsigned set as JSON. sign reads one
+// signature as standard base64, and serve reads an envelope. The plane checks each body.
+func keysetsRequest(sub string, a keysetsArgs, in io.Reader) (method, path string, body io.Reader, err error) {
+	if sub == "get" {
+		return http.MethodGet, "/keysets", nil, nil
+	}
+	switch sub {
+	case "init", "restore":
+		path = "/keysets/" + sub
+	case "propose", "sign", "serve":
+		if a.class == "" {
+			return "", "", nil, fmt.Errorf("keysets %s needs --class", sub)
+		}
+		path = "/keysets/" + url.PathEscape(a.class) + "/" + sub
+	default:
+		return "", "", nil, fmt.Errorf("unknown keysets command %q; %s", sub, ctlUsage)
+	}
+	q := url.Values{}
+	switch sub {
+	case "propose":
+		if a.planned && a.emergency {
+			return "", "", nil, errors.New("keysets propose takes at most one of --planned and --emergency")
+		}
+		if a.planned {
+			q.Set("planned", "1")
+		}
+		if a.emergency {
+			q.Set("emergency", "1")
+		}
+	case "sign":
+		if a.id == "" {
+			return "", "", nil, errors.New("keysets sign needs --id")
+		}
+		path += "/" + url.PathEscape(a.id)
+	case "serve":
+		if !a.force {
+			return "", "", nil, errors.New("keysets serve needs --force")
+		}
+		q.Set("force", "1")
+	}
+	if in == nil {
+		return "", "", nil, fmt.Errorf("keysets %s needs its input on standard input", sub)
+	}
+	b, err := io.ReadAll(io.LimitReader(in, maxKeysetsInput+1))
+	if err != nil {
+		return "", "", nil, fmt.Errorf("read standard input: %w", err)
+	}
+	if len(b) > maxKeysetsInput {
+		return "", "", nil, fmt.Errorf("the input on standard input is larger than %d bytes", maxKeysetsInput)
+	}
+	if sub == "sign" {
+		sig, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(b)))
+		if err != nil || len(sig) == 0 {
+			return "", "", nil, errors.New("keysets sign needs the signature as standard base64 on standard input")
+		}
+		if b, err = json.Marshal(mgmtapi.KeysetSign{Signature: sig}); err != nil {
+			return "", "", nil, err
+		}
+	}
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	return http.MethodPost, path, bytes.NewReader(b), nil
+}
+
+// epochArgs holds the flags of `ctl epoch`.
+type epochArgs struct {
+	epoch uint64
+	id    string
+	force bool
+}
+
+// epochRequest returns the admin request of `ctl epoch <sub>`. get reads the held statement and
+// the proposal. propose takes the epoch from --epoch. sign reads one signature as standard base64,
+// and serve reads an epoch statement. The plane checks each body.
+func epochRequest(sub string, a epochArgs, in io.Reader) (method, path string, body io.Reader, err error) {
+	switch sub {
+	case "get":
+		return http.MethodGet, "/epoch", nil, nil
+	case "propose":
+		if a.epoch == 0 {
+			return "", "", nil, errors.New("epoch propose needs --epoch")
+		}
+		return http.MethodPost, "/epoch/propose?epoch=" + strconv.FormatUint(a.epoch, 10), nil, nil
+	case "sign":
+		if a.id == "" {
+			return "", "", nil, errors.New("epoch sign needs --id")
+		}
+		path = "/epoch/sign/" + url.PathEscape(a.id)
+	case "serve":
+		if !a.force {
+			return "", "", nil, errors.New("epoch serve needs --force")
+		}
+		path = "/epoch/serve?force=1"
+	default:
+		return "", "", nil, fmt.Errorf("unknown epoch command %q; %s", sub, ctlUsage)
+	}
+	if in == nil {
+		return "", "", nil, fmt.Errorf("epoch %s needs its input on standard input", sub)
+	}
+	b, err := io.ReadAll(io.LimitReader(in, maxKeysetsInput+1))
+	if err != nil {
+		return "", "", nil, fmt.Errorf("read standard input: %w", err)
+	}
+	if len(b) > maxKeysetsInput {
+		return "", "", nil, fmt.Errorf("the input on standard input is larger than %d bytes", maxKeysetsInput)
+	}
+	if sub == "sign" {
+		sig, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(b)))
+		if err != nil || len(sig) == 0 {
+			return "", "", nil, errors.New("epoch sign needs the signature as standard base64 on standard input")
+		}
+		if b, err = json.Marshal(mgmtapi.KeysetSign{Signature: sig}); err != nil {
+			return "", "", nil, err
+		}
 	}
 	return http.MethodPost, path, bytes.NewReader(b), nil
 }

@@ -24,11 +24,17 @@ func directoryOf(tag string, pad int) json.RawMessage {
 // syncAt applies a spec and a record for each cell at revision 1,n with the approvers value.
 func (e *gwEnv) syncAt(n uint64, approvers json.RawMessage) map[string]json.RawMessage {
 	e.t.Helper()
+	return e.syncWith(n, approvers, nil)
+}
+
+// syncWith is syncAt with the keySets value of each record.
+func (e *gwEnv) syncWith(n uint64, approvers json.RawMessage, keySets []json.RawMessage) map[string]json.RawMessage {
+	e.t.Helper()
 	b := bundle{records: map[string]json.RawMessage{}}
 	sp := spec.Spec{Env: e.g.env, Revision: rev(1, n), Retired: []spec.Retired{}}
 	for _, name := range []string{cell1, cell2} {
 		c := record.Cell{Name: name, Env: e.g.env, Issuer: "https://" + name + ".example", JWKS: e.g.jwks,
-			Subjects: []record.Subject{{Namespace: testNS, ServiceAccount: testSA}}, Epoch: 1, Counter: n, Approvers: approvers}
+			Subjects: []record.Subject{{Namespace: testNS, ServiceAccount: testSA}}, Epoch: 1, Counter: n, Approvers: approvers, KeySets: keySets}
 		env, err := record.Sign(c, e.g.priv)
 		if err != nil {
 			e.t.Fatal(err)

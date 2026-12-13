@@ -26,9 +26,24 @@ type txn struct {
 	rev     spec.Revision
 	revised bool
 	reset   bool
-	dirty   bool
-	after   []func()
-	onFail  []func()
+	// exempt lets the change sign while the plane is behind. Only the epoch calls and the restores
+	// of key sets and directories set it.
+	exempt bool
+	// proof replaces the epoch proof that records and the spec carry. Only ServeEpoch sets it.
+	proof []byte
+	// forceEpoch starts the revision at the first counter of that epoch. Only ServeEpoch sets it.
+	forceEpoch uint64
+	// divert runs after the seal and replaces the state before the save. ServeEpoch uses it to keep
+	// the forced bundle out of the held state.
+	divert func()
+	dirty  bool
+	after  []func()
+	onFail []func()
+	// ksField and ksProof are the key set chains and the epoch proof that signCell puts into a
+	// record. ksReady is false until the first record of the change computes them.
+	ksReady bool
+	ksField []json.RawMessage
+	ksProof json.RawMessage
 }
 
 func (p *Plane) commit(fn func(*txn) error) error {
@@ -50,7 +65,12 @@ func (p *Plane) notifySpec() {
 	}
 	p.cbmu.Lock()
 	defer p.cbmu.Unlock()
-	if l := p.snap.Load().st.latest(); l != nil {
+	st := p.snap.Load().st
+	l := st.EpochForced
+	if l == nil {
+		l = st.latest()
+	}
+	if l != nil {
 		p.cfg.OnSpec(slices.Clone(l.Bundle.Spec))
 	}
 }
@@ -113,6 +133,9 @@ func (p *Plane) commitTxn(fn func(*txn) error) (changed, sealed bool, err error)
 		if err = t.seal(); err != nil {
 			return false, false, err
 		}
+		if t.divert != nil {
+			t.divert()
+		}
 	case t.dirty:
 	default:
 		for _, f := range t.after {
@@ -134,25 +157,39 @@ func (p *Plane) commitTxn(fn func(*txn) error) (changed, sealed bool, err error)
 	return changed, t.revised, nil
 }
 
-// revise starts a new spec revision. It refuses while a restore is active, unless the change is a
-// key rotation.
+// revise starts a new spec revision. It refuses while the plane is behind, and while a restore is
+// active unless the change is a key rotation. The epoch stays the same, and it rises only to the
+// epoch of a held statement, with the counter 1.
 func (t *txn) revise() error {
 	if t.revised {
 		return nil
 	}
+	if err := t.guard(); err != nil {
+		return err
+	}
 	if t.st.Served != 0 && !t.reset {
 		return refuse(mgmtapi.ReasonRestoreActive, "")
 	}
-	switch {
+	switch tr := t.st.trust(); {
+	case t.forceEpoch > t.st.Last.Epoch:
+		t.rev = spec.Revision{Epoch: t.forceEpoch, Counter: 1}
 	case t.st.Last.Epoch == 0:
 		t.rev = spec.Revision{Epoch: 1, Counter: 1}
-	case t.reset:
-		t.rev = spec.Revision{Epoch: t.st.Last.Epoch + 1, Counter: 1}
+	case tr.Epoch > t.st.Last.Epoch:
+		t.rev = spec.Revision{Epoch: tr.Epoch, Counter: 1}
 	default:
 		t.rev = spec.Revision{Epoch: t.st.Last.Epoch, Counter: t.st.Last.Counter + 1}
 	}
 	t.revised = true
 	return nil
+}
+
+// epochProof returns the statement that a record and the spec carry.
+func (t *txn) epochProof() json.RawMessage {
+	if t.proof != nil {
+		return t.proof
+	}
+	return t.st.trust().Statement
 }
 
 // signCell signs the record of a bound cell at the new revision. Subjects come from the intent
@@ -165,15 +202,18 @@ func (t *txn) signCell(name string) error {
 	if ic, ok := t.p.cellIn(t.st, name); ok {
 		cs.Subjects = sortedSubjects(ic.Subjects)
 	}
-	// A record carries the chain of directories. It drops the oldest envelope while the record is
-	// too large, and keeps the newest.
+	// A record carries the chain of directories and the chains of key sets. It drops the oldest
+	// directory envelope while the record is too large, and keeps the newest. The key set chains
+	// stay whole, because a cell needs each envelope that it has not acknowledged.
 	chain := t.chain()
+	keySets, epochProof := t.keysetFields()
 	var env []byte
 	var err error
 	for {
 		env, err = record.Sign(record.Cell{
 			Name: name, Env: t.p.cfg.Intent.Env, Issuer: cs.Issuer, JWKS: cs.JWKS, Subjects: cs.Subjects,
 			Revoked: cs.Revoked, Epoch: t.rev.Epoch, Counter: t.rev.Counter, Approvers: chainField(chain),
+			KeySets: keySets, EpochProof: epochProof,
 		}, t.key)
 		if err != nil {
 			return err
@@ -197,7 +237,7 @@ func (t *txn) signCell(name string) error {
 // seal signs the spec, adds the bundle to the history and trims it.
 func (t *txn) seal() error {
 	pubs := []ed25519.PublicKey{t.key.Public().(ed25519.PublicKey)}
-	s := spec.Spec{Env: t.p.cfg.Intent.Env, Revision: t.rev, Cells: []spec.Entry{}, Retired: []spec.Retired{}}
+	s := spec.Spec{Env: t.p.cfg.Intent.Env, Revision: t.rev, Cells: []spec.Entry{}, Retired: []spec.Retired{}, EpochProof: t.epochProof()}
 	records := make(map[string]json.RawMessage, len(t.st.Cells))
 	total := 0
 	for _, name := range sortedKeys(t.st.Cells) {
@@ -248,6 +288,7 @@ func (t *txn) seal() error {
 		return err
 	}
 	t.st.Last = t.rev
+	t.st.EpochForced = nil
 	if t.reset {
 		t.st.History = nil
 	}
@@ -267,7 +308,8 @@ func sortedKeys[V any](m map[string]V) []string {
 	return out
 }
 
-// resignAll re-signs every record and the spec at the first revision of the next epoch.
+// resignAll re-signs every record and the spec at the next counter of the same epoch. The history
+// ends, because the old key signed it.
 func (p *Plane) resignAll(fp string) func(*txn) error {
 	return func(t *txn) error {
 		t.reset = true
@@ -286,16 +328,20 @@ func (p *Plane) resignAll(fp string) func(*txn) error {
 		if err := t.revise(); err != nil {
 			return err
 		}
-		for _, name := range sortedKeys(t.st.Cells) {
-			if err := t.signCell(name); err != nil {
-				return err
-			}
-		}
-		if err := t.resignOps(); err != nil {
-			return err
-		}
-		return t.resignSteps()
+		return t.signEverything()
 	}
+}
+
+// signEverything signs every record, every open operation and every open step again, after
+// t.revise.
+func (t *txn) signEverything() error {
+	if err := t.signAllCells(); err != nil {
+		return err
+	}
+	if err := t.resignOps(); err != nil {
+		return err
+	}
+	return t.resignSteps()
 }
 
 func (t *txn) expectSeq(expect *uint64) error {

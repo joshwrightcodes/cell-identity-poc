@@ -21,12 +21,14 @@
 #       Attach the Sigstore bundle that mgmtd holds now for the last set. After a rotation of the signing key, the bundle has the
 #       new key, and the referrer of the old key stays.
 #   bundle.sh verify --target <cluster>
-#       Check on this Mac that mgmtd signed the root of the state: cosign verify-attestation, offline, against the current public key of mgmtd.
+#       Check on this Mac that mgmtd signed the root of the state: cosign verify-attestation, offline, against the current public key of mgmtd,
+#       a key of its held mgmt-keys set, or a key that a planned link of build/keysets/mgmt-keys.chain.json retired. A root that only a key signed
+#       which a quorum link removed fails, and the message names: mise run bundle -- publish --target <cluster> --wait.
 #       It prints one JSON line with the signed version and the subjects of the statement (the root and each component). It changes nothing.
 #   bundle.sh repair --target <cluster> [--allow-older]
 #       Break glass for a set of argocd or cell-system that left the cluster unable to read the store, so that no rollback can
 #       finish. It trusts only what it verifies. The root of good[0] is either the bootstrap root that build/<t>/root.json names, or a
-#       root that cosign verifies offline against the current public key of mgmtd (mise run mgmt -- pubkey) with the signed digest as
+#       root that cosign verifies offline against a key that verify accepts (the current public key of mgmtd, a held key or a planned-retired key) with the signed digest as
 #       subject. The digests of argocd and cell-system come from the root layer, and the signed statement must name the same ones.
 #       Then: put the verified root manifest back under the tag current through a port-forward to the loopback registry of the store
 #       pod, pin the Applications cell-system and argocd at the good digests (Argo CD would serve the bad set from its cache), apply the
@@ -48,7 +50,7 @@ usage="usage: mise run bundle -- publish --target <cluster>... [--wait] | get --
 
 # A phase runs for one cluster, with the settings of that cluster. The script starts itself again for each target, with CELL set.
 case "${1:-}" in
-  _check | _publish | _wait | _cosign | _repair | _verify) source "$here/lib.sh" ;;
+  _check | _publish | _wait | _cosign | _repair | _verify) source "$here/lib.sh"; source "$here/keysets-lib.sh" ;;
   *) fail() { printf 'error: %s\n' "$*" >&2; exit 1; } ;;
 esac
 
@@ -238,21 +240,77 @@ pull_bundle() {
   [[ "sha256:$(sha256 <"$dir/layer.tgz")" == "$layer" ]] || die "the layer of $repo on $host does not match its digest $layer"
 }
 
-# verify_signed_root <root digest> <statement file> [version as JSON] [1 for strict] checks with cosign, offline, that mgmtd signed the root bundle of this target with its
-# current key, and writes the in-toto statement of the signature to <statement file>. cosign gets an empty Docker configuration, and
-# it skips the transparency log, which no set uses. A root that a key before a rotation signed needs: mise run bundle -- cosign --target <t>.
-verify_signed_root() {
-  local root="$1" out="$2" want="${3:-null}" strict="${4:-0}" keyline pem keydir dockerdir envelope reason all mine
-  keyline="$(CELL=management mise run mgmt -- pubkey)" || die "could not read the public key of mgmtd: $keyline"
-  pem="$(printf '%s' "$keyline" | mise run bundlectl -- pubkey-pem)" || die "could not convert the public key of mgmtd"
-  keydir="$(mktemp -d)"
+# cosign_root <key as base64 or the pubkey JSON line> <root digest> <directory> runs cosign offline for one key against the root on the mirror and
+# prints the envelopes. cosign gets an empty Docker configuration, and it skips the transparency log, which no set uses. It keeps the last line of
+# its standard error in <directory>/cosign.err. The standard error of cosign holds no secret.
+cosign_root() {
+  local pem dockerdir rc=0
+  pem="$(printf '%s' "$1" | mise run bundlectl -- pubkey-pem)" || return 1
+  printf '%s\n' "$pem" >"$3/key.pub"
   dockerdir="$(mktemp -d)"
-  printf '%s\n' "$pem" >"$keydir/mgmt.pub"
-  # The standard error of cosign holds no secret. Its last line tells a key mismatch from a network error.
-  envelope="$(DOCKER_CONFIG="$dockerdir" mise x -- cosign verify-attestation --key "$keydir/mgmt.pub" --insecure-ignore-tlog=true --allow-http-registry \
-    --type https://cell.poc.internal/bundle-set/v1 "$MIRROR/bundles/$CELL_NAME/root@$root" 2>"$keydir/cosign.err")" \
-    || { reason="$(tail -n 1 "$keydir/cosign.err")"; rm -rf "$keydir" "$dockerdir"; die "cosign does not verify the root $root of $CELL_NAME against the current key of mgmtd (${reason:-no message}), so it is not trusted. If the key rotated, run: mise run bundle -- cosign --target $CELL_NAME"; }
-  rm -rf "$keydir" "$dockerdir"
+  DOCKER_CONFIG="$dockerdir" mise x -- cosign verify-attestation --key "$3/key.pub" --insecure-ignore-tlog=true --allow-http-registry \
+    --type https://cell.poc.internal/bundle-set/v1 "$MIRROR/bundles/$CELL_NAME/root@$2" 2>"$3/cosign.err.full" || rc=$?
+  tail -n 1 "$3/cosign.err.full" >"$3/cosign.err"
+  rm -rf "$dockerdir"
+  return "$rc"
+}
+
+# statement_has <cosign output> <root digest> <version as JSON> succeeds when a statement in the output names the root and has the version.
+statement_has() {
+  [[ -n "$1" && "$3" != null ]] || return 1
+  jq -e -sc --arg d "${2#sha256:}" --arg n "bundles/$CELL_NAME/root" --argjson v "$3" 'map(.payload | @base64d | fromjson)
+    | any(.[]; .predicate.version == $v and ([.subject[]? | select(.name == $n and .digest.sha256 == $d)] | length == 1))' <<<"$1" >/dev/null
+}
+
+# verify_signed_root <root digest> <statement file> [version as JSON] [1 for strict] checks with cosign, offline, that mgmtd signed the root bundle of this
+# target, and writes the in-toto statement of the signature to <statement file>. The signing key is the current key of mgmtd, a key of the held mgmt-keys
+# set of mgmtd, or a key that a planned link of build/keysets/mgmt-keys.chain.json retired. Without that file, only the current and held keys count. A
+# root that only a key signed which a quorum link removed fails, and the message names the owner action: a new publish. No signature is made again.
+verify_signed_root() {
+  local root="$1" out="$2" want="${3:-null}" strict="${4:-0}" keyline keydir envelope reason all mine view history kind key ver cand accepted at
+  local held=() planned=() removed=() more
+  keyline="$(CELL=management mise run mgmt -- pubkey)" || die "could not read the public key of mgmtd: $keyline"
+  keydir="$(mktemp -d)"
+  accepted=0 envelope=""
+  if envelope="$(cosign_root "$keyline" "$root" "$keydir")"; then
+    accepted=1
+  else
+    envelope=""
+    reason="$(cat "$keydir/cosign.err" 2>/dev/null || true)"
+  fi
+  if ((accepted == 0)) || { [[ "$strict" == 1 ]] && ! statement_has "$envelope" "$root" "$want"; }; then
+    if view="$(CELL=management mise run mgmt -- keysets get 2>/dev/null)"; then
+      while IFS= read -r key; do
+        [[ -z "$key" ]] || held+=("$key")
+      done < <(jq -r '(.classes["mgmt-keys"].envelope.payload // empty) | @base64d | fromjson | .keys[].data' <<<"$view" 2>/dev/null || true)
+    fi
+    history="$(mgmt_key_history)" || { rm -rf "$keydir"; die "build/keysets/mgmt-keys.chain.json is no chain of key sets. Run: mise run keysets -- restore"; }
+    while IFS=$'\t' read -r kind key ver; do
+      case "$kind" in
+        planned) planned+=("$key") ;;
+        removed) removed+=("$key $ver") ;;
+      esac
+    done <<<"$history"
+    for cand in ${held[@]+"${held[@]}"} ${planned[@]+"${planned[@]}"}; do
+      if more="$(cosign_root "$cand" "$root" "$keydir")"; then
+        accepted=1
+        envelope+="${envelope:+$'\n'}$more"
+      fi
+    done
+    if ((accepted == 0)) || { [[ "$strict" == 1 ]] && ! statement_has "$envelope" "$root" "$want"; }; then
+      for cand in ${removed[@]+"${removed[@]}"}; do
+        key="${cand% *}" ver="${cand##* }"
+        if more="$(cosign_root "$key" "$root" "$keydir")" && { ((accepted == 0)) || statement_has "$more" "$root" "$want"; }; then
+          rm -rf "$keydir"
+          at=""
+          ((accepted == 0)) || at=" at the version $(jq -r '"\(.epoch)/\(.counter)"' <<<"$want")"
+          die "the root $root of $CELL_NAME$at is signed only by the key $(printf '%s' "$key" | base64 -d | shasum -a 256 | cut -d' ' -f1) that the quorum removed at $ver. After a review of what the cell runs, run: mise run bundle -- publish --target $CELL_NAME --wait"
+        fi
+      done
+    fi
+  fi
+  rm -rf "$keydir"
+  ((accepted == 1)) || die "cosign does not verify the root $root of $CELL_NAME against the current key of mgmtd, a held key, or a key that a planned set retired (${reason:-no message}), so it is not trusted"
   # cosign prints one statement for each signed version of the root, because the same content signs the same root again. Keep the statements that
   # name this root as their subject, and choose the one with the wanted version. Without one, a strict call fails, and any other call takes the
   # highest version.

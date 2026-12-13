@@ -402,6 +402,115 @@
         "showUnfilled": true,
         "valueMode": "color"
       }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Queue epoch",
+      "description": "Fence epoch of the queue store at the gateway (cellgw_queue_epoch). Reads cellgw_queue_epoch.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(last_over_time(cellgw_queue_epoch{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[1m]))",
+          "range": true,
+          "legendFormat": "epoch"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Queue restores",
+      "description": "Opens of the queue store as a restored copy in each hour (cellgw_queue_restores_total), and 1 while the copy waits for an envd sync (cellgw_queue_restoring). Reads cellgw_queue_restores_total, cellgw_queue_restoring.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(((cellgw_queue_restores_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless cellgw_queue_restores_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset 1h) or increase(cellgw_queue_restores_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[1h])))) or vector(0)",
+          "range": true,
+          "legendFormat": "restores",
+          "eventOnly": true
+        },
+        {
+          "refId": "B",
+          "expr": "max(last_over_time(cellgw_queue_restoring{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[1m]))",
+          "range": true,
+          "legendFormat": "restoring"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
     }
   ]
 }

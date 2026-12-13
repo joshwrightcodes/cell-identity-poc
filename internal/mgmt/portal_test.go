@@ -763,7 +763,7 @@ func TestRotateKeyResignsOpenSteps(t *testing.T) {
 			}
 			for cell, was := range before {
 				now := after[cell]
-				if now.StepID != was.StepID || now.StepSHA256 == was.StepSHA256 {
+				if now.StepID != was.StepID || now.StepSHA256 != was.StepSHA256 {
 					t.Fatalf("%s: before %+v, after %+v", cell, was, now)
 				}
 				env := r.plane.Spec().Steps[cell]
@@ -774,11 +774,11 @@ func TestRotateKeyResignsOpenSteps(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if b.KeyEpoch != 2 || !step.SameExceptEpoch(b, old[cell]) {
+				if b.KeyEpoch != 1 || !step.SameExceptEpoch(b, old[cell]) {
 					t.Fatalf("%s: step %+v, was %+v", cell, b, old[cell])
 				}
 				ss := r.stepOf(cell)
-				if ss.KeyEpoch != 2 || ss.PayloadSHA256 != now.StepSHA256 || !ss.IssuedAt.Equal(old[cell].IssuedAt) || !ss.ExpiresAt.Equal(old[cell].ExpiresAt) {
+				if ss.KeyEpoch != 1 || ss.PayloadSHA256 != now.StepSHA256 || !ss.IssuedAt.Equal(old[cell].IssuedAt) || !ss.ExpiresAt.Equal(old[cell].ExpiresAt) {
 					t.Fatalf("%s: state %+v", cell, ss)
 				}
 			}

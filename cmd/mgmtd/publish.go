@@ -170,6 +170,14 @@ func (p *keyPublisher) publish(ctx context.Context, _ ed25519.PublicKey) error {
 	return p.write(ctx, p.current())
 }
 
+// wake asks the background loop to publish the current key at once.
+func (p *keyPublisher) wake() {
+	select {
+	case p.nudge <- struct{}{}:
+	default:
+	}
+}
+
 // adminPublish is publish for the admin handler. A failure wakes the background loop.
 func (p *keyPublisher) adminPublish(ctx context.Context, pub ed25519.PublicKey) error {
 	err := p.publish(ctx, pub)
@@ -392,7 +400,13 @@ func PublishApprovers(ctx context.Context, c kubernetes.Interface, namespace, na
 	if len(envelope) == 0 {
 		return errors.New("directory envelope is empty")
 	}
-	want := map[string]string{approversKey: string(envelope)}
+	return publishConfigMap(ctx, c, namespace, name, map[string]string{approversKey: string(envelope)})
+}
+
+// publishConfigMap creates or repairs ConfigMap name in namespace so that its data holds exactly
+// want. The ConfigMap carries the two shared labels, and each write sets the field manager mgmtd.
+// A ConfigMap that is already right is not written.
+func publishConfigMap(ctx context.Context, c kubernetes.Interface, namespace, name string, want map[string]string) error {
 	cms := c.CoreV1().ConfigMaps(namespace)
 	cm, err := cms.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -425,6 +439,23 @@ func PublishApprovers(ctx context.Context, c kubernetes.Interface, namespace, na
 	return nil
 }
 
+// PublishKeysets creates or repairs ConfigMap name in namespace so that its data holds one key
+// <class>.json for each envelope and no other key. The cells pin these envelopes when they start
+// from a render.
+func PublishKeysets(ctx context.Context, c kubernetes.Interface, namespace, name string, envelopes map[string][]byte) error {
+	if len(envelopes) == 0 {
+		return errors.New("no key set envelope")
+	}
+	want := make(map[string]string, len(envelopes))
+	for class, env := range envelopes {
+		if len(env) == 0 {
+			return fmt.Errorf("envelope of class %q is empty", class)
+		}
+		want[class+".json"] = string(env)
+	}
+	return publishConfigMap(ctx, c, namespace, name, want)
+}
+
 // approversPublisher keeps the newest directory envelope that the plane adopted. set never blocks,
 // so it can run in the callback of the plane. It writes nothing while the plane holds no directory.
 type approversPublisher struct {
@@ -454,16 +485,25 @@ func (p *approversPublisher) latest() []byte {
 	return p.envelope
 }
 
-// run writes the newest envelope until ctx ends, and writes it again after each resync interval, so
-// that a ConfigMap that someone changed is repaired. A failed write waits backoff, doubling up to
-// 30 s, with jitter. The log gets one line when the error changes and one when the write recovers.
+// run writes the newest envelope until ctx ends. See runConfigMapPublisher.
 func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, namespace, name string, log *slog.Logger, backoff, resync time.Duration) {
+	runConfigMapPublisher(ctx, p.wake, func() bool { return len(p.latest()) > 0 }, func(ctx context.Context) error {
+		return PublishApprovers(ctx, c, namespace, name, p.latest())
+	}, "approvers", []any{"namespace", namespace, "name", name}, log, backoff, resync)
+}
+
+// runConfigMapPublisher calls publish until ctx ends, while ready reports that there is something
+// to write. It calls publish again after each resync interval, so that a ConfigMap that someone
+// changed is repaired, and at once after each value on wake. A failed write waits backoff, doubling
+// up to 30 s, with jitter. The log gets <event>_published with attrs when the first write or a
+// recovery succeeds, and <event>_publish_failed when the error changes.
+func runConfigMapPublisher(ctx context.Context, wake <-chan struct{}, ready func() bool, publish func(context.Context) error, event string, attrs []any, log *slog.Logger, backoff, resync time.Duration) {
 	wait, lastErr, published := backoff, "", false
 	for {
 		next := resync
-		if env := p.latest(); len(env) > 0 {
+		if ready() {
 			actx, cancel := context.WithTimeout(ctx, registryAttempt)
-			err := PublishApprovers(actx, c, namespace, name, env)
+			err := publish(actx)
 			cancel()
 			if ctx.Err() != nil {
 				return
@@ -471,7 +511,7 @@ func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, na
 			switch {
 			case err == nil:
 				if lastErr != "" || !published {
-					log.Info("approvers_published", "namespace", namespace, "name", name)
+					log.Info(event+"_published", attrs...)
 				}
 				lastErr, published, wait = "", true, backoff
 			default:
@@ -480,7 +520,7 @@ func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, na
 					msg = msg[:registryMaxError]
 				}
 				if msg != lastErr {
-					log.Warn("approvers_publish_failed", "error", msg, "retry_in", wait.String())
+					log.Warn(event+"_publish_failed", "error", msg, "retry_in", wait.String())
 				}
 				lastErr = msg
 				next = wait + time.Duration(rand.Int64N(int64(wait)/4+1))
@@ -494,9 +534,50 @@ func (p *approversPublisher) run(ctx context.Context, c kubernetes.Interface, na
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-p.wake:
+		case <-wake:
 		case <-timer.C:
 		}
 		timer.Stop()
 	}
+}
+
+// keysetsPublisher keeps the newest envelope of each key set class that the plane adopted. set never
+// blocks, so it can run in the callback of the plane. It writes nothing while the plane holds no
+// key set.
+type keysetsPublisher struct {
+	mu        sync.Mutex
+	envelopes map[string][]byte
+	wake      chan struct{}
+}
+
+func newKeysetsPublisher() *keysetsPublisher {
+	return &keysetsPublisher{wake: make(chan struct{}, 1)}
+}
+
+// set stores a copy of the envelopes and wakes the publisher.
+func (p *keysetsPublisher) set(envelopes map[string][]byte) {
+	cp := make(map[string][]byte, len(envelopes))
+	for class, env := range envelopes {
+		cp[class] = slices.Clone(env)
+	}
+	p.mu.Lock()
+	p.envelopes = cp
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *keysetsPublisher) latest() map[string][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.envelopes
+}
+
+// run writes the newest envelopes until ctx ends. See runConfigMapPublisher.
+func (p *keysetsPublisher) run(ctx context.Context, c kubernetes.Interface, namespace, name string, log *slog.Logger, backoff, resync time.Duration) {
+	runConfigMapPublisher(ctx, p.wake, func() bool { return len(p.latest()) > 0 }, func(ctx context.Context) error {
+		return PublishKeysets(ctx, c, namespace, name, p.latest())
+	}, "keysets", []any{"namespace", namespace, "name", name}, log, backoff, resync)
 }

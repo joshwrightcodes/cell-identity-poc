@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -50,11 +51,16 @@ var ErrState = errors.New("decode the approval state")
 type Store struct {
 	Client          kubernetes.Interface
 	Namespace, Name string
-	// Env and Keys are the env of the cell and the public keys of mgmtd. A directory that a read
-	// finds above the held one replaces it only when it chains from the held directory under these
-	// checks, which are the checks of Adopt.
-	Env  string
-	Keys []ed25519.PublicKey
+	// Env and Keys are the env of the cell and the public keys of mgmtd from the pin. HeldKeys, when
+	// set, returns the keys of the held mgmt-keys set, and they replace Keys while the cell holds
+	// such a set. A directory that a read finds above the held one replaces it only when it chains
+	// from the held directory under these checks, which are the checks of Adopt. HeldKeys must not
+	// take a lock that a caller of the store can hold.
+	Env      string
+	Keys     []ed25519.PublicKey
+	HeldKeys func() []ed25519.PublicKey
+	// Log receives approvers_store_foreign. Nil logs nothing.
+	Log *slog.Logger
 
 	mu     sync.Mutex
 	loaded bool
@@ -113,8 +119,18 @@ func (s *Store) read(ctx context.Context) error {
 	case s.held == nil:
 		s.held = h
 	case h.Directory.Version.Compare(s.held.Directory.Version) > 0:
-		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, s.Keys); err == nil && changed {
+		keys := s.Keys
+		if s.HeldKeys != nil {
+			if held := s.HeldKeys(); len(held) > 0 {
+				keys = held
+			}
+		}
+		if next, changed, err := approve.AdoptChain(s.held, [][]byte{h.Envelope}, s.Env, approve.Signers{MgmtKeys: keys}); err == nil && changed {
 			s.held = &next
+		} else if s.Log != nil {
+			// A higher stored directory that does not chain under the held rules is foreign. The next
+			// write puts the held directory over it.
+			s.Log.LogAttrs(ctx, slog.LevelWarn, "approvers_store_foreign")
 		}
 	}
 	if ff.Floor.Compare(s.floor) > 0 {
@@ -267,7 +283,7 @@ func chainOf(field []byte) ([][]byte, error) {
 // A store that holds no directory refuses with detail unpinned, because only the pin seeds a
 // directory. It reports whether the held directory changed. A failed write keeps the directory in
 // memory and returns true with an error that wraps ErrWrite; the next call writes it again.
-func (s *Store) Adopt(ctx context.Context, field []byte, env string, keys []ed25519.PublicKey) (bool, error) {
+func (s *Store) Adopt(ctx context.Context, field []byte, env string, signers approve.Signers) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.prepare(ctx); err != nil {
@@ -277,13 +293,13 @@ func (s *Store) Adopt(ctx context.Context, field []byte, env string, keys []ed25
 	if err != nil {
 		return false, err
 	}
-	return s.apply(ctx, chain, env, keys)
+	return s.apply(ctx, chain, env, signers)
 }
 
 // Pin applies the directory of the render pin. A store that holds none takes it on trust at any
 // version. A store that holds a directory treats a pin above it as one more change, so the change
 // rule applies, and a pin at or below the held version changes nothing.
-func (s *Store) Pin(ctx context.Context, envelope []byte, env string, keys []ed25519.PublicKey) (bool, error) {
+func (s *Store) Pin(ctx context.Context, envelope []byte, env string, signers approve.Signers) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.prepare(ctx); err != nil {
@@ -297,11 +313,11 @@ func (s *Store) Pin(ctx context.Context, envelope []byte, env string, keys []ed2
 		s.held = &h
 		return true, s.flush(ctx)
 	}
-	return s.apply(ctx, [][]byte{envelope}, env, keys)
+	return s.apply(ctx, [][]byte{envelope}, env, signers)
 }
 
-func (s *Store) apply(ctx context.Context, chain [][]byte, env string, keys []ed25519.PublicKey) (bool, error) {
-	next, changed, err := approve.AdoptChain(s.held, chain, env, keys)
+func (s *Store) apply(ctx context.Context, chain [][]byte, env string, signers approve.Signers) (bool, error) {
+	next, changed, err := approve.AdoptChain(s.held, chain, env, signers)
 	if err != nil {
 		return false, err
 	}

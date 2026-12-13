@@ -3,15 +3,19 @@
 // sends up, publishes the signed records to the cell registries, and answers local commands on an
 // admin socket.
 //
-//	mgmtd serve --intent <file> --peer-bundle <file> --peer-trust-domain <td> --allow-id <id> --hostsvc-addr <host:port> --hostsvc-server-name <name> --hostsvc-pin <file> --public-configmap <ns>/<name> [--data-dir /var/lib/mgmtd] [--api-listen :8446] [--health-listen :8080] [--admin-socket /run/mgmtd/ctl/admin.sock] [--hostsvc-timeout 10s] [--check-every 15m] [--registry-namespaces <ns>,<ns>] [--operator-key-file <file>] [--approvers-configmap <ns>/<name>]
+//	mgmtd serve --intent <file> --peer-bundle <file> --peer-trust-domain <td> --allow-id <id> --hostsvc-addr <host:port> --hostsvc-server-name <name> --hostsvc-pin <file> --public-configmap <ns>/<name> [--data-dir /var/lib/mgmtd] [--api-listen :8446] [--health-listen :8080] [--admin-socket /run/mgmtd/ctl/admin.sock] [--hostsvc-timeout 10s] [--check-every 15m] [--registry-namespaces <ns>,<ns>] [--operator-key-file <file>] [--approvers-configmap <ns>/<name>] [--keysets-configmap <ns>/<name>]
 //	mgmtd reset-state [--data-dir /var/lib/mgmtd]
+//	mgmtd restore-state --from <backup name> --dir <data directory>
+//	mgmtd restore-state --undo-reset --key <base64 public key> --dir <data directory>
 //	mgmtd ctl [--socket <path>] [--expect-seq <n>] status | records | pubkey | keys --cell <c> | keycheck --cell <c> | restore --revision <n|latest> | revoke --cell <c> | unrevoke --cell <c> | rotate-key --stage|--commit|--emergency | op create|sign --cell <c> --line <text> [--ttl <d>] | op get|close <id> | op list [--cell <c>] | portal request --cell <c>... --bootstrap-sha256 <hex> | portal withdraw --cell <c>... | portal recreate|retry --cell <c> --bootstrap-sha256 <hex> | portal cancel --cell <c> | step sign
 //
 // serve takes its SVID from the Workload API at SPIFFE_ENDPOINT_SOCKET. Every log line is compact
 // JSON on stdout. Logs, traces and metrics also go out as OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is
 // set. reset-state renames the state file, the key file and the staged key file in the data
 // directory, so the next serve starts fresh under a new key. The signing key stays in the data
-// directory and never reaches logs, arguments or the environment.
+// directory and never reaches logs, arguments or the environment. restore-state moves the live
+// state aside and copies a backup of the state in its place. It never touches a key file.
+// restore-state --undo-reset puts back the state, the key and the staged key that one reset-state moved aside.
 package main
 
 import (
@@ -74,6 +78,8 @@ type deps struct {
 	beforePlane func()
 	// stdin is where ctl step sign reads the step. A nil reader is an empty input.
 	stdin io.Reader
+	// assumeReport lets the plane sign before envd reports. Only a test sets it.
+	assumeReport bool
 }
 
 func realDeps() deps {
@@ -119,7 +125,7 @@ func main() {
 
 func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 	if len(args) == 0 {
-		cli.Fail(stdout, name, errors.New("usage: mgmtd serve|ctl|reset-state [flags]"))
+		cli.Fail(stdout, name, errors.New("usage: mgmtd serve|ctl|reset-state|restore-state [flags]"))
 		return exitConfig
 	}
 	switch args[0] {
@@ -145,8 +151,10 @@ func execute(ctx context.Context, args []string, stdout io.Writer, d deps) int {
 		return ctlCommand(ctx, args[1:], d.stdin, stdout)
 	case "reset-state":
 		return resetCommand(args[1:], stdout, time.Now)
+	case "restore-state":
+		return restoreCommand(args[1:], stdout, time.Now)
 	}
-	cli.Fail(stdout, name, fmt.Errorf("unknown command %q; usage: mgmtd serve|ctl|reset-state [flags]", args[0]))
+	cli.Fail(stdout, name, fmt.Errorf("unknown command %q; usage: mgmtd serve|ctl|reset-state|restore-state [flags]", args[0]))
 	return exitConfig
 }
 
@@ -185,6 +193,7 @@ type serveConfig struct {
 	registryNamespaces                   []string
 	operatorKeyFile                      string
 	approversNamespace, approversName    string
+	keysetsNamespace, keysetsName        string
 }
 
 func parseServe(args []string) (serveConfig, error) {
@@ -206,6 +215,7 @@ func parseServe(args []string) (serveConfig, error) {
 	regNS := fs.String("registry-namespaces", "", "namespaces that get ConfigMap cell-registry, separated by commas; empty publishes nothing")
 	opKeys := fs.String("operator-key-file", "", "file with the pinned operator public keys, one standard base64 key per line; empty adopts no local revocation")
 	apprCM := fs.String("approvers-configmap", "", "ConfigMap for the approver directory, as <namespace>/<name>; empty publishes nothing")
+	keysCM := fs.String("keysets-configmap", "", "ConfigMap for the key sets, as <namespace>/<name>; empty publishes nothing")
 	if err := parseFlags(fs, args); err != nil {
 		return serveConfig{}, err
 	}
@@ -249,7 +259,14 @@ func parseServe(args []string) (serveConfig, error) {
 			return serveConfig{}, errors.New("--approvers-configmap must be <namespace>/<name>")
 		}
 	}
-	return serveConfig{approversNamespace: apprNS, approversName: apprName, intent: *intent, dataDir: *dataDir, apiListen: *apiListen, healthListen: *health, registryNamespaces: namespaces,
+	var keysNS, keysName string
+	if *keysCM != "" {
+		var ok bool
+		if keysNS, keysName, ok = strings.Cut(*keysCM, "/"); !ok || keysNS == "" || keysName == "" || strings.Contains(keysName, "/") {
+			return serveConfig{}, errors.New("--keysets-configmap must be <namespace>/<name>")
+		}
+	}
+	return serveConfig{keysetsNamespace: keysNS, keysetsName: keysName, approversNamespace: apprNS, approversName: apprName, intent: *intent, dataDir: *dataDir, apiListen: *apiListen, healthListen: *health, registryNamespaces: namespaces,
 		adminSocket: *sock, peerBundle: *bundle, peerTD: trust, allow: id, hostsvcAddr: *hAddr, hostsvcName: *hName,
 		hostsvcPin: *hPin, hostsvcTimeout: *hTimeout, cmNamespace: ns, cmName: cmName, checkEvery: *every, operatorKeyFile: *opKeys}, nil
 }
@@ -397,13 +414,16 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		d.beforePlane()
 	}
 	pcfg := mgmt.Config{
-		Intent:     intent,
-		KeyPath:    filepath.Join(cfg.dataDir, keyFileName),
-		Store:      &mgmt.FileStore{Path: filepath.Join(cfg.dataDir, stateFileName), Log: logger},
-		Keys:       keyClient,
-		Log:        logger,
-		Meter:      meter,
-		CheckEvery: cfg.checkEvery,
+		Intent:    intent,
+		KeyPath:   filepath.Join(cfg.dataDir, keyFileName),
+		Store:     &mgmt.FileStore{Path: filepath.Join(cfg.dataDir, stateFileName), Log: logger},
+		StatePath: filepath.Join(cfg.dataDir, stateFileName),
+
+		AssumeReport: d.assumeReport,
+		Keys:         keyClient,
+		Log:          logger,
+		Meter:        meter,
+		CheckEvery:   cfg.checkEvery,
 
 		OperatorKeys: operatorKeys,
 	}
@@ -424,7 +444,18 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		approvers = newApproversPublisher()
 		pcfg.OnApprovers = approvers.set
 	}
-	plane, err := mgmt.NewPlane(pcfg)
+	var keysets *keysetsPublisher
+	if cfg.keysetsName != "" {
+		keysets = newKeysetsPublisher()
+		pcfg.OnKeysets = keysets.set
+	}
+	var plane *mgmt.Plane
+	publisher := newKeyPublisher(func() ed25519.PublicKey { return plane.PublicKey() }, func(ctx context.Context, pub ed25519.PublicKey) error {
+		next, _ := plane.StagedPublicKey()
+		return PublishPublicKey(ctx, kube, cfg.cmNamespace, cfg.cmName, pub, next)
+	})
+	pcfg.OnSigningKey = publisher.wake
+	plane, err = mgmt.NewPlane(pcfg)
 	if err != nil {
 		return fmt.Errorf("start the plane: %w", err)
 	}
@@ -447,10 +478,6 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		return fmt.Errorf("api listener: %w", err)
 	}
 
-	publisher := newKeyPublisher(plane.PublicKey, func(ctx context.Context, pub ed25519.PublicKey) error {
-		next, _ := plane.StagedPublicKey()
-		return PublishPublicKey(ctx, kube, cfg.cmNamespace, cfg.cmName, pub, next)
-	})
 	adminLn, err := listenAdmin(cfg.adminSocket)
 	if err != nil {
 		_ = apiRaw.Close()
@@ -465,6 +492,11 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 	if approvers != nil {
 		wg.Go(func() {
 			approvers.run(ctx, kube, cfg.approversNamespace, cfg.approversName, logger, registryBackoff, registryResync)
+		})
+	}
+	if keysets != nil {
+		wg.Go(func() {
+			keysets.run(ctx, kube, cfg.keysetsNamespace, cfg.keysetsName, logger, registryBackoff, registryResync)
 		})
 	}
 	if registry != nil {

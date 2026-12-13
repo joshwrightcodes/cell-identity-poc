@@ -60,7 +60,7 @@
       "id": 1,
       "type": "bargauge",
       "title": "Refusals by service",
-      "description": "Refusals in the time range, one bar for each service. The variable Service filters the log table only. Reads bundle_approval_checks_total, celld_approvers_refused_total, cellgw_refusals_total, envd_spec_refusals_total, envd_revocations_refused_total, cellctl_refusals_total, store_proxy_denials_total, cell_proxy_tunnel_refused_requests_total, cellproxy_gateway_exports_denied_total, cluster_jwt_attestations_total, relay_connections_total.",
+      "description": "Refusals in the time range, one bar for each service. The variable Service filters the log table only. Reads bundle_approval_checks_total, celld_approvers_refused_total, cellgw_refusals_total, envd_spec_refusals_total, envd_revocations_refused_total, cellctl_refusals_total, store_proxy_denials_total, cell_proxy_tunnel_refused_requests_total, cellproxy_gateway_exports_denied_total, celld_keysets_refused_total, envd_epoch_refused_total, cellgw_record_frames_refused_total, cluster_jwt_attestations_total, relay_connections_total.",
       "gridPos": {
         "h": 10,
         "w": 12,
@@ -137,13 +137,34 @@
         },
         {
           "refId": "J",
+          "expr": "(sum(((celld_keysets_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} unless celld_keysets_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} offset $__range) or increase(celld_keysets_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
+          "instant": true,
+          "legendFormat": "key sets",
+          "eventOnly": true
+        },
+        {
+          "refId": "K",
+          "expr": "(sum(((envd_epoch_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless envd_epoch_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(envd_epoch_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
+          "instant": true,
+          "legendFormat": "epoch",
+          "eventOnly": true
+        },
+        {
+          "refId": "L",
+          "expr": "(sum(((cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
+          "instant": true,
+          "legendFormat": "record frames",
+          "eventOnly": true
+        },
+        {
+          "refId": "M",
           "expr": "(sum(((cluster_jwt_attestations_total{k8s_cluster_name=\"dev-cp\", result=\"refused\", service_name!=\"m15-synthetic\"} unless cluster_jwt_attestations_total{k8s_cluster_name=\"dev-cp\", result=\"refused\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cluster_jwt_attestations_total{k8s_cluster_name=\"dev-cp\", result=\"refused\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "cluster_jwt",
           "eventOnly": true
         },
         {
-          "refId": "K",
+          "refId": "N",
           "expr": "(sum(((relay_connections_total{k8s_cluster_name=\"dev-cp\", result=~\"overloaded|source_limit|upstream_write_failed\", service_name!=\"m15-synthetic\"} unless relay_connections_total{k8s_cluster_name=\"dev-cp\", result=~\"overloaded|source_limit|upstream_write_failed\", service_name!=\"m15-synthetic\"} offset $__range) or increase(relay_connections_total{k8s_cluster_name=\"dev-cp\", result=~\"overloaded|source_limit|upstream_write_failed\", service_name!=\"m15-synthetic\"}[$__range])))) or vector(0)",
           "instant": true,
           "legendFormat": "relay",
@@ -301,6 +322,199 @@
           }
         },
         "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      }
+    },
+    {
+      "id": 4,
+      "type": "bargauge",
+      "title": "Key set refusals",
+      "description": "Key sets and epoch statements that celld refused in the time range (celld_keysets_refused_total), by cell, class and detail. Reads celld_keysets_refused_total.",
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 0,
+        "y": 19
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (k8s_cluster_name, class, detail) (((celld_keysets_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} unless celld_keysets_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"} offset $__range) or increase(celld_keysets_refused_total{k8s_cluster_name=~\"$cluster\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{k8s_cluster_name}} {{class}} {{detail}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "color": {
+            "fixedColor": "#fab219",
+            "mode": "fixed"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      }
+    },
+    {
+      "id": 5,
+      "type": "bargauge",
+      "title": "Epoch refusals",
+      "description": "Rounds in which envd refused the spec because the epoch statement is missing or does not verify (envd_epoch_refused_total), by detail. Reads envd_epoch_refused_total.",
+      "gridPos": {
+        "h": 8,
+        "w": 7,
+        "x": 10,
+        "y": 19
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (detail) (((envd_epoch_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless envd_epoch_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(envd_epoch_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{detail}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "color": {
+            "fixedColor": "#fab219",
+            "mode": "fixed"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showUnfilled": true,
+        "valueMode": "color"
+      }
+    },
+    {
+      "id": 6,
+      "type": "bargauge",
+      "title": "Record frames refused",
+      "description": "Record frames above the frame limit that the gateway refused (cellgw_record_frames_refused_total), by cell. The counter counts attempts, and it rises again on each new stream. Reads cellgw_record_frames_refused_total.",
+      "gridPos": {
+        "h": 8,
+        "w": 7,
+        "x": 17,
+        "y": 19
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (cell) (((cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} unless cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"} offset $__range) or increase(cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", service_name!=\"m15-synthetic\"}[$__range])))) or on() vector(0)",
+          "instant": true,
+          "legendFormat": "{{cell}}",
+          "eventOnly": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "color": {
+            "fixedColor": "#fab219",
+            "mode": "fixed"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#3987e5",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cell-2"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#d95926",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dev-cp"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "#199e70",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "displayMode": "gradient",

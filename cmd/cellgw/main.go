@@ -2,7 +2,8 @@
 // syncs with envd, and keeps the operation queue and the outbox in SQLite.
 //
 //	cellgw serve --env <env> --envd-id <spiffe id> --spec-key-file <file> [--cell-node <cell>=<ip> ...] [--data-dir /var/lib/cellgw] [--stream-listen :8450] [--bind-listen :8451] [--envd-listen :8452] [--health-listen :8080] [--admin-socket /run/cellgw/admin.sock] [--replica-cap 2]
-//	cellgw ctl [--socket <path>] status | queue --cell <c> | enqueue --cell <c> [--replay] | inject | outbox
+//	cellgw ctl [--socket <path>] status | queue --cell <c> | enqueue --cell <c> [--replay] | inject | outbox | backup | backups
+//	cellgw restore-store --from <backup name> [--dir /var/lib/cellgw]
 //
 // serve takes its SVID from the Workload API at SPIFFE_ENDPOINT_SOCKET. Every log line is compact
 // JSON on stdout. Logs, traces and metrics also go out as OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is
@@ -59,7 +60,7 @@ const (
 	flushTimeout      = 10 * time.Second
 	pruneEvery        = time.Minute
 	exitConfig        = 2
-	usage             = "usage: cellgw serve|ctl [flags]"
+	usage             = "usage: cellgw serve|ctl|restore-store [flags]"
 )
 
 // celldSubject is the service account that signs the proofs of the cells.
@@ -127,6 +128,8 @@ func execute(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		return 0
 	case "ctl":
 		return ctlCommand(ctx, args[1:], stdin, stdout)
+	case "restore-store":
+		return restoreCommand(ctx, args[1:], stdout, time.Now)
 	}
 	cli.Fail(stdout, name, fmt.Errorf("unknown command %q; %s", args[0], usage))
 	return exitConfig
@@ -315,7 +318,7 @@ func serve(ctx context.Context, cfg serveConfig, stdout io.Writer, d deps) error
 		return fmt.Errorf("data directory: %w", err)
 	}
 	notifier := gwapi.NewNotifier()
-	st, err := gateway.Open(ctx, filepath.Join(cfg.dataDir, "queue.db"), notifier, nil, logger)
+	st, err := gateway.Open(ctx, filepath.Join(cfg.dataDir, gateway.StoreFileName), notifier, nil, logger)
 	if err != nil {
 		return err
 	}

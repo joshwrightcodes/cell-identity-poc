@@ -45,6 +45,7 @@ spec:
         poc.internal/op-key-sha256: "@OP_KEY_SHA256@"
         # celld reads the approver pin at start only, so a change of the pin restarts the pod.
         poc.internal/approvers-pin-sha256: "@APPROVERS_PIN_SHA256@"
+        poc.internal/keysets-pin-sha256: "@KEYSETS_PIN_SHA256@"
     spec:
       serviceAccountName: celld
       automountServiceAccountToken: false
@@ -57,8 +58,8 @@ spec:
         - name: celld
           image: "@CELLD_IMAGE@"
           # celld binds the cell issuer to the management plane and claims signed operations through the
-          # cell gateway in the environment control plane. It loads the trust bundle and the operation
-          # keys only at start, so each mount has a checksum annotation on the pod template.
+          # cell gateway in the environment control plane. It reads the trust bundle file again at each lookup
+          # and loads the operation keys and the pins at start, so the pod template carries a checksum of each of those inputs.
           args:
             - --cell=@CELL_NAME@
             - --env=@POC_ENV@
@@ -76,6 +77,9 @@ spec:
             - --root-guard-every=10s
             - --approval-state-configmap=cell-ops-system/approval-state
             - --approvers-pin=/run/celld/approvers/directory.json
+            - --keyset-state-configmap=cell-ops-system/keyset-state
+            - --keysets-pin-dir=/run/celld/keysets
+            - --trust-bundle-targets=argocd/spire-trust-bundle-argocd-agent=argocd-agent,mesh-view-system/spire-trust-bundle-mesh-view=mesh-view,observability-system/spire-trust-bundle-otel-uplink=otel-uplink,cell-identity-system/spire-trust-bundle=celld
           env:
             - name: POD_NAME
               valueFrom:
@@ -125,6 +129,9 @@ spec:
             - name: approvers-pin
               mountPath: /run/celld/approvers
               readOnly: true
+            - name: keysets-pin
+              mountPath: /run/celld/keysets
+              readOnly: true
             - name: celld-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
@@ -142,6 +149,10 @@ spec:
         - name: approvers-pin
           configMap:
             name: approvers-pin
+            optional: true
+        - name: keysets-pin
+          configMap:
+            name: keysets-pin
             optional: true
         # The bundle store accepts this token only for the audience bundle-store, and only from the account celld.
         - name: bundle-store-token
@@ -389,3 +400,85 @@ subjects:
   - kind: ServiceAccount
     name: celld
     namespace: cell-identity-system
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: celld-owner-restart-only
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [deployments]
+        scope: Namespaced
+  matchConditions:
+    - name: requester-is-celld
+      expression: 'request.userInfo.username == "system:serviceaccount:cell-identity-system:celld"'
+  variables:
+    - name: newTemplateAnnotations
+      expression: 'has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) ? object.spec.template.metadata.annotations : {}'
+    - name: oldTemplateAnnotations
+      expression: 'has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.annotations) ? oldObject.spec.template.metadata.annotations : {}'
+    - name: newTemplateLabels
+      expression: 'has(object.spec.template.metadata) && has(object.spec.template.metadata.labels) ? object.spec.template.metadata.labels : {}'
+    - name: oldTemplateLabels
+      expression: 'has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.labels) ? oldObject.spec.template.metadata.labels : {}'
+    - name: newLabels
+      expression: 'has(object.metadata.labels) ? object.metadata.labels : {}'
+    - name: oldLabels
+      expression: 'has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}'
+    - name: newAnnotations
+      expression: 'has(object.metadata.annotations) ? object.metadata.annotations : {}'
+    - name: oldAnnotations
+      expression: 'has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}'
+  validations:
+    - expression: "has(object.spec.replicas) == has(oldObject.spec.replicas) && (!has(object.spec.replicas) || object.spec.replicas == oldObject.spec.replicas)"
+      message: celld may change no field of the spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "has(object.spec.minReadySeconds) == has(oldObject.spec.minReadySeconds) && (!has(object.spec.minReadySeconds) || object.spec.minReadySeconds == oldObject.spec.minReadySeconds)"
+      message: celld may change no field of the spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "has(object.spec.revisionHistoryLimit) == has(oldObject.spec.revisionHistoryLimit) && (!has(object.spec.revisionHistoryLimit) || object.spec.revisionHistoryLimit == oldObject.spec.revisionHistoryLimit)"
+      message: celld may change no field of the spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "has(object.spec.progressDeadlineSeconds) == has(oldObject.spec.progressDeadlineSeconds) && (!has(object.spec.progressDeadlineSeconds) || object.spec.progressDeadlineSeconds == oldObject.spec.progressDeadlineSeconds)"
+      message: celld may change no field of the spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "has(object.spec.paused) == has(oldObject.spec.paused) && (!has(object.spec.paused) || object.spec.paused == oldObject.spec.paused)"
+      message: celld may change no field of the spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "has(object.spec.selector) == has(oldObject.spec.selector) && (!has(object.spec.selector) || object.spec.selector == oldObject.spec.selector)"
+      message: celld may change no field of the spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "has(object.spec.strategy) == has(oldObject.spec.strategy) && (!has(object.spec.strategy) || object.spec.strategy == oldObject.spec.strategy)"
+      message: celld may change no field of the spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "object.spec.template.spec == oldObject.spec.template.spec"
+      message: celld may not change the pod spec of a trust bundle owner
+      reason: Forbidden
+    - expression: "variables.newTemplateLabels == variables.oldTemplateLabels"
+      message: celld may not change the pod labels of a trust bundle owner
+      reason: Forbidden
+    - expression: "variables.newTemplateAnnotations.filter(k, k != 'cell.poc.internal/trust-bundle-sha256').all(k, k in variables.oldTemplateAnnotations && variables.oldTemplateAnnotations[k] == variables.newTemplateAnnotations[k]) && variables.oldTemplateAnnotations.filter(k, k != 'cell.poc.internal/trust-bundle-sha256').all(k, k in variables.newTemplateAnnotations)"
+      message: celld may change only the restart annotation of the pod template of a trust bundle owner
+      reason: Forbidden
+    - expression: "variables.newLabels == variables.oldLabels && variables.newAnnotations == variables.oldAnnotations"
+      message: celld may not change the labels or annotations of a trust bundle owner
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: celld-owner-restart-only
+spec:
+  policyName: celld-owner-restart-only
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [cell-identity-system, argocd, mesh-view-system, observability-system]

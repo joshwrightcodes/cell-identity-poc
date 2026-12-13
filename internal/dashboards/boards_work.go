@@ -24,5 +24,10 @@ func workBoard() Dashboard {
 	stages := barGauge("Step stages, last provision", "Median time that steps spent in each stage in the time range.", 16, 4, 8, 9, "s",
 		event(instant("histogram_quantile(0.5, sum by (stage, le) (increase("+S("cellctl_step_stage_duration_seconds_bucket", pinCP)+"["+rng+"])))", "{{stage}}"), true))
 	b.add(stages)
+	b.add(timeSeries("Queue epoch", "Fence epoch of the queue store at the gateway (cellgw_queue_epoch).", 0, 13, 12, 8, "none",
+		series("max("+fresh(S("cellgw_queue_epoch", pinCP), freshFast)+")", "epoch")))
+	b.add(timeSeries("Queue restores", "Opens of the queue store as a restored copy in each hour (cellgw_queue_restores_total), and 1 while the copy waits for an envd sync (cellgw_queue_restoring).", 12, 13, 12, 8, "none",
+		event(series("sum("+Born(S("cellgw_queue_restores_total", pinCP), "1h")+")", "restores"), false),
+		series("max("+fresh(S("cellgw_queue_restoring", pinCP), freshFast)+")", "restoring")))
 	return b.d
 }

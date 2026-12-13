@@ -6,6 +6,7 @@
 # LINK_ONLY=<component> runs only that component, with no check of the other clusters. For example,
 # the first pass of mgmt-api runs before dev-cp exists. An unknown name fails. A run that stops
 # prints one command for the component that failed and for each later one.
+# LINK_ISLANDS_OK=1 lets the wait for the hub tunnels skip a cell that the gateway holds no stream for.
 # The run takes the lock of the cluster (cluster_lock in scripts/lib.sh). The waits and the lists of the cells use the live
 # cells: a cell that has no cluster has no tunnel and no record to wait for.
 source "$(dirname "$0")/lib.sh"
@@ -46,29 +47,42 @@ job_state() {
 }
 
 # tunnel_gaps prints the name of each live cell of MESH_VIEW_CELLS whose tunnel is not up. A cell with no cluster has
-# no tunnel and is skipped. hub_cell_state (scripts/lib.sh) reads the state that the hub process serves.
+# no tunnel and is skipped, and so is each cell of $islands. hub_cell_state (scripts/lib.sh) reads the state that the hub process serves.
+islands=""
 tunnel_gaps() {
   local entry cell live
   live="$(live_cells)" || die "could not list the live cells"
   for entry in $MESH_VIEW_CELLS; do
     cell="${entry%%=*}"
     grep -qx -- "$cell" <<<"$live" || continue
+    grep -qx -- "$cell" <<<"$islands" && continue
     hub_cell_state "$cell" || echo "$cell"
   done
 }
 
 # wait_for_tunnels waits up to 300 seconds for the hub to log tunnel_up for each live cell of
 # MESH_VIEW_CELLS. Kiali reads its remote clusters once at start, so it must come after the tunnels.
+# With LINK_ISLANDS_OK=1 a cell that the gateway holds no stream for is an island and the wait skips it.
+# If the status of the gateway is not readable, the wait skips no cell.
 # LINK_TUNNEL_WAIT and LINK_TUNNEL_POLL change the bound and the poll interval, for the tests.
 wait_for_tunnels() {
-  local end=$((SECONDS + ${LINK_TUNNEL_WAIT:-300})) missing
+  local end=$((SECONDS + ${LINK_TUNNEL_WAIT:-300})) missing entry cell found
+  islands=""
+  if [[ "${LINK_ISLANDS_OK:-}" == 1 ]] && found="$(island_cells)"; then
+    for entry in $MESH_VIEW_CELLS; do
+      cell="${entry%%=*}"
+      grep -qx -- "$cell" <<<"$found" || continue
+      islands+="$cell"$'\n'
+      log "the cell $cell is an island: the gateway holds no stream of it, so the wait skips its tunnel"
+    done
+  fi
   until missing="$(tunnel_gaps)" && [[ -z "$missing" ]]; do
     if ((SECONDS >= end)); then
       die "after ${LINK_TUNNEL_WAIT:-300}s the hub has no tunnel from: $(paste -sd' ' - <<<"$missing"). Run CELL=<cell> mise run cell:up for each of them. To read the tunnel state: mise run mesh:status"
     fi
     sleep "${LINK_TUNNEL_POLL:-5}"
   done
-  log "the hub holds a tunnel from each live cell of MESH_VIEW_CELLS"
+  log "the hub holds a tunnel from each live cell of MESH_VIEW_CELLS that is not an island"
 }
 
 for i in "${!entries[@]}"; do

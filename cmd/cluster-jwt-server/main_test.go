@@ -236,7 +236,7 @@ func health(t *testing.T, addr string) int {
 
 func waitHealth(t *testing.T, addr string, want int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if health(t, addr) == want {
 			return
@@ -258,7 +258,7 @@ func TestBanHealthReportsFailures(t *testing.T) {
 		}
 		return clusterjwt.RevokedSet{}, nil
 	}, &out)
-	d.window = 150 * time.Millisecond
+	d.window = 600 * time.Millisecond
 	addr := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int, 1)

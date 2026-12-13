@@ -334,7 +334,8 @@ func TestM5ForgedOpRefused(t *testing.T) {
 // TestM5ForgedEnvelopeCannotCloseOp: with both celld at zero replicas, a rogue-signed envelope with the ID of the open operation X sits in
 // the queue of dev-cell-1, and the genuine X sits in the queue of dev-cell-2. dev-cell-1 refuses the forged one with signature_invalid, and
 // dev-cell-2 refuses X with wrong_target. mgmtd counts forged_seen for both cells, and X stays open. Then the genuine X goes into the queue of
-// dev-cell-1: it is applied once there, and mgmtd closes X with that result.
+// dev-cell-1: it is applied once there, and mgmtd closes X with that result. X is signed and not served, because a served X would reach the
+// gateway through an envd sync, and the gateway swaps a planted row to a genuine envelope of the pinned key.
 func TestM5ForgedEnvelopeCannotCloseOp(t *testing.T) {
 	target := "deployment/" + celldDeployment
 	cells := []string{refusalCell1, refusalCell2}
@@ -351,11 +352,7 @@ func TestM5ForgedEnvelopeCannotCloseOp(t *testing.T) {
 		setReplicas(t, c, celldNamespace, target, 0)
 	}
 	line := "m5 forged cannot close " + randomHex(t, 4)
-	id := opCreate(t, refusalCell1, line, 5*time.Minute)
-	genuine := []byte(opGet(t, id).Envelope)
-	if len(genuine) == 0 {
-		t.Fatalf("mgmtd gave no envelope for %s", id)
-	}
+	id, genuine := opSign(t, refusalCell1, line, 5*time.Minute)
 	closer.addForged(refusalCell1, id, genuine)
 	forged := signedByRogue(t, operationOf(t, genuine))
 	seen1, seen2 := cellStatusOf(t, refusalCell1).ForgedSeen, cellStatusOf(t, refusalCell2).ForgedSeen

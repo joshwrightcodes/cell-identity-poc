@@ -1324,3 +1324,48 @@ func TestApprovalStoreReachesTheEngineConfig(t *testing.T) {
 		t.Errorf("engine approvals = %v, want the store of the executor", cfg.Approvals)
 	}
 }
+
+func TestKeySourceReachesExecutorAndEngine(t *testing.T) {
+	for name, tc := range map[string]struct {
+		flags []string
+		want  bool
+	}{
+		"with key sets":    {append(slices.Clone(bundleFlags), "--keyset-state-configmap", "cell-ops-system/keyset-state", "--keysets-pin-dir", t.TempDir()), true},
+		"without key sets": {bundleFlags, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var execSrc, engineSrc bundleapply.KeySource
+			d := testDeps(testTelemetry(discard()))
+			d.seeExecutor = func(c executor.Config) {
+				mu.Lock()
+				execSrc = c.KeySource
+				mu.Unlock()
+			}
+			d.newApplier = func(o options, kube kubernetes.Interface, dyn dynamic.Interface, tel *telemetry.T, a bundleapply.Approvals) (*bundleapply.Applier, error) {
+				cfg, err := bundleConfig(o, kube, dyn, tel, a)
+				mu.Lock()
+				engineSrc = cfg.KeySource
+				mu.Unlock()
+				if err != nil {
+					return nil, err
+				}
+				return bundleapply.New(cfg), nil
+			}
+			_, addr := serveWorkloadAPI(t)
+			t.Setenv("SPIFFE_ENDPOINT_SOCKET", addr)
+			ctx, cancel := context.WithCancel(t.Context())
+			out := &syncBuffer{}
+			done := make(chan int, 1)
+			go func() { done <- execute(ctx, bundleArgs(t, tc.flags...), out, d) }()
+			waitForLines(t, out, "watching the workload api", 1)
+			cancel()
+			<-done
+			mu.Lock()
+			defer mu.Unlock()
+			if (execSrc != nil) != tc.want || execSrc != engineSrc {
+				t.Fatalf("executor source %v, engine source %v, want the same non-nil source: %v", execSrc, engineSrc, tc.want)
+			}
+		})
+	}
+}

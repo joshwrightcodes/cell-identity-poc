@@ -722,3 +722,31 @@ func TestPublishPublicKeyUnrelatedKeyIsDrift(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyPublisherWakePublishesAtOnce(t *testing.T) {
+	var cur atomic.Pointer[ed25519.PublicKey]
+	first, _, _ := ed25519.GenerateKey(nil)
+	second, _, _ := ed25519.GenerateKey(nil)
+	cur.Store(&first)
+	got := make(chan ed25519.PublicKey, 4)
+	p := newKeyPublisher(func() ed25519.PublicKey { return *cur.Load() }, func(_ context.Context, k ed25519.PublicKey) error {
+		got <- k
+		return nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go p.run(ctx, jsonLogger(&bytes.Buffer{}), time.Millisecond, time.Hour)
+	if k := <-got; !k.Equal(first) {
+		t.Fatal("first publish")
+	}
+	cur.Store(&second)
+	p.wake()
+	select {
+	case k := <-got:
+		if !k.Equal(second) {
+			t.Fatal("the wake published the old key")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no publish after the wake, with a resync of one hour")
+	}
+}

@@ -453,3 +453,27 @@ func TestBundleStatusNoFloorKey(t *testing.T) {
 		t.Error("ReasonApprovalMissing")
 	}
 }
+
+func TestStatusNoKeySetsKey(t *testing.T) {
+	raw, _ := json.Marshal(Status{Cell: "c", Pod: "p", At: t0})
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"keySets", "epoch"} {
+		if _, ok := m[key]; ok {
+			t.Errorf("a status with no key sets has %s: %s", key, raw)
+		}
+	}
+	raw, err := json.Marshal(Status{Cell: "c", KeySets: map[string]bundle.Version{"recovery": {Epoch: 1, Counter: 2}}, Epoch: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Status
+	if err := record.DecodeStrict(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.KeySets["recovery"].Counter != 2 || got.Epoch != 3 {
+		t.Fatalf("round trip: %+v", got)
+	}
+}

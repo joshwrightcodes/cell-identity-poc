@@ -644,6 +644,354 @@
           "annotations": {
             "summary": "The Kiali tunnel of cell {{ $labels.cell }} is down."
           }
+        },
+        {
+          "uid": "poc-keyset-refused",
+          "title": "Key set refused",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(sum by (k8s_cluster_name) (((celld_keysets_refused_total{k8s_cluster_name!=\"\"} unless celld_keysets_refused_total{k8s_cluster_name!=\"\"} offset 5m) or increase(celld_keysets_refused_total{k8s_cluster_name!=\"\"}[5m]))), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Cell {{ $labels.k8s_cluster_name }} refused a key set or an epoch statement."
+          }
+        },
+        {
+          "uid": "poc-keyset-unacked",
+          "title": "Key set unacknowledged",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(max by (class) (last_over_time(mgmtd_keysets_unacked{k8s_cluster_name=\"management\"}[1m])), \"synthetic\", \"true\", \"class\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "30m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Cells have not acknowledged the key set of class {{ $labels.class }} for 30 minutes."
+          }
+        },
+        {
+          "uid": "poc-state-behind",
+          "title": "State behind",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(max by (k8s_cluster_name) (last_over_time(mgmtd_state_behind{k8s_cluster_name=\"management\"}[1m])), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "2m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The plane in {{ $labels.k8s_cluster_name }} is behind the state of its cells and refuses changes."
+          }
+        },
+        {
+          "uid": "poc-keys-held",
+          "title": "Held keys",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(sum by (k8s_cluster_name) (((mgmtd_keycheck_results_total{k8s_cluster_name=\"management\", result=\"keys_held\"} unless mgmtd_keycheck_results_total{k8s_cluster_name=\"management\", result=\"keys_held\"} offset 5m) or increase(mgmtd_keycheck_results_total{k8s_cluster_name=\"management\", result=\"keys_held\"}[5m]))), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A key check in {{ $labels.k8s_cluster_name }} found held cluster keys."
+          }
+        },
+        {
+          "uid": "poc-gateway-restoring",
+          "title": "Gateway restoring",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(max by (k8s_cluster_name) (last_over_time(cellgw_queue_restoring{k8s_cluster_name=\"dev-cp\"}[1m])), \"synthetic\", \"true\", \"k8s_cluster_name\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "5m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The gateway of {{ $labels.k8s_cluster_name }} has run on a restored queue store for 5 minutes without an envd sync."
+          }
+        },
+        {
+          "uid": "poc-record-frame-refused",
+          "title": "Record frame refused",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "prometheus",
+              "model": {
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "prometheus"
+                },
+                "expr": "label_replace(sum by (cell) (((cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", cell!=\"\"} unless cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", cell!=\"\"} offset 5m) or increase(cellgw_record_frames_refused_total{k8s_cluster_name=\"dev-cp\", cell!=\"\"}[5m]))), \"synthetic\", \"true\", \"cell\", \"m15-.+\")",
+                "instant": true,
+                "intervalMs": 1000,
+                "maxDataPoints": 43200,
+                "refId": "A"
+              }
+            },
+            {
+              "refId": "C",
+              "datasourceUid": "__expr__",
+              "model": {
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "params": [
+                        0
+                      ],
+                      "type": "gt"
+                    }
+                  }
+                ],
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "expression": "A",
+                "refId": "C",
+                "type": "threshold"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The gateway refused a record frame of cell {{ $labels.cell }}."
+          }
         }
       ]
     }

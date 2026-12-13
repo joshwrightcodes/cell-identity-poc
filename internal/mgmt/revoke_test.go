@@ -181,7 +181,7 @@ func TestRevokeSignsRevision(t *testing.T) {
 	if _, err := r.plane.RotateKey(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if c := r.verifyRecord(cell1); !c.Revoked || c.Epoch != 2 {
+	if c := r.verifyRecord(cell1); !c.Revoked || c.Epoch != 1 {
 		t.Fatalf("record after a rotation: %+v", c)
 	}
 	if r.verifyRecord(cell2).Revoked {
@@ -516,7 +516,7 @@ func TestAdoptAcceptsEntryOutdatedByResign(t *testing.T) {
 	if _, err := r.plane.RotateKey(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if r.recRev(cell2).Epoch != 2 {
+	if r.recRev(cell2).Compare(held2) <= 0 {
 		t.Fatal("setup: the rotation did not re-sign the cell")
 	}
 	r.report(r.status().Signed, r.entry(k, "999999999999999a", "dev", cell1, held1))
@@ -607,15 +607,15 @@ func TestAdoptQueuesDuringRestore(t *testing.T) {
 	}
 }
 
-// The restore guard holds only in the epoch of the last revoke: after a key rotation every
-// revision of the new epoch holds the revoke.
+// The restore guard holds only in the epoch of the last revoke: after a statement every revision
+// of the new epoch holds the revoke. A key rotation keeps the epoch, so the quorum raises it here.
 func TestRestoreGuardSameEpochOnly(t *testing.T) {
 	r := revokeRig(t, nil, cell1, cell2, cell3)
 	revoked := next(r.status().Signed)
 	r.mustRevoke(cell1, RevokeResult{Cell: cell1, Revision: revoked})
-	if _, err := r.plane.RotateKey(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	k := r.initKeysets(t)
+	k.release()
+	k.bump(t, 2)
 	r.restart(func(in *Intent) { in.Cells[1].Subjects = []record.Subject{celld} })
 	r.restart(func(in *Intent) { in.Cells[2].Subjects = []record.Subject{celld} })
 	if got := r.status().Signed; got != rev(2, 3) || revoked.Counter <= 2 {

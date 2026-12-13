@@ -182,6 +182,8 @@ const (
 	DetailRateLimited    = "rate_limited"
 	DetailQueueFull      = "queue_full"
 	DetailSpecBehind     = "spec_behind"
+	// DetailEpochUnproven means a spec raised the epoch without a recovery quorum statement.
+	DetailEpochUnproven  = "epoch_unproven"
 	DetailJournalCorrupt = "journal_corrupt"
 	DetailCancelled      = "cancelled"
 	// DetailTimeout means a stage ran past its limit.
@@ -199,6 +201,7 @@ func Details() []string {
 		DetailExpired, DetailNotYetValid, DetailBootstrapMismatch, DetailStepConflict, DetailStepUnindexed,
 		DetailStepMissing, DetailRevisionOld, DetailPeerNotAllowed, DetailRateLimited, DetailQueueFull,
 		DetailSpecBehind, DetailJournalCorrupt, DetailCancelled, DetailTimeout, DetailInterrupted, DetailStageFailed,
+		DetailEpochUnproven,
 	}
 }
 

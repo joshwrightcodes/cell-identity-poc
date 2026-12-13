@@ -35,6 +35,7 @@ func TestLoadIntent(t *testing.T) {
 		"reserved_dev_cp": strings.Replace(goodIntent, "dev-cell-1", "dev-cp", 1),
 		"reserved_mgmt":   strings.Replace(goodIntent, "dev-cell-1", "management", 1),
 		"reserved_rogue":  strings.Replace(goodIntent, "dev-cell-1", "rogue", 1),
+		"reserved_held":   strings.Replace(goodIntent, "dev-cell-1", "held", 1),
 		"uppercase":       strings.Replace(goodIntent, "dev-cell-1", "Dev-Cell", 1),
 		"too_long":        strings.Replace(goodIntent, "dev-cell-1", strings.Repeat("a", 60), 1),
 		"no_bind_subject": strings.Replace(goodIntent, `{"namespace":"cell-identity-system","serviceAccount":"celld"},{`, `{`, 1),

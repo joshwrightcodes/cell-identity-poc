@@ -8,8 +8,8 @@
 //	  [--interval 10s] [--report-rate 5] [--health-listen :8080] [--cluster <name>]
 //	  [--bundle-mirror <host:port> --bundle-store <host:port> --bundle-store-token <file>
 //	   --bundle-state-configmap <ns>/<name> --bundle-health-timeout 5m]
-//	  [--operator-key-file <file> --revocations-configmap <ns>/<name>]
-//	envd check --spec-key-file <file> --env <env> --current-configmap <ns>/<name>
+//	  [--operator-key-file <file> --revocations-configmap <ns>/<name>] [--recovery-pin <file> [--recovery-current <file>]]
+//	envd check --spec-key-file <file> --env <env> --current-configmap <ns>/<name> [--recovery-pin <file> [--recovery-current <file>]]
 //
 // run takes its SVID from the Workload API at SPIFFE_ENDPOINT_SOCKET and trusts the management plane
 // only through --peer-bundle. It reaches the cell gateway with the same SVID, trusts the bundle of
@@ -24,6 +24,13 @@
 // With --operator-key-file, run takes in the signed local revocation entries of
 // --revocations-configmap, holds the ones that verify under the pinned operator keys in its
 // ConfigMap, and passes them to the gateway and in each status report.
+//
+// With --recovery-pin, run takes the recovery key set in the file as its genesis while it holds no
+// recovery set. After that it adopts only recovery sets that the quorum signed, and it refuses a spec
+// at a higher epoch unless the spec carries an epoch statement that the held recovery set verifies.
+// With --recovery-current too, run starts from that recovery set in place of the genesis while it holds no set,
+// and when its held set does not chain to the sets of the records. The set counts only when three of its own
+// keys signed it, and it never lowers a held set.
 //
 // check reads one SpecBundle from standard input, loads the current state without writing it, and
 // prints one JSON line. It starts no telemetry. The exit status is 0 for accepted and unchanged, and
@@ -67,6 +74,7 @@ import (
 	"github.com/joshwrightcodes/cell-identity-poc/internal/cellproxy"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/cli"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/envd"
+	"github.com/joshwrightcodes/cell-identity-poc/internal/keyset"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/mgmtapi"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/ocistore"
 	"github.com/joshwrightcodes/cell-identity-poc/internal/revoke"
@@ -269,6 +277,8 @@ type runConfig struct {
 	// startup. They go with revocationsNS and revocationsName, the input of the local revocations.
 	operatorKeyFile   string
 	operatorKeys      []ed25519.PublicKey
+	recoveryPin       *keyset.Held
+	recoveryCurrent   *keyset.Held
 	revocationsNS     string
 	revocationsName   string
 	bundleRefillEvery time.Duration
@@ -300,6 +310,8 @@ func parseRun(args []string) (runConfig, error) {
 	healthTimeout := fs.Duration("bundle-health-timeout", defaultBundleHealthTimeout, "time that a new bundle set has to become healthy")
 	operatorKeyFile := fs.String("operator-key-file", "", "file with the pinned operator public keys, one standard base64 key on each line")
 	revocations := fs.String("revocations-configmap", "", "ConfigMap that holds the signed local revocation entries, as <namespace>/<name>")
+	recoveryPin := fs.String("recovery-pin", "", "file with the pinned recovery key set of version 1.1, which envd takes as its genesis")
+	recoveryCurrent := fs.String("recovery-current", "", "file with the current recovery key set of the plane, which envd uses while its held set is empty or does not chain; needs --recovery-pin")
 	refillEvery := fs.Duration("bundle-refill-every", defaultBundleRefillEvery, "time between probes of the bundle store, which refills it after a loss; 0 turns the probe off")
 	guardEvery := fs.Duration("root-guard-every", defaultRootGuardEvery, "time between checks of the root tag, which the guard moves back after a foreign sync; 0 turns the guard off")
 	if err := parseFlags(fs, args); err != nil {
@@ -380,7 +392,48 @@ func parseRun(args []string) (runConfig, error) {
 	if err := checkRevocationFlags(&rc, *operatorKeyFile, *revocations); err != nil {
 		return runConfig{}, err
 	}
+	if rc.recoveryPin, err = readRecoveryPin(*recoveryPin, *env); err != nil {
+		return runConfig{}, err
+	}
+	if rc.recoveryCurrent, err = readRecoveryCurrent(*recoveryCurrent, *recoveryPin, *env); err != nil {
+		return runConfig{}, err
+	}
 	return rc, nil
+}
+
+// readRecoveryPin reads the recovery genesis in path. An empty path gives no pin.
+func readRecoveryPin(path, env string) (*keyset.Held, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--recovery-pin: %w", err)
+	}
+	pin, err := envd.ParseRecoveryPin(raw, env)
+	if err != nil {
+		return nil, fmt.Errorf("--recovery-pin: %w", err)
+	}
+	return pin, nil
+}
+
+// readRecoveryCurrent reads the current recovery set in path. An empty path gives none. The flag needs the genesis pin.
+func readRecoveryCurrent(path, pinPath, env string) (*keyset.Held, error) {
+	if path == "" {
+		return nil, nil
+	}
+	if pinPath == "" {
+		return nil, errors.New("--recovery-current needs --recovery-pin")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--recovery-current: %w", err)
+	}
+	cur, err := envd.ParseCurrentRecovery(raw, env)
+	if err != nil {
+		return nil, fmt.Errorf("--recovery-current: %w", err)
+	}
+	return cur, nil
 }
 
 // checkRevocationFlags checks --operator-key-file and --revocations-configmap, which go together.
@@ -544,6 +597,9 @@ func serve(ctx context.Context, cfg runConfig, tel *telemetry.T, d deps) error {
 	go func() { _ = health.Serve(ln) }()
 	defer func() { _ = health.Close() }()
 
+	if cfg.recoveryCurrent != nil && !keyset.OwnQuorum(*cfg.recoveryCurrent) {
+		tel.Log.Warn("recovery_current_ignored", "reason", "fewer than three of its own keys signed the set")
+	}
 	tel.Log.Info("envd started", "env", cfg.env, "upstream", cfg.upstream, "configmap", cfg.namespace+"/"+cfg.configMap,
 		"health", ln.Addr().String())
 	if err := puller.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -564,23 +620,25 @@ func pullerConfig(cfg runConfig, kube kubernetes.Interface, mgmt *http.Client, g
 		storeOpts = append(storeOpts, envd.WithOperatorKeys(opKeys))
 	}
 	return envd.PullerConfig{
-		Cluster:      cfg.cluster,
-		Client:       mgmt,
-		BaseURL:      "https://" + cfg.upstream,
-		Env:          cfg.env,
-		Keys:         keys,
-		OperatorKeys: opKeys,
-		Revocations:  revocations,
-		Store:        envd.NewConfigMapStore(kube, cfg.namespace, cfg.configMap, cfg.env, keys, tel.Log, storeOpts...),
-		Gateway:      gateway,
-		Hints:        envd.NewConfigMapHints(kube, cfg.hintsNS, cfg.hintsName, tel.Log),
-		Steps:        envd.NewStepStore(kube, cfg.stepsNS, cfg.stepsName, envd.KeyFingerprint(keys), tel.Log),
-		StepStatus:   envd.NewConfigMapStepStatus(kube, cfg.statusNS, cfg.statusName, tel.Log),
-		Interval:     cfg.interval,
-		ReportRate:   cfg.reportRate,
-		Log:          tel.Log,
-		Meter:        tel.Meter,
-		Tracer:       tel.Tracer,
+		Cluster:         cfg.cluster,
+		Client:          mgmt,
+		BaseURL:         "https://" + cfg.upstream,
+		Env:             cfg.env,
+		Keys:            keys,
+		OperatorKeys:    opKeys,
+		Revocations:     revocations,
+		RecoveryPin:     cfg.recoveryPin,
+		RecoveryCurrent: cfg.recoveryCurrent,
+		Store:           envd.NewConfigMapStore(kube, cfg.namespace, cfg.configMap, cfg.env, keys, tel.Log, storeOpts...),
+		Gateway:         gateway,
+		Hints:           envd.NewConfigMapHints(kube, cfg.hintsNS, cfg.hintsName, tel.Log),
+		Steps:           envd.NewStepStore(kube, cfg.stepsNS, cfg.stepsName, envd.KeyFingerprint(keys), tel.Log),
+		StepStatus:      envd.NewConfigMapStepStatus(kube, cfg.statusNS, cfg.statusName, tel.Log),
+		Interval:        cfg.interval,
+		ReportRate:      cfg.reportRate,
+		Log:             tel.Log,
+		Meter:           tel.Meter,
+		Tracer:          tel.Tracer,
 	}
 }
 
@@ -703,10 +761,12 @@ func newHealthServer(h http.Handler) *http.Server {
 }
 
 type checkConfig struct {
-	key       ed25519.PublicKey
-	env       string
-	namespace string
-	configMap string
+	recoveryPin     *keyset.Held
+	recoveryCurrent *keyset.Held
+	key             ed25519.PublicKey
+	env             string
+	namespace       string
+	configMap       string
 }
 
 func parseCheck(args []string) (checkConfig, error) {
@@ -714,6 +774,8 @@ func parseCheck(args []string) (checkConfig, error) {
 	keyFile := fs.String("spec-key-file", "", "file with the base64 public key that signs specs")
 	env := fs.String("env", "", "environment name")
 	cur := fs.String("current-configmap", "", "ConfigMap that holds the current records, as <namespace>/<name>")
+	pin := fs.String("recovery-pin", "", "file with the pinned recovery key set of version 1.1")
+	current := fs.String("recovery-current", "", "file with the current recovery key set of the plane")
 	if err := parseFlags(fs, args); err != nil {
 		return checkConfig{}, err
 	}
@@ -731,7 +793,15 @@ func parseCheck(args []string) (checkConfig, error) {
 	if err != nil {
 		return checkConfig{}, err
 	}
-	return checkConfig{key: key, env: *env, namespace: ns, configMap: cm}, nil
+	rp, err := readRecoveryPin(*pin, *env)
+	if err != nil {
+		return checkConfig{}, err
+	}
+	rc, err := readRecoveryCurrent(*current, *pin, *env)
+	if err != nil {
+		return checkConfig{}, err
+	}
+	return checkConfig{key: key, env: *env, namespace: ns, configMap: cm, recoveryPin: rp, recoveryCurrent: rc}, nil
 }
 
 type checkResult struct {
@@ -766,7 +836,7 @@ func checkCommand(ctx context.Context, cfg checkConfig, stdin io.Reader, stdout 
 		if err != nil {
 			return err
 		}
-		next, changed, err := envd.Accept(cur, b, cfg.env, keys)
+		next, changed, err := envd.Accept(cur, b, cfg.env, keys, envd.WithRecoveryPin(cfg.recoveryPin), envd.WithCurrentRecovery(cfg.recoveryCurrent))
 		if errors.As(err, &refusal) {
 			return nil
 		}

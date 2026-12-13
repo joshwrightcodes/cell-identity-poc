@@ -538,3 +538,47 @@ func TestSpecClosedRules(t *testing.T) {
 		t.Fatal("Sign accepted closed out of order")
 	}
 }
+
+func TestSpecNoEpochProofKey(t *testing.T) {
+	raw, err := json.Marshal(goodSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "epochProof") {
+		t.Errorf("a spec with no statement has an epochProof key: %s", raw)
+	}
+}
+
+func TestSpecEpochProofRoundTrip(t *testing.T) {
+	pub, priv := keyPair(t)
+	s := goodSpec()
+	s.EpochProof = json.RawMessage(`{"statement":true}`)
+	env, err := Sign(s, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := Verify(env, []ed25519.PublicKey{pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.EpochProof) != `{"statement":true}` {
+		t.Fatalf("epochProof is %s", got.EpochProof)
+	}
+}
+
+func TestSpecEpochProofNullIsAbsent(t *testing.T) {
+	pub, priv := keyPair(t)
+	s := goodSpec()
+	s.EpochProof = json.RawMessage(`null`)
+	env, err := Sign(s, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := Verify(env, []ed25519.PublicKey{pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.EpochProof != nil {
+		t.Fatalf("epochProof is %s", got.EpochProof)
+	}
+}

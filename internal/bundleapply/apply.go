@@ -88,8 +88,11 @@ type Config struct {
 	Policy        bundle.Policy
 	// Keys returns the keys that sign attestations, read again for each apply. An error or an empty
 	// list makes Apply return an error, so the caller tries the operation again.
-	Keys  func() ([]crypto.PublicKey, error)
-	State Store
+	Keys func() ([]crypto.PublicKey, error)
+	// KeySource, when set, replaces Keys with the held mgmt-keys keys, read for each apply. It also
+	// switches on the kept mark and the epoch rule. A nil value keeps the rules of M10.
+	KeySource KeySource
+	State     Store
 	// Approvals holds the approver directory and the floor. A nil value keeps the rules of M8, as
 	// envd needs: no approval check and no floor.
 	Approvals                                           Approvals
@@ -99,6 +102,21 @@ type Config struct {
 	Tracer                                              trace.Tracer
 	Meter                                               metric.Meter
 }
+
+// KeySource gives the keys and the epoch that the cell holds. MgmtKeys returns the keys of the held
+// mgmt-keys set, or the pin while the cell holds no set. Epoch returns the epoch floor that a held
+// statement proved, and it is 0 until a statement raises it.
+//
+// With a KeySource, a set whose epoch is above max(mark epoch, held floor) needs the held statement.
+// A first set on an empty mark is accepted on the key alone while the held floor is 0.
+type KeySource interface {
+	MgmtKeys(ctx context.Context) ([]ed25519.PublicKey, error)
+	Epoch(ctx context.Context) (uint64, error)
+}
+
+// DetailEpoch is the detail of a version_old refusal for a set at an epoch that no held statement
+// covers.
+const DetailEpoch = "epoch"
 
 // Outcome is the final result of one Apply.
 type Outcome struct{ Outcome, Reason, Detail string }
@@ -272,7 +290,21 @@ func signer(att []byte, keys []crypto.PublicKey) string {
 
 // keys returns the trusted keys. A missing key function, a failed read and an empty list are errors,
 // so that the caller tries again and no signature refusal is recorded for a key fault.
-func (a *Applier) keys() ([]crypto.PublicKey, error) {
+func (a *Applier) keys(ctx context.Context) ([]crypto.PublicKey, error) {
+	if src := a.cfg.KeySource; src != nil {
+		held, err := src.MgmtKeys(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read the attestation keys: %w", err)
+		}
+		if len(held) == 0 {
+			return nil, errors.New("no attestation keys")
+		}
+		out := make([]crypto.PublicKey, 0, len(held))
+		for _, k := range held {
+			out = append(out, k)
+		}
+		return out, nil
+	}
 	if a.cfg.Keys == nil {
 		return nil, errors.New("bundle applier has no key function")
 	}
@@ -324,7 +356,7 @@ func (a *Applier) apply(ctx context.Context, opID, opTarget string, att []byte) 
 	if len(att) > op.MaxBundleArgsBytes {
 		return refused(op.ReasonPayloadInvalid, "statement"), nil
 	}
-	keys, err := a.keys()
+	keys, err := a.keys(ctx)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -393,13 +425,24 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 			return errNoWrite
 		}
 		mark := s.Version
-		if s.KeySHA256 != "" && !trusted[s.KeySHA256] {
+		if a.cfg.KeySource == nil && s.KeySHA256 != "" && !trusted[s.KeySHA256] {
 			mark, reset = bundle.Version{}, true
 		}
 		same := !reset && s.Version == r.set.Version && s.ContentSHA256 == r.content
 		resume := same && (s.State == stateApplying || s.State == stateRollingBack)
 		if resume && s.State == stateRollingBack {
 			r.rollingBack, r.failed = true, s.Failed
+		}
+		if a.cfg.KeySource != nil && !resume && r.set.Version.Epoch > mark.Epoch {
+			floor, err := a.cfg.KeySource.Epoch(ctx)
+			if err != nil {
+				return fmt.Errorf("read the held epoch: %w", err)
+			}
+			if r.set.Version.Epoch > floor && (mark != (bundle.Version{}) || floor > 0) {
+				out = refused(op.ReasonVersionOld, DetailEpoch)
+				s.Result = a.result(r.opID, out)
+				return nil
+			}
 		}
 		if !resume {
 			var err error
@@ -411,7 +454,7 @@ func (a *Applier) admit(ctx context.Context, r *run, trusted map[string]bool) (O
 				return nil
 			}
 		}
-		if !resume {
+		if !resume && out == (Outcome{}) {
 			switch cmp := r.set.Version.Compare(mark); {
 			case cmp < 0:
 				out = refused(op.ReasonVersionOld, "")

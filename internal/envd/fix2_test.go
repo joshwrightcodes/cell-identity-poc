@@ -37,7 +37,7 @@ func deadClient() (*httptest.Server, func()) {
 
 // TestPullerLeavesForeignStoreUntilFirstAccept: the pin changes, so the stored state is signed by
 // another key. While no spec is accepted, envd writes nothing, also across a restart. The first spec
-// that verifies under the new pin replaces the store.
+// that verifies under the new pin and lies above the stored revision replaces the store.
 func TestPullerLeavesForeignStoreUntilFirstAccept(t *testing.T) {
 	oldKey, newKey := newFx(t), newFx(t)
 	old, _ := oldKey.base()
@@ -66,13 +66,13 @@ func TestPullerLeavesForeignStoreUntilFirstAccept(t *testing.T) {
 		}
 	}
 
-	up := newUpstream(t, firstBundle(newKey, rev(1, 2)), nil)
+	up := newUpstream(t, firstBundle(newKey, rev(1, 6)), nil)
 	clk := newClock(2)
 	p := NewPuller(PullerConfig{Client: up.client, BaseURL: up.url, Env: testEnv, Keys: newKey.keys(), Store: store(),
 		Log: newLog(io.Discard), Now: clk.Now, Sleep: clk.Sleep})
 	runRounds(t, p, clk)
 	got, err := store().Load(t.Context())
-	if err != nil || got.Revision != rev(1, 2) {
+	if err != nil || got.Revision != rev(1, 6) {
 		t.Fatalf("after the first accept: %v, %v", got, err)
 	}
 }

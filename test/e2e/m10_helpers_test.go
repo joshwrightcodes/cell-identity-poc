@@ -31,73 +31,12 @@ const (
 	m10DirectoryWait = 3 * time.Minute
 )
 
-// m10GateFile returns the path of a breadcrumb under build/gate. POC_BUILD_ROOT names another build directory, as for the scripts.
-func m10GateFile(name string) string {
-	if root := os.Getenv("POC_BUILD_ROOT"); root != "" {
-		return filepath.Join(root, "gate", name)
-	}
-	return filepath.FromSlash("../../build/gate/" + name)
-}
-
 // m10BuildFile returns the path of a file under build/, with the same rule.
 func m10BuildFile(rel string) string {
 	if root := os.Getenv("POC_BUILD_ROOT"); root != "" {
 		return filepath.Join(root, filepath.FromSlash(rel))
 	}
 	return filepath.FromSlash("../../build/" + rel)
-}
-
-// m10Mark appends a line to a breadcrumb of gate:m10:repair. The test writes it before the change that the repair has to undo.
-func m10Mark(t *testing.T, name, line string) {
-	t.Helper()
-	path := m10GateFile(name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	known, _ := os.ReadFile(path)
-	if slices.Contains(strings.Split(string(known), "\n"), line) {
-		return
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, werr := fmt.Fprintln(f, line)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		t.Fatalf("write the breadcrumb %s: %v", name, werr)
-	}
-}
-
-// m10Unmark removes one line from a breadcrumb, and the file when no line is left. It reports an error and keeps the file when it fails.
-func m10Unmark(t *testing.T, name, line string) {
-	t.Helper()
-	path := m10GateFile(name)
-	known, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return
-	}
-	if err != nil {
-		t.Errorf("read the breadcrumb %s: %v", name, err)
-		return
-	}
-	var keep []string
-	for _, l := range strings.Split(string(known), "\n") {
-		if l != "" && l != line {
-			keep = append(keep, l)
-		}
-	}
-	if len(keep) == 0 {
-		if err := os.Remove(path); err != nil {
-			t.Errorf("remove the breadcrumb %s: %v", name, err)
-		}
-		return
-	}
-	if err := os.WriteFile(path, []byte(strings.Join(keep, "\n")+"\n"), 0o644); err != nil {
-		t.Errorf("write the breadcrumb %s: %v", name, err)
-	}
 }
 
 // m10Need skips the test when no harness answers, or when the settings of an approver are missing. It returns the approver ID.
@@ -348,7 +287,7 @@ func m10Change(t *testing.T, target, kind string) []bundle.Component {
 // test that stops early leaves a breadcrumb for gate:m10:repair.
 func m10RestoreTarget(t *testing.T, target string) {
 	t.Helper()
-	m10Mark(t, "m10-targets", target)
+	added := m10Mark(t, "m10-targets", target)
 	t.Cleanup(func() {
 		m8WaitNoOpen(t, target)
 		res, err := m8PublishHydrated(t, target)
@@ -361,7 +300,9 @@ func m10RestoreTarget(t *testing.T, target string) {
 			return
 		}
 		m8DeleteProbeObjects(t, target)
-		m10Unmark(t, "m10-targets", target)
+		if added {
+			m10Unmark(t, "m10-targets", target)
+		}
 	})
 }
 
