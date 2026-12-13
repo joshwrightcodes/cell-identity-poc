@@ -113,8 +113,9 @@ func TestCelldOwnerRestartOnlyPolicy(t *testing.T) {
 			lookupOr(binding, "spec", "validationActions"), lookupOr(binding, "spec", "policyName"))
 	}
 	rules := get[[]any](t, policy, "spec", "matchConstraints", "resourceRules")
-	if len(rules) != 1 || fmt.Sprint(lookupOr(rules[0], "apiGroups"), lookupOr(rules[0], "operations"), lookupOr(rules[0], "resources")) != "[apps] [UPDATE] [deployments]" {
-		t.Errorf("resource rules are %v, want UPDATE of apps deployments only", rules)
+	if len(rules) != 2 || fmt.Sprint(lookupOr(rules[0], "apiGroups"), lookupOr(rules[0], "operations"), lookupOr(rules[0], "resources")) != "[apps] [UPDATE] [deployments]" ||
+		fmt.Sprint(lookupOr(rules[1], "apiGroups"), lookupOr(rules[1], "operations"), lookupOr(rules[1], "resources")) != "[] [UPDATE] [configmaps]" {
+		t.Errorf("resource rules are %v, want UPDATE of apps deployments and UPDATE of configmaps only", rules)
 	}
 	cond := get[[]any](t, policy, "spec", "matchConditions")
 	if len(cond) != 1 || lookupOr(cond[0], "expression") != `request.userInfo.username == "system:serviceaccount:cell-identity-system:celld"` {
@@ -157,5 +158,121 @@ func TestCelldOwnerRestartOnlyPolicy(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// celldOwnerRestart returns the variables, the validations and the resource rules of the policy celld-owner-restart-only.
+func celldOwnerRestart(t *testing.T) (vars map[string]string, validations []map[string]string, rules []any) {
+	t.Helper()
+	policy := clusterComponent(t, "dev-cell-1", "cell-identity")["ValidatingAdmissionPolicy celld-owner-restart-only"]
+	if policy == nil {
+		t.Fatal("no policy celld-owner-restart-only")
+	}
+	vars = map[string]string{}
+	for _, v := range get[[]any](t, policy, "spec", "variables") {
+		vars[get[string](t, v, "name")] = get[string](t, v, "expression")
+	}
+	for _, v := range get[[]any](t, policy, "spec", "validations") {
+		validations = append(validations, map[string]string{"expression": get[string](t, v, "expression"), "message": get[string](t, v, "message")})
+	}
+	return vars, validations, get[[]any](t, policy, "spec", "matchConstraints", "resourceRules")
+}
+
+func ownerRestartValidation(t *testing.T, expr, message string) {
+	t.Helper()
+	_, validations, _ := celldOwnerRestart(t)
+	n := 0
+	for _, v := range validations {
+		if v["expression"] == expr {
+			n++
+			if v["message"] != message {
+				t.Errorf("validation %q has the message %q, want %q", expr, v["message"], message)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("the policy holds %d validations with the text %q, want 1", n, expr)
+	}
+}
+
+// TestCelldOwnerRestartRefusesOwnerReferences: celld may not change metadata.ownerReferences of a Deployment or a ConfigMap (issue 28 item 1).
+func TestCelldOwnerRestartRefusesOwnerReferences(t *testing.T) {
+	t.Parallel()
+	vars, _, rules := celldOwnerRestart(t)
+	if vars["newOwnerReferences"] != "has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []" ||
+		vars["oldOwnerReferences"] != "has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []" {
+		t.Errorf("owner reference variables are %q and %q", vars["newOwnerReferences"], vars["oldOwnerReferences"])
+	}
+	ownerRestartValidation(t, "variables.newOwnerReferences == variables.oldOwnerReferences", "celld may not change the owner references of a trust bundle object")
+	if len(rules) != 2 {
+		t.Errorf("resource rules = %v, want deployments and configmaps", rules)
+	}
+}
+
+// TestCelldOwnerRestartRefusesFinalizers: celld may not change metadata.finalizers of a Deployment or a ConfigMap (issue 28 item 1).
+func TestCelldOwnerRestartRefusesFinalizers(t *testing.T) {
+	t.Parallel()
+	vars, _, _ := celldOwnerRestart(t)
+	if vars["newFinalizers"] != "has(object.metadata.finalizers) ? object.metadata.finalizers : []" ||
+		vars["oldFinalizers"] != "has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []" {
+		t.Errorf("finalizer variables are %q and %q", vars["newFinalizers"], vars["oldFinalizers"])
+	}
+	ownerRestartValidation(t, "variables.newFinalizers == variables.oldFinalizers", "celld may not change the finalizers of a trust bundle object")
+}
+
+// TestCelldTrustBundleConfigMapOnlyBundleCrt: on a ConfigMap, celld may change only data.bundle.crt.
+func TestCelldTrustBundleConfigMapOnlyBundleCrt(t *testing.T) {
+	t.Parallel()
+	vars, _, rules := celldOwnerRestart(t)
+	if got := fmt.Sprint(lookupOr(rules[1], "apiGroups"), lookupOr(rules[1], "operations"), lookupOr(rules[1], "resources"), " ", lookupOr(rules[1], "scope")); got != "[] [UPDATE] [configmaps] Namespaced" {
+		t.Errorf("the ConfigMap rule is %s", got)
+	}
+	if vars["newData"] != `request.kind.kind == "ConfigMap" && has(object.data) ? object.data : {}` ||
+		vars["oldData"] != `request.kind.kind == "ConfigMap" && has(oldObject.data) ? oldObject.data : {}` {
+		t.Errorf("data variables are %q and %q", vars["newData"], vars["oldData"])
+	}
+	ownerRestartValidation(t,
+		"request.kind.kind != 'ConfigMap' || (variables.newData.filter(k, k != 'bundle.crt').all(k, k in variables.oldData && variables.oldData[k] == variables.newData[k]) && variables.oldData.filter(k, k != 'bundle.crt').all(k, k in variables.newData))",
+		"celld may change only data.bundle.crt of a trust bundle ConfigMap")
+	ownerRestartValidation(t,
+		"request.kind.kind != 'ConfigMap' || ((has(object.binaryData) ? object.binaryData : {}) == (has(oldObject.binaryData) ? oldObject.binaryData : {}) && (has(object.immutable) ? object.immutable : false) == (has(oldObject.immutable) ? oldObject.immutable : false))",
+		"celld may not change binaryData or immutable of a trust bundle ConfigMap")
+	ownerRestartValidation(t, "variables.newLabels == variables.oldLabels && variables.newAnnotations == variables.oldAnnotations",
+		"celld may not change the labels or annotations of a trust bundle object")
+}
+
+// TestCelldOwnerRestartChecksGuardedByKind: a ConfigMap has no spec, so each Deployment check starts with a kind guard, and so does each ConfigMap check.
+func TestCelldOwnerRestartChecksGuardedByKind(t *testing.T) {
+	t.Parallel()
+	vars, validations, _ := celldOwnerRestart(t)
+	for name, expr := range vars {
+		if strings.Contains(expr, "object.spec") && !strings.HasPrefix(expr, `request.kind.kind == "Deployment" && `) {
+			t.Errorf("variable %s reads the spec with no Deployment guard: %s", name, expr)
+		}
+		if (strings.Contains(expr, "bject.data") || strings.Contains(expr, "bject.binaryData")) && !strings.HasPrefix(expr, `request.kind.kind == "ConfigMap" && `) {
+			t.Errorf("variable %s reads ConfigMap fields with no ConfigMap guard: %s", name, expr)
+		}
+	}
+	var spec, data int
+	for _, v := range validations {
+		e := v["expression"]
+		if strings.Contains(e, "object.spec") {
+			spec++
+			if !strings.HasPrefix(e, "request.kind.kind != 'Deployment' || (") || !strings.HasSuffix(e, ")") {
+				t.Errorf("a validation reads the spec with no Deployment guard: %s", e)
+			}
+		}
+		if strings.Contains(e, "newData") || strings.Contains(e, "object.binaryData") {
+			data++
+			if !strings.HasPrefix(e, "request.kind.kind != 'ConfigMap' || (") {
+				t.Errorf("a validation reads ConfigMap fields with no ConfigMap guard: %s", e)
+			}
+		}
+		if strings.Contains(e, "variables.newTemplate") && !strings.HasPrefix(e, "request.kind.kind != 'Deployment' || (") {
+			t.Errorf("a validation reads the template with no Deployment guard: %s", e)
+		}
+	}
+	if spec != 8 || data != 2 {
+		t.Errorf("guarded spec validations = %d, ConfigMap validations = %d, want 8 and 2", spec, data)
 	}
 }

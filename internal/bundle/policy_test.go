@@ -8,6 +8,8 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"sigs.k8s.io/yaml"
@@ -31,6 +33,85 @@ var (
 	cpExtra = []string{"external-secrets", "spire-server", "relay-system"}
 )
 
+// bindingPins lists each platform ClusterRoleBinding with its pinned role and ServiceAccount, written out
+// from the bundle renders of Task 1 (Step 4) and not derived from allow.json.
+var bindingPins = map[string][3]string{
+	"argocd-application-controller":          {"argocd-application-controller", "argocd-application-controller", "argocd"},
+	"bundle-store-auth-delegator":            {"system:auth-delegator", "bundle-store", "cell-system"},
+	"istio-cni":                              {"istio-cni", "istio-cni", "istio-system"},
+	"istio-cni-repair-rolebinding":           {"istio-cni-repair-role", "istio-cni", "istio-system"},
+	"istio-reader-clusterrole-istio-system":  {"istio-reader-clusterrole-istio-system", "istio-reader-service-account", "istio-system"},
+	"istiod-clusterrole-istio-system":        {"istiod-clusterrole-istio-system", "istiod", "istio-system"},
+	"istiod-gateway-controller-istio-system": {"istiod-gateway-controller-istio-system", "istiod", "istio-system"},
+	"otel-collector":                         {"otel-collector", "otel-collector", "observability-system"},
+	"otel-collector-apiserver-metrics":       {"otel-collector-apiserver-metrics", "otel-collector", "observability-system"},
+	"spire-server-psat":                      {"spire-server-psat", "spire-server", "spire-system"},
+}
+
+// wantClusterObjects returns the cluster objects of a platform class: the shared names, and the
+// objects of the Spire server when cp is true.
+func wantClusterObjects(cp bool, got []bundle.ClusterObject) []bundle.ClusterObject {
+	svc := []bundle.ServiceRef{{Namespace: "istio-system", Name: "istiod"}}
+	roles := []string{"argocd-application-controller", "istio-cni", "istio-cni-repair-role", "istio-reader-clusterrole-istio-system",
+		"istiod-clusterrole-istio-system", "istiod-gateway-controller-istio-system", "otel-collector", "otel-collector-apiserver-metrics"}
+	bindings := []string{"argocd-application-controller", "bundle-store-auth-delegator", "istio-cni", "istio-cni-repair-rolebinding",
+		"istio-reader-clusterrole-istio-system", "istiod-clusterrole-istio-system", "istiod-gateway-controller-istio-system",
+		"otel-collector", "otel-collector-apiserver-metrics"}
+	if cp {
+		roles = append(roles, "spire-server-psat")
+		bindings = append(bindings, "spire-server-psat")
+	}
+	var out []bundle.ClusterObject
+	for _, n := range roles {
+		out = append(out, bundle.ClusterObject{Kind: "ClusterRole", Name: n})
+	}
+	for _, n := range bindings {
+		pin := bindingPins[n]
+		out = append(out, bundle.ClusterObject{Kind: "ClusterRoleBinding", Name: n,
+			RoleRef:  &bundle.RoleRef{Kind: "ClusterRole", Name: pin[0]},
+			Subjects: []bundle.BindingSubject{{Kind: "ServiceAccount", Name: pin[1], Namespace: pin[2]}}})
+	}
+	out = append(out,
+		bundle.ClusterObject{Kind: "MutatingWebhookConfiguration", Name: "istio-sidecar-injector", Services: svc},
+		bundle.ClusterObject{Kind: "ValidatingAdmissionPolicy", Name: "argocd-cell-project"},
+		bundle.ClusterObject{Kind: "ValidatingAdmissionPolicy", Name: "argocd-secrets-allowed"},
+		bundle.ClusterObject{Kind: "ValidatingAdmissionPolicyBinding", Name: "argocd-cell-project"},
+		bundle.ClusterObject{Kind: "ValidatingAdmissionPolicyBinding", Name: "argocd-secrets-allowed"},
+		bundle.ClusterObject{Kind: "ValidatingWebhookConfiguration", Name: "istio-validator-istio-system", Services: svc},
+		bundle.ClusterObject{Kind: "ValidatingWebhookConfiguration", Name: "istiod-default-validator", Services: svc})
+	// The content digests are opaque. TestClusterContentPinsMatchRenders checks them against the renders.
+	for i, o := range out {
+		for _, g := range got {
+			if g.Kind == o.Kind && g.Name == o.Name {
+				out[i].ContentSHA256 = g.ContentSHA256
+			}
+		}
+	}
+	return out
+}
+
+var (
+	refusedVerbs   = []string{"*", "bind", "escalate", "impersonate"}
+	istiodVerbPass = []bundle.VerbException{{Name: "argocd-application-controller", APIGroup: "networking.k8s.io", Resource: "ingresses/status", Verbs: []string{"*"}, Reason: "the controller holds what the istiod role grants"}, {Name: "istiod-clusterrole-istio-system", APIGroup: "networking.k8s.io", Resource: "ingresses/status", Verbs: []string{"*"}, Reason: "upstream istiod role"}}
+)
+
+func harnessObjects(rbac []string, extra ...string) []bundle.ObjectRef {
+	var out []bundle.ObjectRef
+	for _, n := range rbac {
+		out = append(out, bundle.ObjectRef{Kind: "ClusterRole", Name: n}, bundle.ObjectRef{Kind: "ClusterRoleBinding", Name: n})
+	}
+	for _, n := range extra {
+		out = append(out, bundle.ObjectRef{Kind: "ValidatingAdmissionPolicy", Name: n}, bundle.ObjectRef{Kind: "ValidatingAdmissionPolicyBinding", Name: n})
+	}
+	slices.SortFunc(out, func(a, b bundle.ObjectRef) int {
+		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
 func TestDefaultPolicy(t *testing.T) {
 	p := bundle.DefaultPolicy()
 	if p.Version != 1 {
@@ -43,12 +124,14 @@ func TestDefaultPolicy(t *testing.T) {
 			Project: "cell", ObjectNamespaces: platformNS,
 			DestinationNamespaces: catList(platformNS, []string{"default"}),
 			ClusterKinds:          clusterKs, NamespacedKinds: []string{"*"}, NamespaceKinds: platformAppsSample,
+			ClusterObjects: wantClusterObjects(false, p.Classes["platform"].ClusterObjects), ClusterRoleVerbsRefused: refusedVerbs, ClusterRoleVerbExceptions: istiodVerbPass,
 		},
 		"cp-platform": {
 			Project:               "cell",
 			ObjectNamespaces:      catList(platformNS, []string{"external-secrets", "spire-system", "relay-system"}),
 			DestinationNamespaces: catList(platformNS, []string{"default", "external-secrets", "spire-system", "relay-system"}),
 			ClusterKinds:          clusterKs, NamespacedKinds: []string{"*"}, NamespaceKinds: platformAppsSample,
+			ClusterObjects: wantClusterObjects(true, p.Classes["cp-platform"].ClusterObjects), ClusterRoleVerbsRefused: refusedVerbs, ClusterRoleVerbExceptions: istiodVerbPass,
 		},
 		"app": {
 			Project: "cell-app", ObjectNamespaces: []string{"apps-sample"}, DestinationNamespaces: []string{"apps-sample"},
@@ -69,15 +152,16 @@ func TestDefaultPolicy(t *testing.T) {
 		}
 		return m
 	}
-	guard := []bundle.ObjectRef{{Kind: "ValidatingAdmissionPolicy", Name: "bundles-spare-harness"}, {Kind: "ValidatingAdmissionPolicyBinding", Name: "bundles-spare-harness"}}
+	m12 := []string{"exposure-limits", "harness-writers", "identity-connect", "identity-pods", "identity-tokens", "namespace-default-deny", "platform-cluster-objects"}
 	wantRoles := map[string]bundle.Role{
 		"cell": {
-			Components:            func() map[string]string { m := comps(cellComps, "platform"); m["apps-sample"] = "app"; return m }(),
-			HarnessNamespaces:     []string{"cell-identity-system", "cell-ops-system", "mesh-view-system"},
-			HarnessClusterObjects: append(slices.Clone(guard), bundle.ObjectRef{Kind: "ValidatingAdmissionPolicy", Name: "bundles-app-limits"}, bundle.ObjectRef{Kind: "ValidatingAdmissionPolicyBinding", Name: "bundles-app-limits"}),
-			MeshGuarded:           []string{"argocd", "cell-system", "observability-system"},
-			AppComponents:         []string{"apps-sample"},
-			AppProjects:           []string{"cell", "cell-app"},
+			Components:        func() map[string]string { m := comps(cellComps, "platform"); m["apps-sample"] = "app"; return m }(),
+			HarnessNamespaces: []string{"cell-identity-system", "cell-ops-system", "mesh-view-system"},
+			HarnessClusterObjects: harnessObjects([]string{"argocd-agent-read", "celld-netpol-read", "mesh-view-read"},
+				append([]string{"argocd-agent-read-only", "bundles-app-limits", "bundles-spare-harness", "celld-owner-restart-only", "mesh-view-read-only"}, m12...)...),
+			MeshGuarded:   []string{"argocd", "cell-system", "observability-system"},
+			AppComponents: []string{"apps-sample"},
+			AppProjects:   []string{"cell", "cell-app"},
 			PlanePolicies: []bundle.PolicyRef{{Namespace: "cell-identity-system", Name: "celld"}, {Namespace: "argocd", Name: "argocd-agent"},
 				{Namespace: "observability-system", Name: "otel-uplink"}, {Namespace: "mesh-view-system", Name: "mesh-view"},
 				{Namespace: "cell-system", Name: "plane-celld-store"}},
@@ -85,7 +169,7 @@ func TestDefaultPolicy(t *testing.T) {
 		"cp": {
 			Components:            comps(catList(cellComps, cpExtra), "cp-platform"),
 			HarnessNamespaces:     []string{"envd-system", "gateway-system", "cell-controller-system"},
-			HarnessClusterObjects: guard,
+			HarnessClusterObjects: harnessObjects([]string{"envd-netpol-read"}, append([]string{"bundles-spare-harness"}, m12...)...),
 			MeshGuarded:           []string{"argocd", "cell-system", "observability-system", "spire-system", "relay-system", "external-secrets"},
 			AppComponents:         []string{},
 			AppProjects:           []string{"cell"},
@@ -269,5 +353,98 @@ func TestLockedDefaultProjectMatchesTheComponent(t *testing.T) {
 	}
 	if len(obj.Spec) == 0 || !reflect.DeepEqual(locked, obj.Spec) {
 		t.Fatalf("locked spec %v, want the component spec %v", locked, obj.Spec)
+	}
+}
+
+// TestClusterObjectNamesNoGlob checks that no cluster object name holds a glob character, because
+// Argo CD reads the name of a whitelist or blacklist entry as a glob.
+func TestClusterObjectNamesNoGlob(t *testing.T) {
+	p := bundle.DefaultPolicy()
+	count := 0
+	check := func(where, name string) {
+		count++
+		if name == "" || strings.ContainsAny(name, "*?[") {
+			t.Errorf("%s: the name %q is empty or holds a glob character", where, name)
+		}
+	}
+	for cn, c := range p.Classes {
+		for _, o := range c.ClusterObjects {
+			check("class "+cn, o.Name)
+		}
+		for _, e := range c.ClusterRoleVerbExceptions {
+			check("class "+cn+" exception", e.Name)
+		}
+	}
+	for rn, r := range p.Roles {
+		for _, o := range r.HarnessClusterObjects {
+			check("role "+rn, o.Name)
+		}
+	}
+	if count < 80 {
+		t.Fatalf("checked %d names", count)
+	}
+	for _, name := range []string{"a*", "a?", "a[b]", `a\b`, "*", ""} {
+		in := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":` + strconv.Quote(name) + `}]}},"roles":{}}`
+		if _, err := bundle.ParsePolicy([]byte(in)); err == nil {
+			t.Errorf("ParsePolicy accepts the class object name %q", name)
+		}
+		in = `{"version":1,"classes":{},"roles":{"r":{"components":{},"harnessClusterObjects":[{"kind":"ClusterRole","name":` + strconv.Quote(name) + `}]}}}`
+		if _, err := bundle.ParsePolicy([]byte(in)); err == nil {
+			t.Errorf("ParsePolicy accepts the harness object name %q", name)
+		}
+	}
+}
+
+func TestParsePolicyRefusesClusterObjects(t *testing.T) {
+	const sum = `"contentSHA256":"0000000000000000000000000000000000000000000000000000000000000000"`
+	const bind = `{"kind":"ClusterRoleBinding","name":"b","roleRef":{"kind":"ClusterRole","name":"r"},"subjects":[{"kind":"ServiceAccount","name":"s","namespace":"n"}]}`
+	cases := map[string]string{
+		"unknown kind":           `{"kind":"Role","name":"r"}`,
+		"duplicate":              `{"kind":"ClusterRole","name":"r"},{"kind":"ClusterRole","name":"r"}`,
+		"binding with no pin":    `{"kind":"ClusterRoleBinding","name":"b"}`,
+		"binding with no users":  `{"kind":"ClusterRoleBinding","name":"b","roleRef":{"kind":"ClusterRole","name":"r"}}`,
+		"role with a pin":        `{"kind":"ClusterRole","name":"r",` + sum + `,"roleRef":{"kind":"ClusterRole","name":"r"}}`,
+		"services on a role":     `{"kind":"ClusterRole","name":"r",` + sum + `,"services":[{"namespace":"n","name":"s"}]}`,
+		"exception without role": `{"kind":"ClusterRole","name":"r",` + sum + `}],"clusterRoleVerbExceptions":[{"name":"x","apiGroup":"g","resource":"r","verbs":["*"],"reason":"why"}`,
+		"exception no reason":    `{"kind":"ClusterRole","name":"r"}],"clusterRoleVerbExceptions":[{"name":"r","apiGroup":"g","resource":"r","verbs":["*"]}`,
+	}
+	for name, objs := range cases {
+		in := `{"version":1,"classes":{"c":{"clusterObjects":[` + objs + `]}},"roles":{}}`
+		if _, err := bundle.ParsePolicy([]byte(in)); err == nil {
+			t.Errorf("%s: ParsePolicy accepts it", name)
+		}
+	}
+	good := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":"r",` + sum + `},` + bind + `]}},"roles":{}}`
+	if _, err := bundle.ParsePolicy([]byte(good)); err != nil {
+		t.Errorf("ParsePolicy refuses a valid list: %v", err)
+	}
+	both := `{"version":1,"classes":{"c":{"clusterObjects":[{"kind":"ClusterRole","name":"r",` + sum + `}]}},"roles":{"x":{"components":{"a":"c"},"harnessClusterObjects":[{"kind":"ClusterRole","name":"r"}]}}}`
+	if _, err := bundle.ParsePolicy([]byte(both)); err == nil {
+		t.Error("ParsePolicy accepts a cluster object that is also a harness object")
+	}
+}
+
+func TestParsePolicyRoleBindingClusterRoles(t *testing.T) {
+	list := func(entries string) string {
+		return `{"version":1,"classes":{"c":{"roleBindingClusterRoles":[` + entries + `]}},"roles":{}}`
+	}
+	e := func(ns, name, cr string) string {
+		return `{"namespace":` + strconv.Quote(ns) + `,"name":` + strconv.Quote(name) + `,"clusterRole":` + strconv.Quote(cr) + `}`
+	}
+	if _, err := bundle.ParsePolicy([]byte(list(e("a", "b", "view") + "," + e("a", "c", "view")))); err != nil {
+		t.Fatalf("a sorted list is refused: %v", err)
+	}
+	for name, in := range map[string]string{
+		"glob name":    list(e("a", "b*", "view")),
+		"glob role":    list(e("a", "b", "v[")),
+		"backslash":    list(e("a", `b\`, "view")),
+		"empty":        list(e("", "b", "view")),
+		"no name":      list(e("a", "", "view")),
+		"duplicate":    list(e("a", "b", "view") + "," + e("a", "b", "view")),
+		"out of order": list(e("a", "c", "view") + "," + e("a", "b", "view")),
+	} {
+		if _, err := bundle.ParsePolicy([]byte(in)); err == nil {
+			t.Errorf("%s: ParsePolicy accepts it", name)
+		}
 	}
 }

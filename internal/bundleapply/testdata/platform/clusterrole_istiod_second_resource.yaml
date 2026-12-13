@@ -1,0 +1,5 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: istiod-clusterrole-istio-system}
+rules:
+  - {apiGroups: [networking.k8s.io], resources: [ingresses/status, ingresses], verbs: ["*"]}

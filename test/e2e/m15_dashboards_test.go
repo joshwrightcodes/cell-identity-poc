@@ -44,7 +44,7 @@ func m15PanelCore(p any) string {
 }
 
 // TestM15Provisioned checks that Grafana holds each committed dashboard as a provisioned dashboard with the committed panels, that the
-// API refuses to delete one, and that the seventeen committed alert rules have the provenance file.
+// API refuses to delete one, and that the nineteen committed alert rules have the provenance file.
 func TestM15Provisioned(t *testing.T) {
 	creds := m15RequireGrafana(t)
 	for n, d := range loadM15Dashboards(t) {

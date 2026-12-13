@@ -246,7 +246,7 @@ max_first_block=10
 # out. The time to the first block goes to build/<cluster>/verify-probes.log. A fourth argument "refused" makes a refused dial count
 # as blocked too, for an address where nothing listens.
 expect_dial_blocked() {
-  local cluster="$1" ns="$2" addr="$3" also="${4:-}" image name overrides out="" dialed="" result=1 ready_at dial_start first="" i
+  local cluster="$1" ns="$2" addr="$3" also="${4:-}" image name overrides out="" dialed="" result=1 ready_at dial_start first="" i create_err
   local kc=(kubectl --context "kind-$cluster" -n "$ns")
   image="$(sed -n 's/^IMAGE_NETPROBE=//p' "$BUILD_ROOT/images.env" 2>/dev/null)"
   [[ -n "$image" ]] || { echo "build/images.env has no IMAGE_NETPROBE. Run mise run images."; return 1; }
@@ -257,8 +257,11 @@ expect_dial_blocked() {
     securityContext: {runAsNonRoot: true, runAsUser: 1002, runAsGroup: 1002, seccompProfile: {type: "RuntimeDefault"}},
     containers: [{name: $name, image: $image, args: ["serve", "--addr", ":8080"],
       securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}}]}}')"
-  "${kc[@]}" run "$name" --image="$image" --restart=Never --overrides="$overrides" >/dev/null 2>&1 \
-    || { echo "could not start a probe pod in $cluster/$ns"; return 1; }
+  if ! create_err="$("${kc[@]}" run "$name" --image="$image" --restart=Never --overrides="$overrides" 2>&1 >/dev/null)"; then
+    echo "could not start a probe pod in $cluster/$ns: ${create_err//$'\n'/ }"
+    admission_refusal_hint "$cluster" "$ns" "$create_err" || true
+    return 1
+  fi
   # dial sets out to the netprobe output and dialed to its result.
   dial() {
     out="$("${kc[@]}" exec "$name" -- /ko-app/netprobe dial --addr "$addr" --timeout 2s 2>&1)"
@@ -992,6 +995,24 @@ if has_harness cell-gateway; then
     check "A probe pod in rogue cannot open TCP to the gateway node port $port of $CELL_NAME (steady state)" \
       expect_dial_blocked rogue default "${gateway_ip:-unknown}:$port"
   done
+fi
+if has_harness admission; then
+  for ns in $(admission_namespaces); do
+    check "$ns has exactly the admission objects of the bundle, with no other field manager" check_harness_objects admission "$ns"
+  done
+  check "Each admission binding of the bundle exists and denies" check_admission_bound
+  check "No admission binding only warns" check_admission_warn_only
+  check "Namespace kube-system holds no bootstrap token Secret of kubeadm" check_no_bootstrap_token
+  check "Every namespace holds a default-deny NetworkPolicy of the required shape" check_default_deny_everywhere
+  check "No NetworkPolicy selects a hostNetwork pod" check_hostnetwork_not_in_policy
+  check "No node IP is in the set podips-v4 of kindnet" check_node_ip_not_in_podips
+  check "Every ServiceAccount with a strong right is listed as privileged or as an identity account" check_privileged_listed
+  check "Every NodePort, LoadBalancer, host network, host port and host path object is in the exposure list" check_exposure_listed
+  check "The application controller of Argo CD cannot impersonate, escalate or bind" check_controller_role_narrow
+  check "Encryption at rest is active, and etcd holds no plain Secret" check_encryption_active
+  if warning="$(store_settings_legacy_warning)" && [[ -n "$warning" ]]; then
+    printf 'WARN  %s\n' "$warning"
+  fi
 fi
 if [[ -n "${SPIRE_AGENT_CELLS:-}" ]]; then
   check "The SPIRE server holds the current node address and keys of each live cell of $SPIRE_AGENT_CELLS" check_agent_cells_current

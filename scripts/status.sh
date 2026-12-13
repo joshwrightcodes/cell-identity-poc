@@ -20,6 +20,15 @@
 # old heartbeat or a stage past its timeout, a cell controller that stopped to write step-status, a host error older than 2 minutes, a
 # requested cell with no cluster, a live cell that is not requested, and a host service that does not hold the dev root, the keys or
 # the spec revision of mgmtd. The times of the journal come from the clock of the Mac, and the times of the clusters from a node.
+# A cluster with the component admission also holds:
+#   admission     {bound, warnOnly, missing}: the bindings of the render of admission that deny, those that also or only warn, and those that
+#                 the cluster lacks. A missing or warning binding is a problem
+#   encryption    {state, keyId, plain}: state is encrypted, not_started (the KMS plugin does not answer), incomplete (a Secret still
+#                 sits under another key_id than the active one) or plain>0 (a Secret is stored in plain text). Any state but
+#                 encrypted is a problem
+# The object of management also holds kmsd: {up, clusters}. clusters holds, for each cluster with admission, {state, bound, caMatch}.
+# caMatch compares ca_sha256 of kmsd with the SHA-256 of the DER of /etc/kubernetes/pki/ca.crt in the node. A kmsd that does not
+# run, a cluster with no KEK, and a CA that differs (a rebuilt cluster) are problems. KMS_SERVE names another kms.sh, for the tests.
 # The object of dev-cp also holds:
 #   gateway       {epoch, epochChangedAt, syncedAt, outboxItems, oldestOutboxAt, dropped, droppedAt, recordOld, recordOldAt,
 #                 queued, streams, mostClaimed, lastBindRefusal, storeError}: the status of the cell gateway. When it does not
@@ -630,9 +639,72 @@ bundle_problems() {
   printf '%s\n' "$extra"
 }
 
+# kmsd_plane prints the JSON object {kmsd, problems} of the key service on this Mac, for the clusters with the component admission.
+kmsd_plane() {
+  local serve="${KMS_SERVE:-$ROOT/scripts/kms.sh}" st c state bound want have match clusters='{}' problems='[]' up=false
+  st="$("$serve" serve status 2>/dev/null)" || st=""
+  if kmsd_status_up "$st"; then
+    up=true
+  else
+    problems="$(jq -c '. + ["kmsd does not run, or its control socket does not answer. Run: mise run kms:serve -- start"]' <<<"$problems")"
+  fi
+  for c in $(admission_clusters); do
+    if grep -qx -- "$c" <<<"$catalog" && [[ " $live " != *" $c "* ]]; then continue; fi
+    state="$(jq -r --arg c "$c" '.kmsd.clusters[$c].state // "no_kek"' <<<"$st" 2>/dev/null)" || state=no_kek
+    bound="$(jq -r --arg c "$c" '.kmsd.clusters[$c].bound // false' <<<"$st" 2>/dev/null)" || bound=false
+    want="$(jq -r --arg c "$c" '.kmsd.clusters[$c].ca_sha256 // ""' <<<"$st" 2>/dev/null)" || want=""
+    [[ -n "$state" ]] || state=no_kek
+    [[ "$bound" == true ]] || bound=false
+    have="$(docker exec "$c-control-plane" cat /etc/kubernetes/pki/ca.crt 2>/dev/null | pem_der_sha256)" || have=""
+    match=null
+    if [[ -n "$want" && -n "$have" ]]; then
+      [[ "$want" == "$have" ]] && match=true || match=false
+    fi
+    clusters="$(jq -c --arg c "$c" --arg state "$state" --argjson bound "$bound" --argjson match "$match" '. + {($c): {state: $state, bound: $bound, caMatch: $match}}' <<<"$clusters")"
+    if [[ "$up" == true ]]; then
+      [[ "$state" == active ]] || problems="$(jq -c --arg c "$c" '. + ["kmsd holds no KEK for \($c). Run: mise run kms:create-kek -- --cluster \($c)"]' <<<"$problems")"
+      [[ "$match" != false ]] || problems="$(jq -c --arg c "$c" --arg want "$want" --arg have "$have" '. + ["kmsd trusts another CA for \($c) (\($want)) than the cluster holds (\($have)), so the cluster was rebuilt. Run: mise run kms:encrypt -- init --cluster \($c)"]' <<<"$problems")"
+    fi
+  done
+  jq -nc --argjson up "$up" --argjson clusters "$clusters" --argjson problems "$problems" '{kmsd: {up: $up, clusters: $clusters}, problems: $problems}'
+}
+
+# least_privilege_plane <cluster> prints the JSON object {admission, encryption, problems} of a cluster with the component admission.
+least_privilege_plane() {
+  local c="$1" file="$BUILD_ROOT/$1/bundles/admission/manifests.yaml" names bindings enc st state key plain problems='[]' adm
+  names="$(yq -N -r 'select(.kind == "ValidatingAdmissionPolicyBinding") | .metadata.name' "$file" 2>/dev/null | sort)" || names=""
+  if [[ -z "$names" ]]; then
+    problems="$(jq -c --arg c "$c" '. + ["no render of admission for \($c). Run: HARNESS_ONLY=admission CELL=\($c) mise run cell:up"]' <<<"$problems")"
+  fi
+  if bindings="$(kubectl --context "kind-$c" get validatingadmissionpolicybindings -l "$HARNESS_LABEL=admission" -o json 2>/dev/null)" && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$bindings"; then
+    adm="$(jq -c --arg names "$names" '($names | split("\n") | map(select(. != ""))) as $want
+      | [.items[] | {name: .metadata.name, a: (.spec.validationActions // [])}] as $live
+      | {bound: [$live[] | select(.a | index("Deny") != null) | .name] | sort,
+         warnOnly: [$live[] | select(.a | index("Warn") != null) | .name] | sort,
+         missing: [$want[] | select(. as $n | any($live[]; .name == $n and (.a | index("Deny") != null)) | not)]}' <<<"$bindings")" || adm='{"bound":[],"warnOnly":[],"missing":[]}'
+  else
+    adm='{"bound":[],"warnOnly":[],"missing":[]}'
+    problems="$(jq -c --arg c "$c" '. + ["the admission bindings of \($c) cannot be read. Run: CELL=\($c) mise run cell:verify"]' <<<"$problems")"
+  fi
+  problems="$(jq -c --arg c "$c" --argjson adm "$adm" '. + (if ($adm.missing | length) > 0 then ["\($c) lacks the admission bindings \($adm.missing | join(" and ")). Run: HARNESS_ONLY=admission CELL=\($c) mise run cell:up"] else [] end)
+    + (if ($adm.warnOnly | length) > 0 then ["the admission bindings \($adm.warnOnly | join(" and ")) of \($c) only warn. Run, with ADMISSION_WARN_ONLY unset: HARNESS_ONLY=admission CELL=\($c) mise run cell:up"] else [] end)' <<<"$problems")"
+  enc='{"state":"unknown","keyId":null,"plain":null}'
+  if st="$(mise run kms:encrypt -- status --cluster "$c" 2>/dev/null | tail -n 1)" && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$st"; then
+    enc="$(jq -c '(.key_id // null) as $k | (.plain // 0) as $p | (.by_key_id // {}) as $by
+      | {state: (if (.plugin // false) | not then "not_started"
+                 elif $p > 0 then "plain>0"
+                 elif any($by | to_entries[]; .key != $k and .value > 0) then "incomplete"
+                 else "encrypted" end), keyId: $k, plain: (if (.plugin // false) then $p else null end)}' <<<"$st")" || enc='{"state":"unknown","keyId":null,"plain":null}'
+  fi
+  problems="$(jq -c --arg c "$c" --argjson e "$enc" '. + (if $e.state == "encrypted" then []
+    elif $e.state == "unknown" then ["encryption of \($c) cannot be read. Run: mise run kms:encrypt -- status --cluster \($c)"]
+    else ["encryption at rest of \($c) is \($e.state). Run: mise run kms:encrypt -- init --cluster \($c)"] end)' <<<"$problems")"
+  jq -nc --argjson adm "$adm" --argjson enc "$enc" --argjson problems "$problems" '{admission: $adm, encryption: $enc, problems: $problems}'
+}
+
 # collect <cluster> writes the JSON object of one cluster to $tmp/<cluster>.json.
 collect() {
-  local cluster="$1" apps verify telemetry extras='{}' mp='[]' plane ov
+  local cluster="$1" apps verify telemetry extras='{}' mp='[]' plane ov lp
   apps="$(applications "$cluster")"
   verify="$(run_verify "$cluster")"
   telemetry="$(run_telemetry "$cluster")"
@@ -645,6 +717,16 @@ collect() {
     ov="$(overlay_plane "$plane")"
     extras="$(jq -c --argjson ttl "$(svid_ttl_json)" '{gateway, svidTTL: $ttl}' <<<"$plane" | jq -c --argjson ov "$ov" '. + ($ov | del(.problems))')"
     mp="$(gateway_problems <<<"$plane" | jq -c --argjson ov "$ov" '. + $ov.problems')"
+  fi
+  if grep -qx -- "$cluster" <<<"$(admission_clusters)"; then
+    lp="$(least_privilege_plane "$cluster")"
+    extras="$(jq -c --argjson lp "$lp" '. + ($lp | del(.problems))' <<<"$extras")"
+    mp="$(jq -c --argjson lp "$lp" '. + $lp.problems' <<<"$mp")"
+    if [[ "$cluster" == management ]]; then
+      lp="$(kmsd_plane)"
+      extras="$(jq -c --argjson lp "$lp" '. + ($lp | del(.problems))' <<<"$extras")"
+      mp="$(jq -c --argjson lp "$lp" '. + $lp.problems' <<<"$mp")"
+    fi
   fi
   jq -nc --argjson mp "$mp" --arg cluster "$cluster" --arg env "$POC_ENV" --argjson apps "$apps" --argjson verify "$verify" --argjson telemetry "$telemetry" --argjson extras "$extras" '
     ($apps.bad | map("Application " + .)) as $a

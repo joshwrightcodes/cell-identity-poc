@@ -1,0 +1,1069 @@
+{
+  "version": 1,
+  "harness": {
+    "user": "kubernetes-admin",
+    "group": "kubeadm:cluster-admins"
+  },
+  "controllers": {
+    "mirrorGroup": "system:nodes",
+    "pods": [
+      "system:serviceaccount:kube-system:daemon-set-controller",
+      "system:serviceaccount:kube-system:job-controller",
+      "system:serviceaccount:kube-system:persistent-volume-binder",
+      "system:serviceaccount:kube-system:replicaset-controller",
+      "system:serviceaccount:kube-system:replication-controller",
+      "system:serviceaccount:kube-system:statefulset-controller"
+    ],
+    "templates": [
+      {
+        "kind": "Job",
+        "user": "system:serviceaccount:kube-system:cronjob-controller"
+      },
+      {
+        "kind": "ReplicaSet",
+        "user": "system:serviceaccount:kube-system:deployment-controller"
+      }
+    ]
+  },
+  "roles": {
+    "cell": {
+      "privileged": [
+        {
+          "namespace": "argocd",
+          "account": "argocd-application-controller",
+          "workloads": [
+            {
+              "kind": "StatefulSet",
+              "name": "argocd-application-controller"
+            }
+          ]
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istio-cni",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "istio-cni-node"
+            }
+          ]
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istio-reader-service-account",
+          "workloads": []
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istiod",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "istiod"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "coredns",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "coredns"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "kindnet",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "kindnet"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "kube-proxy",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "kube-proxy"
+            }
+          ]
+        },
+        {
+          "namespace": "local-path-storage",
+          "account": "local-path-provisioner-service-account",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "local-path-provisioner"
+            }
+          ]
+        }
+      ],
+      "connectPrefixes": [
+        {
+          "namespace": "argocd",
+          "prefix": "argocd-application-controller-"
+        },
+        {
+          "namespace": "istio-system",
+          "prefix": "istio-cni-node-"
+        },
+        {
+          "namespace": "istio-system",
+          "prefix": "istiod-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "coredns-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kindnet-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-proxy-"
+        },
+        {
+          "namespace": "local-path-storage",
+          "prefix": "local-path-provisioner-"
+        }
+      ],
+      "connectHarnessOnly": [
+        {
+          "namespace": "kube-system",
+          "prefix": "etcd-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kms-plugin-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-apiserver-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-controller-manager-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-scheduler-"
+        }
+      ],
+      "harnessOnlyNamespaces": [
+        "cell-identity-system",
+        "cell-ops-system",
+        "mesh-view-system"
+      ],
+      "exposure": {
+        "services": [],
+        "workloads": [
+          {
+            "namespace": "istio-system",
+            "kind": "DaemonSet",
+            "name": "istio-cni-node",
+            "serviceAccount": "istio-cni",
+            "hostNetwork": false,
+            "hostPaths": [
+              "/etc/cni/net.d",
+              "/opt/cni/bin",
+              "/proc",
+              "/var/run/istio-cni",
+              "/var/run/netns"
+            ],
+            "capabilityContainers": [{"container": "install-cni", "add": ["NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE"]}]
+          },
+          {
+            "namespace": "kube-system",
+            "kind": "DaemonSet",
+            "name": "kindnet",
+            "serviceAccount": "kindnet",
+            "hostNetwork": true,
+            "hostPaths": [
+              "/etc/cni/net.d",
+              "/lib/modules",
+              "/run/xtables.lock",
+              "/var/run/nri"
+            ],
+            "capabilityContainers": [{"container": "kindnet-cni", "add": ["NET_ADMIN", "NET_RAW"]}]
+          },
+          {
+            "namespace": "kube-system",
+            "kind": "DaemonSet",
+            "name": "kube-proxy",
+            "serviceAccount": "kube-proxy",
+            "hostNetwork": true,
+            "hostPaths": [
+              "/lib/modules",
+              "/run/xtables.lock"
+            ],
+            "privilegedContainers": ["kube-proxy"]
+          }
+        ],
+        "podCreators": [
+          {
+            "namespace": "local-path-storage",
+            "user": "system:serviceaccount:local-path-storage:local-path-provisioner-service-account",
+            "hostPathPrefix": "/var/local-path-provisioner"
+          }
+        ]
+      },
+      "writers": {
+        "namespaces": {
+          "cell-identity-system": [],
+          "cell-ops-system": [
+            "system:serviceaccount:cell-identity-system:celld"
+          ],
+          "mesh-view-system": []
+        },
+        "objects": [
+          {
+            "namespace": "argocd",
+            "kind": "ConfigMap",
+            "name": "mgmt-root",
+            "users": []
+          },
+          {
+            "namespace": "argocd",
+            "kind": "ConfigMap",
+            "name": "spire-agent-argocd-agent",
+            "users": []
+          },
+          {
+            "namespace": "argocd",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle-argocd-agent",
+            "users": [
+              "system:serviceaccount:cell-identity-system:celld"
+            ]
+          },
+          {
+            "namespace": "argocd",
+            "kind": "Secret",
+            "name": "argocd-redis",
+            "users": [
+              "system:serviceaccount:argocd:argocd-redis"
+            ]
+          },
+          {
+            "namespace": "cell-identity-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle",
+            "users": [
+              "system:serviceaccount:cell-identity-system:celld"
+            ]
+          },
+          {
+            "namespace": "kube-system",
+            "kind": "ConfigMap",
+            "name": "poc-provisioned",
+            "users": []
+          },
+          {
+            "namespace": "mesh-view-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle-mesh-view",
+            "users": [
+              "system:serviceaccount:cell-identity-system:celld"
+            ]
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "mgmt-root",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-agent-otel-uplink",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle-otel-uplink",
+            "users": [
+              "system:serviceaccount:cell-identity-system:celld"
+            ]
+          }
+        ]
+      },
+      "templateWriters": [
+        {
+          "user": "system:serviceaccount:cell-identity-system:celld",
+          "namespace": "argocd",
+          "kind": "Deployment",
+          "name": "argocd-agent"
+        },
+        {
+          "user": "system:serviceaccount:cell-identity-system:celld",
+          "namespace": "cell-identity-system",
+          "kind": "Deployment",
+          "name": "celld"
+        },
+        {
+          "user": "system:serviceaccount:cell-identity-system:celld",
+          "namespace": "mesh-view-system",
+          "kind": "Deployment",
+          "name": "mesh-view"
+        },
+        {
+          "user": "system:serviceaccount:cell-identity-system:celld",
+          "namespace": "observability-system",
+          "kind": "Deployment",
+          "name": "otel-uplink"
+        }
+      ]
+    },
+    "cp": {
+      "privileged": [
+        {
+          "namespace": "argocd",
+          "account": "argocd-application-controller",
+          "workloads": [
+            {
+              "kind": "StatefulSet",
+              "name": "argocd-application-controller"
+            }
+          ]
+        },
+        {
+          "namespace": "external-secrets",
+          "account": "external-secrets",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "external-secrets"
+            }
+          ]
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istio-cni",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "istio-cni-node"
+            }
+          ]
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istio-reader-service-account",
+          "workloads": []
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istiod",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "istiod"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "coredns",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "coredns"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "kindnet",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "kindnet"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "kube-proxy",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "kube-proxy"
+            }
+          ]
+        },
+        {
+          "namespace": "local-path-storage",
+          "account": "local-path-provisioner-service-account",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "local-path-provisioner"
+            }
+          ]
+        },
+        {
+          "namespace": "spire-system",
+          "account": "spire-server",
+          "workloads": [
+            {
+              "kind": "StatefulSet",
+              "name": "spire-server"
+            }
+          ]
+        }
+      ],
+      "connectPrefixes": [
+        {
+          "namespace": "argocd",
+          "prefix": "argocd-application-controller-"
+        },
+        {
+          "namespace": "external-secrets",
+          "prefix": "external-secrets-"
+        },
+        {
+          "namespace": "istio-system",
+          "prefix": "istio-cni-node-"
+        },
+        {
+          "namespace": "istio-system",
+          "prefix": "istiod-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "coredns-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kindnet-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-proxy-"
+        },
+        {
+          "namespace": "local-path-storage",
+          "prefix": "local-path-provisioner-"
+        },
+        {
+          "namespace": "spire-system",
+          "prefix": "spire-server-"
+        }
+      ],
+      "connectHarnessOnly": [
+        {
+          "namespace": "kube-system",
+          "prefix": "etcd-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kms-plugin-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-apiserver-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-controller-manager-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-scheduler-"
+        }
+      ],
+      "harnessOnlyNamespaces": [
+        "cell-controller-system",
+        "envd-system",
+        "gateway-system"
+      ],
+      "exposure": {
+        "services": [
+          {
+            "namespace": "gateway-system",
+            "name": "cell-gateway-bind",
+            "nodePorts": [
+              30451
+            ]
+          },
+          {
+            "namespace": "gateway-system",
+            "name": "cell-gateway-stream",
+            "nodePorts": [
+              30450
+            ]
+          },
+          {
+            "namespace": "relay-system",
+            "name": "relay-telemetry",
+            "nodePorts": [
+              30444
+            ]
+          },
+          {
+            "namespace": "relay-system",
+            "name": "relay-view",
+            "nodePorts": [
+              30443,
+              30445
+            ]
+          },
+          {
+            "namespace": "spire-system",
+            "name": "spire-server",
+            "nodePorts": [
+              30081
+            ]
+          }
+        ],
+        "workloads": [
+          {
+            "namespace": "istio-system",
+            "kind": "DaemonSet",
+            "name": "istio-cni-node",
+            "serviceAccount": "istio-cni",
+            "hostNetwork": false,
+            "hostPaths": [
+              "/etc/cni/net.d",
+              "/opt/cni/bin",
+              "/proc",
+              "/var/run/istio-cni",
+              "/var/run/netns"
+            ],
+            "capabilityContainers": [{"container": "install-cni", "add": ["NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE"]}]
+          },
+          {
+            "namespace": "kube-system",
+            "kind": "DaemonSet",
+            "name": "kindnet",
+            "serviceAccount": "kindnet",
+            "hostNetwork": true,
+            "hostPaths": [
+              "/etc/cni/net.d",
+              "/lib/modules",
+              "/run/xtables.lock",
+              "/var/run/nri"
+            ],
+            "capabilityContainers": [{"container": "kindnet-cni", "add": ["NET_ADMIN", "NET_RAW"]}]
+          },
+          {
+            "namespace": "kube-system",
+            "kind": "DaemonSet",
+            "name": "kube-proxy",
+            "serviceAccount": "kube-proxy",
+            "hostNetwork": true,
+            "hostPaths": [
+              "/lib/modules",
+              "/run/xtables.lock"
+            ],
+            "privilegedContainers": ["kube-proxy"]
+          }
+        ],
+        "podCreators": [
+          {
+            "namespace": "local-path-storage",
+            "user": "system:serviceaccount:local-path-storage:local-path-provisioner-service-account",
+            "hostPathPrefix": "/var/local-path-provisioner"
+          }
+        ]
+      },
+      "writers": {
+        "namespaces": {
+          "cell-controller-system": [],
+          "envd-system": [],
+          "gateway-system": []
+        },
+        "objects": [
+          {
+            "namespace": "argocd",
+            "kind": "Secret",
+            "name": "argocd-redis",
+            "users": [
+              "system:serviceaccount:argocd:argocd-redis"
+            ]
+          },
+          {
+            "namespace": "cell-controller-system",
+            "kind": "ConfigMap",
+            "name": "cell-steps",
+            "users": [
+              "system:serviceaccount:envd-system:envd"
+            ]
+          },
+          {
+            "namespace": "cell-controller-system",
+            "kind": "ConfigMap",
+            "name": "step-status",
+            "users": [
+              "system:serviceaccount:cell-controller-system:cell-controller"
+            ]
+          },
+          {
+            "namespace": "envd-system",
+            "kind": "ConfigMap",
+            "name": "bundle-state",
+            "users": [
+              "system:serviceaccount:envd-system:envd"
+            ]
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "peer-root",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-agent-otel-uplink",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle-otel-uplink",
+            "users": []
+          },
+          {
+            "namespace": "spire-system",
+            "kind": "ConfigMap",
+            "name": "attest-hints",
+            "users": [
+              "system:serviceaccount:envd-system:envd",
+              "system:serviceaccount:spire-system:spire-server"
+            ]
+          },
+          {
+            "namespace": "spire-system",
+            "kind": "ConfigMap",
+            "name": "cell-records",
+            "users": [
+              "system:serviceaccount:envd-system:envd"
+            ]
+          },
+          {
+            "namespace": "spire-system",
+            "kind": "Secret",
+            "name": "poc-secrets-token",
+            "users": []
+          },
+          {
+            "namespace": "spire-system",
+            "kind": "Secret",
+            "name": "spire-upstream",
+            "users": [
+              "system:serviceaccount:external-secrets:external-secrets"
+            ]
+          }
+        ]
+      }
+    },
+    "open": {
+      "privileged": [
+        {
+          "namespace": "argocd",
+          "account": "argocd-application-controller",
+          "workloads": [
+            {
+              "kind": "StatefulSet",
+              "name": "argocd-application-controller"
+            }
+          ]
+        },
+        {
+          "namespace": "external-secrets",
+          "account": "external-secrets",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "external-secrets"
+            }
+          ]
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istio-cni",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "istio-cni-node"
+            }
+          ]
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istio-reader-service-account",
+          "workloads": []
+        },
+        {
+          "namespace": "istio-system",
+          "account": "istiod",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "istiod"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "coredns",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "coredns"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "kindnet",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "kindnet"
+            }
+          ]
+        },
+        {
+          "namespace": "kube-system",
+          "account": "kube-proxy",
+          "workloads": [
+            {
+              "kind": "DaemonSet",
+              "name": "kube-proxy"
+            }
+          ]
+        },
+        {
+          "namespace": "local-path-storage",
+          "account": "local-path-provisioner-service-account",
+          "workloads": [
+            {
+              "kind": "Deployment",
+              "name": "local-path-provisioner"
+            }
+          ]
+        },
+        {
+          "namespace": "spire-system",
+          "account": "spire-server",
+          "workloads": [
+            {
+              "kind": "StatefulSet",
+              "name": "spire-server"
+            }
+          ]
+        }
+      ],
+      "connectPrefixes": [
+        {
+          "namespace": "argocd",
+          "prefix": "argocd-application-controller-"
+        },
+        {
+          "namespace": "external-secrets",
+          "prefix": "external-secrets-"
+        },
+        {
+          "namespace": "istio-system",
+          "prefix": "istio-cni-node-"
+        },
+        {
+          "namespace": "istio-system",
+          "prefix": "istiod-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "coredns-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kindnet-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-proxy-"
+        },
+        {
+          "namespace": "local-path-storage",
+          "prefix": "local-path-provisioner-"
+        },
+        {
+          "namespace": "spire-system",
+          "prefix": "spire-server-"
+        }
+      ],
+      "connectHarnessOnly": [
+        {
+          "namespace": "kube-system",
+          "prefix": "etcd-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kms-plugin-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-apiserver-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-controller-manager-"
+        },
+        {
+          "namespace": "kube-system",
+          "prefix": "kube-scheduler-"
+        }
+      ],
+      "harnessOnlyNamespaces": [
+        "central-view-system",
+        "mesh-view-system",
+        "mgmt-system"
+      ],
+      "exposure": {
+        "services": [
+          {
+            "namespace": "central-view-system",
+            "name": "view-listener",
+            "nodePorts": [
+              31443
+            ]
+          },
+          {
+            "namespace": "mesh-view-system",
+            "name": "mesh-view-listener",
+            "nodePorts": [
+              31445
+            ]
+          },
+          {
+            "namespace": "mgmt-system",
+            "name": "mgmt-api",
+            "nodePorts": [
+              31446
+            ]
+          },
+          {
+            "namespace": "observability-system",
+            "name": "telemetry-listener",
+            "nodePorts": [
+              31444
+            ]
+          }
+        ],
+        "workloads": [
+          {
+            "namespace": "istio-system",
+            "kind": "DaemonSet",
+            "name": "istio-cni-node",
+            "serviceAccount": "istio-cni",
+            "hostNetwork": false,
+            "hostPaths": [
+              "/etc/cni/net.d",
+              "/opt/cni/bin",
+              "/proc",
+              "/var/run/istio-cni",
+              "/var/run/netns"
+            ],
+            "capabilityContainers": [{"container": "install-cni", "add": ["NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_PTRACE"]}]
+          },
+          {
+            "namespace": "kube-system",
+            "kind": "DaemonSet",
+            "name": "kindnet",
+            "serviceAccount": "kindnet",
+            "hostNetwork": true,
+            "hostPaths": [
+              "/etc/cni/net.d",
+              "/lib/modules",
+              "/run/xtables.lock",
+              "/var/run/nri"
+            ],
+            "capabilityContainers": [{"container": "kindnet-cni", "add": ["NET_ADMIN", "NET_RAW"]}]
+          },
+          {
+            "namespace": "kube-system",
+            "kind": "DaemonSet",
+            "name": "kube-proxy",
+            "serviceAccount": "kube-proxy",
+            "hostNetwork": true,
+            "hostPaths": [
+              "/lib/modules",
+              "/run/xtables.lock"
+            ],
+            "privilegedContainers": ["kube-proxy"]
+          }
+        ],
+        "podCreators": [
+          {
+            "namespace": "local-path-storage",
+            "user": "system:serviceaccount:local-path-storage:local-path-provisioner-service-account",
+            "hostPathPrefix": "/var/local-path-provisioner"
+          }
+        ]
+      },
+      "writers": {
+        "namespaces": {
+          "central-view-system": [],
+          "mesh-view-system": [],
+          "mgmt-system": []
+        },
+        "objects": [
+          {
+            "namespace": "argocd",
+            "kind": "Secret",
+            "name": "argocd-redis",
+            "users": [
+              "system:serviceaccount:argocd:argocd-redis"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "ConfigMap",
+            "name": "cell-registry",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-agent-ca",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-agent-jwt",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-agent-resource-proxy-tls",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-redis",
+            "users": [
+              "system:serviceaccount:central-view-system:argocd-redis"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "argocd-secret",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "cluster-dev-dev-cell-1",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "central-view-system",
+            "kind": "Secret",
+            "name": "cluster-dev-dev-cell-2",
+            "users": [
+              "system:serviceaccount:central-view-system:viewkeys"
+            ]
+          },
+          {
+            "namespace": "mesh-view-system",
+            "kind": "ConfigMap",
+            "name": "cell-registry",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "mgmt-system",
+            "kind": "ConfigMap",
+            "name": "approvers",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "mgmt-system",
+            "kind": "ConfigMap",
+            "name": "keysets",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "mgmt-system",
+            "kind": "ConfigMap",
+            "name": "mgmt-signing-pub",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "cell-registry",
+            "users": [
+              "system:serviceaccount:mgmt-system:mgmtd"
+            ]
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "peer-root",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "registry-signer",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-agent-telemetry-gateway",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "ConfigMap",
+            "name": "spire-trust-bundle-telemetry-gateway",
+            "users": []
+          },
+          {
+            "namespace": "observability-system",
+            "kind": "Secret",
+            "name": "grafana-admin",
+            "users": [
+              "system:serviceaccount:external-secrets:external-secrets"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

@@ -53,5 +53,9 @@ func spiffeBoard() Dashboard {
 		series("max("+fresh(S("mgmtd_epoch", pinMgmt), freshFast)+")", "mgmtd"),
 		series("max by (platform_cell) ("+fresh(S("celld_epoch", cellRe), freshSlow)+")", "{{platform_cell}}"))))
 	b.add(setOrder(trust, "Trust domain", "CA", "Expires", "Root", "Pinned by"))
+	kms := barGauge("KMS requests by outcome", "Requests that kmsd answered in the time range (kmsd_requests_total), by outcome. kmsd runs on the Mac and exports through the collector of the management cluster. The panel shows 0 while kmsd exports nothing, the same as when it answers nothing. The rule poc-kms-unhealthy covers a stopped kmsd.", 0, 32, 12, 8, "none",
+		event(instant("sum by (outcome) ("+Born(S("kmsd_requests_total", pinMgmt), rng)+")", "{{outcome}}"), true))
+	kms.FieldConfig.Defaults.Color = map[string]any{"mode": "fixed", "fixedColor": colNeutral}
+	b.add(kms)
 	return b.d
 }

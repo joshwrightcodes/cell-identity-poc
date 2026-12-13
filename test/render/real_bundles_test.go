@@ -27,6 +27,13 @@ const harnessLabel = "cell.poc.internal/harness"
 // data.scope and no data.serviceAccounts unless the test gives them.
 func conftestData(t *testing.T, role, component string, nps []map[string]string, scope map[string][]string, accounts []map[string]string) string {
 	t.Helper()
+	return conftestDataSet(t, role, component, nps, scope, accounts, nil)
+}
+
+// conftestDataSet is conftestData with the namespaces that hold a default-deny policy in some component of the
+// set, as data.set.defaultDeny. It writes no data.set when denies is nil.
+func conftestDataSet(t *testing.T, role, component string, nps []map[string]string, scope map[string][]string, accounts []map[string]string, denies []string) string {
+	t.Helper()
 	dir := t.TempDir()
 	allow, err := os.ReadFile("../../internal/bundle/allow.json")
 	if err != nil {
@@ -58,6 +65,9 @@ func conftestData(t *testing.T, role, component string, nps []map[string]string,
 	}
 	if accounts != nil {
 		write("serviceAccounts", accounts)
+	}
+	if denies != nil {
+		write("set", map[string]any{"defaultDeny": denies})
 	}
 	return dir
 }
@@ -166,8 +176,9 @@ func accountsOf(objs []map[string]any) []map[string]string {
 // TestRealBundlesPassPolicy runs conftest with bundle.rego over the canonical form of every rendered bundle of
 // the roles cell and cp, with allow.json, the role and the component, and the harness NetworkPolicies of the
 // cluster, and expects no denial. Each render must first have a canonical form, as the applier requires. The
-// scope of custom kinds comes from the CRDs of the same bundle, as the engine learns it. The test runs the
-// engine over the same objects too.
+// scope of custom kinds comes from the CRDs of the same bundle, as the engine learns it. The namespaces that
+// hold a default-deny policy come from every bundle of the cluster, as the applier reads them from the set. The
+// test runs the engine over the same objects too.
 func TestRealBundlesPassPolicy(t *testing.T) {
 	t.Parallel()
 	for _, cr := range renderAll(t) {
@@ -181,6 +192,28 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var all []bundleapply.Object
+			for _, c := range cr.components {
+				if c.kind != "bundle" {
+					continue
+				}
+				objs, err := bundle.DecodeManifests([]byte(c.raw), bundle.MaxObjects)
+				if err != nil {
+					t.Fatalf("the render of %s has no canonical form: %v", c.name, err)
+				}
+				for _, o := range objs {
+					obj, ok := decodeObject(o)
+					if !ok {
+						t.Fatalf("the render of %s holds an object that the engine cannot decode", c.name)
+					}
+					all = append(all, obj)
+				}
+			}
+			denies := bundleapply.DefaultDenyNamespaces(all)
+			if denies == nil {
+				denies = []string{}
+			}
+			checker.AddDefaultDenies(denies)
 			checked := 0
 			for _, c := range cr.components {
 				if c.kind != "bundle" {
@@ -200,7 +233,7 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 					if err := os.WriteFile(file, canon, 0o644); err != nil {
 						t.Fatal(err)
 					}
-					data := conftestData(t, role, c.name, nps, scopeOf(objs), accountsOf(objs))
+					data := conftestDataSet(t, role, c.name, nps, scopeOf(objs), accountsOf(objs), denies)
 					if denied := conftestDeny(t, data, file)[file]; len(denied) > 0 {
 						t.Errorf("conftest refuses %s of %s (%s): %v", c.name, cr.name, role, denied)
 					}
@@ -218,6 +251,19 @@ func TestRealBundlesPassPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// decodeObject turns one rendered object into the engine form.
+func decodeObject(o map[string]any) (bundleapply.Object, bool) {
+	canon, err := bundle.Canonical([]map[string]any{o})
+	if err != nil {
+		return bundleapply.Object{}, false
+	}
+	objs, err := bundleapply.DecodeCanonical(canon, bundle.MaxObjects)
+	if err != nil || len(objs) != 1 {
+		return bundleapply.Object{}, false
+	}
+	return objs[0], true
 }
 
 // engineVerdict returns "" when the engine accepts the objects, and "reason:detail" of its refusal. The bool

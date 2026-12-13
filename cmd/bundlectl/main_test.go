@@ -584,7 +584,16 @@ func TestProjectsByRole(t *testing.T) {
 	vap := func(n string) []entry {
 		return []entry{{"admissionregistration.k8s.io", "ValidatingAdmissionPolicy", n}, {"admissionregistration.k8s.io", "ValidatingAdmissionPolicyBinding", n}}
 	}
-	cell := append(vap("bundles-spare-harness"), vap("bundles-app-limits")...)
+	rbac := func(n string) []entry {
+		return []entry{{"rbac.authorization.k8s.io", "ClusterRole", n}, {"rbac.authorization.k8s.io", "ClusterRoleBinding", n}}
+	}
+	var m12 []entry
+	for _, n := range []string{"exposure-limits", "harness-writers", "identity-connect", "identity-pods", "identity-tokens", "namespace-default-deny", "platform-cluster-objects"} {
+		m12 = append(m12, vap(n)...)
+	}
+	cell := slices.Concat(vap("bundles-spare-harness"), vap("bundles-app-limits"), vap("celld-owner-restart-only"), vap("argocd-agent-read-only"),
+		vap("mesh-view-read-only"), rbac("celld-netpol-read"), rbac("argocd-agent-read"), rbac("mesh-view-read"), m12)
+	cp := slices.Concat(vap("bundles-spare-harness"), rbac("envd-netpol-read"), m12)
 	cases := []struct {
 		role     string
 		projects []string
@@ -592,7 +601,7 @@ func TestProjectsByRole(t *testing.T) {
 		dests    map[string][]string
 	}{
 		{"cell", []string{"cell", "cell-app"}, cell, map[string][]string{"cell-app": {"apps-sample"}}},
-		{"cp", []string{"cell"}, vap("bundles-spare-harness"), map[string][]string{}},
+		{"cp", []string{"cell"}, cp, map[string][]string{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.role, func(t *testing.T) {

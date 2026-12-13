@@ -728,3 +728,37 @@ func TestFactsRegistry(t *testing.T) {
 		}
 	}
 }
+
+// TestRegistryCommandStartsOnlyTheRegistry: `registry` makes the registry mirror and creates no cluster, so harness:up can push the images before
+// the first cluster exists.
+func TestRegistryCommandStartsOnlyTheRegistry(t *testing.T) {
+	rt := &wiringRuntime{clusters: map[string]bool{}}
+	var docker []string
+	old := newService
+	newService = func(topo *topology.Topology) *hostsvc.Service {
+		s := hostsvc.New(rt, topo)
+		s.Docker = func(_ context.Context, args ...string) ([]byte, error) {
+			docker = append(docker, strings.Join(args, " "))
+			if args[0] == "container" {
+				return []byte("Error: No such container: registry-mirror"), errors.New("exit 1")
+			}
+			if args[0] == "network" && args[1] == "inspect" {
+				return []byte("Error: No such network: kind"), errors.New("exit 1")
+			}
+			return nil, nil
+		}
+		return s
+	}
+	t.Cleanup(func() { newService = old })
+	var out strings.Builder
+	if code := execute(context.Background(), []string{"registry", "--topology", topologyFile}, &out); code != 0 {
+		t.Fatalf("exit %d: %s", code, out.String())
+	}
+	joined := strings.Join(docker, "\n")
+	if !strings.Contains(joined, "run -d") || !strings.Contains(joined, "registry-mirror") {
+		t.Errorf("docker calls:\n%s\nwant a run of the registry mirror", joined)
+	}
+	if len(rt.deleted) != 0 {
+		t.Errorf("registry deleted %v, want no cluster touched", rt.deleted)
+	}
+}

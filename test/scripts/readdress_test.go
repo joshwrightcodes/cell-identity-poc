@@ -10,13 +10,20 @@ import (
 	"time"
 )
 
-// readdressDocker answers docker inspect of a node container with the address in stub/ip-<cluster> (default: management 172.18.0.2, dev-cp 172.18.0.3,
+// readdressDocker answers the DOCKER_OUTPUT chain of a node with stub/dns-<cluster> ("<udp> <tcp>", default 49560 38155), and docker inspect of a node container with the address in stub/ip-<cluster> (default: management 172.18.0.2, dev-cp 172.18.0.3,
 // dev-cell-1 172.18.0.5, dev-cell-2 172.18.0.6, rogue 172.18.0.9), and the registry mirror with 172.18.0.7.
 const readdressDocker = `#!/usr/bin/env bash
 echo "docker $*" >>"$STUB_DIR/calls"
 d="$STUB_DIR"
 if [[ "$1 $2" == "container inspect" ]]; then [[ ! -e "$d/registry-fail" ]] || exit 1; echo 172.18.0.7; exit 0; fi
 if [[ "$1 $2 $3" == "exec dev-cp-control-plane date" ]]; then date -u +%Y-%m-%dT%H:%M:%SZ; exit 0; fi
+if [[ "$1 $3 $4 $5 $6" == "exec iptables -t nat -S" ]]; then
+  cell="${2%-control-plane}"
+  read -r udp tcp < <(cat "$d/dns-$cell" 2>/dev/null || echo "49560 38155")
+  echo "-A DOCKER_OUTPUT -d 192.168.5.2/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.11:$tcp"
+  echo "-A DOCKER_OUTPUT -d 192.168.5.2/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.11:$udp"
+  exit 0
+fi
 [[ "$1" == inspect ]] || { echo "unexpected docker call: $*" >&2; exit 2; }
 name="${*: -1}"
 cell="${name%-control-plane}"
@@ -90,7 +97,7 @@ func newReaddressRig(t *testing.T) *m9Rig {
 	lib := r.read("scripts/lib.sh") + "\nharness_apply() { echo \"harness_apply $CELL $1\" >>\"$STUB_DIR/calls\"; }\n"
 	r.write("scripts/lib.sh", lib)
 	for c, ip := range map[string]string{"management": "172.18.0.2", "dev-cp": "172.18.0.3", "dev-cell-1": "172.18.0.5", "dev-cell-2": "172.18.0.6"} {
-		r.write("build/"+c+"/facts.env", "NODE_IPS='"+ip+"'\n")
+		r.write("build/"+c+"/facts.env", "NODE_IPS='"+ip+"'\nNODE_DNS_UDP_PORT='49560'\nNODE_DNS_TCP_PORT='38155'\n")
 	}
 	r.write("build/images.stamp", "")
 	future := time.Now().Add(time.Hour)
@@ -204,7 +211,7 @@ func TestReaddressCheckClean(t *testing.T) {
 	}
 }
 
-// TestReaddressCheckIsReadOnly: on a moved harness, --check calls only docker inspect, kind and kubectl get, and it leaves the files of build unchanged.
+// TestReaddressCheckIsReadOnly: on a moved harness, --check calls only docker inspect, the read of DOCKER_OUTPUT, kind and kubectl get, and it leaves the files of build unchanged.
 func TestReaddressCheckIsReadOnly(t *testing.T) {
 	t.Parallel()
 	r := newReaddressRig(t)
@@ -217,6 +224,7 @@ func TestReaddressCheckIsReadOnly(t *testing.T) {
 	for _, l := range strings.Split(strings.TrimSpace(r.calls()), "\n") {
 		switch {
 		case strings.HasPrefix(l, "docker inspect "), strings.HasPrefix(l, "docker container inspect "):
+		case strings.HasPrefix(l, "docker exec ") && strings.HasSuffix(l, " iptables -t nat -S DOCKER_OUTPUT"):
 		case strings.HasPrefix(l, "kubectl ") && strings.Contains(l, " get networkpolicy "):
 		default:
 			t.Errorf("--check made the call %q", l)
@@ -340,6 +348,112 @@ func TestReaddressOrder(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestReaddressReappliesAdmission: the repair applies the harness component admission in each cluster. The full cell:up of management and dev-cp
+// applies it, and each live cell gets cell:up with HARNESS_ONLY=admission. The rules of N51 and N52 hold node addresses.
+func TestReaddressReappliesAdmission(t *testing.T) {
+	t.Parallel()
+	r := newReaddressRig(t)
+	if _, errOut, code := r.run("readdress.sh", nil); code != 0 {
+		t.Fatalf("exit %d, stderr %s\ncalls %s", code, errOut, r.calls())
+	}
+	calls := r.calls()
+	for _, cell := range []string{"dev-cell-1", "dev-cell-2"} {
+		want := "mise run cell:up CELL=" + cell + " harness=admission"
+		if callAt(calls, want) < 0 {
+			t.Errorf("no %q in\n%s", want, calls)
+		}
+	}
+	for _, cluster := range []string{"management", "dev-cp"} {
+		out, errOut, err := libFunc(t, cluster, `printf '%s\n' "${HARNESS_COMPONENTS[@]}"`)
+		if err != nil || !strings.Contains(out, "admission:kube-system") {
+			t.Errorf("%s: harness components %q (%v %s), want admission:kube-system", cluster, out, err, errOut)
+		}
+		if callAt(calls, "mise run cell:up CELL="+cluster+" harness= ") < 0 {
+			t.Errorf("no full cell:up of %s in\n%s", cluster, calls)
+		}
+	}
+	if callAt(calls, "harness=admission") > callAt(calls, "mise run harness:status") {
+		t.Errorf("admission came after harness:status:\n%s", calls)
+	}
+}
+
+// corednsPolicy is a NetworkPolicies list with kube-system/coredns of the admission component. Its egress rule to 127.0.0.11/32 holds the ports udp and tcp,
+// and no such rule when both are 0.
+func corednsPolicy(udp, tcp int) string {
+	egress := []any{map[string]any{"to": []any{map[string]any{"ipBlock": map[string]string{"cidr": "192.168.5.2/32"}}}, "ports": []any{map[string]any{"protocol": "UDP", "port": 53}}}}
+	if udp != 0 {
+		egress = append(egress, map[string]any{"to": []any{map[string]any{"ipBlock": map[string]string{"cidr": "127.0.0.11/32"}}},
+			"ports": []any{map[string]any{"protocol": "UDP", "port": udp}, map[string]any{"protocol": "TCP", "port": tcp}}})
+	}
+	b, _ := json.Marshal(map[string]any{"items": []any{map[string]any{
+		"metadata": map[string]any{"namespace": "kube-system", "name": "coredns", "labels": map[string]string{"cell.poc.internal/harness": "admission"},
+			"managedFields": []any{map[string]string{"time": "2026-01-01T00:00:00Z"}}},
+		"spec": map[string]any{"egress": egress},
+	}}})
+	return string(b)
+}
+
+// TestReaddressCheckFindsDnsPortMove: no node moved, and facts.env of dev-cell-1 holds the current DNS ports of its node, as after a narrow cell:up. The live
+// coredns policy still holds the old ports. --check exits 1 and names the cluster with both port pairs, and the repair applies admission in dev-cell-1 again.
+func TestReaddressCheckFindsDnsPortMove(t *testing.T) {
+	t.Parallel()
+	r := newReaddressRig(t)
+	r.state("dns-dev-cell-1", "50000 38155\n")
+	r.write("build/dev-cell-1/facts.env", "NODE_IPS='172.18.0.5'\nNODE_DNS_UDP_PORT='50000'\nNODE_DNS_TCP_PORT='38155'\n")
+	r.state("np-dev-cell-1", corednsPolicy(49560, 38155))
+	m, code := checkOut(t, r)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1: %v", code, m)
+	}
+	dns := m["dns"].([]any)
+	if len(dns) != 1 || dns[0].(map[string]any)["cluster"] != "dev-cell-1" || dns[0].(map[string]any)["from"] != "49560/38155" || dns[0].(map[string]any)["to"] != "50000/38155" {
+		t.Errorf("dns = %v, want dev-cell-1 from 49560/38155 to 50000/38155", dns)
+	}
+	if moved := m["moved"].([]any); len(moved) != 0 {
+		t.Errorf("moved = %v, want none", moved)
+	}
+	if _, errOut, code := r.run("readdress.sh", nil, "--check", "--advise"); code != 0 || !strings.Contains(errOut, "DNS ports of the node of dev-cell-1 changed") {
+		t.Errorf("--advise: exit %d, stderr %q, want exit 0 and the DNS ports of dev-cell-1", code, errOut)
+	}
+	if _, errOut, code := r.run("readdress.sh", nil); code != 0 {
+		t.Fatalf("repair exit %d, stderr %s", code, errOut)
+	}
+	if callAt(r.calls(), "mise run cell:up CELL=dev-cell-1 harness=admission") < 0 {
+		t.Errorf("the repair did not apply admission in dev-cell-1:\n%s", r.calls())
+	}
+}
+
+// TestReaddressCheckDnsPortsCurrent: the live coredns policies hold the node DNS ports, or no cluster has the policy, so --check reports an empty dns list.
+func TestReaddressCheckDnsPortsCurrent(t *testing.T) {
+	t.Parallel()
+	for name, setup := range map[string]func(*m9Rig){
+		"no policy":       func(*m9Rig) {},
+		"matching policy": func(r *m9Rig) { r.state("np-dev-cell-1", corednsPolicy(49560, 38155)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newReaddressRig(t)
+			setup(r)
+			m, code := checkOut(t, r)
+			if dns, ok := m["dns"].([]any); !ok || len(dns) != 0 || code != 0 {
+				t.Errorf("dns = %v, exit %d, want an empty list and exit 0", m["dns"], code)
+			}
+		})
+	}
+}
+
+// TestReaddressCheckPolicyWithoutDnsRule: the coredns policy has no rule to 127.0.0.11 while the node has the DNAT rules.
+func TestReaddressCheckPolicyWithoutDnsRule(t *testing.T) {
+	t.Parallel()
+	r := newReaddressRig(t)
+	r.state("np-dev-cp", corednsPolicy(0, 0))
+	m, code := checkOut(t, r)
+	dns := m["dns"].([]any)
+	if code != 1 || len(dns) != 1 || dns[0].(map[string]any)["cluster"] != "dev-cp" || dns[0].(map[string]any)["from"] != "none/none" {
+		t.Errorf("exit %d, dns = %v, want dev-cp from none/none", code, dns)
+	}
 }
 
 // TestReaddressCheckUnheld: an address on the kind network that no node and no registry mirror holds is stale. The check skips that reason when it

@@ -11,6 +11,26 @@ metadata:
     poc.internal/test: "true"
     pod-security.kubernetes.io/enforce: restricted
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: m3-rogue-telemetry
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-open
+  namespace: m3-rogue-telemetry
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: [{}]
+  egress: [{}]
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:

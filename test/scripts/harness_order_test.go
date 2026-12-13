@@ -36,8 +36,8 @@ func hintLines(t *testing.T, errOut string) []string {
 	return got
 }
 
-// TestHarnessUpOrderM6: harness:up creates cells only through the portal. The host service creates management, dev-cp and rogue,
-// and the images follow. Then come the cell:up of management, the first link of mgmt-api, the cell:up of dev-cp, the second link
+// TestHarnessUpOrderM6: harness:up creates cells only through the portal. The registry starts alone, the images follow, and the host
+// service creates management, dev-cp and rogue. Then come the cell:up of management, the first link of mgmt-api, the cell:up of dev-cp, the second link
 // of mgmt-api, the read of the approver directory, one portal request that names both cells, one portal wait, the full link of management, and the signed publish for both
 // cells (TestHarnessUpPublishesTargets). No cell gets cell:up.
 // The request runs on every call, even when both cells are requested already, because mgmtd answers alreadyRequested (ruling m6).
@@ -49,8 +49,9 @@ func TestHarnessUpOrderM6(t *testing.T) {
 		t.Fatalf("harness up failed: %v\n%s", err, errOut)
 	}
 	want := []string{
-		"mise run hostsvc -- up | CELL=dev-cell-1 LINK_ONLY= SKIP=",
+		"mise run hostsvc -- registry | CELL=dev-cell-1 LINK_ONLY= SKIP=",
 		"mise run images | CELL=dev-cell-1 LINK_ONLY= SKIP=",
+		"mise run hostsvc -- up | CELL=dev-cell-1 LINK_ONLY= SKIP=",
 		"mise run cell:up | CELL=management LINK_ONLY= SKIP=1",
 		"mise run cell:link | CELL=management LINK_ONLY=mgmt-api SKIP=",
 		"mise run cell:up | CELL=dev-cp LINK_ONLY= SKIP=",
@@ -253,4 +254,37 @@ func TestRepairRestoresCells(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHarnessUpNeedsKmsd: harness:up stops with the start command before it runs anything when kmsd does not run, and with the create command
+// when kmsd holds no KEK for a cluster with admission. A failed registry start runs neither the images nor the host service.
+func TestHarnessUpNeedsKmsd(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, status string
+		want         string
+	}{
+		{"kmsd is down", `{"running":false,"pid":null,"kmsd":null,"last_log":"x"}`, "mise run kms:serve -- start"},
+		{"kmsd does not answer", `{"running":true,"pid":1,"kmsd":null,"last_log":""}`, "mise run kms:serve -- start"},
+		{"a cluster has no KEK", `{"running":true,"pid":1,"kmsd":{"clusters":{"management":{"state":"active"},"dev-cp":{"state":"active"},"dev-cell-1":{"state":"active"},"dev-cell-2":{"state":"no_kek"}}}}`,
+			"kmsd holds no KEK for dev-cell-2. Run: mise run kms:create-kek -- --all"},
+		{"a cluster is unknown to kmsd", `{"running":true,"pid":1,"kmsd":{"clusters":{"management":{"state":"active"}}}}`, "no KEK for dev-cp dev-cell-1 dev-cell-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root, calls := harnessRoot(t)
+			log, errOut, err := runHarness(t, root, calls, "up", "STUB_KMS_STATUS="+tc.status)
+			if err == nil || !strings.Contains(errOut, tc.want) || strings.TrimSpace(log) != "" {
+				t.Fatalf("err %v, stderr %q, calls %q; want a failure with %q and no call", err, errOut, log, tc.want)
+			}
+		})
+	}
+	t.Run("the registry fails", func(t *testing.T) {
+		t.Parallel()
+		root, calls := harnessRoot(t)
+		log, _, err := runHarness(t, root, calls, "up", "STUB_FAIL_ARGS=run hostsvc -- registry")
+		if err == nil || strings.Contains(log, "mise run images") || strings.Contains(log, "hostsvc -- up") {
+			t.Fatalf("err %v, calls:\n%s\nwant a stop at the registry", err, log)
+		}
+	})
 }

@@ -79,6 +79,15 @@ type Service struct {
 	StepID  string
 	// APIWait, APIPoll and APITry bound the wait for an API server that does not answer.
 	APIWait, APIPoll, APITry time.Duration
+	// KMS, PluginImage and KmsdAddr turn on encryption at rest for a new cluster with the component admission. With no KMS, a
+	// create makes no encryption step.
+	KMS         KMSControl
+	PluginImage func() (string, error)
+	KmsdAddr    string
+	// Log receives the log lines of the encryption steps. The default is slog.Default().
+	Log *slog.Logger
+	// EncWait and EncPoll bound each wait of the encryption steps. CanaryWait and CanaryGap bound the wait for the canary.
+	EncWait, EncPoll, CanaryWait, CanaryGap, NodeTimeout time.Duration
 
 	// lookups holds one token for each Facts call whose runtime calls have not returned.
 	lookups chan struct{}
@@ -341,18 +350,44 @@ func (s *Service) bringUp(ctx context.Context, c topology.Cluster, found bool) (
 		if err := s.configureNode(ctx, f.NodeName); err != nil {
 			return Facts{}, err
 		}
+		if err := s.dropBootstrapTokens(ctx, f.NodeName); err != nil {
+			return Facts{}, err
+		}
+		if s.needsEncryption(name) {
+			if err := s.finishEncryption(ctx, name); err != nil {
+				return Facts{}, err
+			}
+		}
 		slog.Info("cluster already matches the topology", "cluster", name)
 		return f, nil
+	}
+	if s.needsEncryption(name) {
+		if err := s.requireInputs(ctx, name); err != nil {
+			return Facts{}, err
+		}
 	}
 	slog.Info("creating cluster", "cluster", name)
 	if err := s.rt.Create(KindConfig(c, s.topo.NodeImage)); err != nil {
 		return Facts{}, fmt.Errorf("create cluster %s: %w", name, err)
+	}
+	if s.needsEncryption(name) {
+		if err := s.markEncryptionStarted(ctx, name); err != nil {
+			return Facts{}, err
+		}
 	}
 	if err := s.EnsureRegistry(ctx); err != nil {
 		return Facts{}, err
 	}
 	if err := s.configureNode(ctx, name+"-control-plane"); err != nil {
 		return Facts{}, err
+	}
+	if err := s.dropBootstrapTokens(ctx, name+"-control-plane"); err != nil {
+		return Facts{}, err
+	}
+	if s.needsEncryption(name) {
+		if _, err := s.initEncryption(ctx, name); err != nil {
+			return Facts{}, fmt.Errorf("turn on encryption at rest in %s: %w", name, err)
+		}
 	}
 	return s.Facts(ctx, name)
 }

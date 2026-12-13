@@ -42,7 +42,8 @@ type clusterRender struct {
 
 // bundleFacts are stub cluster facts for every render.
 var bundleFacts = []string{"POD_CIDR=10.11.0.0/16", "SERVICE_CIDR=10.111.0.0/16", "NODE_IPS=172.18.0.4",
-	"API_SERVER_IPS=172.18.0.4", "API_SERVER_PORT=6443", "API_SERVICE_IP=10.111.0.1", "DNS_SERVICE_IP=10.111.0.10"}
+	"API_SERVER_IPS=172.18.0.4", "API_SERVER_PORT=6443", "API_SERVICE_IP=10.111.0.1", "DNS_SERVICE_IP=10.111.0.10",
+	"NODE_DNS_UDP_PORT=49560", "NODE_DNS_TCP_PORT=38155"}
 
 // stubBinaries names the binary that the stub image must hold for each render that checks one.
 var stubBinaries = map[string]string{"spire-server": "/ko-app/cluster-jwt-server", "cell-identity": "/ko-app/cluster-jwt-agent", "argocd-agent": "/ko-app/cluster-jwt-agent", "otel-uplink": "/ko-app/cluster-jwt-agent", "mesh-view": "/ko-app/cluster-jwt-agent"}

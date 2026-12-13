@@ -3,16 +3,18 @@
 # and `mise run pki:rotate-intermediate` read this file themselves. Both tasks act on dev-cp unless
 # CELL names another cluster.
 
-# A command that prints the read-only access token of your secret manager on standard output.
-export POC_SECRET_TOKEN_CMD='<your secret CLI> read <reference to the access token>'
+# A command that prints the read-only access token of one cluster on standard output. The command
+# gets the cluster name as "$1", so each cluster with a store can have its own scoped token.
+export POC_SECRET_TOKEN_CMD='<your secret CLI> <read subcommand> <reference to the access token of cluster "$1">'
 
-# The provider block of SecretStore poc-secrets, as one JSON object with one key: the External
-# Secrets Operator name of your provider. The block must refer to key "token" of Secret
+# The provider blocks of SecretStore poc-secrets, as one JSON object. Each key is a cluster name of
+# harness/topology.yaml with a store. Each value is one provider block: an object with one key, the
+# External Secrets Operator name of your provider. The block must refer to key "token" of Secret
 # "poc-secrets-token". The store reads that Secret in its own namespace, so the reference needs no
 # namespace. The general form is:
-#   {"<provider>": {"<vault field>": "<vault>", "auth": {"<secret ref field>":
-#     {"name": "poc-secrets-token", "key": "token"}}}}
-export POC_SECRET_STORE_PROVIDER='<provider block JSON for your secret manager>'
+#   {"<cluster>": {"<provider>": {"<vault field>": "<vault>", "auth": {"<secret ref field>":
+#     {"name": "poc-secrets-token", "key": "token"}}}}}
+export POC_SECRET_STORE_PROVIDER='<provider blocks JSON, one key for each cluster>'
 
 # pki:rotate-intermediate, the operator key tasks, the approver key tasks and revoke only. The two commands get the remote
 # key as "$1". The read command prints the value of that key. The write command stores its standard
@@ -30,6 +32,9 @@ export POC_SECRET_STORE_PROVIDER='<provider block JSON for your secret manager>'
 # A seed that an earlier write stored as an item still reads through its item title.
 export POC_SECRET_READ_CMD='<your secret CLI> read "$1"'
 export POC_SECRET_WRITE_CMD='<your secret CLI> write "$1"'
+# kms:serve and kms:create-kek only. The item that holds the KEK of each cluster and the TLS key of kmsd, as one word with no slash.
+# Each key lives at <item>/<cluster>-kek/<UTC time> or <item>/kmsd-tls/<UTC time>, a new field at each write.
+export POC_KMS_ITEM='<item for the KMS keys>'
 # operator:create-key, operator:check-key, operator:rotate-key and revoke only. The prefix of the
 # remote keys that hold the operator key.
 export POC_OPERATOR_KEY='<remote key prefix for the operator key>'
