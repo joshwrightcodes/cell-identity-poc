@@ -1,6 +1,7 @@
 package envd
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ func ageOf(t *testing.T, h *harness) time.Duration {
 	if !ok || len(g.DataPoints) != 1 {
 		t.Fatalf("envd.upstream.age is %#v, want one float64 gauge point", h.metric(t, "envd.upstream.age"))
 	}
-	return time.Duration(g.DataPoints[0].Value * float64(time.Second))
+	return time.Duration(math.Round(g.DataPoints[0].Value * float64(time.Second)))
 }
 
 // While every pull fails, the age counts from the start of the process and rises with the clock. It
