@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -18,8 +19,8 @@ const spikeRefDir = "../../config/testdata/reference"
 // spikeNodeIPs is the node address that the network-policy reference renders with.
 const spikeNodeIPs = "172.18.0.4"
 
-// TestSpikeReference renders network-policy and spire-server with the stub host commands for the clusters that the
-// spike ports, and compares the output with config/testdata/reference. SPIKE_REFERENCE_WRITE=1 rewrites the files.
+// TestSpikeReference renders network-policy and spire-server with the stub host commands, and the kustomizations that
+// the Pkl config ports, for the clusters that the spike ports, and compares the output with config/testdata/reference. SPIKE_REFERENCE_WRITE=1 rewrites the files.
 // It also writes facts.json there: the facts that the stubs serve, in the form of the fixture source of
 // internal/render/facts, so the spike renders from the same inputs.
 func TestSpikeReference(t *testing.T) {
@@ -29,6 +30,16 @@ func TestSpikeReference(t *testing.T) {
 	jobs := []job{
 		{"network-policy", "management"}, {"network-policy", "dev-cp"}, {"network-policy", "dev-cell-1"},
 		{"spire-server", "management"}, {"spire-server", "dev-cp"},
+	}
+	for _, cluster := range []string{"management", "dev-cp", "dev-cell-1"} {
+		for _, component := range []string{"namespaces", "mesh-policy", "apps-demo"} {
+			data, err := exec.Command("kustomize", "build", "../../components/"+component).Output()
+			if err != nil {
+				t.Fatalf("kustomize build %s: %v", component, err)
+			}
+			out := strings.NewReplacer("@CELL_NAME@", cluster, "@CELL_MESH_TRUST_DOMAIN@", cluster+".mesh.poc.internal").Replace(string(data))
+			compareReference(t, write, cluster, component, out)
+		}
 	}
 	digest := ""
 	operatorKeys := map[string][]string{}
@@ -47,23 +58,7 @@ func TestSpikeReference(t *testing.T) {
 				}
 			}
 		}
-		path := filepath.Join(spikeRefDir, j.cluster, j.component+".yaml")
-		if write {
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			continue
-		}
-		want, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("%v. Run: SPIKE_REFERENCE_WRITE=1 mise run test -- ./test/render -run TestSpikeReference", err)
-		}
-		if string(want) != out {
-			t.Errorf("%s differs from the render of %s for %s. Run: SPIKE_REFERENCE_WRITE=1 mise run test -- ./test/render -run TestSpikeReference", path, j.component, j.cluster)
-		}
+		compareReference(t, write, j.cluster, j.component, out)
 	}
 	sum := sha256.Sum256([]byte(stubBinary))
 	facts := map[string]any{
@@ -97,6 +92,28 @@ func TestSpikeReference(t *testing.T) {
 	}
 	if want, err := os.ReadFile(path); err != nil || string(want) != string(data) {
 		t.Errorf("%s differs from the stub facts. Run: SPIKE_REFERENCE_WRITE=1 mise run test -- ./test/render -run TestSpikeReference", path)
+	}
+}
+
+// compareReference compares the render of a component with its reference file, or writes the file.
+func compareReference(t *testing.T, write bool, cluster, component, out string) {
+	t.Helper()
+	path := filepath.Join(spikeRefDir, cluster, component+".yaml")
+	if write {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%v. Run: SPIKE_REFERENCE_WRITE=1 mise run test -- ./test/render -run TestSpikeReference", err)
+	}
+	if string(want) != out {
+		t.Errorf("%s differs from the render of %s for %s. Run: SPIKE_REFERENCE_WRITE=1 mise run test -- ./test/render -run TestSpikeReference", path, component, cluster)
 	}
 }
 

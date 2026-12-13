@@ -8,9 +8,14 @@
 module cell.render.Render
 
 import "@k8s/api/core/v1/PersistentVolumeClaim.pkl"
+import "../app/App.pkl"
+import "../apps/Apps.pkl"
 import "../clusters/Clusters.pkl"
 import "../layers/bootstrap/Bootstrap.pkl"
+import "../layers/base/AppsDemo.pkl"
 import "../layers/base/Base.pkl"
+import "../layers/base/MeshPolicy.pkl"
+import "../layers/base/Namespaces.pkl"
 import "../layers/base/NetworkPolicy.pkl"
 import "../layers/platform/Platform.pkl"
 import "../layers/platform/spireserver/SpireServer.pkl"
@@ -23,26 +28,36 @@ bootstrap = (Bootstrap) { cluster = module.cluster }
 
 local layer3: List<Platform.Set> = cluster.sets.toList().filter((it) -> it != "base-cell").map((it) -> Platform.sets[it])
 
-/// Layers 2 and 3, in the order of the sets of the cluster, as scripts/lib.sh reads them.
+/// The apps that the cluster runs.
+local onCluster: List<App> = Apps.on(cluster)
+
+/// Layers 2 and 3, in the order of the sets of the cluster, as scripts/lib.sh reads them, then the apps.
 set: Listing = new {
   when (cluster.sets.contains("base-cell")) { ...Base.set }
   for (s in layer3) { ...s.components }
+  for (a in onCluster) { a.component }
 }
 harness: Listing = new { for (s in layer3) { ...s.harness } }
 link: Listing = new { for (s in layer3) { ...s.link } }
 
 local names: List<String> = set.toList().map((it) -> it.name)
-local networkPolicy = (NetworkPolicy) { cluster = module.cluster }
 local spireServer = (SpireServer) { cluster = module.cluster; env = Clusters.common.env }
 
 /// The components that this spike ports. Every other component still renders through render.sh.
 bundles: Mapping = new {
-  when (names.contains("network-policy")) { ["network-policy"] = networkPolicy.objects }
+  when (names.contains("namespaces")) { ["namespaces"] = (Namespaces) { apps = onCluster }.objects }
+  when (names.contains("network-policy")) { ["network-policy"] = (NetworkPolicy) { cluster = module.cluster; apps = onCluster }.objects }
+  when (names.contains("mesh-policy")) { ["mesh-policy"] = (MeshPolicy) { cluster = module.cluster; apps = onCluster }.objects }
+  when (names.contains("apps-demo")) { ["apps-demo"] = AppsDemo.bundle(cluster.meshTrustDomain) }
   when (names.contains("spire-server")) { ["spire-server"] = spireServer.objects }
+  for (a in onCluster) { [a.name] = a.bundle(cluster.meshTrustDomain) }
 }
 checks: Mapping = new {
   when (names.contains("spire-server")) { ["spire-server"] = spireServer.checks }
   ["settings"] = Clusters.crossChecks
+  ["apps"] = Apps.checks
+  // The renderer reads every field of every spec, so a broken spec fails before a placement names a cluster.
+  ["app-specs"] = Apps.registry
 }
 
 output {

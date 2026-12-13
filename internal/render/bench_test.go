@@ -81,7 +81,7 @@ func BenchmarkPklCold(b *testing.B) {
 		b.Run(c, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				be := &pklrender.Backend{Dir: root + "/config/pkl", Pkl: p}
+				be := &pklrender.Backend{Dir: root, Pkl: p}
 				benchRender(b, be, c, f)
 				_ = be.Close()
 			}
@@ -93,7 +93,7 @@ func BenchmarkPklWarm(b *testing.B) {
 	p, f := pklPath(b), benchFacts(b)
 	for _, c := range benchClusters() {
 		b.Run(c, func(b *testing.B) {
-			be := &pklrender.Backend{Dir: root + "/config/pkl", Pkl: p}
+			be := &pklrender.Backend{Dir: root, Pkl: p}
 			defer be.Close()
 			benchRender(b, be, c, f)
 			b.ReportAllocs()

@@ -1,0 +1,60 @@
+/// internal/bundle/allow.json: base.json, the allow-list without apps, plus the apps that a cluster of each role runs.
+/// A tenant joins the app class, a platform app the platform class of the role. mise run config:policy writes the file.
+module cell.policy.Policy
+
+import "pkl:json"
+
+import "../app/App.pkl"
+import "../apps/Apps.pkl"
+import "../clusters/Clusters.pkl"
+import "../schema/Schema.pkl"
+
+local base: Mapping = new json.Parser { useMapping = true }.parse(read("base.json")) as Mapping
+
+/// The apps that some cluster of a role runs, in name order.
+local function appsOf(role: Schema.Role): List<App> =
+  let (clusters = Clusters.clusters.toMap().values.filter((c) -> c.role == role))
+    Apps.registry.toMap().values.filter((a) -> clusters.any((c) -> Apps.on(c).any((b) -> b.name == a.name)))
+
+local cell: List<App> = appsOf("cell")
+local cp: List<App> = appsOf("cp")
+local tenants: List<App> = cell.filter((a) -> a.kind == "tenant")
+
+local function namespacesOf(apps: List<App>): List<String> = apps.map((a) -> a.namespace)
+
+/// A platform bundle may put only these kinds in the namespace of a tenant.
+local policyKinds: Listing<String> = new { "networking.k8s.io/NetworkPolicy"; "security.istio.io/AuthorizationPolicy" }
+
+local allow: Mapping = (base) {
+  ["classes"] {
+    ["platform"] {
+      ["objectNamespaces"] { ...namespacesOf(cell) }
+      ["destinationNamespaces"] { ...namespacesOf(cell) }
+      ["namespaceKinds"] { for (a in tenants) { [a.namespace] = policyKinds } }
+    }
+    ["cp-platform"] {
+      ["objectNamespaces"] { ...namespacesOf(cp) }
+      ["destinationNamespaces"] { ...namespacesOf(cp) }
+    }
+    ["app"] {
+      ["objectNamespaces"] { ...namespacesOf(tenants) }
+      ["destinationNamespaces"] { ...namespacesOf(tenants) }
+    }
+  }
+  ["roles"] {
+    ["cell"] {
+      ["components"] { for (a in cell) { [a.name] = if (a.kind == "tenant") "app" else "platform" } }
+      ["appComponents"] { ...tenants.map((a) -> a.name) }
+    }
+    ["cp"] {
+      ["components"] { for (a in cp) { [a.name] = "cp-platform" } }
+    }
+  }
+}
+
+hidden checks = Apps.checks
+
+output {
+  value = if (checks.toList().every((c) -> c)) allow else throw("apps: a check failed")
+  renderer = new JsonRenderer {}
+}

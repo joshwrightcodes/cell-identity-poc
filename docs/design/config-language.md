@@ -109,12 +109,12 @@ and so different checksums. With it, both backends give the same bytes for all f
 - `deps-check.sh`: only `bundlectl` may compile `cuelang.org/go` or `pkl-go`, and only the two backend packages
   may import them.
 
-The Pkl tests and benchmarks run only with `SPIKE_PKL=1` and `pkl` on PATH. `mise.toml` does not pin `pkl`.
+The Pkl tests and benchmarks run only with `SPIKE_PKL=1` and `pkl` on PATH. `mise.toml` pins `pkl`, and CI runs them.
 
 Not built:
 
 - The other components.
-- `allow.json` generated from the config with a drift check.
+- `allow.json` generated from the component types. Pkl adds only the apps to a base file, with a drift check.
 - The lock digest in the signed set.
 - `facts.Live`, which wraps the existing bash helpers, has not run against clusters.
 
@@ -220,6 +220,53 @@ Against:
   `publish.sh`, and would replace their structure instead of fitting into `bundlectl`.
 - **Plain Go**: the strongest types (the `k8s.io/api` structs) and no new toolchain. Config written as Go
   structs is the hardest to read for people outside Go, and every change of a setting is a code change.
+
+## Apps in Pkl
+
+This section covers the Pkl version of the app standard. It has the same model as the CUE version, so the two can be
+compared. An app is one file, `apps/<name>/app.pkl`, and `apps/README.md` is the guide.
+
+| Part | File |
+| --- | --- |
+| The standard: workloads, objects, kind, placement | `config/pkl/app/App.pkl` |
+| The apps of each cluster, and the rules across apps | `config/pkl/apps/Apps.pkl` |
+| The allow-list without apps | `config/pkl/policy/base.json` |
+| The allow-list with apps | `config/pkl/policy/Policy.pkl` |
+| Ports that an app changes | `namespaces`, `mesh-policy` and `apps-demo` in `config/pkl/layers/base` |
+
+`apps-demo` is an app of the standard, and it matches its kustomization object by object.
+
+Differences from the CUE version:
+
+| | CUE | Pkl |
+| --- | --- | --- |
+| Find the apps | a generated registry, one import for each app | `import*("../../../apps/*/app.pkl")` |
+| Generated files | registry, `harness/apps.yaml`, `allow.json` | `allow.json` |
+| The standard and the registry rules | 374 lines | 308 lines |
+| Go for the registry | 161 lines | none |
+| Fixture `shop`, fixture `edge-proxy` | 22 and 18 lines | 19 and 7 lines |
+| A broken rule | a conflict at the path of the check | a message, then the line of `app.pkl` |
+| File reads | `@embed`, only in the module | `read`, limited by the evaluator settings in Go |
+| Test trees | an overlay in memory | a copy of `config/pkl` for each tree |
+| Kubernetes types | 1.37 | 1.35, from `pkl-k8s` |
+| Argo CD AppProjects | from the config | from `bundlectl projects`, which reads `allow.json` |
+| Reaches a cluster | yes, through `hydrate.sh` | no |
+
+`harness/apps.yaml` exists for `hydrate.sh`, so an adoption of Pkl needs an equivalent of it.
+
+Two fixture apps add 3 to 5 ms to a render: from 42 to 47 ms for `dev-cell-1`, and from 55 to 58 ms for `dev-cp`.
+Each number is the median of 5 cold `bundlectl render` runs on an Apple M5 Pro on 2026-12-14. Do not compare them with the
+table in "Measurements", which comes from another machine.
+
+A constraint cannot read the property that it guards, because that read evaluates the constraint again. The render then
+ends in a stack overflow. The caller check of `App.pkl` takes the names of the workloads as an argument for this reason.
+
+Not built:
+
+- The path from `hydrate.sh`, `lib.sh` and `verify.sh` to this render.
+- The port of `observability-system`. The collector does not scrape the Envoy metrics of an app, and it does not admit
+  the OTLP traffic of an app with `telemetry`.
+- The port of the other components, which the CUE migration has.
 
 ## Recommendation
 

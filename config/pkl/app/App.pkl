@@ -1,0 +1,257 @@
+/// The standard for onboarding an app. apps/<name>/app.pkl amends this module, and the render derives the bundle of
+/// the app, its namespace, its network and mesh policies, its Argo CD Application and its entry in the allow-list.
+///
+/// An app takes one of two forms, and may mix them:
+///   - workloads, for our own code: an image, a port and the callers. The standard writes the service account, a
+///     hardened Deployment, the Service and the AuthorizationPolicy of each workload.
+///   - objects, for third-party software: the manifests as they come, for example from upstream(). The standard puts
+///     each namespaced object in the namespace of the app.
+///
+/// kind decides what the app may hold and where its policies live:
+///   - tenant: the app class of the allow-list (project cell-app). Only tenantKinds, every pod in the mesh, no egress
+///     and no telemetry. The class may not hold policies, so mesh-policy renders those of a tenant.
+///   - platform: the platform class (project cell). The app holds its own policies.
+module cell.app.App
+
+import "pkl:yaml"
+
+import "@k8s/K8sResource.pkl"
+import "@k8s/api/apps/v1/Deployment.pkl"
+import "@k8s/api/core/v1/ResourceRequirements.pkl"
+import "@k8s/api/core/v1/Service.pkl"
+import "@k8s/api/core/v1/ServiceAccount.pkl"
+import "../crd/AuthorizationPolicy.pkl"
+import "../schema/Schema.pkl"
+
+/// The name of the directory under apps/. The registry sets it.
+name: Schema.DNSLabel
+kind: "tenant" | "platform" = "tenant"
+namespace: Schema.DNSLabel = name
+/// The sync wave of the Argo CD Application. 10 comes after every component of the base cell and of layer 3.
+wave: Int = 10
+/// The clusters that run the app. Empty means none.
+placement: Placement
+
+/// The namespace is in the mesh, so every pod gets a sidecar.
+mesh: Boolean(platformOnly(!this, "leaves the mesh")) = true
+/// The pods may reach the egress gateway on 443.
+egress: Boolean(platformOnly(this, "reaches the egress gateway")) = false
+/// The pods may send OTLP to the collector.
+telemetry: Boolean(platformOnly(this, "sends telemetry")) = false
+
+workloads: Mapping<Schema.DNSLabel, Workload>(
+  toMap().every((n, w) -> platformOnly(!w.mesh, "keeps workload \(n) out of the mesh")),
+  let (names = toMap().keys) toMap().every((n, w) -> w.callers.toList().every((c) -> knownCaller(names, n, c)))
+)
+objects: Listing<*Dynamic | K8sResource>(
+  toList().every((o) -> kind == "platform" || tenantKinds.contains(kindOf(o)) || throw("app \(name): a tenant may not hold \(kindOf(o))")),
+  toList().every((o) -> ownNamespace(o))
+)
+/// The pods that take calls, and from whom. The standard writes an entry for each workload with callers; an app of
+/// objects writes its own.
+allow: Mapping<Schema.DNSLabel, Allow> = new {
+  for (n, w in workloads) {
+    when (!w.callers.isEmpty) {
+      [n] {
+        selector { ["app"] = n }
+        callers = w.callers
+        ports { when (w.port != null) { w.port!! } }
+      }
+    }
+  }
+}
+ignoreDifferences: Listing<Schema.IgnoreDifference>?
+
+typealias Image = String(matches(Regex(#"[^@\s]+@sha256:[0-9a-f]{64}"#)))
+
+/// The name of a workload of the same app, or <namespace>/<service account>.
+typealias Caller = Schema.DNSLabel | String(matches(Regex("[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?")))
+
+/// A cluster runs the app when it runs the base cell, its role is in roles or its name is in clusters, and its name is
+/// not in exclude.
+class Placement {
+  roles: Listing<Schema.Role>
+  clusters: Listing<Schema.DNSLabel>
+  exclude: Listing<Schema.DNSLabel>
+}
+
+class Workload {
+  image: Image
+  /// The container port, named http. A workload with a port gets a Service on servicePort.
+  port: Schema.Port?
+  servicePort: Schema.Port = 80
+  /// The workloads that may call this one. Every other request is denied.
+  callers: Listing<Caller>
+  replicas: UInt = 1
+  /// The pod user and group. 65532 is the nonroot user of distroless images.
+  uid: Int(isPositive && this != 0) = 65532
+  gid: Int(isPositive && this != 0) = 65532
+  command: Listing<String>?
+  args: Listing<String>?
+  env: Mapping<String(matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))), String>
+  /// The readiness probe: an HTTP GET of this path on port.
+  readyPath: String(startsWith("/"), port != null)?
+  /// The root file system is read-only. tmp mounts an empty directory on /tmp.
+  tmp: Boolean = false
+  resources: ResourceRequirements = new { requests { ["cpu"] = "50m"; ["memory"] = "64Mi" } }
+  /// false keeps the pod out of the mesh. Only a platform app may do so.
+  mesh: Boolean = true
+  /// The container name; the name of the workload by default.
+  containerName: Schema.DNSLabel?
+}
+
+class Allow {
+  selector: Mapping<String, String>
+  callers: Listing<Caller>(!isEmpty)
+  /// The ports that a caller in another namespace may reach. Empty lets it reach every port; the mesh still checks its
+  /// identity.
+  ports: Listing<Schema.Port>
+}
+
+/// The cluster scoped kinds that the platform class may hold, as group/Kind. No class allows another one, so every
+/// other kind counts as namespaced.
+const hidden clusterKinds: Listing<String> = new {
+  "Namespace"
+  "apiextensions.k8s.io/CustomResourceDefinition"
+  "rbac.authorization.k8s.io/ClusterRole"
+  "rbac.authorization.k8s.io/ClusterRoleBinding"
+  "admissionregistration.k8s.io/ValidatingWebhookConfiguration"
+  "admissionregistration.k8s.io/MutatingWebhookConfiguration"
+  "admissionregistration.k8s.io/ValidatingAdmissionPolicy"
+  "admissionregistration.k8s.io/ValidatingAdmissionPolicyBinding"
+}
+
+/// The kinds that the app class may hold.
+const hidden tenantKinds: Listing<String> = new { "ConfigMap"; "Secret"; "ServiceAccount"; "Service"; "apps/Deployment" }
+
+/// The objects of a vendored YAML stream: objects = upstream(read("upstream.yaml"), Map("@PORT@", "8443")).
+const function upstream(file: Resource, tokens: Map<String, String>): Listing<Dynamic> =
+  new yaml.Parser {}
+    .parseAll(tokens.fold(file.text, (text, k, v) -> text.replaceAll(k, v)))
+    .toList()
+    .filterNonNull()
+    .toListing()
+
+local function platformOnly(used: Boolean, what: String): Boolean =
+  !used || kind == "platform" || throw("app \(name): a tenant \(what), which only a platform app may do")
+
+local function knownCaller(names: Set<String>, workload: String, caller: String): Boolean =
+  caller.contains("/") || names.contains(caller) || throw("app \(name): caller \(caller) of \(workload) is not a workload of the app")
+
+/// The group/Kind of an object, as the allow-list writes it.
+local function kindOf(o: Dynamic | K8sResource): String =
+  if (o.apiVersion.contains("/")) "\(o.apiVersion.split("/").first)/\(o.kind)" else o.kind
+
+local function namespaceOf(o: Dynamic | K8sResource): String? = o.toMap().getOrNull("metadata")?.toMap()?.getOrNull("namespace")
+
+local function ownNamespace(o: Dynamic | K8sResource): Boolean =
+  let (ns = namespaceOf(o))
+    ns == null || ns == namespace || throw("app \(name): \(o.kind)/\(o.metadata.name) is in namespace \(ns), not in \(namespace)")
+
+/// The namespaces of the callers of a that are outside the app, in name order.
+function callerNamespaces(a: Allow): List<String> =
+  a.callers.toList().filter((c) -> c.contains("/")).map((c) -> c.split("/").first).filter((n) -> n != namespace).distinct.sort()
+
+/// The Argo CD component of the app.
+hidden fixed component: Schema.Component = new {
+  name = module.name
+  wave = module.wave
+  namespace = module.namespace
+  ignoreDifferences = module.ignoreDifferences
+}
+
+/// One AuthorizationPolicy for each entry of allow. A platform app holds them; mesh-policy holds those of a tenant.
+function policies(trustDomain: Schema.TrustDomain): Listing<AuthorizationPolicy> = new {
+  for (n, a in allow) {
+    new {
+      metadata { name = "\(n)-allow-\(a.callers.join("-").replaceAll("/", "-"))"; namespace = module.namespace }
+      spec {
+        selector { matchLabels = a.selector }
+        action = "ALLOW"
+        rules {
+          new {
+            from {
+              new {
+                source {
+                  principals {
+                    for (c in a.callers) {
+                      let (id = if (c.contains("/")) c.split("/") else List(namespace, c))
+                        "\(trustDomain)/ns/\(id.first)/sa/\(id.last)"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// The objects of the bundle: the service accounts, each workload, the policies of a platform app, then objects.
+function bundle(trustDomain: Schema.TrustDomain): Listing<Dynamic | K8sResource> = new {
+  for (n, _ in workloads) { new ServiceAccount { metadata { name = n; namespace = module.namespace } } }
+  for (n, w in workloads) {
+    deployment(n, w)
+    when (w.port != null) {
+      new Service {
+        metadata { name = n; namespace = module.namespace }
+        spec {
+          selector { ["app"] = n }
+          ports { new { name = "http"; port = w.servicePort; targetPort = "http" } }
+        }
+      }
+    }
+  }
+  when (kind == "platform") { ...policies(trustDomain) }
+  for (o in objects) {
+    when (clusterKinds.contains(kindOf(o))) { o } else { (o) { metadata { namespace = module.namespace } } }
+  }
+}
+
+local function deployment(n: String, w: Workload): Deployment = new {
+  metadata { name = n; namespace = module.namespace }
+  spec {
+    replicas = w.replicas
+    selector { matchLabels { ["app"] = n } }
+    template {
+      metadata {
+        labels {
+          ["app"] = n
+          when (!w.mesh) { ["sidecar.istio.io/inject"] = "false" }
+        }
+      }
+      spec {
+        serviceAccountName = n
+        securityContext {
+          runAsNonRoot = true
+          runAsUser = w.uid
+          runAsGroup = w.gid
+          seccompProfile { type = "RuntimeDefault" }
+        }
+        containers {
+          new {
+            name = w.containerName ?? n
+            image = w.image
+            command = w.command
+            args = w.args
+            when (!w.env.isEmpty) {
+              env { for (k in w.env.toMap().keys.toList().sort()) { new { name = k; value = w.env[k] } } }
+            }
+            when (w.port != null) { ports { new { name = "http"; containerPort = w.port } } }
+            when (w.readyPath != null) { readinessProbe { httpGet { path = w.readyPath; port = "http" } } }
+            when (w.tmp) { volumeMounts { new { name = "tmp"; mountPath = "/tmp" } } }
+            securityContext {
+              allowPrivilegeEscalation = false
+              readOnlyRootFilesystem = true
+              capabilities { drop { "ALL" } }
+            }
+            resources = w.resources
+          }
+        }
+        when (w.tmp) { volumes { new { name = "tmp"; emptyDir {} } } }
+      }
+    }
+  }
+}

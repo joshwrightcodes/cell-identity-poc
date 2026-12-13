@@ -1,0 +1,7 @@
+/// A platform app of third-party objects from upstream.yaml.
+amends "../../config/pkl/app/App.pkl"
+
+kind = "platform"
+placement { clusters { "dev-cell-1"; "dev-cp" } }
+egress = true
+objects = upstream(read("upstream.yaml"), Map("@LISTEN_PORT@", "8443"))

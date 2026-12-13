@@ -14,7 +14,7 @@ var classOfRole = map[string]string{"cell": "platform", "cp": "cp-platform"}
 
 // TestClusterContentPinsMatchRenders checks the content digest of each listed ClusterRole and webhook
 // configuration against the render of every cell and cp cluster. A failure prints the new digest. To refresh
-// a pin after an upstream chart update, run this test and copy the printed digest into allow.json.
+// a pin after an upstream chart update, run this test and copy the printed digest into config/pkl/policy/base.json.
 func TestClusterContentPinsMatchRenders(t *testing.T) {
 	t.Parallel()
 	p := bundle.DefaultPolicy()

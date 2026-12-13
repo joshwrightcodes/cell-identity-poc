@@ -1,0 +1,34 @@
+/// The fields of an AuthorizationPolicy (security.istio.io/v1) that the config writes. Written by hand, as Application.pkl.
+module cell.crd.AuthorizationPolicy
+
+extends "@k8s/K8sResource.pkl"
+
+import "@k8s/apimachinery/pkg/apis/meta/v1/ObjectMeta.pkl"
+
+fixed apiVersion: "security.istio.io/v1"
+fixed kind: "AuthorizationPolicy"
+metadata: ObjectMeta
+/// An empty spec denies every request.
+spec: Spec
+
+class Spec {
+  selector: Selector?
+  action: ("ALLOW" | "DENY")?
+  rules: Listing<Rule>?
+}
+
+class Selector {
+  matchLabels: Mapping<String, String>
+}
+
+class Rule {
+  from: Listing<From>(!isEmpty)
+}
+
+class From {
+  source: Source
+}
+
+class Source {
+  principals: Listing<String>(!isEmpty)
+}
